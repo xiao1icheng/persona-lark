@@ -1,0 +1,13 @@
+{
+  "name": "personal-minimal",
+  "title": "个人轻量办公模板",
+  "description": "适合个人日常手机 Lark 派活、早间未读实证分拣、早晚报推送与个人知识库问答，默认不启用重型多阶段开发审查。",
+  "prompt_template": "这是通过飞书指挥 Bot 下发的任务。请结论先行，用短段和列表回复方便手机阅读；涉及对外发消息、删除数据或修改关键配置前，务必先弹交互确认卡经我批准。",
+  "triage": {
+    "enabled": true,
+    "morning_time": "09:00",
+    "evening_time": "19:30",
+    "weekly_day": "Friday",
+    "require_approval": true
+  }
+}

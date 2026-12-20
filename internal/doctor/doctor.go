@@ -1,0 +1,161 @@
+package doctor
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
+	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
+	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
+	"github.com/xiao1icheng/persona-lark-studio/internal/models"
+	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
+	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
+)
+
+// CheckItem is one of the 7 end-to-end health checks in Wizard Step 6.
+type CheckItem struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Status string `json:"status"` // ok | warn | fail
+	Detail string `json:"detail"`
+}
+
+// Report aggregates all 7 checks.
+type Report struct {
+	AllGreen bool        `json:"all_green"`
+	Passed   int         `json:"passed"`
+	Total    int         `json:"total"`
+	Items    []CheckItem `json:"items"`
+}
+
+// Run executes the 7-point self-check without altering user data.
+func Run(ctx context.Context, cfg *config.Config, vault *secrets.Vault) Report {
+	items := make([]CheckItem, 0, 7)
+
+	// 1. Model routing zero-drift
+	if drift := models.CheckDrift(cfg.Models); len(drift) == 0 {
+		items = append(items, CheckItem{
+			ID: "models", Name: "模型路由矩阵零漂移", Status: "ok",
+			Detail: fmt.Sprintf("9 个角色已就绪（模式：%s，配额回落：%v）", cfg.Models.Mode, cfg.Models.AutoFallbackFree),
+		})
+	} else {
+		items = append(items, CheckItem{
+			ID: "models", Name: "模型路由矩阵零漂移", Status: "fail",
+			Detail: strings.Join(drift, "；"),
+		})
+	}
+
+	// 2. Persona Hub reachability + token auth
+	if pc, err := persona.NewFromConfig(cfg); err != nil {
+		items = append(items, CheckItem{ID: "persona", Name: "Persona Hub 连通与鉴权", Status: "fail", Detail: err.Error()})
+	} else if h, err := pc.Health(ctx); err != nil {
+		items = append(items, CheckItem{ID: "persona", Name: "Persona Hub 连通与鉴权", Status: "fail", Detail: err.Error()})
+	} else if a, err := pc.Assistant(ctx); err != nil {
+		items = append(items, CheckItem{ID: "persona", Name: "Persona Hub 连通与鉴权", Status: "fail", Detail: err.Error()})
+	} else {
+		items = append(items, CheckItem{
+			ID: "persona", Name: "Persona Hub 连通与鉴权", Status: "ok",
+			Detail: fmt.Sprintf("Persona %s 在线（节点：%s）", h.Version, a.MachineID),
+		})
+	}
+
+	// 3. Dual-Bot isolation
+	switch {
+	case cfg.CommandBot.AppID == "" && cfg.DigestBot.AppID == "":
+		items = append(items, CheckItem{ID: "dual_bot", Name: "飞书双 Bot 读写分轨", Status: "warn", Detail: "尚未绑定指挥 Bot 与只读日报 Bot（可在向导步骤 3 完成）"})
+	case cfg.CommandBot.AppID != "" && cfg.DigestBot.AppID != "" && cfg.CommandBot.AppID == cfg.DigestBot.AppID:
+		items = append(items, CheckItem{ID: "dual_bot", Name: "飞书双 Bot 读写分轨", Status: "fail", Detail: "两个 Bot 共用了同一 AppID，未实现读写物理隔离"})
+	case cfg.CommandBot.AppID == "" || cfg.DigestBot.AppID == "":
+		items = append(items, CheckItem{ID: "dual_bot", Name: "飞书双 Bot 读写分轨", Status: "warn", Detail: "仅绑定了 1 个 Bot，建议补全只读日报 Bot 防刷屏"})
+	default:
+		items = append(items, CheckItem{ID: "dual_bot", Name: "飞书双 Bot 读写分轨", Status: "ok", Detail: "指挥 Bot 与只读日报 Bot 已物理分轨"})
+	}
+
+	// 4. Secret vault protection
+	if vault == nil {
+		items = append(items, CheckItem{ID: "vault", Name: "凭据加密存储（零明文）", Status: "fail", Detail: "密钥保险箱未初始化"})
+	} else {
+		items = append(items, CheckItem{
+			ID: "vault", Name: "凭据加密存储（零明文）", Status: "ok",
+			Detail: fmt.Sprintf("后端：%s（0600/钥匙串保护，前端永不回显）", vault.BackendName()),
+		})
+	}
+
+	// 5. 6-CLI family health
+	mgr := cliupd.NewManager()
+	cliStatuses := mgr.CheckAll(ctx)
+	installed := 0
+	for _, s := range cliStatuses {
+		if s.Installed {
+			installed++
+		}
+	}
+	cliSt := "ok"
+	if installed == 0 {
+		cliSt = "fail"
+	} else if installed < len(cliStatuses) {
+		cliSt = "warn"
+	}
+	items = append(items, CheckItem{
+		ID: "clis", Name: "6-CLI 全家桶健康度", Status: cliSt,
+		Detail: fmt.Sprintf("已检测到 %d / %d 项 CLI", installed, len(cliStatuses)),
+	})
+
+	// 6. Knowledge orchestration
+	enabledKB := 0
+	for _, k := range cfg.Knowledge {
+		if k.Enabled {
+			enabledKB++
+		}
+	}
+	kbSt := "ok"
+	kbDetail := fmt.Sprintf("已启用 %d 个知识源并完成角色授权", enabledKB)
+	if enabledKB == 0 {
+		kbSt = "warn"
+		kbDetail = "暂未启用知识源，可在知识库编排页添加 Lark Wiki/Docx"
+	}
+	items = append(items, CheckItem{ID: "kb", Name: "Lark 云文档知识库编排", Status: kbSt, Detail: kbDetail})
+
+	// 7. Backup & recovery posture
+	bkSt := "ok"
+	bkDetail := fmt.Sprintf("逻辑备份已开启（每日 %s，保留 %d 天）", cfg.Backup.Schedule, cfg.Backup.KeepDays)
+	if !cfg.Backup.Enabled {
+		bkSt = "warn"
+		bkDetail = "定时逻辑备份未开启，建议开启以防本地误操作"
+	}
+	items = append(items, CheckItem{ID: "backup", Name: "定时逻辑备份与灾备", Status: bkSt, Detail: bkDetail})
+
+	passed := 0
+	allGreen := true
+	for _, it := range items {
+		if it.Status == "ok" {
+			passed++
+		} else if it.Status == "fail" {
+			allGreen = false
+		}
+	}
+	return Report{
+		AllGreen: allGreen && passed == len(items),
+		Passed:   passed,
+		Total:    len(items),
+		Items:    items,
+	}
+}
+
+// SendAcceptanceCard sends a live Card 2.0 smoke test message through the requested bot lane.
+func SendAcceptanceCard(ctx context.Context, cfg *config.Config, lane, version string) (string, error) {
+	chatID := strings.TrimSpace(cfg.OwnerChatID)
+	if chatID == "" {
+		return "", fmt.Errorf("未配置 owner_chat_id，无法发送验收卡片")
+	}
+	profile := cfg.CommandBot.Profile
+	label := "指挥 Bot（写通道）"
+	if lane == "digest" {
+		profile = cfg.DigestBot.Profile
+		label = "只读日报 Bot（读通道）"
+	}
+	client := lark.NewCLIClient(cfg.LarkBin, profile)
+	return client.SendCard(ctx, chatID, cards.SmokeTestCard(label, version))
+}

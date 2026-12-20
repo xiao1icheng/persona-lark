@@ -1,0 +1,29 @@
+package main
+
+import (
+	_ "embed"
+	"encoding/json"
+
+	"github.com/nwverse/persona/sdk/go/ext"
+)
+
+//go:embed persona-extension.json
+var manifest []byte
+
+func main() { ext.Main(program()) }
+
+func program() ext.Program {
+	var m struct{ ID, Name, Version string }
+	_ = json.Unmarshal(manifest, &m)
+	a := &app{name: m.Name}
+	return ext.Program{
+		ID:       m.ID,
+		Version:  m.Version,
+		Manifest: manifest,
+		Init:     a.init,
+		UI: map[string]ext.Page{
+			"lark-studio":       {Render: a.home, Action: a.homeAction},
+			"lark-studio-today": {Render: a.today},
+		},
+	}
+}

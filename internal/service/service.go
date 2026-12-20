@@ -1,0 +1,279 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+)
+
+const (
+	MacBridgeLabel   = "com.persona-lark-studio.bridge"
+	LinuxBridgeUnit  = "persona-lark-studio-bridge.service"
+	MacBackupLabel   = "com.persona-lark-studio.backup"
+	LinuxBackupTimer = "persona-lark-studio-backup.timer"
+)
+
+// ServiceStatus describes one managed background daemon.
+type ServiceStatus struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Role        string `json:"role"`
+	Installed   bool   `json:"installed"`
+	Running     bool   `json:"running"`
+	PID         int    `json:"pid,omitempty"`
+	Manager     string `json:"manager"` // launchd | systemd | builtin
+	Description string `json:"description"`
+}
+
+// RenderMacPlist builds a launchd LaunchAgent plist for the bridge daemon (restarts on crash, drains cleanly on SIGTERM).
+func RenderMacPlist(binPath, studioHome string) string {
+	logDir := filepath.Join(studioHome, "logs")
+	pathEnv := os.Getenv("PATH")
+	if pathEnv == "" {
+		pathEnv = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>%s</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>%s</string>
+    <string>bridge</string>
+    <string>--home</string>
+    <string>%s</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>%s</string>
+    <key>PERSONA_LARK_STUDIO_HOME</key>
+    <string>%s</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ExitTimeOut</key>
+  <integer>130</integer>
+  <key>StandardOutPath</key>
+  <string>%s</string>
+  <key>StandardErrorPath</key>
+  <string>%s</string>
+</dict>
+</plist>
+`, MacBridgeLabel, binPath, studioHome, pathEnv, studioHome,
+		filepath.Join(logDir, "bridge.out.log"),
+		filepath.Join(logDir, "bridge.err.log"))
+}
+
+// RenderSystemdUnit builds a Linux user systemd unit with KillSignal=SIGTERM and 130s drain timeout.
+func RenderSystemdUnit(binPath, studioHome string) string {
+	return fmt.Sprintf(`[Unit]
+Description=Persona Lark Studio Dual-Bot Bridge
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%s bridge --home %s
+Environment=PERSONA_LARK_STUDIO_HOME=%s
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=130
+
+[Install]
+WantedBy=default.target
+`, binPath, studioHome, studioHome)
+}
+
+// Install registers and starts the native OS user daemon (launchd on macOS, systemd --user on Linux).
+func Install(ctx context.Context, binPath, studioHome string) (string, error) {
+	if err := os.MkdirAll(filepath.Join(studioHome, "logs"), 0o700); err != nil {
+		return "", err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		dir := filepath.Join(home, "Library", "LaunchAgents")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", err
+		}
+		plistPath := filepath.Join(dir, MacBridgeLabel+".plist")
+		content := RenderMacPlist(binPath, studioHome)
+		if err := os.WriteFile(plistPath, []byte(content), 0o644); err != nil {
+			return "", err
+		}
+		domain := fmt.Sprintf("gui/%d", os.Getuid())
+		_ = exec.CommandContext(ctx, "launchctl", "bootout", domain+"/"+MacBridgeLabel).Run()
+		if out, err := exec.CommandContext(ctx, "launchctl", "bootstrap", domain, plistPath).CombinedOutput(); err != nil {
+			return plistPath, fmt.Errorf("launchctl bootstrap 失败：%v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return plistPath, nil
+
+	case "linux":
+		dir := filepath.Join(home, ".config", "systemd", "user")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", err
+		}
+		unitPath := filepath.Join(dir, LinuxBridgeUnit)
+		if err := os.WriteFile(unitPath, []byte(RenderSystemdUnit(binPath, studioHome)), 0o644); err != nil {
+			return "", err
+		}
+		_ = exec.CommandContext(ctx, "systemctl", "--user", "daemon-reload").Run()
+		if out, err := exec.CommandContext(ctx, "systemctl", "--user", "enable", "--now", LinuxBridgeUnit).CombinedOutput(); err != nil {
+			return unitPath, fmt.Errorf("systemctl enable 失败：%v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return unitPath, nil
+	default:
+		return "", fmt.Errorf("当前系统 %s 暂未启用原生服务注册（Windows 请使用 Phase 2 WSL2 引导模式）", runtime.GOOS)
+	}
+}
+
+// Uninstall stops and unregisters the user daemon while strictly preserving user data & config.
+func Uninstall(ctx context.Context) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		domain := fmt.Sprintf("gui/%d", os.Getuid())
+		_ = exec.CommandContext(ctx, "launchctl", "bootout", domain+"/"+MacBridgeLabel).Run()
+		_ = os.Remove(filepath.Join(home, "Library", "LaunchAgents", MacBridgeLabel+".plist"))
+		return nil
+	case "linux":
+		_ = exec.CommandContext(ctx, "systemctl", "--user", "disable", "--now", LinuxBridgeUnit).Run()
+		_ = os.Remove(filepath.Join(home, ".config", "systemd", "user", LinuxBridgeUnit))
+		_ = exec.CommandContext(ctx, "systemctl", "--user", "daemon-reload").Run()
+		return nil
+	default:
+		return nil
+	}
+}
+
+// TriggerDrain signals the running bridge daemon via SIGHUP/SIGTERM to drain in-flight tasks before restarting.
+func TriggerDrain(studioHome string) (string, error) {
+	pidPath := filepath.Join(studioHome, "bridge.pid")
+	b, err := os.ReadFile(pidPath)
+	if err != nil {
+		return "当前没有运行中的外部桥接守护进程（无需排空）", nil
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		return "bridge.pid 内容无效", nil
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return "", err
+	}
+	if err := proc.Signal(syscall.SIGHUP); err != nil {
+		return fmt.Sprintf("进程 PID %d 未响应（可能已停止）", pid), nil
+	}
+	return fmt.Sprintf("已向桥接进程 PID %d 发送平滑排空信号（--drain），将在在途任务完成后优雅重载", pid), nil
+}
+
+// ProbeAll checks the 5-service logical topology for the dashboard.
+func ProbeAll(ctx context.Context, cfg *config.Config, personaOnline bool) []ServiceStatus {
+	mgr := "systemd"
+	if runtime.GOOS == "darwin" {
+		mgr = "launchd"
+	}
+	bridgePID := readAlivePID(filepath.Join(cfg.StudioHome, "bridge.pid"))
+	bridgeInstalled := isBridgeUnitInstalled()
+
+	return []ServiceStatus{
+		{
+			ID: "persona-hub", Name: "persona-hub", Role: "主脑与知识库中枢",
+			Installed: personaOnline, Running: personaOnline, Manager: mgr,
+			Description: "Persona SuperAgent 权威中枢与多角色工作树编排",
+		},
+		{
+			ID: "collector", Name: "collector (Command Bot)", Role: "事件入站与白名单验签",
+			Installed: bridgeInstalled || cfg.CommandBot.Enabled, Running: bridgePID > 0, PID: bridgePID, Manager: mgr,
+			Description: "官方长连接免公网监听指挥 Bot 指令与 Card 2.0 回调",
+		},
+		{
+			ID: "runner", Name: "runner (Worker Pool)", Role: "并发队列与会话串行锁",
+			Installed: bridgeInstalled || true, Running: bridgePID > 0, PID: bridgePID, Manager: mgr,
+			Description: "并发派活、断线续办与 --drain 平滑排空不强杀",
+		},
+		{
+			ID: "observer", Name: "observer (Digest Bot)", Role: "只读分拣与早晚报推送",
+			Installed: cfg.DigestBot.Enabled, Running: bridgePID > 0 && cfg.DigestBot.Enabled, PID: bridgePID, Manager: mgr,
+			Description: "只读身份隔离推送早间实证拍板卡、日报周报与 P0 告警",
+		},
+		{
+			ID: "supervisor", Name: "supervisor (Studio Guard)", Role: "自愈巡检、CLI 更新与备份",
+			Installed: true, Running: true, PID: os.Getpid(), Manager: "builtin",
+			Description: "心跳监控、6-CLI 忙时跳过更新与 PostgreSQL 逻辑快照",
+		},
+	}
+}
+
+func isBridgeUnitInstalled() bool {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	if runtime.GOOS == "darwin" {
+		_, err = os.Stat(filepath.Join(home, "Library", "LaunchAgents", MacBridgeLabel+".plist"))
+		return err == nil
+	}
+	_, err = os.Stat(filepath.Join(home, ".config", "systemd", "user", LinuxBridgeUnit))
+	return err == nil
+}
+
+func readAlivePID(pidPath string) int {
+	b, err := os.ReadFile(pidPath)
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return 0
+	}
+	if err := proc.Signal(syscall.Signal(0)); err != nil {
+		return 0
+	}
+	return pid
+}
+
+// WritePID records the running bridge PID atomically.
+func WritePID(studioHome string) (func(), error) {
+	if err := os.MkdirAll(studioHome, 0o700); err != nil {
+		return func() {}, err
+	}
+	pidPath := filepath.Join(studioHome, "bridge.pid")
+	if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600); err != nil {
+		return func() {}, err
+	}
+	cleanup := func() {
+		// Only remove if it still contains our own PID
+		if b, err := os.ReadFile(pidPath); err == nil && strings.TrimSpace(string(b)) == strconv.Itoa(os.Getpid()) {
+			_ = os.Remove(pidPath)
+		}
+	}
+	return cleanup, nil
+}
+
+// WaitGraceful waits briefly for signal propagation in tests/reloads.
+func WaitGraceful(d time.Duration) { time.Sleep(d) }

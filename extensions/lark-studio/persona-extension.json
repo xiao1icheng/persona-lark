@@ -1,0 +1,46 @@
+{
+  "manifest_version": 1,
+  "id": "lark-studio",
+  "name": "Lark Studio 中枢",
+  "version": "1.0.0",
+  "description": "在 Persona App 与 Web 侧边栏直接查看 Lark 双 Bot 桥接状态、9 角色模型路由、已授权 Lark 云文档知识库与早间实证分拣拍板项（只读，零明文凭据）。",
+  "engines": {
+    "extension_protocol": 1,
+    "plugin_protocol": 1
+  },
+  "runtime": {
+    "command": {
+      "linux-amd64": "bin/lark-studio-linux-amd64",
+      "linux-arm64": "bin/lark-studio-linux-arm64",
+      "darwin-amd64": "bin/lark-studio-darwin-amd64",
+      "darwin-arm64": "bin/lark-studio-darwin-arm64"
+    }
+  },
+  "contributes": {
+    "ui": [
+      {
+        "id": "lark-studio",
+        "title": "Lark Studio 中枢",
+        "placement": "nav_page",
+        "icon": "list"
+      },
+      {
+        "id": "lark-studio-today",
+        "title": "Lark Studio · 状态概况",
+        "placement": "overview_card",
+        "opens": "lark-studio"
+      }
+    ]
+  },
+  "configuration": {
+    "type": "object",
+    "properties": {
+      "studio_home": {
+        "type": "string",
+        "title": "Studio 数据目录",
+        "description": "Persona Lark Studio 配置与状态目录，默认 ~/.persona-lark-studio",
+        "default": "~/.persona-lark-studio"
+      }
+    }
+  }
+}

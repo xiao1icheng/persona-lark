@@ -1,0 +1,143 @@
+package studio
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
+	"github.com/xiao1icheng/persona-lark-studio/internal/store"
+)
+
+func newTestServer(t *testing.T) (*Server, http.Handler, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	cfg := config.Default(tmp)
+	vault, err := secrets.New(filepath.Join(tmp, "secrets"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(tmp, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer("v1.0.0-test", cfg, vault, st, "/usr/bin/true", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv, srv.Handler(), tmp
+}
+
+func doReq(h http.Handler, method, path, host, origin, token string, body any) *httptest.ResponseRecorder {
+	var rdr *bytes.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rdr = bytes.NewReader(b)
+	} else {
+		rdr = bytes.NewReader(nil)
+	}
+	req := httptest.NewRequest(method, "http://"+host+path, rdr)
+	req.Host = host
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	if token != "" {
+		req.Header.Set("X-Studio-Token", token)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestStudioSecurityGuardsAdversarial(t *testing.T) {
+	srv, h, _ := newTestServer(t)
+
+	// 1. Missing or invalid session token -> 401
+	if r := doReq(h, "GET", "/api/overview", "127.0.0.1:18770", "", "", nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", r.Code)
+	}
+	if r := doReq(h, "GET", "/api/overview", "127.0.0.1:18770", "", "wrong-token", nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with bad token, got %d", r.Code)
+	}
+	// 2. DNS rebinding host -> 403
+	if r := doReq(h, "GET", "/api/overview", "evil.example.com:18770", "", srv.SessionToken(), nil); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on non-loopback host, got %d", r.Code)
+	}
+	// 3. Cross-origin POST -> 403
+	if r := doReq(h, "POST", "/api/models/mode", "127.0.0.1:18770", "https://attacker.example", srv.SessionToken(), map[string]any{"mode": "codex", "confirmed": true}); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-origin POST, got %d", r.Code)
+	}
+	// 4. Valid loopback + token -> 200
+	if r := doReq(h, "GET", "/api/overview", "127.0.0.1:18770", "", srv.SessionToken(), nil); r.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid overview, got %d: %s", r.Code, r.Body.String())
+	}
+}
+
+func TestStudioEndToEndWorkflowsAndNoPlaintextLeak(t *testing.T) {
+	srv, h, tmp := newTestServer(t)
+	tok := srv.SessionToken()
+
+	// Reject duplicate AppID between Command Bot & Digest Bot
+	dupResp := doReq(h, "POST", "/api/bots/save", "127.0.0.1:18770", "http://127.0.0.1:18770", tok, map[string]any{
+		"command_bot": map[string]any{"enabled": true, "app_id": "app_same", "profile": "cmd", "domain": "larksuite.com"},
+		"digest_bot":  map[string]any{"enabled": true, "app_id": "app_same", "profile": "dig", "domain": "larksuite.com"},
+	})
+	if dupResp.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when command and digest bots share AppID, got %d", dupResp.Code)
+	}
+
+	// Save distinct bots with secrets and prove secrets never leak to config.json or API response
+	secretSentinel := "SUPER_SECRET_BOT_KEY_XYZ9876"
+	saveResp := doReq(h, "POST", "/api/bots/save", "127.0.0.1:18770", "http://127.0.0.1:18770", tok, map[string]any{
+		"command_bot":        map[string]any{"enabled": true, "app_id": "app_cmd_01", "profile": "cmd", "domain": "larksuite.com"},
+		"digest_bot":         map[string]any{"enabled": true, "app_id": "app_dig_02", "profile": "dig", "domain": "larksuite.com"},
+		"command_bot_secret": secretSentinel,
+	})
+	if saveResp.Code != http.StatusOK {
+		t.Fatalf("bot save failed: %d %s", saveResp.Code, saveResp.Body.String())
+	}
+	if strings.Contains(saveResp.Body.String(), secretSentinel) {
+		t.Fatal("secret leaked in HTTP response!")
+	}
+	cfgRaw, _ := os.ReadFile(filepath.Join(tmp, "config.json"))
+	if strings.Contains(string(cfgRaw), secretSentinel) {
+		t.Fatal("secret leaked in plaintext config.json!")
+	}
+
+	// Model switch requires secondary confirmation
+	unconf := doReq(h, "POST", "/api/models/mode", "127.0.0.1:18770", "http://127.0.0.1:18770", tok, map[string]any{"mode": "codex", "confirmed": false})
+	if unconf.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 without confirmation, got %d", unconf.Code)
+	}
+	conf := doReq(h, "POST", "/api/models/mode", "127.0.0.1:18770", "http://127.0.0.1:18770", tok, map[string]any{"mode": "codex", "confirmed": true})
+	if conf.Code != http.StatusOK {
+		t.Fatalf("confirmed mode switch failed: %d %s", conf.Code, conf.Body.String())
+	}
+
+	// Low quota simulation triggers automatic free fallback for second_review
+	sim := doReq(h, "POST", "/api/quota/simulate", "127.0.0.1:18770", "http://127.0.0.1:18770", tok, map[string]any{"remaining_pct": 10})
+	if sim.Code != http.StatusOK || !strings.Contains(sim.Body.String(), `"second_fallback":true`) {
+		t.Fatalf("expected free fallback at 10%% quota: %d %s", sim.Code, sim.Body.String())
+	}
+
+	// KB link parse + role toggle
+	kbParse := doReq(h, "POST", "/api/kb/parse-link", "127.0.0.1:18770", "http://127.0.0.1:18770", tok, map[string]any{
+		"url": "https://example.larksuite.com/wiki/WkTokenDemo123",
+	})
+	if kbParse.Code != http.StatusOK || !strings.Contains(kbParse.Body.String(), `"wiki_space"`) {
+		t.Fatalf("kb parse failed: %d %s", kbParse.Code, kbParse.Body.String())
+	}
+
+	// Triage run verifies resolved item filtering (3 -> 2)
+	tr := doReq(h, "POST", "/api/triage/run", "127.0.0.1:18770", "http://127.0.0.1:18770", tok, map[string]any{"push_to_chat": false})
+	if tr.Code != http.StatusOK || !strings.Contains(tr.Body.String(), `"resolved_count":1`) {
+		t.Fatalf("triage run unexpected output: %d %s", tr.Code, tr.Body.String())
+	}
+}

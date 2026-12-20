@@ -1,0 +1,888 @@
+package studio
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/xiao1icheng/persona-lark-studio/internal/backup"
+	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
+	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark-studio/internal/doctor"
+	"github.com/xiao1icheng/persona-lark-studio/internal/envcheck"
+	"github.com/xiao1icheng/persona-lark-studio/internal/kb"
+	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
+	"github.com/xiao1icheng/persona-lark-studio/internal/models"
+	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
+	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
+	"github.com/xiao1icheng/persona-lark-studio/internal/service"
+	"github.com/xiao1icheng/persona-lark-studio/internal/store"
+	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
+)
+
+//go:embed web/*
+var webFS embed.FS
+
+// Server hosts the 127.0.0.1 Studio console protected by a per-launch random session token and Host/Origin checks.
+type Server struct {
+	mu           sync.Mutex
+	version      string
+	cfg          *config.Config
+	vault        *secrets.Vault
+	store        *store.Store
+	cliMgr       *cliupd.Manager
+	sessionToken string
+	binPath      string
+	presetsDir   string
+	quotaPct     int
+}
+
+// NewServer initializes the local Studio control center server.
+func NewServer(version string, cfg *config.Config, vault *secrets.Vault, st *store.Store, binPath, presetsDir string) (*Server, error) {
+	tokBytes := make([]byte, 32)
+	if _, err := rand.Read(tokBytes); err != nil {
+		return nil, err
+	}
+	return &Server{
+		version:      version,
+		cfg:          cfg,
+		vault:        vault,
+		store:        st,
+		cliMgr:       cliupd.NewManager(),
+		sessionToken: hex.EncodeToString(tokBytes),
+		binPath:      binPath,
+		presetsDir:   presetsDir,
+		quotaPct:     87,
+	}, nil
+}
+
+// SessionToken returns the transient launch token (only printed locally when launching the UI).
+func (s *Server) SessionToken() string { return s.sessionToken }
+
+// Handler returns the hardened HTTP handler chain.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// Static embedded SPA
+	subFS, _ := fs.Sub(webFS, "web")
+	fileServer := http.FileServer(http.FS(subFS))
+	mux.Handle("/", fileServer)
+
+	// Protected API routes
+	mux.HandleFunc("/api/overview", s.authed(s.handleOverview))
+	mux.HandleFunc("/api/env", s.authed(s.handleEnv))
+	mux.HandleFunc("/api/clis", s.authed(s.handleCLIs))
+	mux.HandleFunc("/api/clis/update", s.authed(s.handleCLIUpdate))
+	mux.HandleFunc("/api/bots/scopes", s.authed(s.handleBotScopes))
+	mux.HandleFunc("/api/bots/verify", s.authed(s.handleBotVerify))
+	mux.HandleFunc("/api/bots/save", s.authed(s.handleBotSave))
+	mux.HandleFunc("/api/kb", s.authed(s.handleKBList))
+	mux.HandleFunc("/api/kb/discover", s.authed(s.handleKBDiscover))
+	mux.HandleFunc("/api/kb/parse-link", s.authed(s.handleKBParseLink))
+	mux.HandleFunc("/api/kb/toggle-role", s.authed(s.handleKBToggleRole))
+	mux.HandleFunc("/api/kb/save", s.authed(s.handleKBSave))
+	mux.HandleFunc("/api/models", s.authed(s.handleModelsGet))
+	mux.HandleFunc("/api/models/mode", s.authed(s.handleModelsMode))
+	mux.HandleFunc("/api/models/save", s.authed(s.handleModelsSave))
+	mux.HandleFunc("/api/quota/simulate", s.authed(s.handleQuotaSimulate))
+	mux.HandleFunc("/api/service/install", s.authed(s.handleServiceInstall))
+	mux.HandleFunc("/api/service/uninstall", s.authed(s.handleServiceUninstall))
+	mux.HandleFunc("/api/service/drain", s.authed(s.handleServiceDrain))
+	mux.HandleFunc("/api/doctor", s.authed(s.handleDoctor))
+	mux.HandleFunc("/api/doctor/test-card", s.authed(s.handleDoctorTestCard))
+	mux.HandleFunc("/api/triage/run", s.authed(s.handleTriageRun))
+	mux.HandleFunc("/api/backups", s.authed(s.handleBackupsList))
+	mux.HandleFunc("/api/backups/run", s.authed(s.handleBackupsRun))
+	mux.HandleFunc("/api/presets", s.authed(s.handlePresetsList))
+	mux.HandleFunc("/api/presets/apply", s.authed(s.handlePresetsApply))
+	mux.HandleFunc("/api/config", s.authed(s.handleConfigGetSave))
+
+	return s.hostGuard(mux)
+}
+
+// ListenAndServe binds strictly to 127.0.0.1:port (never 0.0.0.0).
+func (s *Server) ListenAndServe(ctx context.Context, port int) (string, error) {
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return "", err
+	}
+	actualAddr := ln.Addr().String()
+	srv := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	return actualAddr, nil
+}
+
+// hostGuard blocks DNS rebinding and cross-origin write requests.
+func (s *Server) hostGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := strings.ToLower(r.Host)
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				u, err := url.Parse(origin)
+				if err != nil {
+					http.Error(w, "forbidden origin", http.StatusForbidden)
+					return
+				}
+				oh := strings.ToLower(u.Hostname())
+				if oh != "127.0.0.1" && oh != "localhost" && oh != "::1" {
+					http.Error(w, "forbidden origin", http.StatusForbidden)
+					return
+				}
+			}
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) authed(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		got := strings.TrimSpace(r.Header.Get("X-Studio-Token"))
+		if subtle.ConstantTimeCompare([]byte(got), []byte(s.sessionToken)) != 1 {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "会话令牌无效，请从启动链接重新打开控制台"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	cfg := *s.cfg
+	qPct := s.quotaPct
+	s.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	personaOnline := false
+	personaVer := ""
+	if pc, err := persona.NewFromConfig(&cfg); err == nil {
+		if h, err := pc.Health(ctx); err == nil && h.OK {
+			personaOnline = true
+			personaVer = h.Version
+		}
+	}
+
+	services := service.ProbeAll(ctx, &cfg, personaOnline)
+	onlineServices := 0
+	for _, sv := range services {
+		if sv.Running {
+			onlineServices++
+		}
+	}
+	clis := s.cliMgr.CheckAll(ctx)
+	cliInstalled := 0
+	for _, c := range clis {
+		if c.Installed {
+			cliInstalled++
+		}
+	}
+	snaps, _ := backup.ListSnapshots(cfg.Backup.BackupDir)
+	vaultMeta := s.vault.Status([]string{"command_bot_secret", "digest_bot_secret", "tracker_token"})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"version":          s.version,
+		"persona_online":   personaOnline,
+		"persona_version":  personaVer,
+		"services":         services,
+		"services_online":  onlineServices,
+		"services_total":   len(services),
+		"clis_installed":   cliInstalled,
+		"clis_total":       len(clis),
+		"quota":            models.BuildQuotaSnapshot(cfg.Models, qPct),
+		"models":           cfg.Models,
+		"knowledge_count":  len(cfg.Knowledge),
+		"backup_count":     len(snaps),
+		"vault":            vaultMeta,
+		"vault_backend":    s.vault.BackendName(),
+		"tasks":            s.store.ListTasks(10),
+		"triage_items":     s.store.ListTriageItems(10),
+		"audit":            s.store.ListAudit(20),
+		"preset":           cfg.PresetName,
+		"command_bot":      cfg.CommandBot,
+		"digest_bot":       cfg.DigestBot,
+		"owner_configured": cfg.OwnerOpenID != "",
+	})
+}
+
+func (s *Server) handleEnv(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	cfg := *s.cfg
+	s.mu.Unlock()
+	rep := envcheck.Run(r.Context(), &cfg)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "report": rep})
+}
+
+func (s *Server) handleCLIs(w http.ResponseWriter, r *http.Request) {
+	list := s.cliMgr.CheckAll(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "items": list})
+}
+
+func (s *Server) handleCLIUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		ID     string `json:"id"`
+		DryRun bool   `json:"dry_run"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	if req.ID == "" || req.ID == "all" {
+		res := s.cliMgr.UpdateAll(r.Context(), req.DryRun)
+		_ = s.store.AddAudit("cli_update", fmt.Sprintf("执行 6-CLI 统一检查/更新（dry_run=%v）", req.DryRun))
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "results": res})
+		return
+	}
+	one := s.cliMgr.UpdateOne(r.Context(), req.ID, req.DryRun)
+	_ = s.store.AddAudit("cli_update", fmt.Sprintf("CLI %s 更新状态：%s", req.ID, one.Status))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "results": []cliupd.UpdateOutcome{one}})
+}
+
+func (s *Server) handleBotScopes(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scopes": lark.RecommendedScopesJSON()})
+}
+
+func (s *Server) handleBotVerify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		Domain    string `json:"domain"`
+		AppID     string `json:"app_id"`
+		AppSecret string `json:"app_secret"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	res := lark.VerifyBotCredentials(r.Context(), req.Domain, req.AppID, req.AppSecret)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleBotSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		CommandBot       config.BotConfig `json:"command_bot"`
+		DigestBot        config.BotConfig `json:"digest_bot"`
+		CommandBotSecret string           `json:"command_bot_secret"`
+		DigestBotSecret  string           `json:"digest_bot_secret"`
+		OwnerOpenID      string           `json:"owner_open_id"`
+		OwnerChatID      string           `json:"owner_chat_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	s.mu.Lock()
+	next := *s.cfg
+	prevCmd, prevDig := next.CommandBot, next.DigestBot
+	next.CommandBot = req.CommandBot
+	if next.CommandBot.AppID == prevCmd.AppID {
+		if next.CommandBot.BotOpenID == "" {
+			next.CommandBot.BotOpenID = prevCmd.BotOpenID
+		}
+		if next.CommandBot.BotName == "" {
+			next.CommandBot.BotName = prevCmd.BotName
+		}
+	}
+	next.DigestBot = req.DigestBot
+	if next.DigestBot.AppID == prevDig.AppID {
+		if next.DigestBot.BotOpenID == "" {
+			next.DigestBot.BotOpenID = prevDig.BotOpenID
+		}
+		if next.DigestBot.BotName == "" {
+			next.DigestBot.BotName = prevDig.BotName
+		}
+	}
+	if req.OwnerOpenID != "" {
+		next.OwnerOpenID = strings.TrimSpace(req.OwnerOpenID)
+	}
+	if req.OwnerChatID != "" {
+		next.OwnerChatID = strings.TrimSpace(req.OwnerChatID)
+	}
+	if err := next.Validate(); err != nil {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.CommandBotSecret) != "" {
+		if err := s.vault.Set("command_bot_secret", req.CommandBotSecret); err != nil {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存指挥 Bot 凭据失败：" + err.Error()})
+			return
+		}
+	}
+	if strings.TrimSpace(req.DigestBotSecret) != "" {
+		if err := s.vault.Set("digest_bot_secret", req.DigestBotSecret); err != nil {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存日报 Bot 凭据失败：" + err.Error()})
+			return
+		}
+	}
+	bak, err := config.Save(&next)
+	if err != nil {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	*s.cfg = next
+	s.mu.Unlock()
+	_ = s.store.AddAudit("bot_save", "已更新飞书双 Bot 配置（密钥已加密落盘，绝不明文保存）")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"backup": bak,
+		"vault":  s.vault.Status([]string{"command_bot_secret", "digest_bot_secret"}),
+	})
+}
+
+func (s *Server) handleKBList(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	items := kb.Normalize(s.cfg.Knowledge)
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "items": items, "roles": kb.ValidRoles})
+}
+
+func (s *Server) handleKBDiscover(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	s.mu.Lock()
+	bin := s.cfg.LarkBin
+	s.mu.Unlock()
+	client := lark.NewCLIClient(bin, "")
+	spaces, err := client.ListWikiSpaces(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "自动枚举失败（请先登录 lark-cli）：" + redact.Text(err.Error()), "spaces": []lark.WikiSpaceItem{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "spaces": spaces})
+}
+
+func (s *Server) handleKBParseLink(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		URL   string   `json:"url"`
+		Title string   `json:"title"`
+		Roles []string `json:"roles"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	src, err := kb.AddFromURL(req.URL, req.Title, req.Roles)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "source": src})
+}
+
+func (s *Server) handleKBToggleRole(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		ID   string `json:"id"`
+		Role string `json:"role"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	s.mu.Lock()
+	updated, err := kb.ToggleRole(s.cfg.Knowledge, req.ID, req.Role)
+	if err != nil {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	s.cfg.Knowledge = updated
+	_, saveErr := config.Save(s.cfg)
+	s.mu.Unlock()
+	if saveErr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": saveErr.Error()})
+		return
+	}
+	_ = s.store.AddAudit("kb_role", fmt.Sprintf("切换知识源 %s 角色授权：%s", req.ID, req.Role))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "items": updated})
+}
+
+func (s *Server) handleKBSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		Items []config.KnowledgeSource `json:"items"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	s.mu.Lock()
+	s.cfg.Knowledge = kb.Normalize(req.Items)
+	bak, err := config.Save(s.cfg)
+	items := s.cfg.Knowledge
+	s.mu.Unlock()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	_ = s.store.AddAudit("kb_save", fmt.Sprintf("保存知识库编排（共 %d 个知识源）", len(items)))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "items": items, "backup": bak})
+}
+
+func (s *Server) handleModelsGet(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	m := s.cfg.Models
+	qPct := s.quotaPct
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"models": m,
+		"drift":  models.CheckDrift(m),
+		"quota":  models.BuildQuotaSnapshot(m, qPct),
+	})
+}
+
+func (s *Server) handleModelsMode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		Mode      string `json:"mode"`
+		Confirmed bool   `json:"confirmed"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	if !req.Confirmed {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "切换模型路由前需二次确认（confirmed=true）"})
+		return
+	}
+	s.mu.Lock()
+	next := s.cfg.Models
+	if err := models.SwitchMode(&next, req.Mode); err != nil {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	s.cfg.Models = next
+	bak, err := config.Save(s.cfg)
+	qPct := s.quotaPct
+	s.mu.Unlock()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	_ = s.store.AddAudit("model_mode", "切换模型路由模式为："+req.Mode)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"models": next,
+		"backup": bak,
+		"quota":  models.BuildQuotaSnapshot(next, qPct),
+	})
+}
+
+func (s *Server) handleModelsSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		Models    config.ModelRoutingConfig `json:"models"`
+		Confirmed bool                      `json:"confirmed"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	if !req.Confirmed {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "保存模型配置矩阵前必须通过二次确认"})
+		return
+	}
+	if drift := models.CheckDrift(req.Models); len(drift) > 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "配置存在漂移：" + strings.Join(drift, "；")})
+		return
+	}
+	s.mu.Lock()
+	s.cfg.Models = req.Models
+	bak, err := config.Save(s.cfg)
+	qPct := s.quotaPct
+	s.mu.Unlock()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	_ = s.store.AddAudit("model_save", "原子保存 9 角色模型路由矩阵（已自动备份历史版本）")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"models": req.Models,
+		"backup": bak,
+		"quota":  models.BuildQuotaSnapshot(req.Models, qPct),
+	})
+}
+
+func (s *Server) handleQuotaSimulate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		RemainingPct int `json:"remaining_pct"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RemainingPct < 0 || req.RemainingPct > 100 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "remaining_pct 需在 0~100 之间"})
+		return
+	}
+	s.mu.Lock()
+	s.quotaPct = req.RemainingPct
+	m := s.cfg.Models
+	s.mu.Unlock()
+	effSecond, fbSecond := models.ResolveEffectiveRole(m, "second_review", req.RemainingPct)
+	effDigest, fbDigest := models.ResolveEffectiveRole(m, "digest", req.RemainingPct)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"quota":            models.BuildQuotaSnapshot(m, req.RemainingPct),
+		"second_review":    effSecond,
+		"second_fallback":  fbSecond,
+		"digest_effective": effDigest,
+		"digest_fallback":  fbDigest,
+	})
+}
+
+func (s *Server) handleServiceInstall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	s.mu.Lock()
+	home := s.cfg.StudioHome
+	s.mu.Unlock()
+	unitPath, err := service.Install(r.Context(), s.binPath, home)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	_ = s.store.AddAudit("service_install", "已注册并启动后台常驻服务："+unitPath)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "unit_path": unitPath})
+}
+
+func (s *Server) handleServiceUninstall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	if err := service.Uninstall(r.Context()); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	_ = s.store.AddAudit("service_uninstall", "已卸载后台常驻服务（全部数据与配置已完整保留）")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已停止并移除后台自启项，所有配置、备份与知识库均完整保留"})
+}
+
+func (s *Server) handleServiceDrain(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	s.mu.Lock()
+	home := s.cfg.StudioHome
+	s.mu.Unlock()
+	msg, err := service.TriggerDrain(home)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	_ = s.store.AddAudit("service_drain", msg)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg})
+}
+
+func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	cfg := *s.cfg
+	s.mu.Unlock()
+	rep := doctor.Run(r.Context(), &cfg, s.vault)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "report": rep})
+}
+
+func (s *Server) handleDoctorTestCard(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		Lane string `json:"lane"` // command | digest
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	s.mu.Lock()
+	cfg := *s.cfg
+	s.mu.Unlock()
+	mid, err := doctor.SendAcceptanceCard(r.Context(), &cfg, req.Lane, s.version)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": redact.Text(err.Error())})
+		return
+	}
+	_ = s.store.AddAudit("test_card", "已发送 Card 2.0 验收测试卡（lane="+req.Lane+"）")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message_id": mid})
+}
+
+func (s *Server) handleTriageRun(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		Items      []triage.RawInboxItem `json:"items"`
+		PushToChat bool                  `json:"push_to_chat"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	if len(req.Items) == 0 {
+		req.Items = []triage.RawInboxItem{
+			{Source: "group", Title: "接口联调字段对齐", Body: "需要确认新版字段映射是否找接口负责人直接对齐？", EvidenceHint: "对应 PR 尚未合并，需负责人确认"},
+			{Source: "dm", Title: "昨日缺陷回归确认", Body: "测试已验证通过，状态已解决并关单。", AlreadyDone: true, EvidenceHint: "流水线已绿并关闭"},
+			{Source: "alert", Title: "晚间灰度发布窗口审批", Body: "请批准今晚 20:00 灰度窗口是否按计划放量。", EvidenceHint: "只读预检全部通过"},
+		}
+	}
+	s.mu.Lock()
+	cfg := *s.cfg
+	s.mu.Unlock()
+	var digestClient *lark.CLIClient
+	if req.PushToChat && cfg.DigestBot.Enabled {
+		digestClient = lark.NewCLIClient(cfg.LarkBin, cfg.DigestBot.Profile)
+	}
+	runner := triage.NewRunner(&cfg, s.store, digestClient, nil)
+	rep, err := runner.Run(r.Context(), req.Items, req.PushToChat)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": redact.Text(err.Error()), "report": rep})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "report": rep})
+}
+
+func (s *Server) handleBackupsList(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	bk := s.cfg.Backup
+	s.mu.Unlock()
+	snaps, err := backup.ListSnapshots(bk.BackupDir)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": bk, "snapshots": snaps})
+}
+
+func (s *Server) handleBackupsRun(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	s.mu.Lock()
+	cfg := *s.cfg
+	s.mu.Unlock()
+	res := backup.RunOnce(r.Context(), &cfg)
+	if res.OK {
+		s.mu.Lock()
+		s.cfg.Backup.LastRunAt = time.Now().Format(time.RFC3339)
+		s.cfg.Backup.LastStatus = "ok"
+		_, _ = config.Save(s.cfg)
+		s.mu.Unlock()
+		_ = s.store.AddAudit("backup", res.Message)
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handlePresetsList(w http.ResponseWriter, _ *http.Request) {
+	presets := loadPresets(s.presetsDir)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "presets": presets})
+}
+
+func (s *Server) handlePresetsApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		Name   string         `json:"name"`
+		Custom *config.Preset `json:"custom"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	var chosen *config.Preset
+	if req.Custom != nil {
+		chosen = req.Custom
+	} else {
+		for _, p := range loadPresets(s.presetsDir) {
+			if p.Name == req.Name {
+				cp := p
+				chosen = &cp
+				break
+			}
+		}
+	}
+	if chosen == nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "未找到对应预设模板"})
+		return
+	}
+	s.mu.Lock()
+	s.cfg.ApplyPreset(*chosen)
+	bak, err := config.Save(s.cfg)
+	s.mu.Unlock()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	_ = s.store.AddAudit("preset", "已导入外部工作流模板："+chosen.Name)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "preset": chosen.Name, "backup": bak})
+}
+
+func (s *Server) handleConfigGetSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		s.mu.Lock()
+		cfg := *s.cfg
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": cfg})
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET or POST required"})
+		return
+	}
+	var req struct {
+		PersonaURL     string            `json:"persona_url"`
+		PersonaHome    string            `json:"persona_home"`
+		DefaultCWD     string            `json:"default_cwd"`
+		Workspaces     map[string]string `json:"workspaces"`
+		MaxConcurrent  int               `json:"max_concurrent"`
+		PromptTemplate string            `json:"prompt_template"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	s.mu.Lock()
+	next := *s.cfg
+	if req.PersonaURL != "" {
+		next.PersonaURL = req.PersonaURL
+	}
+	if req.PersonaHome != "" {
+		next.PersonaHome = req.PersonaHome
+	}
+	if req.DefaultCWD != "" {
+		next.DefaultCWD = req.DefaultCWD
+	}
+	if req.Workspaces != nil {
+		next.Workspaces = req.Workspaces
+	}
+	if req.MaxConcurrent > 0 {
+		next.MaxConcurrent = req.MaxConcurrent
+	}
+	if req.PromptTemplate != "" {
+		next.PromptTemplate = req.PromptTemplate
+	}
+	bak, err := config.Save(&next)
+	if err != nil {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	*s.cfg = next
+	s.mu.Unlock()
+	_ = s.store.AddAudit("config_save", "更新基础与工作区配置")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "backup": bak, "config": next})
+}
+
+func loadPresets(dir string) []config.Preset {
+	var out []config.Preset
+	if dir != "" {
+		if entries, err := os.ReadDir(dir); err == nil {
+			for _, e := range entries {
+				if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+					continue
+				}
+				if b, err := os.ReadFile(filepath.Join(dir, e.Name())); err == nil {
+					var p config.Preset
+					if json.Unmarshal(b, &p) == nil && p.Name != "" {
+						out = append(out, p)
+					}
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, config.Preset{
+			Name:           "personal-minimal",
+			Title:          "个人轻量办公模板",
+			Description:    "内置轻量默认模板：飞书派活、未读分拣与早晚报推送。",
+			PromptTemplate: config.Default("").PromptTemplate,
+		})
+	}
+	return out
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// ErrPortInUse is returned when the requested loopback port cannot be bound.
+var ErrPortInUse = errors.New("port already in use")

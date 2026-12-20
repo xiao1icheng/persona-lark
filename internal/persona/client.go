@@ -1,0 +1,441 @@
+package persona
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+)
+
+// HealthInfo summarizes GET /api/v1/health.
+type HealthInfo struct {
+	OK       bool     `json:"ok"`
+	Version  string   `json:"version"`
+	Channel  string   `json:"channel"`
+	HubID    string   `json:"hub_id"`
+	HubName  string   `json:"hub_name"`
+	Features []string `json:"features"`
+}
+
+// AssistantInfo summarizes GET /api/v1/assistant.
+type AssistantInfo struct {
+	MachineID string `json:"machine_id"`
+	Launcher  string `json:"launcher"`
+}
+
+// SessionSummary describes a Persona session from GET /api/v1/sessions.
+type SessionSummary struct {
+	SessionID           string `json:"session_id"`
+	ID                  string `json:"id"`
+	MachineID           string `json:"machine_id"`
+	Machine             string `json:"machine"`
+	Title               string `json:"title"`
+	Status              string `json:"status"`
+	Assistant           bool   `json:"assistant"`
+	PendingInteractions int    `json:"pending_interactions"`
+	UpdatedAt           string `json:"updated_at"`
+}
+
+func (s SessionSummary) ResolvedID() string {
+	if s.SessionID != "" {
+		return s.SessionID
+	}
+	return s.ID
+}
+
+func (s SessionSummary) ResolvedMachine() string {
+	if s.MachineID != "" {
+		return s.MachineID
+	}
+	return s.Machine
+}
+
+// Item represents one message or tool event in /sessions/{mid}/{sid}/items.
+type Item struct {
+	ID          string         `json:"id"`
+	Seq         int            `json:"seq"`
+	Role        string         `json:"role"`
+	Kind        string         `json:"kind"`
+	Text        string         `json:"text"`
+	ClientMsgID string         `json:"client_msg_id"`
+	ToolName    string         `json:"tool_name"`
+	Name        string         `json:"name"`
+	Summary     string         `json:"summary"`
+	Title       string         `json:"title"`
+	Input       map[string]any `json:"input"`
+}
+
+// ItemsResponse wraps items returned by Persona.
+type ItemsResponse struct {
+	History string `json:"history"`
+	ToSeq   int    `json:"to_seq"`
+	Items   []Item `json:"items"`
+}
+
+// Interaction represents a pending question, permission, or plan approval.
+type Interaction struct {
+	ID        string           `json:"id"`
+	SessionID string           `json:"session_id"`
+	Kind      string           `json:"kind"` // question | permission | plan
+	Summary   string           `json:"summary"`
+	ToolTitle string           `json:"tool_title"`
+	ToolName  string           `json:"tool_name"`
+	Command   string           `json:"command"`
+	Reason    string           `json:"reason"`
+	Questions []map[string]any `json:"questions"`
+	ToolInput map[string]any   `json:"tool_input"`
+}
+
+// TaskPlan represents a multi-step plan waiting for owner confirmation.
+type TaskPlan struct {
+	ID    string           `json:"id"`
+	State string           `json:"state"`
+	Tasks []map[string]any `json:"tasks"`
+}
+
+// Client talks to a local or HTTPS Persona Hub using official headers and no proxy hijacking.
+type Client struct {
+	BaseURL string
+	Token   string
+	HTTP    *http.Client
+}
+
+// ResolveHubToken loads the auth token from ~/.persona/hub.json without exposing it in errors.
+func ResolveHubToken(personaHome string) (string, error) {
+	home := config.ExpandHome(personaHome)
+	if home == "" {
+		home = config.ExpandHome("~/.persona")
+	}
+	hubPath := filepath.Join(home, "hub.json")
+	raw, err := os.ReadFile(hubPath)
+	if err != nil {
+		return "", fmt.Errorf("未找到 Persona 配置文件（%s），请先初始化 Persona Hub", hubPath)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return "", errors.New("无法解析 Persona hub.json")
+	}
+	tok, _ := obj["token"].(string)
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return "", errors.New("Persona hub.json 缺少访问令牌")
+	}
+	return tok, nil
+}
+
+// ResolveDatabaseURL reads the local Persona database_url for pg_dump backup (never returned to UI).
+func ResolveDatabaseURL(personaHome string) (string, error) {
+	home := config.ExpandHome(personaHome)
+	if home == "" {
+		home = config.ExpandHome("~/.persona")
+	}
+	raw, err := os.ReadFile(filepath.Join(home, "hub.json"))
+	if err != nil {
+		return "", err
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return "", err
+	}
+	dsn, _ := obj["database_url"].(string)
+	return strings.TrimSpace(dsn), nil
+}
+
+// NewClient constructs a Persona Hub client with loopback safety checks and proxy bypass.
+func NewClient(baseURL, token string) (*Client, error) {
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	u, err := url.Parse(baseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return nil, errors.New("Persona 地址配置无效")
+	}
+	host := strings.ToLower(u.Hostname())
+	if u.Scheme == "http" && host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return nil, errors.New("为保护令牌安全，非本机 Persona 地址必须使用 https://")
+	}
+	tr := &http.Transport{
+		Proxy:               nil, // never let system HTTP_PROXY hijack 127.0.0.1
+		MaxIdleConns:        16,
+		IdleConnTimeout:     60 * time.Second,
+		TLSHandshakeTimeout: 8 * time.Second,
+	}
+	return &Client{
+		BaseURL: baseURL,
+		Token:   strings.TrimSpace(token),
+		HTTP: &http.Client{
+			Transport: tr,
+			Timeout:   30 * time.Second,
+		},
+	}, nil
+}
+
+// NewFromConfig builds a client from Studio Config.
+func NewFromConfig(cfg *config.Config) (*Client, error) {
+	tok, err := ResolveHubToken(cfg.PersonaHome)
+	if err != nil {
+		return nil, err
+	}
+	return NewClient(cfg.PersonaURL, tok)
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path string, body any, out any) (int, error) {
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, err
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, rdr)
+	if err != nil {
+		return 0, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Accept-Language", "zh-Hans")
+	req.Header.Set("X-Persona-Client", "web/1")
+	req.Header.Set("X-Persona-Client-Protocol", "2")
+	req.Header.Set("X-Persona-Min-Hub-Protocol", "1")
+	req.Header.Set("X-Persona-Manager", "assistant")
+	req.Header.Set("X-Persona-Features", "managers,persona_contracts_v1,model_configuration,typed_models,model_roles,client_msg_id")
+	if c.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("连接 Persona 失败（%s）：%s", c.BaseURL, redact.Text(err.Error(), c.Token))
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return resp.StatusCode, errors.New("Persona 鉴权失败，请检查 ~/.persona/hub.json 令牌")
+	}
+	if resp.StatusCode >= 400 {
+		msg := fmt.Sprintf("HTTP %d", resp.StatusCode)
+		var errObj map[string]any
+		if json.Unmarshal(raw, &errObj) == nil {
+			if s, _ := errObj["error"].(string); s != "" {
+				msg = redact.Text(s, c.Token)
+			} else if s, _ := errObj["message"].(string); s != "" {
+				msg = redact.Text(s, c.Token)
+			}
+		}
+		return resp.StatusCode, fmt.Errorf("Persona 返回错误：%s", msg)
+	}
+	if out != nil && len(raw) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return resp.StatusCode, fmt.Errorf("解析 Persona 响应失败: %w", err)
+		}
+	}
+	return resp.StatusCode, nil
+}
+
+// Health queries /api/v1/health.
+func (c *Client) Health(ctx context.Context) (*HealthInfo, error) {
+	var info HealthInfo
+	_, err := c.doJSON(ctx, http.MethodGet, "/api/v1/health", nil, &info)
+	if err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+// Assistant queries /api/v1/assistant to validate token and retrieve default machine_id.
+func (c *Client) Assistant(ctx context.Context) (*AssistantInfo, error) {
+	var info AssistantInfo
+	_, err := c.doJSON(ctx, http.MethodGet, "/api/v1/assistant", nil, &info)
+	if err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+// ListSessions lists recent sessions.
+func (c *Client) ListSessions(ctx context.Context, limit int) ([]SessionSummary, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var resp struct {
+		Sessions []SessionSummary `json:"sessions"`
+	}
+	_, err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/api/v1/sessions?limit=%d", limit), nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Sessions, nil
+}
+
+// StartConversation opens a new Persona assistant conversation.
+func (c *Client) StartConversation(ctx context.Context, prompt, clientMsgID string) (machineID, sessionID string, err error) {
+	var raw map[string]any
+	body := map[string]any{
+		"prompt":        prompt,
+		"client_msg_id": clientMsgID,
+	}
+	_, err = c.doJSON(ctx, http.MethodPost, "/api/v1/assistant/conversations", body, &raw)
+	if err != nil {
+		return "", "", err
+	}
+	sess := raw
+	if sub, ok := raw["session"].(map[string]any); ok {
+		sess = sub
+	}
+	mid := firstNonEmpty(sess, "machine_id", "machine")
+	sid := firstNonEmpty(sess, "session_id", "id")
+	if mid == "" || sid == "" {
+		return "", "", errors.New("Persona 未返回有效的会话标识")
+	}
+	return mid, sid, nil
+}
+
+// SendMessage appends a follow-up turn to an existing Persona session.
+func (c *Client) SendMessage(ctx context.Context, machineID, sessionID, text, clientMsgID string) error {
+	body := map[string]any{
+		"text":          text,
+		"client_msg_id": clientMsgID,
+	}
+	path := fmt.Sprintf("/api/v1/sessions/%s/%s/messages", url.PathEscape(machineID), url.PathEscape(sessionID))
+	_, err := c.doJSON(ctx, http.MethodPost, path, body, nil)
+	return err
+}
+
+// GetItems fetches incremental items after seq.
+func (c *Client) GetItems(ctx context.Context, machineID, sessionID string, afterSeq int) (*ItemsResponse, error) {
+	path := fmt.Sprintf("/api/v1/sessions/%s/%s/items?after_seq=%d", url.PathEscape(machineID), url.PathEscape(sessionID), afterSeq)
+	var out ItemsResponse
+	_, err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetLatestTurnItems fetches turns=1 snapshot (handles compacted/rotated logical history safely).
+func (c *Client) GetLatestTurnItems(ctx context.Context, machineID, sessionID string) (*ItemsResponse, error) {
+	path := fmt.Sprintf("/api/v1/sessions/%s/%s/items?turns=1", url.PathEscape(machineID), url.PathEscape(sessionID))
+	var out ItemsResponse
+	_, err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ExtractLatestTurnText safely pulls the final assistant text for the matching clientMsgID or prompt,
+// avoiding cross-turn leakage when history is compacted.
+func ExtractLatestTurnText(resp *ItemsResponse, clientMsgID, sentText string) string {
+	if resp == nil || len(resp.Items) == 0 {
+		return ""
+	}
+	start := -1
+	if clientMsgID != "" {
+		for i := len(resp.Items) - 1; i >= 0; i-- {
+			it := resp.Items[i]
+			if it.Role == "user" && it.Kind == "text" && it.ClientMsgID == clientMsgID {
+				start = i
+				break
+			}
+		}
+	}
+	if start < 0 && strings.TrimSpace(sentText) != "" {
+		want := strings.TrimSpace(sentText)
+		for i := len(resp.Items) - 1; i >= 0; i-- {
+			it := resp.Items[i]
+			if it.Role != "user" || it.Kind != "text" {
+				continue
+			}
+			utxt := strings.TrimSpace(it.Text)
+			if utxt != "" && (utxt == want || strings.HasSuffix(utxt, want) || strings.Contains(utxt, want)) {
+				start = i
+			}
+			break // only check the latest user node so we never leak a previous turn
+		}
+	}
+	if start < 0 {
+		return ""
+	}
+	var last string
+	for _, it := range resp.Items[start+1:] {
+		if it.Role == "assistant" && it.Kind == "text" && strings.TrimSpace(it.Text) != "" {
+			last = strings.TrimSpace(it.Text)
+		}
+	}
+	return last
+}
+
+// ListInteractions returns pending interactions across sessions.
+func (c *Client) ListInteractions(ctx context.Context) ([]Interaction, error) {
+	var out struct {
+		Interactions []Interaction `json:"interactions"`
+	}
+	_, err := c.doJSON(ctx, http.MethodGet, "/api/v1/interactions", nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out.Interactions, nil
+}
+
+// ResolveInteraction answers a question/permission/plan interaction.
+func (c *Client) ResolveInteraction(ctx context.Context, ixID string, payload map[string]any) error {
+	path := fmt.Sprintf("/api/v1/interactions/%s/resolve", url.PathEscape(ixID))
+	code, err := c.doJSON(ctx, http.MethodPost, path, payload, nil)
+	if err != nil && (code == http.StatusNotFound || code == http.StatusConflict) {
+		return nil // already handled directly in Persona app
+	}
+	return err
+}
+
+// ListTaskPlans returns task plans bound to a conversation.
+func (c *Client) ListTaskPlans(ctx context.Context, sessionID string) ([]TaskPlan, error) {
+	var out struct {
+		Plans []TaskPlan `json:"plans"`
+	}
+	path := fmt.Sprintf("/api/v1/task-plans?conversation=%s", url.QueryEscape(sessionID))
+	_, err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out.Plans, nil
+}
+
+// StartTaskPlan approves and starts a pending task plan.
+func (c *Client) StartTaskPlan(ctx context.Context, planID string) error {
+	path := fmt.Sprintf("/api/v1/task-plans/%s/start", url.PathEscape(planID))
+	code, err := c.doJSON(ctx, http.MethodPost, path, map[string]any{}, nil)
+	if err != nil && (code == http.StatusNotFound || code == http.StatusConflict) {
+		return nil
+	}
+	return err
+}
+
+// DismissTaskPlan rejects a pending task plan.
+func (c *Client) DismissTaskPlan(ctx context.Context, planID string) error {
+	path := fmt.Sprintf("/api/v1/task-plans/%s/dismiss", url.PathEscape(planID))
+	code, err := c.doJSON(ctx, http.MethodPost, path, map[string]any{}, nil)
+	if err != nil && (code == http.StatusNotFound || code == http.StatusConflict) {
+		return nil
+	}
+	return err
+}
+
+func firstNonEmpty(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}

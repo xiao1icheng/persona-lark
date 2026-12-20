@@ -1,0 +1,825 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Persona Lark Studio — 控制中枢</title>
+<style>
+:root {
+  --bg: #f6f6f8;
+  --surface: #ffffff;
+  --surface-2: #f1f1f4;
+  --ink: #111114;
+  --ink-2: #52525b;
+  --ink-3: #8a8a96;
+  --line: rgba(17, 17, 20, 0.09);
+  --accent: #ef5b25;
+  --accent-soft: #fff2ec;
+  --ok: #16a34a;
+  --ok-soft: #e8faef;
+  --warn: #d97706;
+  --warn-soft: #fef6e7;
+  --err: #dc2626;
+  --err-soft: #feecec;
+  --sans: "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 14px; line-height: 1.55; }
+.app { display: grid; grid-template-columns: 232px 1fr; min-height: 100vh; }
+.side { background: var(--surface); border-right: 1px solid var(--line); padding: 18px 14px; display: flex; flex-direction: column; gap: 6px; }
+.brand { display: flex; align-items: center; gap: 10px; padding: 6px 10px 14px; font-weight: 800; font-size: 15px; letter-spacing: -0.02em; }
+.logo { width: 30px; height: 30px; border-radius: 9px; background: linear-gradient(135deg, #ef5b25, #ff8748); color: #fff; display: grid; place-items: center; font-weight: 800; font-size: 14px; }
+.nav-item { display: flex; align-items: center; justify-content: space-between; padding: 9px 12px; border-radius: 10px; border: none; background: transparent; color: var(--ink-2); font-size: 13.5px; font-weight: 600; cursor: pointer; text-align: left; transition: background 120ms, color 120ms; }
+.nav-item:hover { background: var(--surface-2); color: var(--ink); }
+.nav-item.active { background: var(--ink); color: #fff; }
+.badge { font-family: var(--mono); font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--surface-2); color: var(--ink-2); }
+.nav-item.active .badge { background: rgba(255,255,255,0.18); color: #fff; }
+.side-foot { margin-top: auto; padding: 12px; border-radius: 12px; background: var(--surface-2); font-size: 12px; color: var(--ink-2); }
+.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); margin-right: 6px; }
+.dot.warn { background: var(--warn); }
+.dot.err { background: var(--err); }
+
+.main { padding: 24px 30px 48px; max-width: 1180px; width: 100%; }
+.topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 22px; flex-wrap: wrap; }
+.topbar h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; }
+.topbar p { margin: 2px 0 0; color: var(--ink-2); font-size: 13px; }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.btn { display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); font-size: 13px; font-weight: 600; cursor: pointer; }
+.btn:hover { border-color: rgba(17,17,20,0.28); }
+.btn-accent { background: var(--accent); color: #fff; border-color: transparent; }
+.btn-accent:hover { background: #d84914; }
+.btn-dark { background: var(--ink); color: #fff; border-color: transparent; }
+.btn-danger { background: var(--err-soft); color: var(--err); border-color: rgba(220,38,38,0.2); }
+
+.grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 18px; margin-bottom: 16px; }
+.card h3 { margin: 0 0 10px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.kpi-label { font-size: 12px; color: var(--ink-3); font-weight: 600; }
+.kpi-val { font-size: 28px; font-weight: 800; font-family: var(--mono); margin: 4px 0; letter-spacing: -0.03em; }
+.kpi-sub { font-size: 12px; color: var(--ink-2); }
+.pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; }
+.pill-ok { background: var(--ok-soft); color: var(--ok); }
+.pill-warn { background: var(--warn-soft); color: var(--warn); }
+.pill-err { background: var(--err-soft); color: var(--err); }
+.pill-accent { background: var(--accent-soft); color: var(--accent); }
+
+.seg { display: inline-flex; padding: 3px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); gap: 2px; }
+.seg button { border: none; background: transparent; padding: 5px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 600; color: var(--ink-2); cursor: pointer; }
+.seg button.active { background: var(--ink); color: #fff; }
+
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { padding: 10px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
+th { font-size: 11.5px; color: var(--ink-3); font-weight: 700; text-transform: uppercase; }
+.mono { font-family: var(--mono); font-size: 12.5px; }
+
+.wiz-steps { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin-bottom: 18px; }
+.wiz-step { padding: 10px 8px; border-radius: 12px; border: 1px solid var(--line); background: var(--surface); cursor: pointer; text-align: center; font-weight: 700; font-size: 12.5px; color: var(--ink-2); }
+.wiz-step.active { background: var(--ink); color: #fff; border-color: var(--ink); }
+
+.form-row { display: grid; grid-template-columns: 160px 1fr; gap: 10px; align-items: center; margin-bottom: 10px; }
+input[type="text"], input[type="password"], input[type="number"], select, textarea {
+  width: 100%; padding: 8px 11px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); font-family: inherit; font-size: 13px;
+}
+textarea { min-height: 82px; resize: vertical; }
+.role-chip { display: inline-block; padding: 3px 9px; margin: 0 4px 4px 0; border-radius: 999px; font-size: 11.5px; font-weight: 600; cursor: pointer; border: 1px solid var(--line); background: var(--surface-2); color: var(--ink-3); }
+.role-chip.on { background: var(--accent-soft); color: var(--accent); border-color: rgba(239,91,37,0.35); }
+.pane { display: none; }
+.pane.active { display: block; }
+.toast { position: fixed; right: 22px; bottom: 22px; background: var(--ink); color: #fff; padding: 10px 16px; border-radius: 12px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity 180ms; z-index: 99; max-width: 420px; }
+.toast.show { opacity: 1; }
+pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12px; font-family: var(--mono); font-size: 12px; overflow: auto; margin: 8px 0; }
+@media (max-width: 920px) {
+  .app { grid-template-columns: 1fr; }
+  .grid-4, .grid-2, .wiz-steps { grid-template-columns: 1fr 1fr; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <div class="logo">P</div>
+      <div>
+        <div>Persona Lark Studio</div>
+        <div class="mono" style="font-size:11px;color:var(--ink-3)" id="ver-label">v1.0.0</div>
+      </div>
+    </div>
+    <button class="nav-item active" data-pane="dash"><span>总览仪表盘</span><span class="badge" id="nav-svc">-/-</span></button>
+    <button class="nav-item" data-pane="wizard"><span>6 步部署向导</span><span class="badge">6步</span></button>
+    <button class="nav-item" data-pane="models"><span>模型路由矩阵</span><span class="badge">9</span></button>
+    <button class="nav-item" data-pane="kb"><span>Lark 知识库编排</span><span class="badge" id="nav-kb">0</span></button>
+    <button class="nav-item" data-pane="clis"><span>6-CLI 版本与更新</span><span class="badge" id="nav-cli">-/-</span></button>
+    <button class="nav-item" data-pane="ops"><span>配额容灾与备份</span><span class="badge" id="nav-bk">0</span></button>
+    <button class="nav-item" data-pane="settings"><span>设置与外部模板</span><span class="badge">安全</span></button>
+    <div class="side-foot">
+      <div><span class="dot" id="conn-dot"></span><span id="conn-text">127.0.0.1 已连接</span></div>
+      <div class="mono" style="margin-top:4px;color:var(--ink-3)" id="vault-label">密文保险箱：加载中</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- Dashboard -->
+    <section id="pane-dash" class="pane active">
+      <div class="topbar">
+        <div>
+          <h1>运行中枢总览</h1>
+          <p>双 Bot 读写分轨 · Persona SuperAgent 编排 · 127.0.0.1 随机令牌防越权</p>
+        </div>
+        <div class="actions">
+          <div class="seg" id="mode-seg">
+            <button data-mode="auto">auto 智能</button>
+            <button data-mode="agy">agy 优先</button>
+            <button data-mode="codex">codex 优先</button>
+          </div>
+          <button class="btn" id="btn-drain">↻ 平滑重载 (--drain)</button>
+          <button class="btn btn-accent" id="btn-triage-demo">早间实证分拣演练</button>
+        </div>
+      </div>
+
+      <div class="grid-4">
+        <div class="card">
+          <div class="kpi-label">服务在线拓扑</div>
+          <div class="kpi-val" id="kpi-svc">- / 5</div>
+          <div class="kpi-sub" id="kpi-persona">正在探测 Persona Hub…</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">主模型配额余量</div>
+          <div class="kpi-val" id="kpi-quota">87%</div>
+          <div class="kpi-sub" id="kpi-fallback">自动回落免费替补：待命</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">6-CLI 版本健康</div>
+          <div class="kpi-val" id="kpi-cli">- / 6</div>
+          <div class="kpi-sub">忙时自动跳过（deferred_busy）</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">逻辑快照备份</div>
+          <div class="kpi-val" id="kpi-bk">0</div>
+          <div class="kpi-sub">Persona PostgreSQL 幂等备份</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>5 常驻服务状态 <span class="pill pill-ok">读写分轨</span></h3>
+          <table>
+            <thead><tr><th>服务</th><th>职责</th><th>状态</th></tr></thead>
+            <tbody id="svc-tbody"></tbody>
+          </table>
+        </div>
+        <div class="card">
+          <h3>早间未读实证分拣 & 审计流</h3>
+          <div id="triage-box" style="margin-bottom:12px;color:var(--ink-2);font-size:13px">点击右上角「早间实证分拣演练」查看 3→2 剔除已结案效果。</div>
+          <div id="audit-list" style="max-height:220px;overflow:auto;font-size:12.5px"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6-Step Wizard -->
+    <section id="pane-wizard" class="pane">
+      <div class="topbar">
+        <div>
+          <h1>6 步可视化部署向导</h1>
+          <p id="wiz-mode-desc">自动识别「全新部署」或「安全接管模式」，原地升级与卸载绝不删数据</p>
+        </div>
+        <span class="pill pill-accent" id="wiz-mode-badge">探测中…</span>
+      </div>
+      <div class="wiz-steps" id="wiz-tabs">
+        <button class="wiz-step active" data-step="1">1 环境体检</button>
+        <button class="wiz-step" data-step="2">2 6-CLI 就位</button>
+        <button class="wiz-step" data-step="3">3 双 Bot 绑定</button>
+        <button class="wiz-step" data-step="4">4 知识库编排</button>
+        <button class="wiz-step" data-step="5">5 服务部署</button>
+        <button class="wiz-step" data-step="6">6 体检发卡</button>
+      </div>
+      <div class="card" id="wiz-body"></div>
+    </section>
+
+    <!-- Models -->
+    <section id="pane-models" class="pane">
+      <div class="topbar">
+        <div>
+          <h1>9 角色模型路由矩阵</h1>
+          <p>单一真源配置 · 保存前二次确认 · 原子写入 + 自动保留历史备份</p>
+        </div>
+        <div class="actions">
+          <button class="btn btn-accent" id="btn-save-models">保存矩阵（需二次确认）</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="form-row">
+          <label>配额自动回落免费替补</label>
+          <div style="display:flex;gap:14px;align-items:center">
+            <label><input type="checkbox" id="m-autofb"> 启用自动回落</label>
+            <span>低于 <input type="number" id="m-thresh" style="width:72px;display:inline-block" min="1" max="90">% 时切换</span>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>角色</th><th>提供商</th><th>模型标识</th><th>权限属性</th></tr></thead>
+          <tbody id="models-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- KB -->
+    <section id="pane-kb" class="pane">
+      <div class="topbar">
+        <div>
+          <h1>Lark 云文档知识库 · 自由编排</h1>
+          <p>直接复用已登录的 lark-cli 枚举知识空间，粘贴链接自动识别类型，点击角色胶囊切换授权</p>
+        </div>
+        <div class="actions">
+          <button class="btn" id="btn-kb-discover">复用 lark-cli 自动发现 Wiki</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>粘贴 Lark / 飞书链接新增知识源</h3>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <input type="text" id="kb-url-in" placeholder="粘贴 Wiki / Docx / Drive Folder / Base 链接…" style="flex:2;min-width:260px">
+          <input type="text" id="kb-title-in" placeholder="自定义名称（留空自动识别）" style="flex:1;min-width:160px">
+          <button class="btn btn-dark" id="btn-kb-add">识别并添加</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>已编排知识源（点击角色标签实时切换授权）</h3>
+        <table>
+          <thead><tr><th>顺序</th><th>名称与来源</th><th>类型</th><th>角色读取授权</th><th>操作</th></tr></thead>
+          <tbody id="kb-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- CLIs -->
+    <section id="pane-clis" class="pane">
+      <div class="topbar">
+        <div>
+          <h1>6-CLI 统一跟随最新</h1>
+          <p>纳管 agy / codex / claude / codebuddy / lark-cli / agent-browser；检测进程繁忙时自动跳过（deferred_busy）</p>
+        </div>
+        <div class="actions">
+          <button class="btn" id="btn-cli-dry">全量干跑检查</button>
+          <button class="btn btn-accent" id="btn-cli-upd-all">全量安全升级</button>
+        </div>
+      </div>
+      <div class="card">
+        <table>
+          <thead><tr><th>CLI</th><th>用途</th><th>当前版本</th><th>忙闲状态</th><th>操作</th></tr></thead>
+          <tbody id="cli-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Ops & Backup -->
+    <section id="pane-ops" class="pane">
+      <div class="topbar">
+        <div>
+          <h1>配额容灾与 PostgreSQL 逻辑备份</h1>
+          <p>配额耗尽无缝回落演练 · 定时逻辑快照轮转与 SHA-256 校验</p>
+        </div>
+        <div class="actions">
+          <button class="btn btn-accent" id="btn-run-backup">立即执行逻辑备份</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>免费替补回落演练（拖动模拟剩余配额）</h3>
+        <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
+          <input type="range" id="quota-slider" min="0" max="100" value="87" style="width:260px">
+          <strong class="mono" id="quota-slider-val">87%</strong>
+          <span id="quota-sim-out" style="color:var(--ink-2)"></span>
+        </div>
+      </div>
+      <div class="card">
+        <h3>已保存的逻辑备份快照</h3>
+        <table>
+          <thead><tr><th>文件名</th><th>大小</th><th>SHA-256 指纹</th><th>时间</th></tr></thead>
+          <tbody id="bk-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Settings & Presets -->
+    <section id="pane-settings" class="pane">
+      <div class="topbar">
+        <div>
+          <h1>基础设置、工作区与外置预设模板</h1>
+          <p>零私有标记设计：安装包本身不含任何公司或个人数据，团队工作流通过外置模板一键导入</p>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>导入外置工作流模板</h3>
+          <div id="presets-list"></div>
+        </div>
+        <div class="card">
+          <h3>本机安全与基础配置</h3>
+          <div class="form-row"><label>Persona 地址</label><input type="text" id="cfg-purl"></div>
+          <div class="form-row"><label>Persona 目录</label><input type="text" id="cfg-phome"></div>
+          <div class="form-row"><label>默认工作目录</label><input type="text" id="cfg-cwd"></div>
+          <div class="form-row"><label>最大并发数</label><input type="number" id="cfg-conc" min="1" max="16"></div>
+          <div class="form-row"><label>任务提示词模板</label><textarea id="cfg-prompt"></textarea></div>
+          <div style="display:flex;justify-content:space-between;margin-top:12px">
+            <button class="btn btn-danger" id="btn-uninstall-svc">卸载后台自启（保留数据）</button>
+            <button class="btn btn-dark" id="btn-save-cfg">原子保存设置</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+// Capture one-time launch token from URL hash and scrub it from browser history immediately.
+(function initToken() {
+  const hash = location.hash || '';
+  const m = hash.match(/token=([a-f0-9]+)/i);
+  if (m) {
+    sessionStorage.setItem('studio_token', m[1]);
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+})();
+
+const TOKEN = sessionStorage.getItem('studio_token') || '';
+let STATE = { overview: null, env: null, clis: [], kb: [], models: null, cfg: null, wizStep: 1 };
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ 'X-Studio-Token': TOKEN }, opts.headers || {});
+  if (opts.body && typeof opts.body !== 'string') {
+    headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(opts.body);
+  }
+  const resp = await fetch(path, Object.assign({}, opts, { headers }));
+  const data = await resp.json().catch(() => ({ ok: false, error: 'HTTP ' + resp.status }));
+  if (!resp.ok && data.error) throw new Error(data.error);
+  return data;
+}
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(window.__tt);
+  window.__tt = setTimeout(() => el.classList.remove('show'), 3200);
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+// Navigation
+document.querySelectorAll('.nav-item').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('pane-' + btn.dataset.pane).classList.add('active');
+    if (btn.dataset.pane === 'wizard') renderWizard(STATE.wizStep);
+    if (btn.dataset.pane === 'models') loadModels();
+    if (btn.dataset.pane === 'kb') loadKB();
+    if (btn.dataset.pane === 'clis') loadCLIs();
+    if (btn.dataset.pane === 'ops') loadBackups();
+    if (btn.dataset.pane === 'settings') loadSettings();
+  };
+});
+
+async function loadOverview() {
+  try {
+    const d = await api('/api/overview');
+    STATE.overview = d;
+    document.getElementById('ver-label').textContent = d.version;
+    document.getElementById('nav-svc').textContent = `${d.services_online}/${d.services_total}`;
+    document.getElementById('nav-kb').textContent = d.knowledge_count;
+    document.getElementById('nav-cli').textContent = `${d.clis_installed}/${d.clis_total}`;
+    document.getElementById('nav-bk').textContent = d.backup_count;
+    document.getElementById('vault-label').textContent = '密文保险箱：' + d.vault_backend;
+    document.getElementById('kpi-svc').textContent = `${d.services_online} / ${d.services_total}`;
+    document.getElementById('kpi-persona').textContent = d.persona_online ? `Persona ${d.persona_version} 在线` : 'Persona Hub 未在线（可在向导启动）';
+    document.getElementById('kpi-quota').textContent = `${d.quota.remaining_pct}%`;
+    document.getElementById('kpi-fallback').textContent = d.quota.fallback_active ? `已回落 → ${d.quota.active_fallback_model}` : `自动回落待命（阈值 ≤${d.quota.fallback_threshold_pct}%）`;
+    document.getElementById('kpi-cli').textContent = `${d.clis_installed} / ${d.clis_total}`;
+    document.getElementById('kpi-bk').textContent = d.backup_count;
+
+    document.querySelectorAll('#mode-seg button').forEach(b => {
+      b.classList.toggle('active', b.dataset.mode === d.models.mode);
+    });
+    document.getElementById('svc-tbody').innerHTML = (d.services || []).map(s => `
+      <tr>
+        <td><strong>${esc(s.name)}</strong><div style="font-size:11.5px;color:var(--ink-3)">${esc(s.manager)}${s.pid ? ' · PID ' + s.pid : ''}</div></td>
+        <td>${esc(s.role)}</td>
+        <td><span class="pill ${s.running ? 'pill-ok' : 'pill-warn'}">${s.running ? '在线' : '待启动'}</span></td>
+      </tr>
+    `).join('');
+    document.getElementById('audit-list').innerHTML = (d.audit || []).length
+      ? d.audit.map(a => `<div style="padding:6px 0;border-bottom:1px solid var(--line)"><span class="mono" style="color:var(--ink-3)">${esc((a.time||'').slice(11,19))}</span> <strong>[${esc(a.kind)}]</strong> ${esc(a.message)}</div>`).join('')
+      : '<div style="color:var(--ink-3)">暂无审计记录</div>';
+  } catch (e) {
+    document.getElementById('conn-dot').className = 'dot err';
+    document.getElementById('conn-text').textContent = '请通过启动链接打开（缺令牌）';
+    toast(e.message);
+  }
+}
+
+document.querySelectorAll('#mode-seg button').forEach(b => {
+  b.onclick = async () => {
+    const mode = b.dataset.mode;
+    if (!confirm(`确认将 9 角色主脑路由策略切换为「${mode}」？\n切换前会自动备份当前配置。`)) return;
+    try {
+      await api('/api/models/mode', { method: 'POST', body: { mode, confirmed: true } });
+      toast(`已切换路由模式为 ${mode}`);
+      loadOverview();
+    } catch (e) { toast(e.message); }
+  };
+});
+
+document.getElementById('btn-drain').onclick = async () => {
+  try {
+    const r = await api('/api/service/drain', { method: 'POST' });
+    toast(r.message || '已触发 --drain 平滑排空');
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+
+document.getElementById('btn-triage-demo').onclick = async () => {
+  try {
+    const r = await api('/api/triage/run', { method: 'POST', body: { push_to_chat: false } });
+    const rep = r.report;
+    document.getElementById('triage-box').innerHTML = `
+      <div style="padding:10px 12px;border-radius:12px;background:var(--surface-2)">
+        <strong>实证分拣完成：扫描 ${rep.total_scanned} 条 → 剔除已结案 ${rep.resolved_count}，推进中 ${rep.active_count}，待拍板 ${rep.decisions.length}</strong>
+        ${rep.decisions.map((d, i) => `<div style="margin-top:6px">${i+1}. <strong>[${esc(d.source)}] ${esc(d.title)}</strong> — ${esc(d.summary)}</div>`).join('')}
+      </div>`;
+    toast('未读实证分拣完成');
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+
+// Wizard
+document.querySelectorAll('#wiz-tabs .wiz-step').forEach(btn => {
+  btn.onclick = () => renderWizard(Number(btn.dataset.step));
+});
+
+async function renderWizard(step) {
+  STATE.wizStep = step;
+  document.querySelectorAll('#wiz-tabs .wiz-step').forEach(b => b.classList.toggle('active', Number(b.dataset.step) === step));
+  const body = document.getElementById('wiz-body');
+  if (!STATE.env) {
+    const r = await api('/api/env');
+    STATE.env = r.report;
+    document.getElementById('wiz-mode-badge').textContent = STATE.env.takeover_mode ? '安全接管模式（保留已有数据）' : '全新部署模式';
+  }
+  if (step === 1) {
+    const env = STATE.env;
+    body.innerHTML = `
+      <h3>Step 1 · 运行环境体检（${esc(env.os)} / ${esc(env.arch)}）</h3>
+      <table><thead><tr><th>组件</th><th>状态</th><th>版本 / 建议安装命令</th></tr></thead><tbody>
+      ${env.items.map(it => `<tr><td><strong>${esc(it.name)}</strong>${it.required ? ' <span class="pill pill-accent">必需</span>' : ''}</td><td><span class="pill ${it.ok ? 'pill-ok' : (it.required ? 'pill-err' : 'pill-warn')}">${it.ok ? '已就绪' : '待补齐'}</span></td><td class="mono">${esc(it.ok ? it.version : it.install_cmd)}</td></tr>`).join('')}
+      </tbody></table>
+      <div style="margin-top:14px;text-align:right"><button class="btn btn-dark" onclick="renderWizard(2)">下一步：6-CLI 全家桶 →</button></div>`;
+  } else if (step === 2) {
+    const r = await api('/api/clis');
+    body.innerHTML = `
+      <h3>Step 2 · 6-CLI 全家桶就位（默认跟随最新，忙时跳过不强杀）</h3>
+      <table><thead><tr><th>CLI</th><th>版本</th><th>状态</th></tr></thead><tbody>
+      ${r.items.map(c => `<tr><td><strong>${esc(c.name)}</strong> <span class="mono">(${esc(c.binary)})</span></td><td class="mono">${esc(c.version || '-')}</td><td><span class="pill ${c.installed ? 'pill-ok' : 'pill-warn'}">${c.installed ? (c.busy ? '运行中(忙)' : '已安装') : '未安装'}</span></td></tr>`).join('')}
+      </tbody></table>
+      <div style="margin-top:14px;display:flex;justify-content:space-between"><button class="btn" onclick="renderWizard(1)">← 上一步</button><button class="btn btn-dark" onclick="renderWizard(3)">下一步：飞书双 Bot 绑定 →</button></div>`;
+  } else if (step === 3) {
+    const sc = await api('/api/bots/scopes');
+    const ov = STATE.overview || await api('/api/overview');
+    body.innerHTML = `
+      <h3>Step 3 · 飞书 / Lark 双 Bot 读写分轨绑定（验真后加密存入保险箱，永不回显）</h3>
+      <div class="grid-2">
+        <div>
+          <h4>1. 指挥 Bot（长连接写通道）</h4>
+          <div class="form-row"><label>平台域名</label><select id="w-cdom"><option value="larksuite.com">国际版 Lark (larksuite.com)</option><option value="feishu.cn">国内版飞书 (feishu.cn)</option></select></div>
+          <div class="form-row"><label>App ID</label><input type="text" id="w-cid" value="${esc(ov.command_bot.app_id || '')}" placeholder="cli_xxxx"></div>
+          <div class="form-row"><label>App Secret</label><input type="password" id="w-csec" placeholder="输入后将加密落盘，留空保持现有"></div>
+          <div class="form-row"><label>CLI Profile</label><input type="text" id="w-cprof" value="${esc(ov.command_bot.profile || 'command-bot')}"></div>
+          <button class="btn" onclick="verifyBot('cmd')">开放平台验真指挥 Bot</button>
+          <span id="w-cres" class="mono" style="margin-left:8px"></span>
+        </div>
+        <div>
+          <h4>2. 只读日报 Bot（推送读通道，须不同 AppID）</h4>
+          <div class="form-row"><label>平台域名</label><select id="w-ddom"><option value="larksuite.com">国际版 Lark (larksuite.com)</option><option value="feishu.cn">国内版飞书 (feishu.cn)</option></select></div>
+          <div class="form-row"><label>App ID</label><input type="text" id="w-did" value="${esc(ov.digest_bot.app_id || '')}" placeholder="cli_yyyy（不同于指挥 Bot）"></div>
+          <div class="form-row"><label>App Secret</label><input type="password" id="w-dsec" placeholder="输入后将加密落盘，留空保持现有"></div>
+          <div class="form-row"><label>CLI Profile</label><input type="text" id="w-dprof" value="${esc(ov.digest_bot.profile || 'digest-bot')}"></div>
+          <button class="btn" onclick="verifyBot('dig')">开放平台验真日报 Bot</button>
+          <span id="w-dres" class="mono" style="margin-left:8px"></span>
+        </div>
+      </div>
+      <div class="form-row"><label>负责人 Open ID</label><input type="text" id="w-owner" placeholder="ou_xxxx（白名单，仅允许本人派活）"></div>
+      <div class="form-row"><label>接收私聊 Chat ID</label><input type="text" id="w-chat" placeholder="oc_xxxx（用于早晚报与验收卡）"></div>
+      <details style="margin:10px 0"><summary style="cursor:pointer;font-weight:600">查看飞书开放平台最小 Scopes 模板 JSON</summary><pre class="code">${esc(JSON.stringify(sc.scopes, null, 2))}</pre></details>
+      <div style="margin-top:14px;display:flex;justify-content:space-between">
+        <button class="btn" onclick="renderWizard(2)">← 上一步</button>
+        <div><button class="btn btn-accent" onclick="saveBots()">加密保存双 Bot 配置</button> <button class="btn btn-dark" onclick="renderWizard(4)">下一步 →</button></div>
+      </div>`;
+  } else if (step === 4) {
+    body.innerHTML = `
+      <h3>Step 4 · Lark 云文档知识库与工作区编排</h3>
+      <p>点击下方按钮跳转到「Lark 知识库编排」页面自动发现 Wiki 或粘贴链接，配置完毕可继续下一步。</p>
+      <div style="display:flex;gap:10px;margin:14px 0">
+        <button class="btn btn-accent" onclick="document.querySelector('[data-pane=kb]').click()">打开知识库编排页</button>
+        <button class="btn" onclick="document.querySelector('[data-pane=settings]').click()">配置工作区与外部模板</button>
+      </div>
+      <div style="margin-top:14px;display:flex;justify-content:space-between"><button class="btn" onclick="renderWizard(3)">← 上一步</button><button class="btn btn-dark" onclick="renderWizard(5)">下一步：核心部署 →</button></div>`;
+  } else if (step === 5) {
+    body.innerHTML = `
+      <h3>Step 5 · 注册后台常驻服务（macOS launchd / Linux systemd）</h3>
+      <p>自动将双 Bot 桥接引擎注册为用户级后台自启服务（支持崩溃自动拉起与 SIGTERM/SIGHUP --drain 优雅排空）；原地升级与卸载不会删除你的任何数据与配置。</p>
+      <div style="display:flex;gap:10px;margin:14px 0">
+        <button class="btn btn-accent" onclick="installSvc()">一键注册并启动后台服务</button>
+        <button class="btn" onclick="api('/api/service/drain',{method:'POST'}).then(r=>toast(r.message)).catch(e=>toast(e.message))">触发平滑排空 (--drain)</button>
+      </div>
+      <div style="margin-top:14px;display:flex;justify-content:space-between"><button class="btn" onclick="renderWizard(4)">← 上一步</button><button class="btn btn-dark" onclick="renderWizard(6)">下一步：7 项端到端体检 →</button></div>`;
+  } else if (step === 6) {
+    const doc = await api('/api/doctor');
+    const rep = doc.report;
+    body.innerHTML = `
+      <h3>Step 6 · 7 项端到端体检与 Card 2.0 验收发卡（通过 ${rep.passed} / ${rep.total}）</h3>
+      <table><thead><tr><th>检查项</th><th>结果</th><th>详情</th></tr></thead><tbody>
+      ${rep.items.map(it => `<tr><td><strong>${esc(it.name)}</strong></td><td><span class="pill ${it.status==='ok'?'pill-ok':(it.status==='warn'?'pill-warn':'pill-err')}">${esc(it.status)}</span></td><td>${esc(it.detail)}</td></tr>`).join('')}
+      </tbody></table>
+      <div style="margin-top:14px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <button class="btn" onclick="renderWizard(5)">← 上一步</button>
+        <div style="display:flex;gap:8px">
+          <button class="btn" onclick="sendTestCard('command')">经指挥 Bot 发验收卡</button>
+          <button class="btn btn-accent" onclick="sendTestCard('digest')">经只读日报 Bot 发验收卡</button>
+        </div>
+      </div>`;
+  }
+}
+
+let verifiedBotOpenIDs = { cmd: '', dig: '', cname: '', dname: '' };
+window.verifyBot = async function(kind) {
+  const isCmd = kind === 'cmd';
+  const domain = document.getElementById(isCmd ? 'w-cdom' : 'w-ddom').value;
+  const app_id = document.getElementById(isCmd ? 'w-cid' : 'w-did').value;
+  const app_secret = document.getElementById(isCmd ? 'w-csec' : 'w-dsec').value;
+  const out = document.getElementById(isCmd ? 'w-cres' : 'w-dres');
+  out.textContent = '验真中…';
+  try {
+    const r = await api('/api/bots/verify', { method: 'POST', body: { domain, app_id, app_secret } });
+    if (r.ok) {
+      verifiedBotOpenIDs[kind] = r.bot_open_id;
+      verifiedBotOpenIDs[kind === 'cmd' ? 'cname' : 'dname'] = r.bot_name;
+      out.textContent = `✓ ${r.bot_name} (${r.bot_open_id})`;
+      toast('Bot 验真通过：' + r.bot_name);
+    } else {
+      out.textContent = '✗ ' + r.error;
+    }
+  } catch (e) { out.textContent = '✗ ' + e.message; }
+};
+
+window.saveBots = async function() {
+  try {
+    await api('/api/bots/save', {
+      method: 'POST',
+      body: {
+        command_bot: { enabled: true, domain: document.getElementById('w-cdom').value, app_id: document.getElementById('w-cid').value, profile: document.getElementById('w-cprof').value, bot_open_id: verifiedBotOpenIDs.cmd, bot_name: verifiedBotOpenIDs.cname },
+        digest_bot: { enabled: true, domain: document.getElementById('w-ddom').value, app_id: document.getElementById('w-did').value, profile: document.getElementById('w-dprof').value, bot_open_id: verifiedBotOpenIDs.dig, bot_name: verifiedBotOpenIDs.dname },
+        command_bot_secret: document.getElementById('w-csec').value,
+        digest_bot_secret: document.getElementById('w-dsec').value,
+        owner_open_id: document.getElementById('w-owner').value,
+        owner_chat_id: document.getElementById('w-chat').value,
+      }
+    });
+    document.getElementById('w-csec').value = '';
+    document.getElementById('w-dsec').value = '';
+    toast('双 Bot 配置已保存，Secret 已进入密文保险箱');
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+
+window.installSvc = async function() {
+  try {
+    const r = await api('/api/service/install', { method: 'POST' });
+    toast('后台服务已注册：' + r.unit_path);
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+
+window.sendTestCard = async function(lane) {
+  try {
+    const r = await api('/api/doctor/test-card', { method: 'POST', body: { lane } });
+    toast('验收测试卡已发出：' + r.message_id);
+  } catch (e) { toast(e.message); }
+};
+
+// Models
+async function loadModels() {
+  const d = await api('/api/models');
+  STATE.models = d.models;
+  document.getElementById('m-autofb').checked = !!d.models.auto_fallback_free;
+  document.getElementById('m-thresh').value = d.models.fallback_threshold_pct || 15;
+  document.getElementById('models-tbody').innerHTML = d.models.roles.map((r, i) => `
+    <tr>
+      <td><strong>${esc(r.label || r.role)}</strong></td>
+      <td><select data-mi="${i}" data-mk="provider">${['agy','codex','claude','codebuddy','custom'].map(p=>`<option value="${p}" ${r.provider===p?'selected':''}>${p}</option>`).join('')}</select></td>
+      <td><input type="text" data-mi="${i}" data-mk="model" value="${esc(r.model)}"></td>
+      <td>${r.read_only ? '<span class="pill pill-ok">只读沙盒</span>' : '<span class="pill pill-accent">读写执行</span>'}</td>
+    </tr>
+  `).join('');
+}
+
+document.getElementById('btn-save-models').onclick = async () => {
+  if (!STATE.models) return;
+  document.querySelectorAll('#models-tbody [data-mi]').forEach(el => {
+    STATE.models.roles[Number(el.dataset.mi)][el.dataset.mk] = el.value.trim();
+  });
+  STATE.models.auto_fallback_free = document.getElementById('m-autofb').checked;
+  STATE.models.fallback_threshold_pct = Number(document.getElementById('m-thresh').value) || 15;
+  if (!confirm('确认保存 9 角色模型路由矩阵？\n保存前会自动备份历史配置并执行漂移检查。')) return;
+  try {
+    const r = await api('/api/models/save', { method: 'POST', body: { models: STATE.models, confirmed: true } });
+    toast('模型矩阵已原子保存' + (r.backup ? '（已备份）' : ''));
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+
+// KB
+async function loadKB() {
+  const d = await api('/api/kb');
+  STATE.kb = d.items || [];
+  renderKBTable();
+}
+
+function renderKBTable() {
+  const roles = ['main', 'worker', 'digest', 'observer'];
+  document.getElementById('kb-tbody').innerHTML = STATE.kb.map((k, idx) => `
+    <tr>
+      <td class="mono">#${idx+1}</td>
+      <td><strong>${esc(k.title)}</strong><div class="mono" style="font-size:11px;color:var(--ink-3)">${esc(k.token || k.url || '')}</div></td>
+      <td><span class="pill pill-accent">${esc(k.type)}</span></td>
+      <td>${roles.map(r => `<span class="role-chip ${(k.roles||[]).includes(r)?'on':''}" onclick="toggleKBRole('${esc(k.id)}','${r}')">${r}</span>`).join('')}</td>
+      <td><button class="btn" onclick="deleteKB(${idx})">移除</button></td>
+    </tr>
+  `).join('');
+}
+
+window.toggleKBRole = async function(id, role) {
+  try {
+    const r = await api('/api/kb/toggle-role', { method: 'POST', body: { id, role } });
+    STATE.kb = r.items;
+    renderKBTable();
+    toast(`已更新角色 ${role} 授权`);
+  } catch (e) { toast(e.message); }
+};
+
+window.deleteKB = async function(idx) {
+  STATE.kb.splice(idx, 1);
+  const r = await api('/api/kb/save', { method: 'POST', body: { items: STATE.kb } });
+  STATE.kb = r.items;
+  renderKBTable();
+  toast('已移除知识源');
+};
+
+document.getElementById('btn-kb-add').onclick = async () => {
+  const url = document.getElementById('kb-url-in').value.trim();
+  const title = document.getElementById('kb-title-in').value.trim();
+  if (!url) return toast('请先粘贴链接');
+  try {
+    const parsed = await api('/api/kb/parse-link', { method: 'POST', body: { url, title } });
+    STATE.kb.push(parsed.source);
+    const saved = await api('/api/kb/save', { method: 'POST', body: { items: STATE.kb } });
+    STATE.kb = saved.items;
+    document.getElementById('kb-url-in').value = '';
+    document.getElementById('kb-title-in').value = '';
+    renderKBTable();
+    toast('已识别并添加：' + parsed.source.title);
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+
+document.getElementById('btn-kb-discover').onclick = async () => {
+  try {
+    const r = await api('/api/kb/discover', { method: 'POST' });
+    if (!r.ok) return toast(r.error);
+    if (!r.spaces.length) return toast('未发现可访问的 Wiki 空间');
+    r.spaces.forEach(sp => {
+      if (!STATE.kb.some(k => k.token === sp.space_id)) {
+        STATE.kb.push({ title: sp.name || sp.space_id, type: 'wiki_space', token: sp.space_id, roles: ['main', 'worker', 'digest'], enabled: true });
+      }
+    });
+    const saved = await api('/api/kb/save', { method: 'POST', body: { items: STATE.kb } });
+    STATE.kb = saved.items;
+    renderKBTable();
+    toast(`已发现并同步 ${r.spaces.length} 个 Wiki 空间`);
+  } catch (e) { toast(e.message); }
+};
+
+// CLIs
+async function loadCLIs() {
+  const d = await api('/api/clis');
+  document.getElementById('cli-tbody').innerHTML = d.items.map(c => `
+    <tr>
+      <td><strong>${esc(c.name)}</strong><div class="mono" style="font-size:11px;color:var(--ink-3)">${esc(c.binary)}</div></td>
+      <td>${esc(c.role_hint)}</td>
+      <td class="mono">${esc(c.version || '未安装')}</td>
+      <td><span class="pill ${c.busy ? 'pill-warn' : (c.installed ? 'pill-ok' : 'pill-err')}">${c.busy ? '繁忙(将跳过)' : (c.installed ? '空闲就绪' : '缺失')}</span></td>
+      <td><button class="btn" onclick="updateCLI('${esc(c.id)}', false)">安全更新</button></td>
+    </tr>
+  `).join('');
+}
+
+window.updateCLI = async function(id, dry_run) {
+  try {
+    const r = await api('/api/clis/update', { method: 'POST', body: { id, dry_run } });
+    const msg = (r.results || []).map(x => `${x.id}: ${x.status} (${x.message})`).join('；');
+    toast(msg || '操作完成');
+    loadCLIs();
+  } catch (e) { toast(e.message); }
+};
+document.getElementById('btn-cli-dry').onclick = () => updateCLI('all', true);
+document.getElementById('btn-cli-upd-all').onclick = () => updateCLI('all', false);
+
+// Ops & Backups
+async function loadBackups() {
+  const d = await api('/api/backups');
+  document.getElementById('bk-tbody').innerHTML = (d.snapshots || []).length
+    ? d.snapshots.map(s => `<tr><td class="mono">${esc(s.filename)}</td><td class="mono">${s.size_bytes} B</td><td class="mono">${esc(s.sha256.slice(0,16))}…</td><td class="mono">${esc((s.created_at||'').slice(0,19))}</td></tr>`).join('')
+    : '<tr><td colspan="4" style="color:var(--ink-3)">暂无备份快照，点击右上角「立即执行逻辑备份」生成首份快照。</td></tr>';
+}
+document.getElementById('btn-run-backup').onclick = async () => {
+  try {
+    const r = await api('/api/backups/run', { method: 'POST' });
+    toast(r.message);
+    loadBackups();
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+document.getElementById('quota-slider').oninput = async (ev) => {
+  const v = Number(ev.target.value);
+  document.getElementById('quota-slider-val').textContent = v + '%';
+  try {
+    const r = await api('/api/quota/simulate', { method: 'POST', body: { remaining_pct: v } });
+    document.getElementById('quota-sim-out').textContent = r.second_fallback
+      ? `⚡ 已触发免费替补回落 → second_review: ${r.second_review.provider}/${r.second_review.model}`
+      : `✓ 配额充足 → second_review: ${r.second_review.provider}/${r.second_review.model}`;
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+
+// Settings & Presets
+async function loadSettings() {
+  const [c, p] = await Promise.all([api('/api/config'), api('/api/presets')]);
+  const cfg = c.config;
+  document.getElementById('cfg-purl').value = cfg.persona_url || '';
+  document.getElementById('cfg-phome').value = cfg.persona_home || '';
+  document.getElementById('cfg-cwd').value = cfg.default_cwd || '';
+  document.getElementById('cfg-conc').value = cfg.max_concurrent || 3;
+  document.getElementById('cfg-prompt').value = cfg.prompt_template || '';
+  document.getElementById('presets-list').innerHTML = (p.presets || []).map(it => `
+    <div style="padding:12px;border:1px solid var(--line);border-radius:12px;margin-bottom:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <strong>${esc(it.title)}</strong>
+        <button class="btn" onclick="applyPreset('${esc(it.name)}')">导入应用</button>
+      </div>
+      <div style="font-size:12.5px;color:var(--ink-2);margin-top:4px">${esc(it.description)}</div>
+    </div>
+  `).join('');
+}
+
+window.applyPreset = async function(name) {
+  if (!confirm(`确认导入预设模板「${name}」？不会覆盖你已配置的飞书凭据与工作区目录。`)) return;
+  try {
+    await api('/api/presets/apply', { method: 'POST', body: { name } });
+    toast('预设模板已导入');
+    loadSettings();
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+
+document.getElementById('btn-save-cfg').onclick = async () => {
+  try {
+    await api('/api/config', {
+      method: 'POST',
+      body: {
+        persona_url: document.getElementById('cfg-purl').value.trim(),
+        persona_home: document.getElementById('cfg-phome').value.trim(),
+        default_cwd: document.getElementById('cfg-cwd').value.trim(),
+        max_concurrent: Number(document.getElementById('cfg-conc').value) || 3,
+        prompt_template: document.getElementById('cfg-prompt').value,
+      }
+    });
+    toast('基础配置已原子保存');
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+
+document.getElementById('btn-uninstall-svc').onclick = async () => {
+  if (!confirm('确认停止并卸载后台自启服务？\n放心：你的所有配置、备份与知识库都会完整保留。')) return;
+  try {
+    const r = await api('/api/service/uninstall', { method: 'POST' });
+    toast(r.message);
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+
+loadOverview();
+</script>
+</body>
+</html>

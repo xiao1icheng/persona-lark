@@ -1,0 +1,29 @@
+{
+  "name": "team-dev-workflow",
+  "title": "多角色研发闭环模板（含异构对抗审查）",
+  "description": "适合研发工程师：开启独立 worktree 隔离、异构双模型对抗 Code Review、本地端到端验收、早间未读实证分拣与每日逻辑备份。",
+  "prompt_template": "这是通过飞书指挥 Bot 下发的研发任务。请在独立 git worktree 内按「需求梳理 → 根因与方案 → 切小写分支 → 编码自检 → 异构双模型 Code Review → 本地端到端与对抗验证 → 推送特性分支」推进；严禁直接合入主干或操作生产环境，确需拍板或高危写操作必须弹确认卡等待审批。",
+  "models": {
+    "mode": "auto",
+    "auto_fallback_free": true,
+    "fallback_threshold_pct": 15,
+    "roles": [
+      {"role": "main", "label": "main · 主脑编排", "provider": "agy", "model": "gemini-pro-high"},
+      {"role": "planner", "label": "planner · 需求拆解", "provider": "agy", "model": "gemini-pro-high", "read_only": true},
+      {"role": "worker", "label": "worker · 主力编码", "provider": "agy", "model": "gemini-flash-high"},
+      {"role": "worker_alt", "label": "worker_alt · 异构编码", "provider": "codex", "model": "codex-latest"},
+      {"role": "primary_review", "label": "primary_review · 主审", "provider": "agy", "model": "gemini-pro-high", "read_only": true},
+      {"role": "second_review", "label": "second_review · 异构第二视角", "provider": "codex", "model": "codex-latest", "read_only": true},
+      {"role": "observer", "label": "observer · 只读实证核验", "provider": "agy", "model": "gemini-flash", "read_only": true},
+      {"role": "digest", "label": "digest · 日报周报", "provider": "agy", "model": "gemini-flash", "read_only": true},
+      {"role": "fallback", "label": "fallback · 免费替补回落", "provider": "codebuddy", "model": "free-flash-fallback"}
+    ]
+  },
+  "triage": {
+    "enabled": true,
+    "morning_time": "08:55",
+    "evening_time": "20:00",
+    "weekly_day": "Friday",
+    "require_approval": true
+  }
+}

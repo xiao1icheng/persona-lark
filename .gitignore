@@ -1,0 +1,25 @@
+# Binaries & build artifacts
+/dist/
+/build/
+*.dmg
+*.tar.gz
+*.zip
+*.app/
+persona-lark-studio
+
+# Runtime data & local secrets
+/data/
+/logs/
+*.db
+*.wal
+*.key
+*.pem
+config.local.json
+.env
+.env.*
+
+# OS & editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
