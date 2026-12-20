@@ -44,10 +44,10 @@ go build -o dist/persona-lark-studio ./cmd/persona-lark-studio
 
 ## 平台路线图
 
-- **v1.2（当前）**：macOS（Apple Silicon / Intel）与 Linux（amd64 / arm64）原生完整支持；在 v1.1 四级拟稿与外置只读取证插件基础上，新增 **12s 私聊连发防抖合并（45s 防饿死 + 合并预览）** 与 **本地脱敏风格自学习（`style_memory.json` 0600，11 类敏感/注入拦截）**，并全新重做产品官网。
-- **v1.3（规划）**：Windows 10/11 WSL2 自动引导模式与更多外置只读取证插件模板。
+- **v1.3（当前）**：macOS（Apple Silicon / Intel）与 Linux（amd64 / arm64）原生完整支持；升级 **Card 2.0 卡片内联改稿直发**（`form_value` + 高权重改定稿回流学习）、**一键精简/换档原地重拟**、**30 分钟稍后提醒**、**一键转 `@fast` 只读查证回填**、**一键建飞书/本机双轨待办**，以及手机 Lark 快捷指令（`/fast`、`/pm`、`/design`、`/dev`、`/review`、`/todo`、`/inbox`、`/triage`、`/help`）。
+- **v1.4（规划）**：群聊 `@我` 智能跟进（灰度开关）与 Windows 10/11 WSL2 自动引导模式。
 
-## 个人私聊确认回复与本地风格自学习（v1.1 → v1.2）
+## 个人私聊智能卡片与本地风格自学习（v1.1 → v1.3）
 
 运行 Studio 时设置 `STUDIO_INBOX_PROFILE` 为已登录的个人 Lark CLI profile（默认不开启，与 bridge 任务通道分离）。需要个人私聊搜索、读取、回复权限；机器人仅用于向本人发确认卡，并启用长连接回调 `card.action.trigger`（回调不可用时也可在本机 Studio 首页直接点确认/忽略）。
 
@@ -67,4 +67,6 @@ STUDIO_INBOX_DEBOUNCE_SEC=12 \
 - **四级自动降级拟稿（`STUDIO_INBOX_DRAFTER=auto`）**：按 **Codex（`gpt-6.3-astra · xhigh`）→ Gemini（`agy` `gemini-4-neon-xhigh · xhigh`）→ GLM（`claude -p` 复用本机 `glm-settings.json`）→ 本地 Qwen（`llama-completion` `~/.persona-lark-studio/qwen.gguf` 离线兜底）** 顺序自动降级；也可指定逗号顺序或单一档位。所有档位仅通过 stdin 接收脱敏上下文（近 30 分钟最多 12 条 / 18 KB），禁用工具调用与联网并强校验真实模型标识；上游模型明确输出 `SKIP` 判不安全拟稿时立即终止提示人工处理，绝不降级硬编。生成后回读原聊，有变化自动丢弃。
 - **纯寒暄安全自动回复**：`STUDIO_INBOX_SIMPLE=1` 仅对启动后 2 分钟内的独立问候/致谢短句用固定文案自动回复，同一私聊 30 分钟最多一次；上下文含业务内容、引用/编辑、待审批草稿或结果不明时退回确认卡。
 - **外置只读取证插件（零侵入接入公司/团队系统）**：默认探测 `~/.persona-lark-studio/hooks/evidence`（或通过 `STUDIO_INBOX_EVIDENCE_HOOK` 指定），经 JSON stdin/stdout 返回只读核验依据与事实摘要供四级模型拟稿参考，不进 Git 仓、不暴露私有业务规则。示例脚本见 `templates/evidence-hook.example.sh`。
+- **卡片原地改稿直发 / 精简重拟 / 换档重拟 / 稍后提醒（v1.3 新增）**：手机飞书 Card 2.0 内嵌可编辑输入框，微调文字后点「修改并发送」即以本人身份发出，并将「AI 原稿 vs 修改定稿」高权重回流进 `style_memory.json`；支持一键「精简重拟」「换档重拟」原地刷新卡片，或点「30分后提醒」到期自动重推（若期间本人已回自动取消）。
+- **一键转 `@fast` 查证 / 一键建待办 / 手机快捷指令（v1.3 新增）**：私聊卡片支持一键派给硬只读 `@fast` 查证后自动回填证据并重拟草稿（带不可信数据隔离防间接 Prompt 注入）；一键创建飞书待办（未授 `task:task:write` 时无缝兜底写入本机 0600 `todos.json`）；指挥 Bot 新增 `/fast`、`/pm`、`/design`、`/dev`、`/review` 角色直派与 `/todo`、`/inbox`、`/triage`、`/help` 秒回快捷指令。
 - **强确认底线**：确认发送仅以本人身份回复文字，不执行派活、审批或线上变更；本机 `inbox.json` 权限 0600，保留约 25 小时，停止进程即停止监控。

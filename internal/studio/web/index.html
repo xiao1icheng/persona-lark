@@ -913,49 +913,126 @@ document.getElementById('btn-uninstall-svc').onclick = async () => {
   } catch (e) { toast(e.message); }
 };
 
-async function loadInbox() {
+async function loadInbox(force) {
+  if (!force && document.activeElement && document.activeElement.dataset && document.activeElement.dataset.draftEdit) return;
   const status = document.getElementById('inbox-status');
   try {
     const data = await api('/api/inbox');
     if (data.disabled) return;
     document.getElementById('inbox').hidden = false;
     const drafts = data.drafts || [];
-    const pending = drafts.filter(d => d.Status === 'pending');
+    const pending = drafts.filter(d => d.Status === 'pending' || d.Status === 'investigating' || d.Status === 'redrafting');
+    const snoozed = drafts.filter(d => d.Status === 'snoozed');
     const lr = data.learning || {};
     const learnParts = [];
+    if (data.paused) learnParts.push('监控已暂停');
     if (lr.debounce_sec > 0) learnParts.push('防抖 ' + lr.debounce_sec + 's');
-    if (lr.coalesced_saved > 0) learnParts.push('合并连发省调用 ' + lr.coalesced_saved + ' 次');
+    if (lr.coalesced_saved > 0) learnParts.push('合并省调用 ' + lr.coalesced_saved + ' 次');
     if (lr.examples_count > 0) learnParts.push('风格样本 ' + lr.examples_count + ' 条');
-    if (lr.total_resolved > 0) learnParts.push('采纳率 ' + lr.adoption_rate_pct + '%');
+    if (lr.total_resolved > 0) learnParts.push('综合采纳率 ' + lr.adoption_rate_pct + '%');
+    if (snoozed.length > 0) learnParts.push('延后提醒 ' + snoozed.length + ' 条');
     const learnSummary = learnParts.length ? (' · ' + learnParts.join(' · ')) : '';
     status.textContent = data.warning || ('上次检查 ' + new Date(data.cursor).toLocaleString() + ' · ' + pending.length + ' 条待确认' + learnSummary);
-    document.getElementById('drafts').replaceChildren(...[...pending,...drafts.filter(d=>d.Status!=='pending').slice(0,3)].map(d=>{
+
+    const nodes = [];
+    const ctrlBar = document.createElement('div');
+    ctrlBar.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 6px';
+    const pauseBtn = document.createElement('button');
+    pauseBtn.className = 'btn';
+    pauseBtn.textContent = data.paused ? '恢复私聊监控' : '暂停私聊监控';
+    pauseBtn.onclick = async () => {
+      pauseBtn.disabled = true;
+      try { toast((await api('/api/inbox', { method: 'POST', body: { choice: data.paused ? 'resume' : 'pause' } })).status); }
+      catch (e) { toast(e.message); }
+      await loadInbox(true);
+    };
+    ctrlBar.append(pauseBtn);
+    nodes.push(ctrlBar);
+
+    const todos = data.todos || [];
+    if (todos.length > 0) {
+      const tbox = document.createElement('div');
+      tbox.style.cssText = 'border:1px solid #e5e7eb;border-radius:10px;padding:10px 12px;margin:8px 0;background:#fafafa';
+      const th = document.createElement('div');
+      th.style.cssText = 'font-weight:700;font-size:13px;margin-bottom:6px';
+      th.textContent = '本机待办清单（' + todos.length + ' 项未完成）';
+      tbox.append(th);
+      for (const td of todos.slice(0, 6)) {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;padding:4px 0;font-size:13px';
+        const sp = document.createElement('span');
+        sp.textContent = td.summary;
+        const doneBtn = document.createElement('button');
+        doneBtn.className = 'btn';
+        doneBtn.textContent = '完成';
+        doneBtn.onclick = async () => {
+          doneBtn.disabled = true;
+          try { toast((await api('/api/todos', { method: 'POST', body: { action: 'complete', id: td.id, source: 'local' } })).status); }
+          catch (e) { toast(e.message); }
+          await loadInbox(true);
+        };
+        row.append(sp, doneBtn);
+        tbox.append(row);
+      }
+      nodes.push(tbox);
+    }
+
+    for (const d of [...pending, ...snoozed, ...drafts.filter(x => x.Status !== 'pending' && x.Status !== 'investigating' && x.Status !== 'redrafting' && x.Status !== 'snoozed').slice(0, 3)]) {
       const box = document.createElement('div');
-      box.style.cssText='border-top:1px solid #ddd;margin-top:14px;white-space:pre-wrap;overflow-wrap:anywhere';
-      for (const text of [d.Name+' · '+new Date(d.Created).toLocaleString(),d.Preview,'仅你可见 · '+(d.Evidence || '旧版草稿已失效'),'拟回复  '+d.Reply]) {
-        const line=document.createElement('p');
-        line.textContent=text;
+      box.style.cssText = 'border-top:1px solid #ddd;margin-top:14px;padding-top:10px;white-space:pre-wrap;overflow-wrap:anywhere';
+      for (const text of [d.Name + ' · ' + new Date(d.Created).toLocaleString(), d.Preview, '仅你可见 · ' + (d.Evidence || '旧版草稿已失效'), '拟回复  ' + d.Reply]) {
+        const line = document.createElement('p');
+        line.textContent = text;
         box.append(line);
       }
-      if(d.Status!=='pending') box.append(d.Status);
-      else for(const [choice,label] of [['send','确认发送'],['skip','忽略']]) {
-        const b=document.createElement('button');
-        b.className=choice==='send'?'btn btn-accent':'btn';
-        b.textContent=label;
-        b.onclick=async()=>{
-          box.querySelectorAll('button').forEach(btn=>btn.disabled=true);
-          try {toast((await api('/api/inbox',{method:'POST',body:{key:d.Key,choice}})).status)}
-          catch(e){toast(e.message)}
-          await loadInbox();
-        };
-        box.append(b);
+      if (d.Status !== 'pending') {
+        const stEl = document.createElement('p');
+        stEl.style.fontWeight = '600';
+        stEl.textContent = d.Status === 'snoozed' && d.SnoozeUntil ? ('已延后提醒，将于 ' + new Date(d.SnoozeUntil).toLocaleTimeString() + ' 重推') : d.Status;
+        box.append(stEl);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.dataset.draftEdit = d.Key;
+        ta.rows = 2;
+        ta.value = d.Reply || '';
+        ta.style.cssText = 'width:100%;padding:8px 10px;border:1px solid #d4d4d8;border-radius:8px;font-family:inherit;font-size:13.5px;margin:4px 0 8px';
+        box.append(ta);
+
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
+        const actions = [
+          ['send', '确认发送', true],
+          ['send_edited', '修改并发送', true],
+          ['redraft_short', '精简重拟', false],
+          ['redraft_alt', '换档重拟', false],
+          ['investigate', '转 @fast 查证', false],
+          ['todo', '建待办', false],
+          ['snooze_30m', '30分后提醒', false],
+          ['skip', '忽略', false],
+        ];
+        for (const [choice, label, primary] of actions) {
+          const b = document.createElement('button');
+          b.className = primary ? 'btn btn-accent' : 'btn';
+          b.textContent = label;
+          b.onclick = async () => {
+            box.querySelectorAll('button').forEach(btn => btn.disabled = true);
+            const body = { key: d.Key, choice };
+            if (choice === 'send_edited') body.text = ta.value;
+            try { toast((await api('/api/inbox', { method: 'POST', body })).status); }
+            catch (e) { toast(e.message); }
+            await loadInbox(true);
+          };
+          row.append(b);
+        }
+        box.append(row);
       }
-      return box;
-    }));
-  } catch(e) {status.textContent=e.message}
+      nodes.push(box);
+    }
+    document.getElementById('drafts').replaceChildren(...nodes);
+  } catch (e) { status.textContent = e.message; }
 }
-loadInbox();
-setInterval(loadInbox,15000);
+loadInbox(true);
+setInterval(() => loadInbox(false), 15000);
 loadOverview();
 </script>
 </body>

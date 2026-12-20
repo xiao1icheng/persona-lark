@@ -59,10 +59,12 @@ type CardAction struct {
 	SenderOpenID string
 	MessageID    string
 	ChatID       string
-	Kind         string // stop | answer | triage_approve | triage_dismiss
+	Kind         string // stop | answer | triage_approve | triage_dismiss | complete_todo | inbox_pause | inbox_resume
 	TaskID       string
 	QuestionID   string
 	TriageID     string
+	TodoID       string
+	TodoSource   string
 	Label        string
 }
 
@@ -95,6 +97,7 @@ type Engine struct {
 	sessionLocks map[string]*sync.Mutex
 	cancels      map[string]context.CancelFunc
 	pendingQ     map[string]*pendingQuestion
+	shortcuts    ShortcutDeps
 }
 
 // NewEngine creates a Dual-Bot bridge engine.
@@ -208,20 +211,39 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 		return "", errors.New("engine is draining")
 	}
 
-	// Quick status command handled inline without occupying a worker slot.
+	// Quick status & shortcut commands handled inline without occupying a worker slot.
 	if text == "状态" || strings.EqualFold(text, "/status") {
 		if e.commandBot != nil {
 			st := e.Status()
-			reply := fmt.Sprintf("Persona Lark Studio 运行正常\n- 在途任务：%d / %d\n- 待拍板确认：%d\n- 排空状态：%v",
+			reply := fmt.Sprintf("Persona Lark Studio 运行正常\n- 在途任务：%d / %d\n- 待拍板确认：%d\n- 排空状态：%v\n发送 /help 查看全部快捷指令。",
 				st.ActiveTasks, st.MaxConcurrent, st.PendingAnswers, st.Draining)
 			_, _ = e.commandBot.SendText(ctx, msg.ChatID, reply)
 		}
 		return "", nil
 	}
+	if e.handleInlineCommand(ctx, msg, text) {
+		return "", nil
+	}
+
+	roleSpec, roleRest, hasRole := parseRoleCommand(text)
+	if hasRole {
+		if roleRest == "" {
+			if e.commandBot != nil {
+				cmdWord, _, _ := strings.Cut(strings.TrimSpace(text), " ")
+				_, _ = e.commandBot.SendText(ctx, msg.ChatID, roleUsageHint(cmdWord))
+			}
+			return "", nil
+		}
+		text = roleRest
+	}
 
 	cwd, cleanPrompt := e.resolveWorkspace(text)
 	taskID := "tsk_" + shortHex(6)
 	title := clipTitle(cleanPrompt)
+	if hasRole {
+		title = clipTitle("[" + roleSpec.label + "] " + cleanPrompt)
+		cleanPrompt = roleSpec.directive + cleanPrompt
+	}
 
 	var resumeMid, resumeSid string
 	if prev, ok := e.store.FindTaskByRootMessage(rootID); ok && prev.PersonaSessionID != "" {
@@ -253,7 +275,7 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 	}
 
 	e.wg.Add(1)
-	go e.runTask(rec, cleanPrompt)
+	go e.runTaskWithRole(rec, cleanPrompt, roleSpec.handle)
 	return taskID, nil
 }
 
@@ -329,6 +351,37 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 		item.Category = "resolved"
 		_ = e.store.UpsertTriageItem(item)
 		return nil
+
+	case "complete_todo":
+		deps := e.getShortcuts()
+		if deps.CompleteTodo != nil && act.TodoID != "" {
+			if err := deps.CompleteTodo(ctx, act.TodoID, act.TodoSource); err != nil {
+				return err
+			}
+			if e.commandBot != nil && act.MessageID != "" && deps.ListTodos != nil {
+				items, note := deps.ListTodos(ctx)
+				st := e.Status()
+				_ = e.commandBot.PatchCard(ctx, act.MessageID, cards.TodoListCard("今日待办与在途任务", items, st.ActiveTasks, note))
+			}
+		}
+		return nil
+
+	case "inbox_pause", "inbox_resume":
+		deps := e.getShortcuts()
+		paused := act.Kind == "inbox_pause"
+		if deps.SetInboxPause != nil {
+			if err := deps.SetInboxPause(ctx, paused); err != nil {
+				return err
+			}
+		}
+		if e.commandBot != nil && act.MessageID != "" && deps.InboxStatus != nil {
+			if v, ok := deps.InboxStatus(ctx); ok {
+				_ = e.commandBot.PatchCard(ctx, act.MessageID, cards.InboxStatusCard(
+					v.Paused, v.Pending, v.Snoozed, v.DebounceSec, v.Coalesced, v.Samples, v.AdoptionPct,
+				))
+			}
+		}
+		return nil
 	}
 	return nil
 }
@@ -343,6 +396,10 @@ func (e *Engine) SendDigest(ctx context.Context, chatID string, card map[string]
 }
 
 func (e *Engine) runTask(rec store.TaskRecord, prompt string) {
+	e.runTaskWithRole(rec, prompt, "")
+}
+
+func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string) {
 	defer e.wg.Done()
 
 	// Acquire global concurrency slot
@@ -386,7 +443,7 @@ func (e *Engine) runTask(rec store.TaskRecord, prompt string) {
 	wasNew := rec.PersonaSessionID == "" || rec.PersonaMachineID == ""
 	if wasNew {
 		fullPrompt := e.buildInitialPrompt(rec.CWD, prompt)
-		rec.PersonaMachineID, rec.PersonaSessionID, err = e.persona.StartConversation(ctx, fullPrompt, clientMsgID)
+		rec.PersonaMachineID, rec.PersonaSessionID, err = e.startPersonaForRole(ctx, fullPrompt, clientMsgID, roleHandle)
 	} else {
 		err = e.persona.SendMessage(ctx, rec.PersonaMachineID, rec.PersonaSessionID, prompt, clientMsgID)
 	}

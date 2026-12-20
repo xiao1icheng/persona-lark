@@ -76,6 +76,21 @@ func drafterChain() []string {
 	return out
 }
 
+func rotateChain(chain []string, offset int) []string {
+	n := len(chain)
+	if n == 0 {
+		return nil
+	}
+	offset = ((offset % n) + n) % n
+	if offset == 0 {
+		return chain
+	}
+	out := make([]string, 0, n)
+	out = append(out, chain[offset:]...)
+	out = append(out, chain[:offset]...)
+	return out
+}
+
 func hasModelDrafter() bool {
 	return len(drafterChain()) > 0
 }
@@ -148,6 +163,13 @@ func (a analyst) chainDraft(ctx context.Context, h []lark.PrivateMessage, chain 
 	if ext.Verified && ext.Evidence != "" {
 		proof = ext.Evidence
 		facts = cleanText(ext.Reply)
+	}
+	if extra := strings.TrimSpace(a.opts.ExtraProof); extra != "" {
+		if proof != "" {
+			proof += "\n" + extra
+		} else {
+			proof = extra
+		}
 	}
 	payload := map[string]any{"对话": turns, "核实材料": cleanText(proof), "本地规则参考稿（只提取相关事实）": facts}
 	if !a.style.Empty() {

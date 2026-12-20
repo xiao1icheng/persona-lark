@@ -17,9 +17,11 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/alerts"
 	"github.com/xiao1icheng/persona-lark-studio/internal/backup"
 	"github.com/xiao1icheng/persona-lark-studio/internal/bridge"
+	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
 	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 	"github.com/xiao1icheng/persona-lark-studio/internal/doctor"
+	"github.com/xiao1icheng/persona-lark-studio/internal/inbox"
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
 	"github.com/xiao1icheng/persona-lark-studio/internal/leakgate"
 	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
@@ -32,7 +34,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
 )
 
-var Version = "v1.2.0"
+var Version = "v1.3.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -221,6 +223,73 @@ func runBridge(args []string) {
 		_, err := triage.NewRunner(cfg, st, digBot, verifier).Run(ctx, items, true)
 		return err
 	}
+
+	// Wire Lark shortcut commands (/todo, /triage, /inbox) cleanly into Bridge engine.
+	todoProfile := strings.TrimSpace(os.Getenv("STUDIO_INBOX_PROFILE"))
+	if todoProfile == "" {
+		todoProfile = cfg.CommandBot.Profile
+	}
+	todoCLI := lark.NewCLIClient(cfg.LarkBin, todoProfile)
+	var bridgeInbox *inbox.Monitor
+	if p := strings.TrimSpace(os.Getenv("STUDIO_INBOX_PROFILE")); p != "" {
+		if mon, mErr := inbox.Open(streamCtx, cfg.StudioHome, p); mErr == nil {
+			bridgeInbox = mon
+			go mon.Run(streamCtx)
+		}
+	}
+	eng.SetShortcuts(bridge.ShortcutDeps{
+		ListTodos: func(ctx context.Context) ([]cards.TodoCardItem, string) {
+			if bridgeInbox != nil {
+				items, note := bridgeInbox.ListOpenTodos(ctx)
+				out := make([]cards.TodoCardItem, 0, len(items))
+				for _, it := range items {
+					out = append(out, cards.TodoCardItem{ID: it.ID, Summary: it.Summary, Source: it.Source, Due: it.Due})
+				}
+				return out, note
+			}
+			larkItems, err := todoCLI.ListMyTasks(ctx, 20)
+			if err != nil {
+				if lark.IsMissingScopeError(err) {
+					return nil, "提示：飞书任务尚未授权 `task:task:read`。"
+				}
+				return nil, "读取飞书任务失败，请检查 lark-cli 登录态。"
+			}
+			out := make([]cards.TodoCardItem, 0, len(larkItems))
+			for _, it := range larkItems {
+				out = append(out, cards.TodoCardItem{ID: it.ID, Summary: it.Summary, Source: "lark", Due: it.Due})
+			}
+			return out, ""
+		},
+		CompleteTodo: func(ctx context.Context, id, source string) error {
+			if bridgeInbox != nil {
+				return bridgeInbox.CompleteTodo(ctx, id, source)
+			}
+			return todoCLI.CompleteTask(ctx, id)
+		},
+		InboxStatus: func(ctx context.Context) (bridge.InboxSnapshotView, bool) {
+			if bridgeInbox == nil {
+				return bridge.InboxSnapshotView{}, false
+			}
+			s := bridgeInbox.StatusSummary()
+			return bridge.InboxSnapshotView{
+				Paused:      s.Paused,
+				Pending:     s.Pending,
+				Snoozed:     s.Snoozed,
+				DebounceSec: s.Learning.DebounceSec,
+				Coalesced:   s.Learning.CoalescedSaved,
+				Samples:     s.Learning.ExamplesCount,
+				AdoptionPct: s.Learning.AdoptionRatePct,
+			}, true
+		},
+		SetInboxPause: func(ctx context.Context, paused bool) error {
+			if bridgeInbox == nil {
+				return nil
+			}
+			return bridgeInbox.SetPaused(paused)
+		},
+		TriggerTriage: morningJob,
+	})
+
 	sched := scheduler.New(cfg, st, scheduler.DefaultHandlers(cfg, st, digBot, morningJob))
 	go sched.Run(streamCtx)
 
@@ -485,6 +554,40 @@ func parseInboundMessage(ev map[string]any) (bridge.InboundMessage, bool) {
 }
 
 func parseCardAction(ev map[string]any) (bridge.CardAction, bool) {
+	str := func(m map[string]any, k string) string {
+		if m == nil {
+			return ""
+		}
+		s, _ := m[k].(string)
+		return s
+	}
+	// Support lark-cli event consume flat JSON format first.
+	if ev["type"] == "card.action.trigger" && str(ev, "operator_id") != "" {
+		rawVal := str(ev, "action_value")
+		var val map[string]any
+		if rawVal != "" && json.Unmarshal([]byte(rawVal), &val) == nil && val != nil {
+			kind := str(val, "kind")
+			if kind == "" {
+				kind = str(val, "action")
+			}
+			if kind != "" {
+				return bridge.CardAction{
+					EventID:      str(ev, "event_id"),
+					SenderOpenID: str(ev, "operator_id"),
+					MessageID:    str(ev, "message_id"),
+					ChatID:       str(ev, "chat_id"),
+					Kind:         kind,
+					TaskID:       str(val, "task_id"),
+					QuestionID:   str(val, "id"),
+					TriageID:     str(val, "triage_id"),
+					TodoID:       str(val, "todo_id"),
+					TodoSource:   str(val, "source"),
+					Label:        str(val, "label"),
+				}, true
+			}
+		}
+	}
+	// Fallback: raw nested Lark Open Platform callback envelope.
 	header, _ := ev["header"].(map[string]any)
 	event, _ := ev["event"].(map[string]any)
 	if event == nil {
@@ -500,19 +603,21 @@ func parseCardAction(ev map[string]any) (bridge.CardAction, bool) {
 	if val == nil {
 		return bridge.CardAction{}, false
 	}
-	str := func(m map[string]any, k string) string {
-		s, _ := m[k].(string)
-		return s
+	kind := str(val, "kind")
+	if kind == "" {
+		kind = str(val, "action")
 	}
 	return bridge.CardAction{
 		EventID:      str(header, "event_id"),
 		SenderOpenID: str(operator, "open_id"),
 		MessageID:    str(ctxObj, "open_message_id"),
 		ChatID:       str(ctxObj, "open_chat_id"),
-		Kind:         str(val, "kind"),
+		Kind:         kind,
 		TaskID:       str(val, "task_id"),
 		QuestionID:   str(val, "id"),
 		TriageID:     str(val, "triage_id"),
+		TodoID:       str(val, "todo_id"),
+		TodoSource:   str(val, "source"),
 		Label:        str(val, "label"),
 	}, true
 }

@@ -1,0 +1,595 @@
+package inbox
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+
+	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
+	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
+	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+)
+
+const (
+	conciseRedraftHint = "本次重拟要求：极度精炼，压缩为 1 句自然口语回复（25 字以内），去掉所有客套铺垫，保留核心事实。"
+	snoozeDuration     = 30 * time.Minute
+)
+
+// InboxStatusSummary describes live private-inbox status for Lark /inbox cards and Studio UI.
+type InboxStatusSummary struct {
+	Paused      bool         `json:"paused"`
+	Pending     int          `json:"pending"`
+	Snoozed     int          `json:"snoozed"`
+	Learning    StyleSummary `json:"learning"`
+	OpenTodos   int          `json:"open_todos"`
+}
+
+// SetPaused pauses or resumes scanning new private messages.
+func (m *Monitor) SetPaused(paused bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.data.Paused = paused
+	return m.save()
+}
+
+// IsPaused returns whether private-inbox scanning is currently paused.
+func (m *Monitor) IsPaused() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.data.Paused
+}
+
+// StatusSummary returns aggregate counts for Lark /inbox cards.
+func (m *Monitor) StatusSummary() InboxStatusSummary {
+	m.mu.Lock()
+	paused := m.data.Paused
+	pending, snoozed := 0, 0
+	for _, d := range m.data.Drafts {
+		switch d.Status {
+		case "pending", "redrafting", "investigating":
+			pending++
+		case "snoozed":
+			snoozed++
+		}
+	}
+	m.mu.Unlock()
+	openTodos := 0
+	if m.todos != nil {
+		openTodos = len(m.todos.ListOpen())
+	}
+	return InboxStatusSummary{
+		Paused:    paused,
+		Pending:   pending,
+		Snoozed:   snoozed,
+		Learning:  m.style.Summary(int(debounceWindow() / time.Second)),
+		OpenTodos: openTodos,
+	}
+}
+
+// ListOpenTodos returns combined Lark Tasks (when authorized) + local fallback todos.
+func (m *Monitor) ListOpenTodos(ctx context.Context) ([]UnifiedTodo, string) {
+	return ListUnifiedTodos(ctx, m.cli, m.todos)
+}
+
+// CompleteTodo marks a Lark Task or local fallback todo completed.
+func (m *Monitor) CompleteTodo(ctx context.Context, id, source string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return errors.New("缺少待办 ID")
+	}
+	if source == "lark" {
+		return m.cli.CompleteTask(ctx, id)
+	}
+	return m.todos.Complete(id)
+}
+
+// CreateManualTodo adds a todo directly (used by Studio UI or commands).
+func (m *Monitor) CreateManualTodo(ctx context.Context, summary, desc, due string) (UnifiedTodo, string, error) {
+	summary = strings.TrimSpace(redact.Text(summary))
+	if summary == "" {
+		return UnifiedTodo{}, "", errors.New("待办标题不能为空")
+	}
+	nonce := make([]byte, 6)
+	_, _ = rand.Read(nonce)
+	if t, err := m.cli.CreateTask(ctx, summary, desc, due, m.data.Owner, "manual-"+hex.EncodeToString(nonce)); err == nil {
+		return UnifiedTodo{ID: t.ID, Summary: summary, Source: "lark", Due: due, URL: t.URL}, "已创建飞书待办", nil
+	}
+	lt, err := m.todos.Add("", summary, desc, due)
+	if err != nil {
+		return UnifiedTodo{}, "", err
+	}
+	return UnifiedTodo{ID: lt.ID, Summary: lt.Summary, Source: "local", Due: lt.Due}, "已记入本机待办（飞书任务未授权时自动兜底）", nil
+}
+
+// Decide executes a button decision without edited text (preserves existing signature).
+func (m *Monitor) Decide(ctx context.Context, key, choice, card string) (string, error) {
+	return m.DecideWithText(ctx, key, choice, card, "")
+}
+
+// DecideWithText executes card or Studio UI decisions, including inline edit-and-send, redraft, snooze, @fast investigate, and todo creation.
+func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedText string) (string, error) {
+	switch choice {
+	case "pause":
+		if err := m.SetPaused(true); err != nil {
+			return "", err
+		}
+		return "私聊监控已暂停", nil
+	case "resume":
+		if err := m.SetPaused(false); err != nil {
+			return "", err
+		}
+		return "私聊监控已恢复", nil
+	case "redraft_short", "redraft_alt":
+		return m.handleRedraft(ctx, key, choice, card)
+	case "investigate":
+		return m.handleInvestigate(ctx, key, card)
+	case "todo":
+		return m.handleCreateTodo(ctx, key, card)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, d := range m.data.Drafts {
+		if key == "" || d.Key != key || card != "" && d.Card != card || d.Status != "pending" {
+			continue
+		}
+		origDraft := d
+		switch choice {
+		case "skip":
+			d.Status = "已忽略"
+		case "snooze_30m":
+			until := time.Now().Add(snoozeDuration)
+			d.Status = "snoozed"
+			d.SnoozeUntil = until
+			m.data.Drafts[id] = d
+			if err := m.save(); err != nil {
+				return "", err
+			}
+			label := fmt.Sprintf("已延后提醒（预计 %s 重推）", until.Format("15:04"))
+			if d.Card != "" {
+				_ = m.cli.PatchCard(ctx, d.Card, cards.PrivateReply(d.Name, "", d.Reply, key, label))
+			}
+			return label, nil
+		case "send":
+			if d.Evidence == "" || d.Reply == "" {
+				return "", errors.New("旧版草稿失效，未发送")
+			}
+			if err := m.check(ctx); err != nil {
+				return "", err
+			}
+			recent, err := m.cli.Recent(ctx, d.Chat)
+			if err != nil {
+				return "", err
+			}
+			if time.Since(d.Created) > 24*time.Hour || recent[0].Deleted || fingerprint(recent[0]) != d.Hash {
+				d.Status = "消息已变化或过期，未发送"
+			} else {
+				if err = m.sendLocked(ctx, &d, "已发送"); err != nil {
+					return "", err
+				}
+			}
+		case "send_edited":
+			finalText := strings.TrimSpace(editedText)
+			if finalText == "" {
+				return "", errors.New("修改后的回复内容不能为空")
+			}
+			if len([]rune(finalText)) > 2000 {
+				return "", errors.New("回复内容过长（最多 2000 字）")
+			}
+			if d.Evidence == "" {
+				return "", errors.New("旧版草稿失效，未发送")
+			}
+			if err := m.check(ctx); err != nil {
+				return "", err
+			}
+			recent, err := m.cli.Recent(ctx, d.Chat)
+			if err != nil {
+				return "", err
+			}
+			if time.Since(d.Created) > 24*time.Hour || recent[0].Deleted || fingerprint(recent[0]) != d.Hash {
+				d.Status = "消息已变化或过期，未发送"
+			} else {
+				d.Reply = finalText
+				if err = m.sendLocked(ctx, &d, "已修改并发送"); err != nil {
+					return "", err
+				}
+			}
+		default:
+			return "", errors.New("无效操作")
+		}
+		m.data.Drafts[id] = d
+		if err := m.save(); err != nil {
+			return "", err
+		}
+		switch {
+		case choice == "skip":
+			m.style.RecordSkipped(d.Source)
+		case choice == "send" && d.Status == "已发送":
+			m.style.RecordSent(d)
+		case choice == "send_edited" && d.Status == "已修改并发送":
+			if strings.TrimSpace(origDraft.Reply) == strings.TrimSpace(d.Reply) {
+				m.style.RecordSent(d)
+			} else {
+				m.style.RecordEditedSend(origDraft, d.Reply)
+			}
+		}
+		if d.Card != "" {
+			if err := m.cli.PatchCard(ctx, d.Card, cards.PrivateReply(d.Name, "", d.Reply, key, d.Status)); err != nil {
+				log.Print("私聊卡片状态更新失败")
+			}
+		}
+		return d.Status, nil
+	}
+	return "", errors.New("草稿已处理或失效")
+}
+
+func (m *Monitor) handleRedraft(ctx context.Context, key, choice, card string) (string, error) {
+	m.mu.Lock()
+	var targetID string
+	var d Draft
+	for id, item := range m.data.Drafts {
+		if key != "" && item.Key == key && (card == "" || item.Card == card) && item.Status == "pending" {
+			targetID = id
+			d = item
+			item.Status = "redrafting"
+			m.data.Drafts[id] = item
+			break
+		}
+	}
+	m.mu.Unlock()
+	if targetID == "" {
+		return "", errors.New("草稿已处理或正在重拟中")
+	}
+
+	restorePending := func() {
+		m.mu.Lock()
+		if cur, ok := m.data.Drafts[targetID]; ok && cur.Status == "redrafting" {
+			cur.Status = "pending"
+			m.data.Drafts[targetID] = cur
+		}
+		m.mu.Unlock()
+	}
+
+	if err := m.check(ctx); err != nil {
+		restorePending()
+		return "", err
+	}
+	history, err := m.cli.Recent(ctx, d.Chat)
+	if err != nil {
+		restorePending()
+		return "", err
+	}
+	if len(history) == 0 || history[0].Deleted || fingerprint(history[0]) != d.Hash {
+		m.mu.Lock()
+		if cur, ok := m.data.Drafts[targetID]; ok {
+			cur.Status = "消息已变化或过期，未重拟"
+			m.data.Drafts[targetID] = cur
+			_ = m.save()
+			if cur.Card != "" {
+				_ = m.cli.PatchCard(ctx, cur.Card, cards.PrivateReply(cur.Name, "", cur.Reply, cur.Key, cur.Status))
+			}
+		}
+		m.mu.Unlock()
+		return "消息已变化或过期，未重拟", nil
+	}
+
+	opts := RedraftOpts{TierOffset: d.TierOffset}
+	tag := "已精简重拟"
+	if choice == "redraft_short" {
+		opts.ExtraHint = conciseRedraftHint
+	} else {
+		opts.TierOffset = d.TierOffset + 1
+		tag = "已换档重拟"
+	}
+	prop := m.redraft(ctx, history, opts)
+	if strings.TrimSpace(prop.Reply) == "" {
+		restorePending()
+		return "", errors.New("重拟未产出有效回复，已保留原草稿")
+	}
+
+	m.mu.Lock()
+	cur, ok := m.data.Drafts[targetID]
+	if !ok || cur.Status != "redrafting" {
+		m.mu.Unlock()
+		return "", errors.New("草稿状态已变更")
+	}
+	cur.Reply = prop.Reply
+	cur.TierOffset = opts.TierOffset
+	cur.Evidence = prop.Evidence + "\n· " + tag
+	cur.Status = "pending"
+	m.data.Drafts[targetID] = cur
+	saveErr := m.save()
+	m.mu.Unlock()
+	if saveErr != nil {
+		return "", saveErr
+	}
+	if cur.Card != "" {
+		_ = m.cli.PatchCard(ctx, cur.Card, cards.PrivateReply(cur.Name, cur.Preview, cur.Reply, cur.Key, "", cur.Evidence))
+	}
+	return tag, nil
+}
+
+func (m *Monitor) handleInvestigate(ctx context.Context, key, card string) (string, error) {
+	m.mu.Lock()
+	var targetID string
+	var d Draft
+	for id, item := range m.data.Drafts {
+		if key != "" && item.Key == key && (card == "" || item.Card == card) && item.Status == "pending" {
+			targetID = id
+			d = item
+			item.Status = "investigating"
+			m.data.Drafts[id] = item
+			_ = m.save()
+			break
+		}
+	}
+	m.mu.Unlock()
+	if targetID == "" {
+		return "", errors.New("草稿已处理或正在查证中")
+	}
+	if d.Card != "" {
+		_ = m.cli.PatchCard(ctx, d.Card, cards.PrivateReply(d.Name, "", d.Reply, d.Key, "正在由 @fast 只读查证中，完成后自动刷新本卡片…"))
+	}
+	if m.syncInvestigate {
+		m.runInvestigate(ctx, targetID)
+		return "已完成 @fast 只读查证并刷新草稿", nil
+	}
+	go m.runInvestigate(context.Background(), targetID)
+	return "已转交 @fast 只读查证，完成后自动更新卡片", nil
+}
+
+func (m *Monitor) runInvestigate(ctx context.Context, targetID string) {
+	runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	m.mu.Lock()
+	d, ok := m.data.Drafts[targetID]
+	m.mu.Unlock()
+	if !ok || d.Status != "investigating" {
+		return
+	}
+
+	restoreWithNote := func(note string) {
+		m.mu.Lock()
+		cur, exists := m.data.Drafts[targetID]
+		if !exists || cur.Status != "investigating" {
+			m.mu.Unlock()
+			return
+		}
+		cur.Status = "pending"
+		if note != "" {
+			cur.Evidence = strings.TrimSpace(cur.Evidence + "\n" + note)
+		}
+		m.data.Drafts[targetID] = cur
+		_ = m.save()
+		m.mu.Unlock()
+		if cur.Card != "" {
+			_ = m.cli.PatchCard(ctx, cur.Card, cards.PrivateReply(cur.Name, cur.Preview, cur.Reply, cur.Key, "", cur.Evidence))
+		}
+	}
+
+	history, err := m.cli.Recent(runCtx, d.Chat)
+	if err != nil || len(history) == 0 {
+		restoreWithNote("@fast 查证前无法核对原聊，已保留原草稿。")
+		return
+	}
+	if history[0].Sender.ID == m.data.Owner {
+		m.mu.Lock()
+		if cur, exists := m.data.Drafts[targetID]; exists {
+			cur.Status = "你已回复，未代发"
+			m.data.Drafts[targetID] = cur
+			_ = m.save()
+			if cur.Card != "" {
+				_ = m.cli.PatchCard(runCtx, cur.Card, cards.PrivateReply(cur.Name, "", cur.Reply, cur.Key, cur.Status))
+			}
+			m.mu.Unlock()
+			m.style.RecordOwnerReply(cur, history[0])
+			return
+		}
+		m.mu.Unlock()
+		return
+	}
+	if history[0].Deleted || fingerprint(history[0]) != d.Hash {
+		m.mu.Lock()
+		if cur, exists := m.data.Drafts[targetID]; exists {
+			cur.Status = "消息已变化或过期，未发送"
+			m.data.Drafts[targetID] = cur
+			_ = m.save()
+			if cur.Card != "" {
+				_ = m.cli.PatchCard(runCtx, cur.Card, cards.PrivateReply(cur.Name, "", cur.Reply, cur.Key, cur.Status))
+			}
+		}
+		m.mu.Unlock()
+		return
+	}
+
+	findings, err := m.investigate(runCtx, history)
+	if err != nil || strings.TrimSpace(findings) == "" {
+		msg := "@fast 查证暂不可用，已保留原草稿。"
+		if err != nil {
+			msg = "@fast 查证未完成（" + clipRunes(redact.Text(err.Error()), 60) + "），已保留原草稿。"
+		}
+		restoreWithNote(msg)
+		return
+	}
+
+	proofLine := "@fast 只读查证：" + strings.TrimSpace(findings)
+	prop := m.redraft(runCtx, history, RedraftOpts{ExtraProof: proofLine})
+
+	m.mu.Lock()
+	cur, exists := m.data.Drafts[targetID]
+	if !exists || cur.Status != "investigating" {
+		m.mu.Unlock()
+		return
+	}
+	if strings.TrimSpace(prop.Reply) != "" {
+		cur.Reply = prop.Reply
+	}
+	if strings.TrimSpace(prop.Evidence) != "" {
+		cur.Evidence = prop.Evidence
+		if !strings.Contains(cur.Evidence, "@fast 只读查证") {
+			cur.Evidence += "\n" + proofLine
+		}
+	} else {
+		cur.Evidence = strings.TrimSpace(cur.Evidence + "\n" + proofLine)
+	}
+	cur.Status = "pending"
+	m.data.Drafts[targetID] = cur
+	_ = m.save()
+	m.mu.Unlock()
+
+	if cur.Card != "" {
+		_ = m.cli.PatchCard(runCtx, cur.Card, cards.PrivateReply(cur.Name, cur.Preview, cur.Reply, cur.Key, "", cur.Evidence))
+	}
+}
+
+func (m *Monitor) handleCreateTodo(ctx context.Context, key, card string) (string, error) {
+	m.mu.Lock()
+	var targetID string
+	var d Draft
+	for id, item := range m.data.Drafts {
+		if key != "" && item.Key == key && (card == "" || item.Card == card) {
+			targetID = id
+			d = item
+			break
+		}
+	}
+	m.mu.Unlock()
+	if targetID == "" {
+		return "", errors.New("未找到对应草稿")
+	}
+	if d.TaskCreated != "" {
+		return "已创建过待办（" + d.TaskCreated + "）", nil
+	}
+
+	firstLine := strings.TrimSpace(strings.Split(strings.TrimSpace(d.Preview), "\n")[0])
+	if firstLine == "" {
+		firstLine = "跟进私聊事项"
+	}
+	summary := clipRunes(d.Name+"："+firstLine, 80)
+	desc := fmt.Sprintf("来自 %s 的私聊：\n%s", d.Name, clipRunes(d.Preview, 300))
+
+	var taskRef, badge string
+	if task, err := m.cli.CreateTask(ctx, summary, desc, "", m.data.Owner, "todo-"+d.Source); err == nil {
+		taskRef = "lark:" + task.ID
+		badge = "✓ 已建飞书待办"
+	} else {
+		lt, lErr := m.todos.Add(d.Source, summary, desc, "")
+		if lErr != nil {
+			return "", lErr
+		}
+		taskRef = "local:" + lt.ID
+		if lark.IsMissingScopeError(err) {
+			badge = "✓ 已记入本机待办（授权 task:task:write 后自动同步飞书）"
+		} else {
+			badge = "✓ 已记入本机待办（飞书任务暂不可用）"
+		}
+	}
+
+	m.mu.Lock()
+	cur, ok := m.data.Drafts[targetID]
+	if ok {
+		cur.TaskCreated = taskRef
+		if !strings.Contains(cur.Evidence, badge) {
+			cur.Evidence = strings.TrimSpace(cur.Evidence + "\n" + badge)
+		}
+		m.data.Drafts[targetID] = cur
+		_ = m.save()
+	}
+	m.mu.Unlock()
+
+	if ok && cur.Card != "" && cur.Status == "pending" {
+		_ = m.cli.PatchCard(ctx, cur.Card, cards.PrivateReply(cur.Name, cur.Preview, cur.Reply, cur.Key, "", cur.Evidence))
+	}
+	return badge, nil
+}
+
+// wakeSnoozed checks snoozed drafts whose reminder time has arrived and re-notifies if still unresolved.
+func (m *Monitor) wakeSnoozed(ctx context.Context, now time.Time) {
+	m.mu.Lock()
+	var due []Draft
+	for _, d := range m.data.Drafts {
+		if d.Status == "snoozed" && !d.SnoozeUntil.IsZero() && !now.Before(d.SnoozeUntil) {
+			due = append(due, d)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, d := range due {
+		history, err := m.cli.Recent(ctx, d.Chat)
+		if err != nil || len(history) == 0 {
+			continue
+		}
+		if history[0].Sender.ID == m.data.Owner {
+			m.mu.Lock()
+			if cur, ok := m.data.Drafts[d.Source]; ok && cur.Status == "snoozed" {
+				cur.Status = "你已回复，未代发"
+				cur.SnoozeUntil = time.Time{}
+				m.data.Drafts[d.Source] = cur
+				_ = m.save()
+			}
+			m.mu.Unlock()
+			m.style.RecordOwnerReply(d, history[0])
+			continue
+		}
+		if history[0].Deleted || fingerprint(history[0]) != d.Hash {
+			m.mu.Lock()
+			if cur, ok := m.data.Drafts[d.Source]; ok && cur.Status == "snoozed" {
+				cur.Status = "新消息已到，草稿失效"
+				cur.SnoozeUntil = time.Time{}
+				m.data.Drafts[d.Source] = cur
+				_ = m.save()
+			}
+			m.mu.Unlock()
+			m.style.RecordSuperseded(d.Source)
+			continue
+		}
+
+		nonce := make([]byte, 16)
+		_, _ = rand.Read(nonce)
+		newKey := hex.EncodeToString(nonce)
+		evidence := d.Evidence
+		if !strings.HasPrefix(evidence, "【稍后提醒到期】") {
+			evidence = "【稍后提醒到期】\n" + evidence
+		}
+		newCard, err := m.cli.PrivateCard(ctx, m.data.Owner, "snooze-"+newKey, cards.PrivateReply(d.Name, d.Preview, d.Reply, newKey, "", evidence))
+
+		m.mu.Lock()
+		if cur, ok := m.data.Drafts[d.Source]; ok && cur.Status == "snoozed" {
+			cur.Key = newKey
+			cur.Status = "pending"
+			cur.SnoozeUntil = time.Time{}
+			cur.Evidence = evidence
+			if err == nil && newCard != "" {
+				cur.Card = newCard
+			}
+			m.data.Drafts[d.Source] = cur
+			_ = m.save()
+		}
+		m.mu.Unlock()
+	}
+}
+
+func extractFormText(ev map[string]any, field string) string {
+	switch fv := ev["form_value"].(type) {
+	case string:
+		if strings.TrimSpace(fv) == "" {
+			return ""
+		}
+		var m map[string]any
+		if json.Unmarshal([]byte(fv), &m) == nil {
+			s, _ := m[field].(string)
+			return strings.TrimSpace(s)
+		}
+	case map[string]any:
+		s, _ := fv[field].(string)
+		return strings.TrimSpace(s)
+	}
+	return ""
+}

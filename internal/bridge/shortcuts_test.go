@@ -1,0 +1,190 @@
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
+	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
+)
+
+type fakeTieredPersona struct {
+	*fakePersona
+	mu            sync.Mutex
+	resolvedRoles []string
+	startedOpts   []persona.ConversationOptions
+	startedPrompt []string
+}
+
+func (p *fakeTieredPersona) ResolveRoleExecution(_ context.Context, roleHandle string) (string, string, string, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.resolvedRoles = append(p.resolvedRoles, roleHandle)
+	switch roleHandle {
+	case "fast":
+		return "agy", "gemini-helium-medium", "", true
+	case "pm":
+		return "agy", "gemini-4-neon-high", "", true
+	case "review1":
+		return "agy", "gemini-4-neon-xhigh", "", true
+	default:
+		return "agy", "gemini-4-neon-xhigh", "", true
+	}
+}
+
+func (p *fakeTieredPersona) StartConversationWithOptions(ctx context.Context, prompt, clientMsgID string, opts persona.ConversationOptions) (string, string, error) {
+	p.mu.Lock()
+	p.startedOpts = append(p.startedOpts, opts)
+	p.startedPrompt = append(p.startedPrompt, prompt)
+	p.mu.Unlock()
+	return p.fakePersona.StartConversation(ctx, prompt, clientMsgID)
+}
+
+type recordingMessenger struct {
+	*fakeMessenger
+	cards []map[string]any
+}
+
+func (r *recordingMessenger) SendCard(ctx context.Context, chatID string, card map[string]any) (string, error) {
+	r.mu.Lock()
+	r.cards = append(r.cards, card)
+	r.mu.Unlock()
+	return r.fakeMessenger.SendCard(ctx, chatID, card)
+}
+
+func TestRoleShortcutsRouteToTieredPersonaAndDirectives(t *testing.T) {
+	base := &fakePersona{
+		finalText: "只读核查结果：服务健康。",
+	}
+	tp := &fakeTieredPersona{fakePersona: base}
+	eng, _, cmdBot, _ := newTestEngine(t, base, true)
+	eng.persona = tp
+
+	// Empty /fast sends usage hint without creating a task
+	tid, err := eng.HandleMessage(t.Context(), InboundMessage{
+		EventID:      "ev_empty_fast",
+		MessageID:    "om_1",
+		ChatID:       "oc_1",
+		ChatType:     "p2p",
+		SenderOpenID: "owner_001",
+		Text:         "/fast",
+	})
+	if err != nil || tid != "" {
+		t.Fatalf("empty /fast should not spawn task: tid=%q err=%v", tid, err)
+	}
+
+	// /fast with query routes to fast role's launcher/model
+	tid, err = eng.HandleMessage(t.Context(), InboundMessage{
+		EventID:      "ev_fast_1",
+		MessageID:    "om_2",
+		ChatID:       "oc_1",
+		ChatType:     "p2p",
+		SenderOpenID: "owner_001",
+		Text:         "/fast 查一下服务状态",
+	})
+	if err != nil || tid == "" {
+		t.Fatalf("/fast failed: tid=%q err=%v", tid, err)
+	}
+	if err := eng.Drain(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	tp.mu.Lock()
+	defer tp.mu.Unlock()
+	if len(tp.resolvedRoles) != 1 || tp.resolvedRoles[0] != "fast" {
+		t.Fatalf("expected role fast resolved, got %v", tp.resolvedRoles)
+	}
+	if len(tp.startedOpts) != 1 || tp.startedOpts[0].Model != "gemini-helium-medium" {
+		t.Fatalf("expected gemini-helium-medium passed to persona, got %+v", tp.startedOpts)
+	}
+	if !strings.Contains(tp.startedPrompt[0], "@fast") || !strings.Contains(tp.startedPrompt[0], "查一下服务状态") {
+		t.Fatalf("missing @fast directive in prompt: %q", tp.startedPrompt[0])
+	}
+	_ = cmdBot
+}
+
+func TestInlineCommandsTodoInboxHelpTriageAndCardActions(t *testing.T) {
+	fp := &fakePersona{finalText: "ok"}
+	eng, _, baseBot, _ := newTestEngine(t, fp, true)
+	cmdBot := &recordingMessenger{fakeMessenger: baseBot}
+	eng.commandBot = cmdBot
+
+	paused := false
+	completedID := ""
+	triageTriggered := make(chan struct{}, 1)
+	eng.SetShortcuts(ShortcutDeps{
+		ListTodos: func(context.Context) ([]cards.TodoCardItem, string) {
+			if completedID != "" {
+				return nil, ""
+			}
+			return []cards.TodoCardItem{{ID: "td_1", Summary: "发接口文档给 Alice", Source: "local"}}, ""
+		},
+		CompleteTodo: func(_ context.Context, id, _ string) error {
+			completedID = id
+			return nil
+		},
+		InboxStatus: func(context.Context) (InboxSnapshotView, bool) {
+			return InboxSnapshotView{Paused: paused, Pending: 2, Snoozed: 1, DebounceSec: 12, Coalesced: 5, Samples: 10, AdoptionPct: 75.0}, true
+		},
+		SetInboxPause: func(_ context.Context, p bool) error {
+			paused = p
+			return nil
+		},
+		TriggerTriage: func(context.Context) error {
+			triageTriggered <- struct{}{}
+			return nil
+		},
+	})
+
+	// /help, /todo, /inbox pause, /triage
+	for i, cmd := range []string{"/help", "/todo", "/inbox pause", "/triage"} {
+		tid, err := eng.HandleMessage(t.Context(), InboundMessage{
+			EventID:      "ev_cmd_" + cmd + string(rune('0'+i)),
+			MessageID:    "om_c",
+			ChatID:       "oc_1",
+			ChatType:     "p2p",
+			SenderOpenID: "owner_001",
+			Text:         cmd,
+		})
+		if err != nil || tid != "" {
+			t.Fatalf("inline command %q failed: tid=%q err=%v", cmd, tid, err)
+		}
+	}
+	if !paused {
+		t.Fatal("/inbox pause should pause inbox")
+	}
+	select {
+	case <-triageTriggered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("/triage did not trigger")
+	}
+
+	// Verify cards were sent for /help, /todo, /inbox pause
+	cmdBot.mu.Lock()
+	cardJSON, _ := json.Marshal(cmdBot.cards)
+	cmdBot.mu.Unlock()
+	if !strings.Contains(string(cardJSON), "Lark 智能快捷指令手册") || !strings.Contains(string(cardJSON), "发接口文档给 Alice") || !strings.Contains(string(cardJSON), "已暂停") {
+		t.Fatalf("missing expected shortcut cards: %s", string(cardJSON))
+	}
+
+	// Card actions: unauthorized rejected; authorized complete_todo & inbox_resume work
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ca_bad", SenderOpenID: "ou_attacker", Kind: "complete_todo", TodoID: "td_1", TodoSource: "local",
+	}); err == nil {
+		t.Fatal("unauthorized complete_todo must fail")
+	}
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ca_1", SenderOpenID: "owner_001", MessageID: "om_todo_card", Kind: "complete_todo", TodoID: "td_1", TodoSource: "local",
+	}); err != nil || completedID != "td_1" {
+		t.Fatalf("complete_todo failed: id=%q err=%v", completedID, err)
+	}
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ca_2", SenderOpenID: "owner_001", MessageID: "om_inbox_card", Kind: "inbox_resume",
+	}); err != nil || paused {
+		t.Fatalf("inbox_resume failed: paused=%v err=%v", paused, err)
+	}
+}

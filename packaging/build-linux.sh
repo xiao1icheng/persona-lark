@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-v1.2.0}"
+VERSION="${VERSION:-v1.3.0}"
 
 cd "$ROOT"
 

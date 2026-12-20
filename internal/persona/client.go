@@ -278,12 +278,33 @@ func (c *Client) ListSessions(ctx context.Context, limit int) ([]SessionSummary,
 	return resp.Sessions, nil
 }
 
+// ConversationOptions specifies optional execution overrides when starting an assistant conversation.
+type ConversationOptions struct {
+	Launcher string
+	Model    string
+	Effort   string
+}
+
 // StartConversation opens a new Persona assistant conversation.
 func (c *Client) StartConversation(ctx context.Context, prompt, clientMsgID string) (machineID, sessionID string, err error) {
+	return c.StartConversationWithOptions(ctx, prompt, clientMsgID, ConversationOptions{})
+}
+
+// StartConversationWithOptions opens a new Persona assistant conversation with optional model/launcher overrides.
+func (c *Client) StartConversationWithOptions(ctx context.Context, prompt, clientMsgID string, opts ConversationOptions) (machineID, sessionID string, err error) {
 	var raw map[string]any
 	body := map[string]any{
 		"prompt":        prompt,
 		"client_msg_id": clientMsgID,
+	}
+	if strings.TrimSpace(opts.Launcher) != "" {
+		body["launcher"] = strings.TrimSpace(opts.Launcher)
+	}
+	if strings.TrimSpace(opts.Model) != "" {
+		body["model"] = strings.TrimSpace(opts.Model)
+	}
+	if strings.TrimSpace(opts.Effort) != "" {
+		body["effort"] = strings.TrimSpace(opts.Effort)
 	}
 	_, err = c.doJSON(ctx, http.MethodPost, "/api/v1/assistant/conversations", body, &raw)
 	if err != nil {
@@ -299,6 +320,29 @@ func (c *Client) StartConversation(ctx context.Context, prompt, clientMsgID stri
 		return "", "", errors.New("Persona 未返回有效的会话标识")
 	}
 	return mid, sid, nil
+}
+
+// ResolveRoleExecution looks up a Persona collaboration role's launcher/model/effort via GET /api/v1/model-roles.
+func (c *Client) ResolveRoleExecution(ctx context.Context, roleHandle string) (launcher, model, effort string, ok bool) {
+	roleHandle = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(roleHandle)), "@")
+	if roleHandle == "" {
+		return "", "", "", false
+	}
+	var raw struct {
+		Roles map[string]struct {
+			Launcher string `json:"launcher"`
+			Model    string `json:"model"`
+			Effort   string `json:"effort"`
+		} `json:"roles"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, "/api/v1/model-roles", nil, &raw); err != nil {
+		return "", "", "", false
+	}
+	r, exists := raw.Roles[roleHandle]
+	if !exists || strings.TrimSpace(r.Launcher) == "" {
+		return "", "", "", false
+	}
+	return strings.TrimSpace(r.Launcher), strings.TrimSpace(r.Model), strings.TrimSpace(r.Effort), true
 }
 
 // SendMessage appends a follow-up turn to an existing Persona session.

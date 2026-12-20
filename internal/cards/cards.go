@@ -170,6 +170,23 @@ func SmokeTestCard(botRole, version string) map[string]any {
 	return baseCard("Persona Lark Studio · 验收通过", "green", []map[string]any{md(body)})
 }
 
+func buttonRow(buttons ...map[string]any) map[string]any {
+	cols := make([]map[string]any, 0, len(buttons))
+	for _, b := range buttons {
+		cols = append(cols, map[string]any{
+			"tag":            "column",
+			"width":          "auto",
+			"vertical_align": "center",
+			"elements":       []map[string]any{b},
+		})
+	}
+	return map[string]any{
+		"tag":                "column_set",
+		"horizontal_spacing": "small",
+		"columns":            cols,
+	}
+}
+
 // PrivateReply renders untrusted message content as plain text only.
 func PrivateReply(name, source, reply, key, status string, evidence ...string) map[string]any {
 	plain := func(s string) map[string]any {
@@ -182,9 +199,128 @@ func PrivateReply(name, source, reply, key, status string, evidence ...string) m
 	if len(evidence) > 0 {
 		note = evidence[0]
 	}
-	return baseCard("私聊待确认 · "+name, "blue", []map[string]any{
-		plain("对方消息\n" + source), plain("仅你可见 · 核对依据\n" + note), {"tag": "hr"}, plain("确认发送仅发送文字，不授权其他操作\n" + reply),
-		button("确认发送", map[string]any{"inbox": key, "choice": "send"}, "primary"),
-		button("忽略", map[string]any{"inbox": key, "choice": "skip"}, "default"),
-	})
+	elems := []map[string]any{
+		plain("对方消息\n" + source),
+		plain("仅你可见 · 核对依据\n" + note),
+		{"tag": "hr"},
+		plain("确认发送仅发送文字，不授权其他操作\n" + reply),
+		buttonRow(
+			button("确认发送", map[string]any{"inbox": key, "choice": "send"}, "primary"),
+			button("精简重拟", map[string]any{"inbox": key, "choice": "redraft_short"}, "default"),
+			button("换档重拟", map[string]any{"inbox": key, "choice": "redraft_alt"}, "default"),
+		),
+		{
+			"tag":  "form",
+			"name": "reply_edit_form",
+			"elements": []map[string]any{
+				{
+					"tag":           "input",
+					"name":          "custom_reply",
+					"required":      true,
+					"input_type":    "multiline_text",
+					"rows":          3,
+					"width":         "fill",
+					"max_length":    1000,
+					"default_value": clip(reply, 1000),
+					"label":         map[string]string{"tag": "plain_text", "content": "微调后直接发送（可选）"},
+					"placeholder":   map[string]string{"tag": "plain_text", "content": "如需修改文字，编辑后点下方「修改并发送」"},
+				},
+				{
+					"tag":              "button",
+					"name":             "btn_send_edited",
+					"text":             map[string]string{"tag": "plain_text", "content": "修改并发送"},
+					"type":             "primary",
+					"form_action_type": "submit",
+					"value":            map[string]any{"inbox": key, "choice": "send_edited"},
+				},
+			},
+		},
+		buttonRow(
+			button("转 @fast 查证", map[string]any{"inbox": key, "choice": "investigate"}, "default"),
+			button("建待办", map[string]any{"inbox": key, "choice": "todo"}, "default"),
+			button("30分后提醒", map[string]any{"inbox": key, "choice": "snooze_30m"}, "default"),
+			button("忽略", map[string]any{"inbox": key, "choice": "skip"}, "default"),
+		),
+	}
+	return baseCard("私聊待确认 · "+name, "blue", elems)
+}
+
+// TodoCardItem represents a single open todo entry for Card 2.0 display.
+type TodoCardItem struct {
+	ID      string
+	Summary string
+	Source  string // "lark" | "local"
+	Due     string
+}
+
+// TodoListCard renders open todos with one-click completion buttons.
+func TodoListCard(title string, items []TodoCardItem, activeBridgeTasks int, note string) map[string]any {
+	elems := []map[string]any{
+		md(fmt.Sprintf("当前待办 **%d** 项 · 指挥 Bot 在途任务 **%d** 个", len(items), activeBridgeTasks)),
+	}
+	if note != "" {
+		elems = append(elems, md(note))
+	}
+	if len(items) == 0 {
+		elems = append(elems, md("暂无未完成待办。"))
+	} else {
+		elems = append(elems, map[string]any{"tag": "hr"})
+		for i, it := range items {
+			if i >= 8 {
+				elems = append(elems, md(fmt.Sprintf("_还有 %d 项未展示，可在 Studio 面板查看全部_", len(items)-8)))
+				break
+			}
+			tag := "本机"
+			if it.Source == "lark" {
+				tag = "飞书"
+			}
+			line := fmt.Sprintf("**%d. [%s]** %s", i+1, tag, clip(redact.Text(it.Summary), 70))
+			if it.Due != "" {
+				line += " · 截止 `" + it.Due + "`"
+			}
+			elems = append(elems, md(line))
+			elems = append(elems, button("标记完成 #"+fmt.Sprintf("%d", i+1), map[string]any{
+				"action":  "complete_todo",
+				"todo_id": it.ID,
+				"source":  it.Source,
+			}, "default"))
+		}
+	}
+	return baseCard(title, "indigo", elems)
+}
+
+// InboxStatusCard renders live private-inbox stats with pause/resume toggles.
+func InboxStatusCard(paused bool, pending, snoozed, debounceSec, coalesced, samples int, adoptionPct float64) map[string]any {
+	stateLabel := "运行中"
+	color := "green"
+	toggleBtn := button("暂停私聊监控", map[string]any{"action": "inbox_pause"}, "danger")
+	if paused {
+		stateLabel = "已暂停"
+		color = "orange"
+		toggleBtn = button("恢复私聊监控", map[string]any{"action": "inbox_resume"}, "primary")
+	}
+	body := fmt.Sprintf(
+		"- **监控状态**：%s\n- **待确认草稿**：%d 条（已延后提醒 %d 条）\n- **防抖窗口**：%ds（已合并省调用 %d 次）\n- **本地风格自学习**：已积累 **%d** 条脱敏样本 · 综合采纳率 **%.1f%%**",
+		stateLabel, pending, snoozed, debounceSec, coalesced, samples, adoptionPct,
+	)
+	return baseCard("私聊智能回复中枢状态", color, []map[string]any{md(body), toggleBtn})
+}
+
+// ShortcutHelpCard lists Lark quick commands supported by Command Bot.
+func ShortcutHelpCard() map[string]any {
+	body := strings.Join([]string{
+		"**角色直派（手机一句话指定 Persona 角色）**",
+		"- `/fast <问题>` — 硬只读快手，极速查资料/状态/日志",
+		"- `/pm <需求>` — 产品梳理边界、输出 PRD 与流程图",
+		"- `/design <界面>` — 设计交互原型与状态规范",
+		"- `/dev <任务>` — 技术研发实现（独立 worktree）",
+		"- `/review <范围>` — 硬只读红队审查",
+		"",
+		"**日常高效控制（免占并发槽、秒回卡片）**",
+		"- `/todo`（或 `待办`）— 查看未完待办与在途任务，支持卡片点完成",
+		"- `/inbox`（`/inbox pause` / `/inbox resume`）— 查看私聊草稿与暂停/恢复监控",
+		"- `/triage` — 立即手动触发一次未读实证分拣",
+		"- `/status`（或 `状态`）— 查看引擎并发与待拍板状态",
+	}, "\n")
+	return baseCard("Lark 智能快捷指令手册", "blue", []map[string]any{md(body)})
 }

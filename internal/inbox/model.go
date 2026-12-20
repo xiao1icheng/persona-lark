@@ -12,9 +12,17 @@ import (
 
 // Only Reply is sent. Evidence is for the owner's eyes on the review card.
 type proposal struct{ Reply, Evidence string }
+// RedraftOpts customizes one-off re-drafting (concise rewrite, tier rotation, or @fast verified facts).
+type RedraftOpts struct {
+	TierOffset int
+	ExtraHint  string
+	ExtraProof string
+}
+
 type analyst struct {
 	home  string
 	style StylePromptContext
+	opts  RedraftOpts
 }
 
 var (
@@ -32,14 +40,29 @@ func generate(ctx context.Context, history []lark.PrivateMessage) proposal {
 }
 
 func generateWithStyle(ctx context.Context, history []lark.PrivateMessage, style StylePromptContext) proposal {
+	return generateWithOpts(ctx, history, style, RedraftOpts{})
+}
+
+func generateWithOpts(ctx context.Context, history []lark.PrivateMessage, style StylePromptContext, opts RedraftOpts) proposal {
 	home, _ := os.UserHomeDir()
-	a := analyst{home: home, style: style}
-	if chain := drafterChain(); len(chain) > 0 {
+	if strings.TrimSpace(opts.ExtraHint) != "" {
+		cp := StylePromptContext{
+			Hints:    append(append([]string{}, style.Hints...), strings.TrimSpace(opts.ExtraHint)),
+			Examples: style.Examples,
+		}
+		style = cp
+	}
+	a := analyst{home: home, style: style, opts: opts}
+	if chain := rotateChain(drafterChain(), opts.TierOffset); len(chain) > 0 {
 		return a.chainDraft(ctx, history, chain)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	return a.draft(ctx, history)
+	p := a.draft(ctx, history)
+	if strings.TrimSpace(opts.ExtraProof) != "" && p.Evidence != "" {
+		p.Evidence += "\n" + strings.TrimSpace(opts.ExtraProof)
+	}
+	return p
 }
 
 func (a analyst) draft(ctx context.Context, history []lark.PrivateMessage) proposal {

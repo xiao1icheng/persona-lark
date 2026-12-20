@@ -956,21 +956,21 @@ footer {
     </nav>
     <div class="nav-right">
       <a id="nav-gh" href="https://github.com/xiao1icheng/persona-lark-studio" target="_blank" rel="noopener" class="btn btn-sm">GitHub</a>
-      <a href="#download" class="btn btn-accent btn-sm">下载 v1.2.0</a>
+      <a href="#download" class="btn btn-accent btn-sm">下载 v1.3.0</a>
     </div>
   </div>
 </header>
 
 <section class="wrap hero">
   <div class="release-pill">
-    <span class="release-tag">v1.2.0</span>
+    <span class="release-tag">v1.3.0</span>
     <span class="release-dot"></span>
-    <span>新增 12s 私聊连发防抖合并 &amp; 本地脱敏风格自学习</span>
+    <span>新增卡片原地改稿直发 · 一键 @fast 查证与建待办 · Lark 快捷指令</span>
   </div>
   <h1>把你的多模型 AI 团队，<br>装进 <span class="hl">飞书 / Lark</span></h1>
-  <p class="hero-lead">不足 10 MB 的本地单二进制控制中枢。同事连发消息自动防抖合并、四级模型链脱敏接力拟稿、从你的真实回复越学越像你——全程零明文、零私密入仓，你点确认才以本人身份发消息。</p>
+  <p class="hero-lead">不足 10 MB 的本地单二进制中枢。私聊连发自动防抖合并、四级模型链拟稿、手机卡片里直接改两字发送并越学越像你——还能一键转 `@fast` 只读查证、建待办或用 `/fast /pm /todo` 掌控全局。</p>
   <div class="hero-actions">
-    <a href="#download" class="btn btn-accent">下载 macOS / Linux（v1.2.0）</a>
+    <a href="#download" class="btn btn-accent">下载 macOS / Linux（v1.3.0）</a>
     <a href="#playground" class="btn">体验实时互动演练台 ↓</a>
   </div>
   <div class="proof-strip">
@@ -1016,13 +1016,13 @@ footer {
         <div class="bento-icon" aria-hidden="true">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.93 4.93l2.83 2.83"/><path d="M16.24 16.24l2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><circle cx="12" cy="12" r="3"/></svg>
         </div>
-        <h3 style="margin-top:16px">连发防抖合并 + 本地越拟越像你</h3>
-        <p>同事先发“在吗”再补两句正文？开启 12s 静默窗口自动合并，避免 17%+ 的作废草稿与重复提醒；超过 45s 自动强制冲刷防饿死。当你自己回复时，本机自动对比「AI 原稿 vs 你的真实回复」，过滤 11 类敏感/注入内容后沉淀至 0600 本地记忆，越用越精炼像你本人。</p>
+        <h3 style="margin-top:16px">一张卡片搞定：改稿直发、重拟、@fast 查证与建待办</h3>
+        <p>同事连发自动 12s 防抖合并；草稿差两字直接在 Card 2.0 输入框微调后「修改并发送」，并将改定稿高权重回流本地 0600 风格记忆。还支持一键「精简/换档重拟」「30分后提醒」「转 @fast 只读查证回填」「一键建飞书/本机待办」。</p>
       </div>
       <div class="bento-pills">
-        <span class="pill pill-accent">STUDIO_INBOX_DEBOUNCE_SEC=12</span>
-        <span class="pill pill-ok">style_memory.json · 0600</span>
-        <span class="pill">40 条环形样本</span>
+        <span class="pill pill-accent">Card 2.0 改稿直发</span>
+        <span class="pill pill-ok">@fast 只读查证</span>
+        <span class="pill">一键建待办 &amp; Snooze</span>
       </div>
     </article>
 
@@ -1046,10 +1046,10 @@ footer {
         <div class="bento-icon" aria-hidden="true">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="7" height="16" rx="2"/><rect x="14" y="4" width="7" height="16" rx="2"/></svg>
         </div>
-        <h3 style="margin-top:16px">双 Bot 读写物理分轨</h3>
-        <p>指挥 Bot 走官方长连接接任务，免公网域名、只认白名单负责人；只读日报 Bot 独立 AppID 专发早晚报与拍板卡，永不刷屏串线。</p>
+        <h3 style="margin-top:16px">双 Bot 分轨 + 手机 Lark 快捷指令</h3>
+        <p>免公网长连接指挥 Bot 与独立 AppID 日报 Bot 彻底隔离；手机直接发 <code>/fast</code> <code>/pm</code> <code>/dev</code> <code>/todo</code> <code>/inbox</code> <code>/triage</code> 秒回卡片掌控全盘。</p>
       </div>
-      <div class="bento-pills"><span class="pill">免公网长连接</span><span class="pill">独立 AppID</span></div>
+      <div class="bento-pills"><span class="pill">/fast /pm /todo</span><span class="pill">免公网长连接</span></div>
     </article>
 
     <article class="bento-card bento-span-2">
@@ -1150,7 +1150,7 @@ footer {
 <section id="download" class="wrap sec">
   <div class="dl-shell">
     <div class="dl-head">
-      <div class="sec-eyebrow" style="color:#ff8e66">INSTALL &amp; VERIFY · v1.2.0</div>
+      <div class="sec-eyebrow" style="color:#ff8e66">INSTALL &amp; VERIFY · v1.3.0</div>
       <h2>准备好让飞书真正替你干活了吗？</h2>
       <p>开源脱敏分发版，构建期强制通过零泄露门禁扫描；需自备飞书 / Lark 开放平台应用及本地 Persona Hub。</p>
       <div style="margin-top:22px">
@@ -1166,25 +1166,25 @@ footer {
     <div class="dl-body">
       <div class="dl-row">
         <div>
-          <div style="font-size:17px;font-weight:700;color:#fff" id="dl-title">PersonaLarkStudio-v1.2.0-macos-arm64.dmg</div>
+          <div style="font-size:17px;font-weight:700;color:#fff" id="dl-title">PersonaLarkStudio-v1.3.0-macos-arm64.dmg</div>
           <div style="font-size:12.5px;color:var(--obs-muted);margin-top:3px" id="dl-sub">macOS 13+ · 拖拽到 Applications 启动，原地升级保留全部历史配置与风格记忆</div>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap">
-          <a id="dl-primary" href="https://github.com/xiao1icheng/persona-lark-studio/releases/download/v1.2.0/PersonaLarkStudio-v1.2.0-macos-arm64.dmg" target="_blank" rel="noopener" class="btn btn-accent">立即下载安装包</a>
-          <a id="dl-release" href="https://github.com/xiao1icheng/persona-lark-studio/releases/tag/v1.2.0" target="_blank" rel="noopener" class="btn btn-ghost-dark">全部 Release 资产</a>
+          <a id="dl-primary" href="https://github.com/xiao1icheng/persona-lark-studio/releases/download/v1.3.0/PersonaLarkStudio-v1.3.0-macos-arm64.dmg" target="_blank" rel="noopener" class="btn btn-accent">立即下载安装包</a>
+          <a id="dl-release" href="https://github.com/xiao1icheng/persona-lark-studio/releases/tag/v1.3.0" target="_blank" rel="noopener" class="btn btn-ghost-dark">全部 Release 资产</a>
         </div>
       </div>
 
       <div class="cmd-box">
-        <code id="dl-cmd">shasum -a 256 PersonaLarkStudio-v1.2.0-macos-arm64.dmg</code>
+        <code id="dl-cmd">shasum -a 256 PersonaLarkStudio-v1.3.0-macos-arm64.dmg</code>
         <button class="btn btn-sm btn-ghost-dark" id="btn-copy">复制命令</button>
       </div>
-      <div class="mono" style="margin-top:10px;font-size:11.5px;color:var(--obs-dim);word-break:break-all" id="dl-sha">SHA-256: c0ec10c17daaf90687bdf715800972fa55ec32ca2d0251be735dfcc19d7b2715</div>
+      <div class="mono" style="margin-top:10px;font-size:11.5px;color:var(--obs-dim);word-break:break-all" id="dl-sha">SHA-256: dd711fcc7b0b25d4e058a386d4670034e50691d090b5c16ddb9b795906e5fb33</div>
 
       <div class="dl-notes">
-        <div><b>v1.2.0 · 连发防抖合并</b>开启 12s 静默窗口（环境变量可调），自动合并连发消息并附 45s 防饿死上限。</div>
-        <div><b>v1.2.0 · 本地风格自学习</b>对比 AI 原稿与你的真实回复，拦截 11 类敏感/注入内容，持续优化简洁度与口吻。</div>
-        <div><b>零泄露硬门禁</b>所有私有业务查询与风格样本均停留本机，公开仓 145 文件 0 命中门禁放行。</div>
+        <div><b>v1.3.0 · 卡片改稿 &amp; 重拟</b>Card 2.0 原地修改直发并高权重回流学习；一键精简/换档重拟与 30m 稍后提醒。</div>
+        <div><b>v1.3.0 · 查证、待办与快捷指令</b>一键转 @fast 只读查证回填、建飞书/本机双轨待办，手机支持 /fast /pm /todo /inbox。</div>
+        <div><b>零泄露硬门禁</b>所有私有业务查询、待办与风格样本均停留本机，公开仓构建前零泄露门禁放行。</div>
       </div>
     </div>
   </div>
@@ -1214,11 +1214,11 @@ footer {
 </section>
 
 <footer>
-  <div class="wrap">Persona Lark Studio · v1.2.0 · Built for Persona SuperAgent &amp; Lark / Feishu · Zero-Leak Certified</div>
+  <div class="wrap">Persona Lark Studio · v1.3.0 · Built for Persona SuperAgent &amp; Lark / Feishu · Zero-Leak Certified</div>
 </footer>
 
 <script>
-const VERSION = 'v1.2.0';
+const VERSION = 'v1.3.0';
 const REPO_FALLBACK = 'https://github.com/xiao1icheng/persona-lark-studio';
 function resolveRepo() {
   const host = location.hostname || '';
@@ -1333,7 +1333,7 @@ function renderSimPane() {
         <div class="lark-card">
           <div class="lark-card-head">
             <span>私聊回复确认 · Alex</span>
-            <span class="mono" style="font-size:11px;opacity:.85">v1.2.0</span>
+            <span class="mono" style="font-size:11px;opacity:.85">v1.3.0</span>
           </div>
           <div class="lark-card-body">
             <div>
@@ -1560,7 +1560,7 @@ const PLATS = {
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-macos-arm64.dmg`,
     btn: `下载 macOS .dmg (${VERSION})`,
     cmd: `shasum -a 256 PersonaLarkStudio-${VERSION}-macos-arm64.dmg`,
-    sha: 'SHA-256: c0ec10c17daaf90687bdf715800972fa55ec32ca2d0251be735dfcc19d7b2715'
+    sha: 'SHA-256: dd711fcc7b0b25d4e058a386d4670034e50691d090b5c16ddb9b795906e5fb33'
   },
   'linux-amd64': {
     title: `PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz`,
@@ -1568,7 +1568,7 @@ const PLATS = {
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz`,
     btn: `下载 Linux amd64 (${VERSION})`,
     cmd: `tar -xzf PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz && cd PersonaLarkStudio-${VERSION}-linux-amd64 && ./install.sh`,
-    sha: 'SHA-256: ebb9cce0c7ce26f750e94436645673a32f567c81d63d991820c02154f88f9a08'
+    sha: 'SHA-256: 3c70fb14a2f3c60fe8b1362940b8dc6f1c259affa68913da77d776555a18824d'
   },
   'linux-arm64': {
     title: `PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz`,
@@ -1576,7 +1576,7 @@ const PLATS = {
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz`,
     btn: `下载 Linux arm64 (${VERSION})`,
     cmd: `tar -xzf PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz && cd PersonaLarkStudio-${VERSION}-linux-arm64 && ./install.sh`,
-    sha: 'SHA-256: 2a12f7d65733ea980b769f599bbc57650edf38447ccca58089e878cf70dc4d20'
+    sha: 'SHA-256: 3b3527ccb30c16c900e7602dbea7d68a5d0e8381910c3917b3ca863930ece5ed'
   },
   ext: {
     title: 'Persona 官方侧边栏扩展（extensions/lark-studio）',

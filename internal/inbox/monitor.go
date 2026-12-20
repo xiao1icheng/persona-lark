@@ -26,12 +26,16 @@ import (
 type Draft struct {
 	Key, Chat, Source, Hash, Name, Preview, Reply, Card, Status, Evidence string
 	Created                                                               time.Time
+	SnoozeUntil                                                           time.Time `json:",omitempty"`
+	TaskCreated                                                           string    `json:",omitempty"`
+	TierOffset                                                            int       `json:",omitempty"`
 }
 type state struct {
 	Owner, Profile string
 	Start, Cursor  time.Time
 	Drafts         map[string]Draft
 	GetHandled     map[string]time.Time `json:",omitempty"`
+	Paused         bool                 `json:",omitempty"`
 }
 type deferredChat struct {
 	msgID     string
@@ -41,17 +45,21 @@ type deferredChat struct {
 }
 
 type Monitor struct {
-	mu          sync.Mutex
-	cli         *lark.CLIClient
-	path        string
-	lock        *os.File
-	data        state
-	warning     string
-	getSince    time.Time
-	simpleSince time.Time
-	deferred    map[string]deferredChat
-	style       *styleStore
-	generate    func(context.Context, []lark.PrivateMessage) proposal
+	mu              sync.Mutex
+	cli             *lark.CLIClient
+	path            string
+	lock            *os.File
+	data            state
+	warning         string
+	getSince        time.Time
+	simpleSince     time.Time
+	deferred        map[string]deferredChat
+	style           *styleStore
+	todos           *todoStore
+	generate        func(context.Context, []lark.PrivateMessage) proposal
+	redraft         func(context.Context, []lark.PrivateMessage, RedraftOpts) proposal
+	investigate     func(context.Context, []lark.PrivateMessage) (string, error)
+	syncInvestigate bool
 }
 
 func debounceWindow() time.Duration {
@@ -112,13 +120,19 @@ func burstPreview(history []lark.PrivateMessage) string {
 
 func Open(ctx context.Context, home, profile string) (*Monitor, error) {
 	style := openStyleStore(resolveStylePath(home))
+	todos := openTodoStore(filepath.Join(home, "todos.json"))
 	m := &Monitor{
-		path:     filepath.Join(home, "inbox.json"),
-		cli:      lark.NewCLIClient("", profile),
-		deferred: map[string]deferredChat{},
-		style:    style,
+		path:        filepath.Join(home, "inbox.json"),
+		cli:         lark.NewCLIClient("", profile),
+		deferred:    map[string]deferredChat{},
+		style:       style,
+		todos:       todos,
+		investigate: investigateWithPersona,
 		generate: func(ctx context.Context, history []lark.PrivateMessage) proposal {
 			return generateWithStyle(ctx, history, style.PromptContext())
+		},
+		redraft: func(ctx context.Context, history []lark.PrivateMessage, opts RedraftOpts) proposal {
+			return generateWithOpts(ctx, history, style.PromptContext(), opts)
 		},
 	}
 	owner, err := m.cli.User(ctx)
@@ -235,6 +249,10 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 	if err := m.check(ctx); err != nil {
 		return err
 	}
+	if m.IsPaused() {
+		return nil
+	}
+	m.wakeSnoozed(ctx, now)
 	start := m.data.Cursor.Add(-5 * time.Minute)
 	if start.Before(m.data.Start) {
 		start = m.data.Start
@@ -264,7 +282,7 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 			d.Status = "已过期，未发送"
 			m.data.Drafts[k] = d
 		}
-		if now.Sub(d.Created) > 25*time.Hour {
+		if now.Sub(d.Created) > 25*time.Hour && (d.Status != "snoozed" || d.SnoozeUntil.IsZero() || !now.Before(d.SnoozeUntil)) {
 			delete(m.data.Drafts, k)
 		}
 	}
@@ -505,80 +523,59 @@ func (m *Monitor) card(ctx context.Context, ev map[string]any) {
 	if ev["operator_id"] != m.data.Owner || ev["action_tag"] != "button" || ev["type"] != "card.action.trigger" {
 		return
 	}
-	var action struct{ Inbox, Choice string }
+	var action struct {
+		Inbox  string `json:"inbox"`
+		Choice string `json:"choice"`
+		Action string `json:"action"`
+		TodoID string `json:"todo_id"`
+		Source string `json:"source"`
+	}
 	raw, _ := ev["action_value"].(string)
 	id, _ := ev["message_id"].(string)
-	if id == "" || json.Unmarshal([]byte(raw), &action) != nil || action.Inbox == "" {
+	if id == "" || json.Unmarshal([]byte(raw), &action) != nil {
 		return
 	}
-	if _, err := m.Decide(ctx, action.Inbox, action.Choice, id); err != nil {
-		log.Print("私聊确认未完成，请检查 Studio")
+	if action.Inbox != "" {
+		editedText := ""
+		if action.Choice == "send_edited" {
+			editedText = extractFormText(ev, "custom_reply")
+		}
+		if _, err := m.DecideWithText(ctx, action.Inbox, action.Choice, id, editedText); err != nil {
+			log.Print("私聊确认未完成，请检查 Studio")
+		}
+		return
 	}
-}
-
-func (m *Monitor) Decide(ctx context.Context, key, choice, card string) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for id, d := range m.data.Drafts {
-		if key == "" || d.Key != key || card != "" && d.Card != card || d.Status != "pending" {
-			continue
+	switch action.Action {
+	case "inbox_pause", "inbox_resume":
+		_ = m.SetPaused(action.Action == "inbox_pause")
+		s := m.StatusSummary()
+		_ = m.cli.PatchCard(ctx, id, cards.InboxStatusCard(
+			s.Paused, s.Pending, s.Snoozed, s.Learning.DebounceSec, s.Learning.CoalescedSaved, s.Learning.ExamplesCount, s.Learning.AdoptionRatePct,
+		))
+	case "complete_todo":
+		if action.TodoID != "" {
+			_ = m.CompleteTodo(ctx, action.TodoID, action.Source)
 		}
-		switch choice {
-		case "skip":
-			d.Status = "已忽略"
-		case "send":
-			if d.Evidence == "" || d.Reply == "" {
-				return "", errors.New("旧版草稿失效，未发送")
-			}
-			if err := m.check(ctx); err != nil {
-				return "", err
-			}
-			recent, err := m.cli.Recent(ctx, d.Chat)
-			if err != nil {
-				return "", err
-			}
-			if time.Since(d.Created) > 24*time.Hour || recent[0].Deleted || fingerprint(recent[0]) != d.Hash {
-				d.Status = "消息已变化或过期，未发送"
-			} else {
-				if err = m.sendLocked(ctx, &d, "已发送"); err != nil {
-					return "", err
-				}
-			}
-		default:
-			return "", errors.New("无效操作")
-		}
-		m.data.Drafts[id] = d
-		if err := m.save(); err != nil {
-			return "", err
-		}
-		switch {
-		case choice == "skip":
-			m.style.RecordSkipped(d.Source)
-		case choice == "send" && d.Status == "已发送":
-			m.style.RecordSent(d)
-		}
-		if d.Card != "" {
-			if err := m.cli.PatchCard(ctx, d.Card, cards.PrivateReply(d.Name, "", d.Reply, key, d.Status)); err != nil {
-				log.Print("私聊卡片状态更新失败")
-			}
-		}
-		return d.Status, nil
 	}
-	return "", errors.New("草稿已处理或失效")
 }
 
 func (m *Monitor) Snapshot() any {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	paused := m.data.Paused
 	var list []Draft
 	for _, d := range m.data.Drafts {
 		list = append(list, d)
 	}
+	warning := m.warning
+	cursor := m.data.Cursor
+	m.mu.Unlock()
 	slices.SortFunc(list, func(a, b Draft) int { return b.Created.Compare(a.Created) })
 	return map[string]any{
 		"drafts":   list,
-		"warning":  m.warning,
-		"cursor":   m.data.Cursor,
+		"warning":  warning,
+		"cursor":   cursor,
+		"paused":   paused,
+		"todos":    m.todos.ListOpen(),
 		"learning": m.style.Summary(int(debounceWindow() / time.Second)),
 	}
 }

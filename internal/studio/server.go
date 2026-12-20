@@ -89,6 +89,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Protected API routes
 	mux.HandleFunc("/api/inbox", s.authed(s.handleInbox))
+	mux.HandleFunc("/api/todos", s.authed(s.handleTodos))
 	mux.HandleFunc("/api/overview", s.authed(s.handleOverview))
 	mux.HandleFunc("/api/env", s.authed(s.handleEnv))
 	mux.HandleFunc("/api/clis", s.authed(s.handleCLIs))
@@ -1062,15 +1063,60 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, s.Inbox.Snapshot())
 		return
 	}
-	var a struct{ Key, Choice string }
-	if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&a) != nil {
+	var a struct {
+		Key    string `json:"key"`
+		Choice string `json:"choice"`
+		Text   string `json:"text"`
+	}
+	if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&a) != nil {
 		http.Error(w, "invalid decision", 400)
 		return
 	}
-	status, err := s.Inbox.Decide(r.Context(), a.Key, a.Choice, "")
+	status, err := s.Inbox.DecideWithText(r.Context(), a.Key, a.Choice, "", a.Text)
 	if err != nil {
 		writeJSON(w, 409, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, 200, map[string]string{"status": status})
+}
+
+func (s *Server) handleTodos(w http.ResponseWriter, r *http.Request) {
+	if s.Inbox == nil {
+		writeJSON(w, 200, map[string]any{"disabled": true, "items": []any{}})
+		return
+	}
+	if r.Method == "GET" {
+		items, note := s.Inbox.ListOpenTodos(r.Context())
+		writeJSON(w, 200, map[string]any{"items": items, "note": note})
+		return
+	}
+	var req struct {
+		Action      string `json:"action"`
+		ID          string `json:"id"`
+		Source      string `json:"source"`
+		Summary     string `json:"summary"`
+		Description string `json:"description"`
+		Due         string `json:"due"`
+	}
+	if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req) != nil {
+		http.Error(w, "invalid todo action", 400)
+		return
+	}
+	switch req.Action {
+	case "complete":
+		if err := s.Inbox.CompleteTodo(r.Context(), req.ID, req.Source); err != nil {
+			writeJSON(w, 409, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]string{"status": "待办已标记完成"})
+	case "create":
+		item, msg, err := s.Inbox.CreateManualTodo(r.Context(), req.Summary, req.Description, req.Due)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"item": item, "status": msg})
+	default:
+		http.Error(w, "unsupported todo action", 400)
+	}
 }

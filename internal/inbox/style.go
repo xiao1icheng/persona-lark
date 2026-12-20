@@ -41,6 +41,7 @@ type StyleExample struct {
 // StyleStats tracks cumulative local drafting & self-learning metrics across restarts.
 type StyleStats struct {
 	SentAsIs       int `json:"sent_as_is"`
+	SentEdited     int `json:"sent_edited"`
 	OwnerReplied   int `json:"owner_replied"`
 	Skipped        int `json:"skipped"`
 	Superseded     int `json:"superseded"`
@@ -78,6 +79,7 @@ func (c StylePromptContext) Empty() bool {
 // StyleSummary is exposed read-only via Snapshot() for observability and weekly self-checks.
 type StyleSummary struct {
 	SentAsIs         int       `json:"sent_as_is"`
+	SentEdited       int       `json:"sent_edited"`
 	OwnerReplied     int       `json:"owner_replied"`
 	Skipped          int       `json:"skipped"`
 	Superseded       int       `json:"superseded"`
@@ -287,6 +289,37 @@ func (s *styleStore) RecordSent(d Draft) {
 	}
 }
 
+// RecordEditedSend records a draft that the owner edited inline before sending — highest-signal style feedback.
+func (s *styleStore) RecordEditedSend(origDraft Draft, finalText string) {
+	if s == nil || origDraft.Source == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.markSeenLocked(origDraft.Source, "sent_edited") {
+		return
+	}
+	s.data.Stats.SentEdited++
+	if origDraft.Reply != "" && origDraft.Preview != "" && strings.TrimSpace(finalText) != "" {
+		in, okIn := cleanForLearning(origDraft.Preview, 80)
+		ai, okAI := cleanForLearning(origDraft.Reply, 100)
+		own, okOwn := cleanForLearning(finalText, 100)
+		if okIn && okAI && okOwn {
+			s.appendExampleLocked(StyleExample{
+				SourceID:   origDraft.Source,
+				At:         time.Now().UTC(),
+				Incoming:   in,
+				AIDraft:    ai,
+				OwnerReply: own,
+				Outcome:    "sent_edited",
+			})
+		}
+	}
+	if err := s.saveLocked(); err != nil {
+		log.Print("本地风格记忆保存失败")
+	}
+}
+
 // RecordSkipped records a draft explicitly dismissed by the owner.
 func (s *styleStore) RecordSkipped(sourceID string) {
 	if s == nil || sourceID == "" {
@@ -355,10 +388,10 @@ func (s *styleStore) PromptContext() StylePromptContext {
 		}
 	}
 
-	// 2. Collect owner-replied contrast pairs (newest first, up to maxPromptExamples).
+	// 2. Collect owner-edited & owner-replied contrast pairs (newest first, up to maxPromptExamples).
 	var ownerPairs []StyleExample
 	for _, ex := range s.data.Examples {
-		if ex.Outcome == "owner_replied" && ex.OwnerReply != "" && ex.AIDraft != "" {
+		if (ex.Outcome == "owner_replied" || ex.Outcome == "sent_edited") && ex.OwnerReply != "" && ex.AIDraft != "" {
 			ownerPairs = append(ownerPairs, ex)
 		}
 	}
@@ -412,14 +445,14 @@ func (s *styleStore) Summary(debounceSec int) StyleSummary {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.data.Stats
-	total := st.SentAsIs + st.OwnerReplied + st.Skipped + st.Superseded
+	total := st.SentAsIs + st.SentEdited + st.OwnerReplied + st.Skipped + st.Superseded
 	var rate float64
 	if total > 0 {
-		rate = math.Round(float64(st.SentAsIs)*1000/float64(total)) / 10
+		rate = math.Round(float64(st.SentAsIs+st.SentEdited)*1000/float64(total)) / 10
 	}
 	var sumOwner, sumAI, cnt int
 	for _, ex := range s.data.Examples {
-		if ex.Outcome == "owner_replied" && ex.OwnerReply != "" && ex.AIDraft != "" {
+		if (ex.Outcome == "owner_replied" || ex.Outcome == "sent_edited") && ex.OwnerReply != "" && ex.AIDraft != "" {
 			sumOwner += len([]rune(ex.OwnerReply))
 			sumAI += len([]rune(ex.AIDraft))
 			cnt++
@@ -432,6 +465,7 @@ func (s *styleStore) Summary(debounceSec int) StyleSummary {
 	}
 	return StyleSummary{
 		SentAsIs:         st.SentAsIs,
+		SentEdited:       st.SentEdited,
 		OwnerReplied:     st.OwnerReplied,
 		Skipped:          st.Skipped,
 		Superseded:       st.Superseded,
