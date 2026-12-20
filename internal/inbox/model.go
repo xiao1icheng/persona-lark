@@ -12,7 +12,10 @@ import (
 
 // Only Reply is sent. Evidence is for the owner's eyes on the review card.
 type proposal struct{ Reply, Evidence string }
-type analyst struct{ home string }
+type analyst struct {
+	home  string
+	style StylePromptContext
+}
 
 var (
 	chinese          = regexp.MustCompile(`\p{Han}`)
@@ -25,13 +28,18 @@ var (
 )
 
 func generate(ctx context.Context, history []lark.PrivateMessage) proposal {
+	return generateWithStyle(ctx, history, StylePromptContext{})
+}
+
+func generateWithStyle(ctx context.Context, history []lark.PrivateMessage, style StylePromptContext) proposal {
 	home, _ := os.UserHomeDir()
+	a := analyst{home: home, style: style}
 	if chain := drafterChain(); len(chain) > 0 {
-		return (analyst{home}).chainDraft(ctx, history, chain)
+		return a.chainDraft(ctx, history, chain)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	return (analyst{home}).draft(ctx, history)
+	return a.draft(ctx, history)
 }
 
 func (a analyst) draft(ctx context.Context, history []lark.PrivateMessage) proposal {

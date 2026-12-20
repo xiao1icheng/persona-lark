@@ -1,0 +1,448 @@
+package inbox
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
+)
+
+const (
+	styleMemoryVersion = 1
+	maxStyleExamples   = 40
+	maxSeenEntries     = 500
+	maxPromptExamples  = 4
+	maxCustomRules     = 6
+)
+
+var (
+	whitespaceRun  = regexp.MustCompile(`\s+`)
+	promptInjectRe = regexp.MustCompile(`(?i)<\|im_(?:start|end)\|>|ignore previous|忽略.{0,8}指令|system\s*:`)
+)
+
+// StyleExample stores a single redacted local feedback pair for style learning.
+type StyleExample struct {
+	SourceID   string    `json:"source_id"`
+	At         time.Time `json:"at"`
+	Incoming   string    `json:"incoming"`
+	AIDraft    string    `json:"ai_draft"`
+	OwnerReply string    `json:"owner_reply"`
+	Outcome    string    `json:"outcome"`
+}
+
+// StyleStats tracks cumulative local drafting & self-learning metrics across restarts.
+type StyleStats struct {
+	SentAsIs       int `json:"sent_as_is"`
+	OwnerReplied   int `json:"owner_replied"`
+	Skipped        int `json:"skipped"`
+	Superseded     int `json:"superseded"`
+	CoalescedSaved int `json:"coalesced_saved"`
+}
+
+// StyleMemory is persisted locally (0600) in <home>/style_memory.json.
+type StyleMemory struct {
+	Version     int               `json:"version"`
+	UpdatedAt   time.Time         `json:"updated_at"`
+	Stats       StyleStats        `json:"stats"`
+	CustomRules []string          `json:"custom_rules,omitempty"`
+	Examples    []StyleExample    `json:"examples,omitempty"`
+	Seen        map[string]string `json:"seen,omitempty"`
+	SeenOrder   []string          `json:"seen_order,omitempty"`
+}
+
+// StyleFewShot is a compact sanitized contrast pair injected into model context.
+type StyleFewShot struct {
+	Incoming   string `json:"对方"`
+	AIDraft    string `json:"原拟稿"`
+	OwnerReply string `json:"用户实际回复"`
+}
+
+// StylePromptContext is the bounded, injection-safe style hint passed to drafters.
+type StylePromptContext struct {
+	Hints    []string       `json:"风格要点,omitempty"`
+	Examples []StyleFewShot `json:"近期对照,omitempty"`
+}
+
+func (c StylePromptContext) Empty() bool {
+	return len(c.Hints) == 0 && len(c.Examples) == 0
+}
+
+// StyleSummary is exposed read-only via Snapshot() for observability and weekly self-checks.
+type StyleSummary struct {
+	SentAsIs         int       `json:"sent_as_is"`
+	OwnerReplied     int       `json:"owner_replied"`
+	Skipped          int       `json:"skipped"`
+	Superseded       int       `json:"superseded"`
+	CoalescedSaved   int       `json:"coalesced_saved"`
+	TotalResolved    int       `json:"total_resolved"`
+	AdoptionRatePct  float64   `json:"adoption_rate_pct"`
+	ExamplesCount    int       `json:"examples_count"`
+	CustomRulesCount int       `json:"custom_rules_count"`
+	AvgOwnerRunes    int       `json:"avg_owner_runes"`
+	AvgAIRunes       int       `json:"avg_ai_runes"`
+	DebounceSec      int       `json:"debounce_sec"`
+	UpdatedAt        time.Time `json:"updated_at,omitempty"`
+}
+
+type styleStore struct {
+	mu   sync.Mutex
+	path string
+	data StyleMemory
+}
+
+func resolveStylePath(home string) string {
+	if custom := strings.TrimSpace(os.Getenv("STUDIO_INBOX_STYLE_FILE")); custom != "" {
+		return custom
+	}
+	return filepath.Join(home, "style_memory.json")
+}
+
+func openStyleStore(path string) *styleStore {
+	s := &styleStore{
+		path: path,
+		data: StyleMemory{
+			Version: styleMemoryVersion,
+			Seen:    map[string]string{},
+		},
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Print("本地风格记忆读取失败，已使用空状态继续")
+		}
+		return s
+	}
+	if len(strings.TrimSpace(string(b))) == 0 {
+		return s
+	}
+	var loaded StyleMemory
+	if err := json.Unmarshal(b, &loaded); err != nil {
+		log.Print("本地风格记忆文件损坏，已重置为安全空状态")
+		return s
+	}
+	if loaded.Seen == nil {
+		loaded.Seen = map[string]string{}
+	}
+	if loaded.Version == 0 {
+		loaded.Version = styleMemoryVersion
+	}
+	s.data = loaded
+	return s
+}
+
+func (s *styleStore) saveLocked() error {
+	if s.path == "" {
+		return nil
+	}
+	s.data.Version = styleMemoryVersion
+	s.data.UpdatedAt = time.Now().UTC()
+	b, err := json.MarshalIndent(s.data, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".style-memory-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err := f.Chmod(0600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path)
+}
+
+func (s *styleStore) markSeenLocked(key, outcome string) bool {
+	if key == "" {
+		return false
+	}
+	if _, exists := s.data.Seen[key]; exists {
+		return false
+	}
+	s.data.Seen[key] = outcome
+	s.data.SeenOrder = append(s.data.SeenOrder, key)
+	for len(s.data.SeenOrder) > maxSeenEntries {
+		oldest := s.data.SeenOrder[0]
+		s.data.SeenOrder = s.data.SeenOrder[1:]
+		delete(s.data.Seen, oldest)
+	}
+	return true
+}
+
+func (s *styleStore) appendExampleLocked(ex StyleExample) {
+	s.data.Examples = append(s.data.Examples, ex)
+	if len(s.data.Examples) > maxStyleExamples {
+		s.data.Examples = s.data.Examples[len(s.data.Examples)-maxStyleExamples:]
+	}
+}
+
+func cleanForLearning(raw string, maxRunes int) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if len([]rune(trimmed)) > 300 {
+		return "", false
+	}
+	if sensitive.MatchString(trimmed) || credential.MatchString(trimmed) || productionChange.MatchString(trimmed) || promptInjectRe.MatchString(trimmed) {
+		return "", false
+	}
+	cleaned := cleanText(trimmed)
+	if cleaned == "" || strings.Contains(cleaned, "[已隐藏]") || strings.Contains(cleaned, "老大") || strings.Contains(cleaned, "SKIP") {
+		return "", false
+	}
+	cleaned = strings.TrimSpace(whitespaceRun.ReplaceAllString(cleaned, " "))
+	if cleaned == "" {
+		return "", false
+	}
+	runes := []rune(cleaned)
+	if len(runes) > maxRunes {
+		cleaned = string(runes[:maxRunes]) + "…"
+	}
+	return cleaned, true
+}
+
+// RecordOwnerReply captures a redacted contrast pair when the owner replies directly instead of sending the AI draft.
+func (s *styleStore) RecordOwnerReply(d Draft, ownerMsg lark.PrivateMessage) {
+	if s == nil || d.Source == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.markSeenLocked(d.Source, "owner_replied") {
+		return
+	}
+	s.data.Stats.OwnerReplied++
+	if !ownerMsg.Deleted && (ownerMsg.Kind == "text" || ownerMsg.Kind == "post") && d.Reply != "" && d.Preview != "" {
+		in, okIn := cleanForLearning(d.Preview, 80)
+		ai, okAI := cleanForLearning(d.Reply, 100)
+		own, okOwn := cleanForLearning(ownerMsg.Content, 100)
+		if okIn && okAI && okOwn {
+			s.appendExampleLocked(StyleExample{
+				SourceID:   d.Source,
+				At:         time.Now().UTC(),
+				Incoming:   in,
+				AIDraft:    ai,
+				OwnerReply: own,
+				Outcome:    "owner_replied",
+			})
+		}
+	}
+	if err := s.saveLocked(); err != nil {
+		log.Print("本地风格记忆保存失败")
+	}
+}
+
+// RecordSent records a draft that the owner approved and sent as-is.
+func (s *styleStore) RecordSent(d Draft) {
+	if s == nil || d.Source == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.markSeenLocked(d.Source, "sent_as_is") {
+		return
+	}
+	s.data.Stats.SentAsIs++
+	if d.Reply != "" && d.Preview != "" {
+		in, okIn := cleanForLearning(d.Preview, 80)
+		ai, okAI := cleanForLearning(d.Reply, 100)
+		if okIn && okAI {
+			s.appendExampleLocked(StyleExample{
+				SourceID:   d.Source,
+				At:         time.Now().UTC(),
+				Incoming:   in,
+				AIDraft:    ai,
+				OwnerReply: ai,
+				Outcome:    "sent_as_is",
+			})
+		}
+	}
+	if err := s.saveLocked(); err != nil {
+		log.Print("本地风格记忆保存失败")
+	}
+}
+
+// RecordSkipped records a draft explicitly dismissed by the owner.
+func (s *styleStore) RecordSkipped(sourceID string) {
+	if s == nil || sourceID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.markSeenLocked(sourceID, "skipped") {
+		return
+	}
+	s.data.Stats.Skipped++
+	if err := s.saveLocked(); err != nil {
+		log.Print("本地风格记忆保存失败")
+	}
+}
+
+// RecordSuperseded records a pending draft invalidated by a newer incoming message.
+func (s *styleStore) RecordSuperseded(sourceID string) {
+	if s == nil || sourceID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.markSeenLocked(sourceID, "superseded") {
+		return
+	}
+	s.data.Stats.Superseded++
+	if err := s.saveLocked(); err != nil {
+		log.Print("本地风格记忆保存失败")
+	}
+}
+
+// RecordCoalesced records a wasted model call saved by burst debouncing.
+func (s *styleStore) RecordCoalesced(msgID string) {
+	if s == nil || msgID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.markSeenLocked("coalesced:"+msgID, "coalesced") {
+		return
+	}
+	s.data.Stats.CoalescedSaved++
+	if err := s.saveLocked(); err != nil {
+		log.Print("本地风格记忆保存失败")
+	}
+}
+
+// PromptContext distills bounded, safe style hints and recent contrast examples for model drafters.
+func (s *styleStore) PromptContext() StylePromptContext {
+	if s == nil {
+		return StylePromptContext{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var ctx StylePromptContext
+
+	// 1. User-approved explicit custom rules (sanitized & capped).
+	for _, r := range s.data.CustomRules {
+		if len(ctx.Hints) >= maxCustomRules {
+			break
+		}
+		if cleaned, ok := cleanForLearning(r, 100); ok {
+			ctx.Hints = append(ctx.Hints, cleaned)
+		}
+	}
+
+	// 2. Collect owner-replied contrast pairs (newest first, up to maxPromptExamples).
+	var ownerPairs []StyleExample
+	for _, ex := range s.data.Examples {
+		if ex.Outcome == "owner_replied" && ex.OwnerReply != "" && ex.AIDraft != "" {
+			ownerPairs = append(ownerPairs, ex)
+		}
+	}
+	if len(ownerPairs) >= 3 {
+		var sumOwner, sumAI, exclOwner, exclAI int
+		for _, ex := range ownerPairs {
+			sumOwner += len([]rune(ex.OwnerReply))
+			sumAI += len([]rune(ex.AIDraft))
+			if strings.ContainsAny(ex.OwnerReply, "!！") {
+				exclOwner++
+			}
+			if strings.ContainsAny(ex.AIDraft, "!！") {
+				exclAI++
+			}
+		}
+		avgOwner := int(math.Round(float64(sumOwner) / float64(len(ownerPairs))))
+		avgAI := int(math.Round(float64(sumAI) / float64(len(ownerPairs))))
+		if avgAI > 0 && float64(avgOwner) <= float64(avgAI)*0.72 {
+			ctx.Hints = append(ctx.Hints, fmt.Sprintf("用户实际回复通常更简短（平均约 %d 字，AI 原稿约 %d 字），请更精炼直给、减少客套铺垫。", avgOwner, avgAI))
+		} else if avgOwner > 0 && float64(avgOwner) >= float64(avgAI)*1.4 {
+			ctx.Hints = append(ctx.Hints, fmt.Sprintf("用户实际回复通常比原稿更具体（平均约 %d 字），请尽量把关键信息一次说清。", avgOwner))
+		}
+		if exclAI >= len(ownerPairs)/2+1 && exclOwner == 0 {
+			ctx.Hints = append(ctx.Hints, "用户日常回复极少使用感叹号，请保持平实克制语气。")
+		}
+	}
+
+	// Only inject contrast pairs once we have at least 2 real examples so fresh installs stay zero-overhead.
+	if len(ownerPairs) >= 2 {
+		start := len(ownerPairs) - maxPromptExamples
+		if start < 0 {
+			start = 0
+		}
+		for _, ex := range ownerPairs[start:] {
+			ctx.Examples = append(ctx.Examples, StyleFewShot{
+				Incoming:   ex.Incoming,
+				AIDraft:    ex.AIDraft,
+				OwnerReply: ex.OwnerReply,
+			})
+		}
+	}
+
+	return ctx
+}
+
+// Summary returns aggregate metrics for Studio UI / weekly self-iteration checks.
+func (s *styleStore) Summary(debounceSec int) StyleSummary {
+	if s == nil {
+		return StyleSummary{DebounceSec: debounceSec}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.data.Stats
+	total := st.SentAsIs + st.OwnerReplied + st.Skipped + st.Superseded
+	var rate float64
+	if total > 0 {
+		rate = math.Round(float64(st.SentAsIs)*1000/float64(total)) / 10
+	}
+	var sumOwner, sumAI, cnt int
+	for _, ex := range s.data.Examples {
+		if ex.Outcome == "owner_replied" && ex.OwnerReply != "" && ex.AIDraft != "" {
+			sumOwner += len([]rune(ex.OwnerReply))
+			sumAI += len([]rune(ex.AIDraft))
+			cnt++
+		}
+	}
+	avgOwner, avgAI := 0, 0
+	if cnt > 0 {
+		avgOwner = int(math.Round(float64(sumOwner) / float64(cnt)))
+		avgAI = int(math.Round(float64(sumAI) / float64(cnt)))
+	}
+	return StyleSummary{
+		SentAsIs:         st.SentAsIs,
+		OwnerReplied:     st.OwnerReplied,
+		Skipped:          st.Skipped,
+		Superseded:       st.Superseded,
+		CoalescedSaved:   st.CoalescedSaved,
+		TotalResolved:    total,
+		AdoptionRatePct:  rate,
+		ExamplesCount:    len(s.data.Examples),
+		CustomRulesCount: len(s.data.CustomRules),
+		AvgOwnerRunes:    avgOwner,
+		AvgAIRunes:       avgAI,
+		DebounceSec:      debounceSec,
+		UpdatedAt:        s.data.UpdatedAt,
+	}
+}

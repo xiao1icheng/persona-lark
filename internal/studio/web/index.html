@@ -921,7 +921,14 @@ async function loadInbox() {
     document.getElementById('inbox').hidden = false;
     const drafts = data.drafts || [];
     const pending = drafts.filter(d => d.Status === 'pending');
-    status.textContent = data.warning || ('上次检查 ' + new Date(data.cursor).toLocaleString() + ' · ' + pending.length + ' 条待确认');
+    const lr = data.learning || {};
+    const learnParts = [];
+    if (lr.debounce_sec > 0) learnParts.push('防抖 ' + lr.debounce_sec + 's');
+    if (lr.coalesced_saved > 0) learnParts.push('合并连发省调用 ' + lr.coalesced_saved + ' 次');
+    if (lr.examples_count > 0) learnParts.push('风格样本 ' + lr.examples_count + ' 条');
+    if (lr.total_resolved > 0) learnParts.push('采纳率 ' + lr.adoption_rate_pct + '%');
+    const learnSummary = learnParts.length ? (' · ' + learnParts.join(' · ')) : '';
+    status.textContent = data.warning || ('上次检查 ' + new Date(data.cursor).toLocaleString() + ' · ' + pending.length + ' 条待确认' + learnSummary);
     document.getElementById('drafts').replaceChildren(...[...pending,...drafts.filter(d=>d.Status!=='pending').slice(0,3)].map(d=>{
       const box = document.createElement('div');
       box.style.cssText='border-top:1px solid #ddd;margin-top:14px;white-space:pre-wrap;overflow-wrap:anywhere';

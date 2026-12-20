@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,6 +33,13 @@ type state struct {
 	Drafts         map[string]Draft
 	GetHandled     map[string]time.Time `json:",omitempty"`
 }
+type deferredChat struct {
+	msgID     string
+	hash      string
+	firstSeen time.Time
+	lastSeen  time.Time
+}
+
 type Monitor struct {
 	mu          sync.Mutex
 	cli         *lark.CLIClient
@@ -41,11 +49,78 @@ type Monitor struct {
 	warning     string
 	getSince    time.Time
 	simpleSince time.Time
+	deferred    map[string]deferredChat
+	style       *styleStore
 	generate    func(context.Context, []lark.PrivateMessage) proposal
 }
 
+func debounceWindow() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("STUDIO_INBOX_DEBOUNCE_SEC"))
+	if raw == "" {
+		return 0
+	}
+	sec, err := strconv.Atoi(raw)
+	if err != nil || sec <= 0 {
+		return 0
+	}
+	if sec > 120 {
+		sec = 120
+	}
+	return time.Duration(sec) * time.Second
+}
+
+func (m *Monitor) hasDeferred() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.deferred) > 0
+}
+
+func burstPreview(history []lark.PrivateMessage) string {
+	last := history[0]
+	if last.Kind != "text" && last.Kind != "post" {
+		return "[" + last.Kind + "]"
+	}
+	var parts []string
+	for i, msg := range history {
+		if i >= 4 || msg.Chat != last.Chat || msg.Sender.ID != last.Sender.ID || msg.Deleted || (msg.Kind != "text" && msg.Kind != "post") {
+			break
+		}
+		if i > 0 {
+			if sensitive.MatchString(msg.Content) || credential.MatchString(msg.Content) {
+				break
+			}
+			if !within(last, msg, 2*time.Minute) {
+				break
+			}
+		}
+		if s := strings.TrimSpace(redact.Text(msg.Content)); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	if len(parts) == 0 {
+		return redact.Text(last.Content)
+	}
+	for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
+		parts[i], parts[j] = parts[j], parts[i]
+	}
+	preview := strings.Join(parts, "\n")
+	if r := []rune(preview); len(r) > 500 {
+		preview = string(r[:500]) + "…"
+	}
+	return preview
+}
+
 func Open(ctx context.Context, home, profile string) (*Monitor, error) {
-	m := &Monitor{path: filepath.Join(home, "inbox.json"), cli: lark.NewCLIClient("", profile), generate: generate}
+	style := openStyleStore(resolveStylePath(home))
+	m := &Monitor{
+		path:     filepath.Join(home, "inbox.json"),
+		cli:      lark.NewCLIClient("", profile),
+		deferred: map[string]deferredChat{},
+		style:    style,
+		generate: func(ctx context.Context, history []lark.PrivateMessage) proposal {
+			return generateWithStyle(ctx, history, style.PromptContext())
+		},
+	}
 	owner, err := m.cli.User(ctx)
 	if err != nil {
 		return nil, err
@@ -125,10 +200,22 @@ func (m *Monitor) Run(ctx context.Context) {
 			log.Print("私聊扫描未完成，稍后重试")
 		}
 		m.mu.Unlock()
+		wait := interval
+		if m.hasDeferred() {
+			if d := debounceWindow(); d > 0 {
+				fast := d / 2
+				if fast < 2*time.Second {
+					fast = 2 * time.Second
+				}
+				if fast < wait {
+					wait = fast
+				}
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(interval):
+		case <-time.After(wait):
 		}
 	}
 }
@@ -203,6 +290,13 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 			chats[msg.Chat] = true
 		}
 	}
+	for chat, def := range m.deferred {
+		if now.Sub(def.firstSeen) > 10*time.Minute {
+			delete(m.deferred, chat)
+			continue
+		}
+		chats[chat] = true
+	}
 	m.mu.Unlock()
 	for _, msg := range incoming {
 		if err := m.acknowledge(ctx, msg, now); err != nil {
@@ -211,7 +305,7 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 	}
 	var issue error
 	for chat := range chats {
-		if err := m.prepare(ctx, chat, msgs); err != nil {
+		if err := m.prepareAt(ctx, chat, msgs, now); err != nil {
 			issue = err
 		}
 	}
@@ -230,35 +324,98 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 }
 
 func (m *Monitor) prepare(ctx context.Context, chat string, msgs []lark.PrivateMessage) error {
+	return m.prepareAt(ctx, chat, msgs, time.Now().Truncate(time.Second))
+}
+
+func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.PrivateMessage, now time.Time) error {
 	history, err := m.cli.Recent(ctx, chat)
 	if err != nil {
 		return err
 	}
+	if len(history) == 0 {
+		m.mu.Lock()
+		delete(m.deferred, chat)
+		m.mu.Unlock()
+		return nil
+	}
 	last := history[0]
 	if last.Sender.ID == m.data.Owner {
+		var replied []Draft
 		m.mu.Lock()
-		defer m.mu.Unlock()
+		delete(m.deferred, chat)
 		for id, d := range m.data.Drafts {
 			if d.Chat == chat && d.Status == "pending" {
 				d.Status = "你已回复，未代发"
 				m.data.Drafts[id] = d
+				replied = append(replied, d)
 				if d.Card != "" {
 					_ = m.cli.PatchCard(ctx, d.Card, cards.PrivateReply(d.Name, "", d.Reply, d.Key, d.Status))
 				}
 			}
 		}
-		return m.save()
+		saveErr := m.save()
+		m.mu.Unlock()
+		for _, d := range replied {
+			m.style.RecordOwnerReply(d, last)
+		}
+		return saveErr
 	}
 	if last.Deleted || last.Sender.Agent || last.Sender.Type != "user" || !slices.ContainsFunc(msgs, func(v lark.PrivateMessage) bool {
 		return v.Type == "p2p" && v.Sender.Type == "user" && strings.HasPrefix(v.ID, "om_") && v.ID == last.ID && v.Chat == chat && v.Sender.ID == last.Sender.ID && strings.HasPrefix(v.Sender.ID, "ou_") && !v.Deleted
 	}) {
+		m.mu.Lock()
+		delete(m.deferred, chat)
+		m.mu.Unlock()
 		return nil
 	}
 	m.mu.Lock()
 	_, exists := m.data.Drafts[last.ID]
 	m.mu.Unlock()
 	if exists {
+		m.mu.Lock()
+		delete(m.deferred, chat)
+		m.mu.Unlock()
 		return nil
+	}
+	if debounce := debounceWindow(); debounce > 0 {
+		h := fingerprint(last)
+		maxWait := debounce * 3
+		if maxWait < 45*time.Second {
+			maxWait = 45 * time.Second
+		}
+		var coalescedID string
+		shouldWait := false
+		m.mu.Lock()
+		def, ok := m.deferred[chat]
+		switch {
+		case !ok:
+			m.deferred[chat] = deferredChat{msgID: last.ID, hash: h, firstSeen: now, lastSeen: now}
+			shouldWait = true
+		case def.msgID != last.ID || def.hash != h:
+			if now.Sub(def.firstSeen) < maxWait {
+				if def.msgID != last.ID {
+					coalescedID = def.msgID
+				}
+				def.msgID = last.ID
+				def.hash = h
+				def.lastSeen = now
+				m.deferred[chat] = def
+				shouldWait = true
+			} else {
+				delete(m.deferred, chat)
+			}
+		case now.Sub(def.lastSeen) < debounce:
+			shouldWait = true
+		default:
+			delete(m.deferred, chat)
+		}
+		m.mu.Unlock()
+		if coalescedID != "" {
+			m.style.RecordCoalesced(coalescedID)
+		}
+		if shouldWait {
+			return nil
+		}
 	}
 	simple := simpleReply(history, m.data.Owner)
 	if !slices.ContainsFunc(msgs, func(msg lark.PrivateMessage) bool {
@@ -289,13 +446,7 @@ func (m *Monitor) prepare(ctx context.Context, chat string, msgs []lark.PrivateM
 	if name == "" {
 		name = "联系人 " + last.Sender.ID[max(0, len(last.Sender.ID)-5):]
 	}
-	preview := redact.Text(last.Content)
-	if last.Kind != "text" && last.Kind != "post" {
-		preview = "[" + last.Kind + "]"
-	}
-	if r := []rune(preview); len(r) > 500 {
-		preview = string(r[:500]) + "…"
-	}
+	preview := burstPreview(history)
 	d := Draft{Key: hex.EncodeToString(nonce), Name: name, Chat: chat, Source: last.ID, Hash: fingerprint(last), Preview: preview, Reply: draft.Reply, Evidence: draft.Evidence, Created: time.Now(), Status: "pending"}
 	cardStatus := ""
 	if draft.Reply == "" {
@@ -323,10 +474,12 @@ func (m *Monitor) prepare(ctx context.Context, chat string, msgs []lark.PrivateM
 		d.Evidence = "自动回复 · 仅独立寒暄或致谢。"
 		return m.sendLocked(ctx, &d, "已自动回复")
 	}
+	var supersededIDs []string
 	for id, prev := range m.data.Drafts {
 		if prev.Chat == chat && prev.Status == "pending" {
 			prev.Status = "新消息已到，草稿失效"
 			m.data.Drafts[id] = prev
+			supersededIDs = append(supersededIDs, prev.Source)
 			if prev.Card != "" {
 				_ = m.cli.PatchCard(ctx, prev.Card, cards.PrivateReply(prev.Name, "", prev.Reply, prev.Key, prev.Status))
 			}
@@ -336,6 +489,9 @@ func (m *Monitor) prepare(ctx context.Context, chat string, msgs []lark.PrivateM
 	if err = m.save(); err != nil {
 		delete(m.data.Drafts, last.ID)
 		return err
+	}
+	for _, sid := range supersededIDs {
+		m.style.RecordSuperseded(sid)
 	}
 	d.Card, err = m.cli.PrivateCard(ctx, m.data.Owner, "card-"+d.Key, cards.PrivateReply(name, preview, d.Reply, d.Key, cardStatus, d.Evidence))
 	m.data.Drafts[last.ID] = d
@@ -395,6 +551,12 @@ func (m *Monitor) Decide(ctx context.Context, key, choice, card string) (string,
 		if err := m.save(); err != nil {
 			return "", err
 		}
+		switch {
+		case choice == "skip":
+			m.style.RecordSkipped(d.Source)
+		case choice == "send" && d.Status == "已发送":
+			m.style.RecordSent(d)
+		}
 		if d.Card != "" {
 			if err := m.cli.PatchCard(ctx, d.Card, cards.PrivateReply(d.Name, "", d.Reply, key, d.Status)); err != nil {
 				log.Print("私聊卡片状态更新失败")
@@ -413,7 +575,12 @@ func (m *Monitor) Snapshot() any {
 		list = append(list, d)
 	}
 	slices.SortFunc(list, func(a, b Draft) int { return b.Created.Compare(a.Created) })
-	return map[string]any{"drafts": list, "warning": m.warning, "cursor": m.data.Cursor}
+	return map[string]any{
+		"drafts":   list,
+		"warning":  m.warning,
+		"cursor":   m.data.Cursor,
+		"learning": m.style.Summary(int(debounceWindow() / time.Second)),
+	}
 }
 
 // Claim each message before the external write. A timeout or a restart must never
