@@ -1,0 +1,537 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/xiao1icheng/persona-lark-studio/internal/alerts"
+	"github.com/xiao1icheng/persona-lark-studio/internal/backup"
+	"github.com/xiao1icheng/persona-lark-studio/internal/bridge"
+	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
+	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark-studio/internal/doctor"
+	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
+	"github.com/xiao1icheng/persona-lark-studio/internal/leakgate"
+	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
+	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+	"github.com/xiao1icheng/persona-lark-studio/internal/scheduler"
+	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
+	"github.com/xiao1icheng/persona-lark-studio/internal/service"
+	"github.com/xiao1icheng/persona-lark-studio/internal/store"
+	"github.com/xiao1icheng/persona-lark-studio/internal/studio"
+	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
+)
+
+var Version = "v1.2.0"
+
+func main() {
+	if len(os.Args) < 2 {
+		runStudio(nil)
+		return
+	}
+	sub := os.Args[1]
+	args := os.Args[2:]
+	switch sub {
+	case "studio":
+		runStudio(args)
+	case "bridge":
+		runBridge(args)
+	case "triage":
+		runTriage(args)
+	case "alert":
+		runAlert(args)
+	case "doctor":
+		runDoctor(args)
+	case "cli-update":
+		runCLIUpdate(args)
+	case "backup":
+		runBackup(args)
+	case "service":
+		runService(args)
+	case "leak-check":
+		runLeakCheck(args)
+	case "version", "-v", "--version":
+		fmt.Printf("persona-lark-studio %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+	case "help", "-h", "--help":
+		printUsage()
+	default:
+		fmt.Fprintf(os.Stderr, "未知子命令：%s\n\n", sub)
+		printUsage()
+		os.Exit(2)
+	}
+}
+
+func printUsage() {
+	fmt.Println(`Persona Lark Studio — 把多模型 Persona AI 团队装进飞书 / Lark
+
+用法:
+  persona-lark-studio studio [--port 18770] [--home <dir>] [--no-open]
+                                 启动 127.0.0.1 可视化控制中枢与 6 步向导
+  persona-lark-studio bridge [--home <dir>]
+                                 运行双 Bot 常驻桥接引擎（支持 SIGHUP/SIGTERM --drain 排空）
+  persona-lark-studio triage [--home <dir>] [--push] [--heuristic-only]
+                                 运行未读实证分拣（默认调用 Persona 主脑核验，加 --push 经只读日报 Bot 发卡）
+  persona-lark-studio alert --title <标题> [--severity P0] [--scope <范围>] [--push]
+                                 发送只读 P0 异常告警（经只读日报 Bot 推送并留痕审计）
+  persona-lark-studio doctor [--home <dir>] [--json]
+                                 运行 7 项端到端健康体检
+  persona-lark-studio cli-update [--id all|agy|codex|...] [--dry-run]
+                                 执行 6-CLI 统一跟随更新（忙时跳过 deferred_busy）
+  persona-lark-studio backup [--home <dir>]
+                                 执行 Persona PostgreSQL 逻辑快照备份与轮转
+  persona-lark-studio service <install|uninstall|drain> [--home <dir>]
+                                 管理 macOS launchd / Linux systemd 后台服务
+  persona-lark-studio leak-check [--dir .] [--deny word1,word2]
+                                 构建期零泄露硬门禁扫描（命中即以非零状态阻断）
+  persona-lark-studio version`)
+}
+
+func loadCore(homeFlag string) (*config.Config, *secrets.Vault, *store.Store) {
+	studioHome := homeFlag
+	if studioHome == "" {
+		studioHome = config.DefaultHome()
+	}
+	studioHome = config.ExpandHome(studioHome)
+	cfg, err := config.Load(studioHome)
+	if err != nil {
+		fatalf("加载配置失败：%v", err)
+	}
+	vault, err := secrets.New(filepath.Join(studioHome, "secrets"), true)
+	if err != nil {
+		fatalf("初始化密钥保险箱失败：%v", err)
+	}
+	st, err := store.Open(filepath.Join(studioHome, "state.json"))
+	if err != nil {
+		fatalf("打开状态库失败：%v", err)
+	}
+	return cfg, vault, st
+}
+
+func runStudio(args []string) {
+	fs := flag.NewFlagSet("studio", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录（默认 ~/.persona-lark-studio）")
+	port := fs.Int("port", 18770, "仅监听 127.0.0.1 的本地端口")
+	noOpen := fs.Bool("no-open", false, "启动后不自动打开系统浏览器")
+	presetsDir := fs.String("presets", "", "外部预设模板目录（默认自动探测 templates/）")
+	_ = fs.Parse(args)
+
+	cfg, vault, st := loadCore(*home)
+	binPath, _ := os.Executable()
+	pDir := *presetsDir
+	if pDir == "" {
+		if wd, err := os.Getwd(); err == nil {
+			cand := filepath.Join(wd, "templates")
+			if fi, err := os.Stat(cand); err == nil && fi.IsDir() {
+				pDir = cand
+			}
+		}
+	}
+
+	srv, err := studio.NewServer(Version, cfg, vault, st, binPath, pDir)
+	if err != nil {
+		fatalf("创建控制中枢失败：%v", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	addr, err := srv.ListenAndServe(ctx, *port)
+	if err != nil {
+		fatalf("监听本地回环端口失败：%v", err)
+	}
+	launchURL := fmt.Sprintf("http://%s/#token=%s", addr, srv.SessionToken())
+	fmt.Printf("Persona Lark Studio %s 控制中枢已启动\n", Version)
+	fmt.Printf("本地回环地址：http://%s（已启用随机 Session Token 与 Host 校验）\n", addr)
+	if !*noOpen {
+		openBrowser(launchURL)
+	} else {
+		fmt.Printf("一次性授权打开链接：%s\n", launchURL)
+	}
+	<-ctx.Done()
+	fmt.Println("控制中枢已优雅关闭。")
+}
+
+func runBridge(args []string) {
+	fs := flag.NewFlagSet("bridge", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	_ = fs.Parse(args)
+
+	cfg, _, st := loadCore(*home)
+	pc, err := persona.NewFromConfig(cfg)
+	if err != nil {
+		fatalf("连接 Persona 配置失败：%v", err)
+	}
+	cleanupPID, err := service.WritePID(cfg.StudioHome)
+	if err != nil {
+		fatalf("写入 bridge.pid 失败：%v", err)
+	}
+	defer cleanupPID()
+
+	var cmdBot bridge.Messenger
+	if cfg.CommandBot.Enabled {
+		cmdBot = lark.NewCLIClient(cfg.LarkBin, cfg.CommandBot.Profile)
+	}
+	var digBot bridge.Messenger
+	if cfg.DigestBot.Enabled {
+		digBot = lark.NewCLIClient(cfg.LarkBin, cfg.DigestBot.Profile)
+	}
+	eng := bridge.NewEngine(cfg, st, pc, cmdBot, digBot)
+
+	streamCtx, cancelStreams := context.WithCancel(context.Background())
+	defer cancelStreams()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+
+	if cfg.CommandBot.Enabled {
+		msgStream := &lark.EventStream{Bin: cfg.LarkBin, Profile: cfg.CommandBot.Profile, EventKey: "im.message.receive_v1"}
+		go func() {
+			_ = msgStream.Run(streamCtx, func(ev map[string]any) {
+				if im, ok := parseInboundMessage(ev); ok {
+					_, _ = eng.HandleMessage(streamCtx, im)
+				}
+			})
+		}()
+		cardStream := &lark.EventStream{Bin: cfg.LarkBin, Profile: cfg.CommandBot.Profile, EventKey: "card.action.trigger"}
+		go func() {
+			_ = cardStream.Run(streamCtx, func(ev map[string]any) {
+				if act, ok := parseCardAction(ev); ok {
+					_ = eng.HandleCardAction(streamCtx, act)
+				}
+			})
+		}()
+	}
+
+	// Built-in background scheduler: daily morning triage, evening/weekly digests, PG backup, 6-CLI busy-aware updates.
+	morningJob := func(ctx context.Context) error {
+		items := collectUnreadItems(ctx, cfg)
+		if len(items) == 0 {
+			return nil
+		}
+		verifier := triage.NewPersonaBatchVerifier(pc, cfg, time.Second)
+		_, err := triage.NewRunner(cfg, st, digBot, verifier).Run(ctx, items, true)
+		return err
+	}
+	sched := scheduler.New(cfg, st, scheduler.DefaultHandlers(cfg, st, digBot, morningJob))
+	go sched.Run(streamCtx)
+
+	_ = st.AddAudit("bridge_start", fmt.Sprintf("双 Bot 桥接引擎与内置定时调度已启动（PID %d）", os.Getpid()))
+	fmt.Printf("Persona Lark Studio Bridge %s 运行中（PID %d，含内置定时调度），等待飞书长连接事件…\n", Version, os.Getpid())
+
+	sig := <-sigCh
+	fmt.Printf("收到信号 %s，开始执行 --drain 优雅排空…\n", sig)
+	cancelStreams()
+	if err := eng.Drain(time.Duration(cfg.DrainTimeoutS) * time.Second); err != nil {
+		fmt.Fprintf(os.Stderr, "排空提示：%v\n", err)
+	}
+	fmt.Println("桥接引擎已安全退出。")
+}
+
+func collectUnreadItems(ctx context.Context, cfg *config.Config) []triage.RawInboxItem {
+	var items []triage.RawInboxItem
+	if cfg.CommandBot.Enabled && len(cfg.Triage.WatchChatIDs) > 0 {
+		cli := lark.NewCLIClient(cfg.LarkBin, cfg.CommandBot.Profile)
+		since := time.Now().Add(-16 * time.Hour)
+		for _, cid := range cfg.Triage.WatchChatIDs {
+			msgs, err := cli.ListChatMessages(ctx, cid, since)
+			if err != nil {
+				continue
+			}
+			for _, m := range msgs {
+				body, _ := m["content"].(string)
+				if body == "" {
+					body, _ = m["text"].(string)
+				}
+				items = append(items, triage.RawInboxItem{
+					Source: "group",
+					ChatID: cid,
+					Title:  "会话未读消息",
+					Body:   body,
+				})
+			}
+		}
+	}
+	return items
+}
+
+func runTriage(args []string) {
+	fs := flag.NewFlagSet("triage", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	push := fs.Bool("push", false, "通过只读日报 Bot 推送拍板清单卡")
+	heuristicOnly := fs.Bool("heuristic-only", false, "仅使用本地启发式分类（不调用 Persona 主脑）")
+	_ = fs.Parse(args)
+
+	cfg, _, st := loadCore(*home)
+	var digBot bridge.Messenger
+	if cfg.DigestBot.Enabled {
+		digBot = lark.NewCLIClient(cfg.LarkBin, cfg.DigestBot.Profile)
+	}
+	items := collectUnreadItems(context.Background(), cfg)
+	var verifier triage.BatchVerifier
+	if !*heuristicOnly {
+		if pc, err := persona.NewFromConfig(cfg); err == nil {
+			verifier = triage.NewPersonaBatchVerifier(pc, cfg, time.Second)
+		}
+	}
+	runner := triage.NewRunner(cfg, st, digBot, verifier)
+	rep, err := runner.Run(context.Background(), items, *push)
+	printJSON(rep)
+	if err != nil {
+		fatalf("未读分拣推送失败：%s", redact.Text(err.Error()))
+	}
+}
+
+func runAlert(args []string) {
+	fs := flag.NewFlagSet("alert", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	severity := fs.String("severity", "P0", "告警级别（P0 | P1 | warn）")
+	title := fs.String("title", "", "告警标题（必填）")
+	scope := fs.String("scope", "", "受影响接口/范围")
+	plan := fs.String("plan", "", "只读止血或回滚建议")
+	push := fs.Bool("push", false, "通过只读日报 Bot 推送飞书告警卡")
+	_ = fs.Parse(args)
+
+	cfg, _, st := loadCore(*home)
+	var digBot bridge.Messenger
+	if cfg.DigestBot.Enabled {
+		digBot = lark.NewCLIClient(cfg.LarkBin, cfg.DigestBot.Profile)
+	}
+	res, err := alerts.HandleIncident(context.Background(), cfg, st, digBot, alerts.IncidentPayload{
+		Severity:     *severity,
+		Title:        *title,
+		Scope:        *scope,
+		RollbackPlan: *plan,
+		PushToLark:   *push,
+	})
+	printJSON(res)
+	if err != nil {
+		fatalf("告警发送失败：%s", redact.Text(err.Error()))
+	}
+}
+
+func runDoctor(args []string) {
+	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+	_ = fs.Parse(args)
+
+	cfg, vault, _ := loadCore(*home)
+	rep := doctor.Run(context.Background(), cfg, vault)
+	if *asJSON {
+		printJSON(rep)
+		return
+	}
+	fmt.Printf("Persona Lark Studio 端到端体检（通过 %d / %d）\n", rep.Passed, rep.Total)
+	for _, it := range rep.Items {
+		fmt.Printf("  [%-4s] %-22s %s\n", strings.ToUpper(it.Status), it.Name, it.Detail)
+	}
+}
+
+func runCLIUpdate(args []string) {
+	fs := flag.NewFlagSet("cli-update", flag.ExitOnError)
+	id := fs.String("id", "all", "CLI 标识（all/agy/codex/claude/codebuddy/lark-cli/agent-browser）")
+	dryRun := fs.Bool("dry-run", false, "仅检查忙闲状态，不实际执行更新")
+	_ = fs.Parse(args)
+
+	mgr := cliupd.NewManager()
+	var res []cliupd.UpdateOutcome
+	if *id == "all" {
+		res = mgr.UpdateAll(context.Background(), *dryRun)
+	} else {
+		res = []cliupd.UpdateOutcome{mgr.UpdateOne(context.Background(), *id, *dryRun)}
+	}
+	printJSON(res)
+}
+
+func runBackup(args []string) {
+	fs := flag.NewFlagSet("backup", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	_ = fs.Parse(args)
+
+	cfg, _, st := loadCore(*home)
+	res := backup.RunOnce(context.Background(), cfg)
+	if res.OK {
+		_ = st.AddAudit("backup", res.Message)
+	}
+	printJSON(res)
+	if !res.OK {
+		os.Exit(1)
+	}
+}
+
+func runService(args []string) {
+	if len(args) < 1 {
+		fatalf("用法：persona-lark-studio service <install|uninstall|drain>")
+	}
+	action := args[0]
+	fs := flag.NewFlagSet("service", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	_ = fs.Parse(args[1:])
+	cfg, _, _ := loadCore(*home)
+
+	switch action {
+	case "install":
+		binPath, _ := os.Executable()
+		p, err := service.Install(context.Background(), binPath, cfg.StudioHome)
+		if err != nil {
+			fatalf("注册后台服务失败：%v", err)
+		}
+		fmt.Println("已注册并启动后台服务：", p)
+	case "uninstall":
+		if err := service.Uninstall(context.Background()); err != nil {
+			fatalf("卸载后台服务失败：%v", err)
+		}
+		fmt.Println("已停止并卸载后台自启服务，配置与数据完整保留。")
+	case "drain":
+		msg, err := service.TriggerDrain(cfg.StudioHome)
+		if err != nil {
+			fatalf("发送排空信号失败：%v", err)
+		}
+		fmt.Println(msg)
+	default:
+		fatalf("未知 service 动作：%s", action)
+	}
+}
+
+func runLeakCheck(args []string) {
+	fs := flag.NewFlagSet("leak-check", flag.ExitOnError)
+	dir := fs.String("dir", ".", "待扫描目录")
+	deny := fs.String("deny", "", "额外禁词（逗号分隔）")
+	asJSON := fs.Bool("json", false, "以 JSON 输出")
+	_ = fs.Parse(args)
+
+	var extra []string
+	if strings.TrimSpace(*deny) != "" {
+		extra = strings.Split(*deny, ",")
+	}
+	res, err := leakgate.Scan(*dir, extra)
+	if err != nil {
+		fatalf("零泄露扫描异常：%v", err)
+	}
+	if *asJSON {
+		printJSON(res)
+	} else if res.Passed {
+		fmt.Printf("PASS: 零泄露打包门禁通过（已扫描 %d 个文件，0 命中）\n", res.ScannedFiles)
+	} else {
+		fmt.Printf("BLOCKED: 零泄露打包门禁拦截！扫描 %d 个文件，发现 %d 处风险：\n", res.ScannedFiles, len(res.Findings))
+		for _, f := range res.Findings {
+			fmt.Printf("  - %s:%d [%s] %s\n", f.File, f.Line, f.Rule, f.Sample)
+		}
+	}
+	if !res.Passed {
+		os.Exit(1)
+	}
+}
+
+func parseInboundMessage(ev map[string]any) (bridge.InboundMessage, bool) {
+	header, _ := ev["header"].(map[string]any)
+	event, _ := ev["event"].(map[string]any)
+	if event == nil {
+		event = ev
+	}
+	msg, _ := event["message"].(map[string]any)
+	sender, _ := event["sender"].(map[string]any)
+	if msg == nil || sender == nil {
+		return bridge.InboundMessage{}, false
+	}
+	senderIDs, _ := sender["sender_id"].(map[string]any)
+	openID, _ := senderIDs["open_id"].(string)
+	eventID, _ := header["event_id"].(string)
+	mid, _ := msg["message_id"].(string)
+	rootID, _ := msg["root_id"].(string)
+	chatID, _ := msg["chat_id"].(string)
+	chatType, _ := msg["chat_type"].(string)
+
+	var text string
+	if rawContent, _ := msg["content"].(string); rawContent != "" {
+		var body map[string]any
+		if json.Unmarshal([]byte(rawContent), &body) == nil {
+			text, _ = body["text"].(string)
+		} else {
+			text = rawContent
+		}
+	}
+	var mentions []string
+	if rawMentions, ok := msg["mentions"].([]any); ok {
+		for _, rm := range rawMentions {
+			if m, ok := rm.(map[string]any); ok {
+				if idObj, ok := m["id"].(map[string]any); ok {
+					if oid, _ := idObj["open_id"].(string); oid != "" {
+						mentions = append(mentions, oid)
+					}
+				}
+			}
+		}
+	}
+	return bridge.InboundMessage{
+		EventID:       eventID,
+		MessageID:     mid,
+		RootMessageID: rootID,
+		ChatID:        chatID,
+		ChatType:      chatType,
+		SenderOpenID:  openID,
+		Text:          strings.TrimSpace(text),
+		MentionBotIDs: mentions,
+	}, true
+}
+
+func parseCardAction(ev map[string]any) (bridge.CardAction, bool) {
+	header, _ := ev["header"].(map[string]any)
+	event, _ := ev["event"].(map[string]any)
+	if event == nil {
+		event = ev
+	}
+	action, _ := event["action"].(map[string]any)
+	operator, _ := event["operator"].(map[string]any)
+	ctxObj, _ := event["context"].(map[string]any)
+	if action == nil || operator == nil {
+		return bridge.CardAction{}, false
+	}
+	val, _ := action["value"].(map[string]any)
+	if val == nil {
+		return bridge.CardAction{}, false
+	}
+	str := func(m map[string]any, k string) string {
+		s, _ := m[k].(string)
+		return s
+	}
+	return bridge.CardAction{
+		EventID:      str(header, "event_id"),
+		SenderOpenID: str(operator, "open_id"),
+		MessageID:    str(ctxObj, "open_message_id"),
+		ChatID:       str(ctxObj, "open_chat_id"),
+		Kind:         str(val, "kind"),
+		TaskID:       str(val, "task_id"),
+		QuestionID:   str(val, "id"),
+		TriageID:     str(val, "triage_id"),
+		Label:        str(val, "label"),
+	}, true
+}
+
+func openBrowser(u string) {
+	switch runtime.GOOS {
+	case "darwin":
+		_ = exec.Command("open", u).Start()
+	case "linux":
+		_ = exec.Command("xdg-open", u).Start()
+	}
+}
+
+func printJSON(v any) {
+	b, _ := json.MarshalIndent(v, "", "  ")
+	fmt.Println(string(b))
+}
+
+func fatalf(format string, a ...any) {
+	fmt.Fprintf(os.Stderr, "ERROR: "+format+"\n", a...)
+	os.Exit(1)
+}
