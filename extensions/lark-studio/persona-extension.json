@@ -2,8 +2,8 @@
   "manifest_version": 1,
   "id": "lark-studio",
   "name": "Lark Studio 中枢",
-  "version": "1.0.0",
-  "description": "在 Persona App 与 Web 侧边栏直接查看 Lark 双 Bot 桥接状态、9 角色模型路由、已授权 Lark 云文档知识库与早间实证分拣拍板项（只读，零明文凭据）。",
+  "version": "1.0.1",
+  "description": "在 Persona App 与 Web 侧边栏直接查看 Lark 双 Bot 桥接状态、9 角色模型路由、已授权 Lark 云文档知识库与早间实证分拣拍板项，并向主脑暴露只读知识库 MCP 工具。",
   "engines": {
     "extension_protocol": 1,
     "plugin_protocol": 1
@@ -29,6 +29,31 @@
         "title": "Lark Studio · 状态概况",
         "placement": "overview_card",
         "opens": "lark-studio"
+      }
+    ],
+    "mcp_tools": [
+      {
+        "id": "larkstudio_knowledge_list",
+        "description": "列出当前角色被授权读取的 Lark 云文档知识源（Wiki / Docx / Drive Folder / Local MD），未授权条目不返回。",
+        "access": "read",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "role": {
+              "type": "string",
+              "description": "目标角色（main | worker | digest | observer），留空返回全部已启用知识源"
+            }
+          }
+        }
+      },
+      {
+        "id": "larkstudio_status",
+        "description": "查看 Persona Lark Studio 双 Bot 状态、模型路由模式、待拍板未读项数量与最近任务统计（纯只读，无敏感凭据）。",
+        "access": "read",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
       }
     ]
   },

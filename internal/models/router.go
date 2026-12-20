@@ -15,6 +15,10 @@ type QuotaSnapshot struct {
 	FallbackActive    bool   `json:"fallback_active"`
 	EffectiveMode     string `json:"effective_mode"`
 	ActiveFallback    string `json:"active_fallback_model"`
+	LiveSource        string `json:"live_source,omitempty"`
+	WindowLabel       string `json:"window_label,omitempty"`
+	ResetsAt          string `json:"resets_at,omitempty"`
+	Simulated         bool   `json:"simulated"`
 }
 
 // SwitchMode updates the single-source-of-truth routing mode (auto | agy | codex)
@@ -125,6 +129,7 @@ func CheckDrift(cfg config.ModelRoutingConfig) []string {
 }
 
 // BuildQuotaSnapshot builds telemetry for the Studio dashboard.
+// remainingPct < 0 means live quota data is currently unavailable.
 func BuildQuotaSnapshot(cfg config.ModelRoutingConfig, remainingPct int) QuotaSnapshot {
 	fbModel := "codebuddy/free-flash-fallback"
 	for _, r := range cfg.Roles {
@@ -133,11 +138,12 @@ func BuildQuotaSnapshot(cfg config.ModelRoutingConfig, remainingPct int) QuotaSn
 			break
 		}
 	}
+	fbActive := remainingPct >= 0 && cfg.AutoFallbackFree && remainingPct <= cfg.FallbackThreshold
 	return QuotaSnapshot{
 		PrimaryProvider:   cfg.Mode,
 		RemainingPct:      remainingPct,
 		FallbackThreshold: cfg.FallbackThreshold,
-		FallbackActive:    cfg.AutoFallbackFree && remainingPct <= cfg.FallbackThreshold,
+		FallbackActive:    fbActive,
 		EffectiveMode:     cfg.Mode,
 		ActiveFallback:    fbModel,
 	}

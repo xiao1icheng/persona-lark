@@ -25,5 +25,8 @@ func program() ext.Program {
 			"lark-studio":       {Render: a.home, Action: a.homeAction},
 			"lark-studio-today": {Render: a.today},
 		},
+		Namespaces: map[string]ext.Handler{
+			ext.MCPToolsNamespace: a.mcpNamespace,
+		},
 	}
 }

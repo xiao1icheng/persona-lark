@@ -116,12 +116,12 @@ footer { padding: 36px 0 48px; text-align: center; color: var(--ink-3); font-siz
       <a href="#download">下载与校验</a>
       <a href="#support">支持作者</a>
     </nav>
-    <a href="#download" class="btn btn-accent btn-sm">下载 v1.0.0</a>
+    <a href="#download" class="btn btn-accent btn-sm">下载 v1.0.1</a>
   </div>
 </header>
 
 <section class="wrap hero">
-  <div class="eyebrow"><span class="eyebrow-tag">v1.0.0</span><span>macOS &amp; Linux 原生轻量中枢 · Phase 2 规划 Windows WSL2</span></div>
+  <div class="eyebrow"><span class="eyebrow-tag">v1.0.1</span><span>macOS (Apple Silicon) &amp; Linux 原生轻量中枢 · Phase 2 规划 Windows WSL2</span></div>
   <h1>把 Persona 多模型 AI 团队，<br>装进你的 <span class="hl">飞书 / Lark</span></h1>
   <p class="hero-lead">不足 10 MB 的单二进制安装器与控制中枢。零命令行完成飞书双 Bot 读写分轨、早间未读实证分拣、Lark 云文档知识库角色编排、6-CLI 忙时跳过更新与零泄露打包门禁。</p>
   <div class="hero-actions">
@@ -250,15 +250,15 @@ footer { padding: 36px 0 48px; text-align: center; color: var(--ink-3); font-siz
     <h2 style="margin:0;font-size:32px;letter-spacing:-0.03em">准备好上线你的 Persona 飞书中枢了吗？</h2>
     <p>开源脱敏分发版，构建期强制通过零泄露门禁扫描。需自备飞书 / Lark 开放平台双应用及本地 Persona Hub。</p>
     <div class="hero-actions" style="margin-bottom:22px">
-      <a id="dl-macos" href="https://github.com/xiao1icheng/persona-lark-studio/releases/download/v1.0.0/PersonaLarkStudio-v1.0.0-macos-arm64.dmg" target="_blank" rel="noopener" class="btn btn-accent">下载 macOS .dmg（Apple Silicon · 3.5 MB）</a>
-      <a id="dl-linux-amd64" href="https://github.com/xiao1icheng/persona-lark-studio/releases/download/v1.0.0/PersonaLarkStudio-v1.0.0-linux-amd64.tar.gz" target="_blank" rel="noopener" class="btn" style="background:rgba(255,255,255,0.1);color:#fff;border-color:rgba(255,255,255,0.2)">下载 Linux amd64 (.tar.gz)</a>
-      <a id="dl-release" href="https://github.com/xiao1icheng/persona-lark-studio/releases/tag/v1.0.0" target="_blank" rel="noopener" class="btn" style="background:rgba(255,255,255,0.06);color:#e4e4ec;border-color:rgba(255,255,255,0.14)">查看 GitHub Release</a>
+      <a id="dl-macos" href="https://github.com/xiao1icheng/persona-lark-studio/releases/download/v1.0.1/PersonaLarkStudio-v1.0.1-macos-arm64.dmg" target="_blank" rel="noopener" class="btn btn-accent">下载 macOS .dmg（Apple Silicon · v1.0.1）</a>
+      <a id="dl-linux-amd64" href="https://github.com/xiao1icheng/persona-lark-studio/releases/download/v1.0.1/PersonaLarkStudio-v1.0.1-linux-amd64.tar.gz" target="_blank" rel="noopener" class="btn" style="background:rgba(255,255,255,0.1);color:#fff;border-color:rgba(255,255,255,0.2)">下载 Linux amd64 (.tar.gz)</a>
+      <a id="dl-release" href="https://github.com/xiao1icheng/persona-lark-studio/releases/tag/v1.0.1" target="_blank" rel="noopener" class="btn" style="background:rgba(255,255,255,0.06);color:#e4e4ec;border-color:rgba(255,255,255,0.14)">查看 GitHub Release</a>
     </div>
     <div class="hash-bar">
-      <span id="cmd-preview">shasum -a 256 PersonaLarkStudio-v1.0.0-macos-arm64.dmg</span>
+      <span id="cmd-preview">shasum -a 256 PersonaLarkStudio-v1.0.1-macos-arm64.dmg</span>
       <button class="btn btn-sm" style="padding:4px 12px" onclick="copyCmd(document.getElementById('cmd-preview').textContent)">复制</button>
     </div>
-    <div style="margin-top:12px;font-size:12px;color:#8e8e9c;font-family:var(--mono)" id="sha-display">macOS DMG SHA-256: 752d1e54eaeb21ae18c322fbfcdf490ceb66fa488a50d8636a87c69737b5035b</div>
+    <div style="margin-top:12px;font-size:12px;color:#8e8e9c;font-family:var(--mono)" id="sha-display">macOS DMG SHA-256: ae0aea450ecccfe1d8038f34a1d4a51d705d4d827797eedc9e1d3cd466d875fd</div>
     <div style="margin-top:10px;font-size:12.5px;color:#8e8e9c">配套 Persona 扩展安装：<span class="mono">persona-manager extension install ./extensions/lark-studio</span></div>
   </div>
 </section>
@@ -287,7 +287,7 @@ footer { padding: 36px 0 48px; text-align: center; color: var(--ink-3); font-siz
 </section>
 
 <footer>
-  <div class="wrap">Persona Lark Studio · v1.0.0 · Built for Persona SuperAgent &amp; Lark / Feishu · Zero-Leak Certified</div>
+  <div class="wrap">Persona Lark Studio · v1.0.1 · Built for Persona SuperAgent &amp; Lark / Feishu · Zero-Leak Certified</div>
 </footer>
 
 <script>
@@ -329,9 +329,9 @@ const PANES = {
 const NODES = {
   cmdbot: ['LAYER 01 · WRITE LANE', '指挥 Bot（官方长连接）', '监听 im.message.receive_v1 与 card.action.trigger，严格校验负责人白名单，无需公网域名或内网穿透。'],
   digbot: ['LAYER 01 · READ LANE', '只读日报 Bot（独立身份）', '强制要求与指挥 Bot 使用不同 AppID，专责推送早间分拣拍板卡、早晚报、周报与只读告警。'],
-  ext: ['LAYER 01 · PERSONA NATIVE', 'Persona 官方侧边栏扩展', '通过官方 Go SDK 与 exttest 协议认证，在 Persona iPhone/Mac/Web 侧边栏直接展示中枢状态与已授权 Lark 知识库。'],
-  bridge: ['LAYER 02 · SCHEDULER', 'Bridge 并发引擎 + 会话串行锁', '全局并发池隔离多任务，同一话题内追问严格串行锁防止竞态，保留 Persona seq-compaction 断线续办。'],
-  triage: ['LAYER 02 · OBSERVER', 'Triage 未读实证分拣', '先核验真实落地态再剔除已结案消息，只将真需决策项推为 Card 2.0 拍板卡，确认后才代发。'],
+  ext: ['LAYER 01 · PERSONA NATIVE', 'Persona 官方侧边栏扩展 + MCP 只读工具', '通过官方 Go SDK、exttest 与 CheckMCPTools 认证，在 Persona 侧边栏展示状态，并向主脑暴露 larkstudio_knowledge_list / larkstudio_status 只读工具。'],
+  bridge: ['LAYER 02 · SCHEDULER', 'Bridge 并发引擎 + 会话锁 + 内置定时调度', '全局并发池与同话题串行锁防竞态；内置定时调度自动跑早间实证分拣、晚间日报、周报、凌晨 PG 备份与每日 CLI 巡检。'],
+  triage: ['LAYER 02 · OBSERVER', 'Triage Persona 实证分拣 + P0 告警 Webhook', '调用 Persona 主脑结合 observer 授权知识库核验真实落地态并生成代发草稿；支持 POST /api/alerts/incident 与 CLI alert 触发只读 P0 告警卡。'],
   drain: ['LAYER 02 · ZERO-DOWNTIME', '平滑排空 (--drain)', '收到 SIGHUP/SIGTERM 后拒绝新任务并等待全部在途任务完成收尾，绝不强杀脏状态。'],
   router: ['LAYER 03 · ORCHESTRATION', '9 角色模型路由 + 免费替补回落', '统一真源配置支持 auto/agy/codex 一键切换，修改前强制二次确认并自动备份，配额紧张时无缝回落。'],
   kb: ['LAYER 03 · KNOWLEDGE', 'Lark 云文档知识库编排', '复用已登录 lark-cli 发现 Wiki 空间，粘贴链接自动识别类型，点击胶囊按角色细粒度授权。'],
@@ -380,11 +380,11 @@ function copyCmd(txt) {
   const seg = (location.pathname || '').split('/').filter(Boolean)[0] || 'persona-lark-studio';
   if (!m) return;
   const repoBase = `https://github.com/${m[1]}/${seg}`;
-  const relBase = `${repoBase}/releases/download/v1.0.0`;
+  const relBase = `${repoBase}/releases/download/v1.0.1`;
   const setHref = (id, href) => { const el = document.getElementById(id); if (el) { el.href = href; el.target = '_blank'; el.rel = 'noopener'; } };
-  setHref('dl-macos', `${relBase}/PersonaLarkStudio-v1.0.0-macos-arm64.dmg`);
-  setHref('dl-linux-amd64', `${relBase}/PersonaLarkStudio-v1.0.0-linux-amd64.tar.gz`);
-  setHref('dl-release', `${repoBase}/releases/tag/v1.0.0`);
+  setHref('dl-macos', `${relBase}/PersonaLarkStudio-v1.0.1-macos-arm64.dmg`);
+  setHref('dl-linux-amd64', `${relBase}/PersonaLarkStudio-v1.0.1-linux-amd64.tar.gz`);
+  setHref('dl-release', `${repoBase}/releases/tag/v1.0.1`);
   setHref('gh-repo-link', repoBase);
   setHref('gh-issues-link', `${repoBase}/issues`);
 })();

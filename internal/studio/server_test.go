@@ -140,4 +140,24 @@ func TestStudioEndToEndWorkflowsAndNoPlaintextLeak(t *testing.T) {
 	if tr.Code != http.StatusOK || !strings.Contains(tr.Body.String(), `"resolved_count":1`) {
 		t.Fatalf("triage run unexpected output: %d %s", tr.Code, tr.Body.String())
 	}
+
+	// Built-in schedules endpoint exposes all 5 scheduled tasks
+	sc := doReq(h, "GET", "/api/schedules", "127.0.0.1:18770", "", tok, nil)
+	if sc.Code != http.StatusOK || !strings.Contains(sc.Body.String(), `"morning_triage"`) || !strings.Contains(sc.Body.String(), `"pg_backup"`) {
+		t.Fatalf("schedules endpoint failed: %d %s", sc.Code, sc.Body.String())
+	}
+
+	// P0 incident alert webhook endpoint records read-only alert
+	al := doReq(h, "POST", "/api/alerts/incident", "127.0.0.1:18770", "http://127.0.0.1:18770", tok, map[string]any{
+		"severity": "P0", "title": "Gateway timeout", "scope": "/health", "push_to_lark": false,
+	})
+	if al.Code != http.StatusOK || !strings.Contains(al.Body.String(), `"ok":true`) {
+		t.Fatalf("incident alert endpoint failed: %d %s", al.Code, al.Body.String())
+	}
+
+	// Reset quota back to live sampling mode
+	rst := doReq(h, "POST", "/api/quota/simulate", "127.0.0.1:18770", "http://127.0.0.1:18770", tok, map[string]any{"reset_live": true})
+	if rst.Code != http.StatusOK || !strings.Contains(rst.Body.String(), `"simulated":false`) {
+		t.Fatalf("quota reset_live failed: %d %s", rst.Code, rst.Body.String())
+	}
 }

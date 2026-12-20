@@ -273,3 +273,66 @@ func nonEmpty(s, fallback string) string {
 	}
 	return s
 }
+
+func (a *app) mcpNamespace(_ context.Context, method string, raw json.RawMessage) (any, error) {
+	if method != "call" {
+		return nil, &ext.Error{Code: wire.ErrorCodeUnknownMethod, Message: "不支持的方法：" + method}
+	}
+	var p wire.MCPToolCallParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &ext.Error{Code: "invalid", Message: "参数格式无效"}
+	}
+	cfg, st, configured := a.loadData()
+	switch string(p.Contribution) {
+	case "larkstudio_knowledge_list":
+		var args struct {
+			Role string `json:"role"`
+		}
+		if len(p.Args) > 0 {
+			_ = json.Unmarshal(p.Args, &args)
+		}
+		wantRole := strings.ToLower(strings.TrimSpace(args.Role))
+		var lines []string
+		for _, k := range cfg.Knowledge {
+			if !k.Enabled {
+				continue
+			}
+			if wantRole != "" && !hasRole(k.Roles, wantRole) {
+				continue
+			}
+			ref := nonEmpty(k.URL, k.Token)
+			lines = append(lines, fmt.Sprintf("- [%s] %s | ref=%s | roles=%s", k.Type, k.Title, ref, strings.Join(k.Roles, ",")))
+		}
+		if len(lines) == 0 {
+			return wire.MCPToolCallResult{Text: "当前角色下没有已授权的 Lark 知识源。"}, nil
+		}
+		header := "已授权 Lark 知识源清单："
+		if wantRole != "" {
+			header = fmt.Sprintf("角色 %s 已授权的 Lark 知识源（共 %d 项）：", wantRole, len(lines))
+		}
+		return wire.MCPToolCallResult{Text: header + "\n" + strings.Join(lines, "\n")}, nil
+
+	case "larkstudio_status":
+		pending := 0
+		for _, it := range st.TriageItems {
+			if it.Category == "decision" && !it.Executed {
+				pending++
+			}
+		}
+		text := fmt.Sprintf("Persona Lark Studio 状态：configured=%v, routing_mode=%s, knowledge_sources=%d, pending_decisions=%d, total_tasks=%d",
+			configured, cfg.Models.Mode, len(cfg.Knowledge), pending, len(st.Tasks))
+		return wire.MCPToolCallResult{Text: text}, nil
+
+	default:
+		return nil, &ext.Error{Code: wire.ErrorCodeNoContribution, Message: "未注册的工具：" + string(p.Contribution)}
+	}
+}
+
+func hasRole(roles []string, want string) bool {
+	for _, r := range roles {
+		if strings.EqualFold(strings.TrimSpace(r), want) {
+			return true
+		}
+	}
+	return false
+}

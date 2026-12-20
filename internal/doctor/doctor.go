@@ -61,16 +61,20 @@ func Run(ctx context.Context, cfg *config.Config, vault *secrets.Vault) Report {
 		})
 	}
 
-	// 3. Dual-Bot isolation
+	// 3. Dual-Bot isolation + lark-cli profile readiness
+	cmdProfOK, _ := lark.CheckCLIProfile(ctx, cfg.LarkBin, cfg.CommandBot.Profile)
+	digProfOK, _ := lark.CheckCLIProfile(ctx, cfg.LarkBin, cfg.DigestBot.Profile)
 	switch {
 	case cfg.CommandBot.AppID == "" && cfg.DigestBot.AppID == "":
-		items = append(items, CheckItem{ID: "dual_bot", Name: "飞书双 Bot 读写分轨", Status: "warn", Detail: "尚未绑定指挥 Bot 与只读日报 Bot（可在向导步骤 3 完成）"})
+		items = append(items, CheckItem{ID: "dual_bot", Name: "飞书双 Bot 读写分轨", Status: "warn", Detail: "尚未绑定指挥 Bot 与只读日报 Bot（可在向导步骤 3 一键验真并写入 lark-cli）"})
 	case cfg.CommandBot.AppID != "" && cfg.DigestBot.AppID != "" && cfg.CommandBot.AppID == cfg.DigestBot.AppID:
 		items = append(items, CheckItem{ID: "dual_bot", Name: "飞书双 Bot 读写分轨", Status: "fail", Detail: "两个 Bot 共用了同一 AppID，未实现读写物理隔离"})
 	case cfg.CommandBot.AppID == "" || cfg.DigestBot.AppID == "":
 		items = append(items, CheckItem{ID: "dual_bot", Name: "飞书双 Bot 读写分轨", Status: "warn", Detail: "仅绑定了 1 个 Bot，建议补全只读日报 Bot 防刷屏"})
+	case !cmdProfOK || !digProfOK:
+		items = append(items, CheckItem{ID: "dual_bot", Name: "飞书双 Bot 读写分轨", Status: "warn", Detail: fmt.Sprintf("AppID 已分轨，但 lark-cli profile 尚未全部初始化（指挥=%v，日报=%v）", cmdProfOK, digProfOK)})
 	default:
-		items = append(items, CheckItem{ID: "dual_bot", Name: "飞书双 Bot 读写分轨", Status: "ok", Detail: "指挥 Bot 与只读日报 Bot 已物理分轨"})
+		items = append(items, CheckItem{ID: "dual_bot", Name: "飞书双 Bot 读写分轨", Status: "ok", Detail: "指挥 Bot 与只读日报 Bot 已物理分轨且 lark-cli profile 均已就绪"})
 	}
 
 	// 4. Secret vault protection

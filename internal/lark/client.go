@@ -414,6 +414,61 @@ func (s *EventStream) runOnce(ctx context.Context, handler func(map[string]any))
 	return waitErr
 }
 
+// InitCLIProfile binds a named lark-cli profile non-interactively via --app-secret-stdin
+// so the App Secret never appears in process arguments or logs.
+func InitCLIProfile(ctx context.Context, bin, profile, domain, appID, appSecret string) error {
+	if strings.TrimSpace(bin) == "" {
+		bin = "lark-cli"
+	}
+	profile = strings.TrimSpace(profile)
+	appID = strings.TrimSpace(appID)
+	appSecret = strings.TrimSpace(appSecret)
+	if profile == "" || appID == "" || appSecret == "" {
+		return errors.New("profile、app_id 与 app_secret 均不能为空")
+	}
+	brand := "lark"
+	if strings.TrimSpace(domain) == "feishu.cn" {
+		brand = "feishu"
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, bin,
+		"--profile", profile,
+		"config", "init",
+		"--app-id", appID,
+		"--app-secret-stdin",
+		"--brand", brand,
+		"--force-init",
+	)
+	cmd.Stdin = strings.NewReader(appSecret + "\n")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("初始化 lark-cli profile %q 失败：%s", profile, redact.Text(err.Error()+" "+string(out), appSecret))
+	}
+	return nil
+}
+
+// CheckCLIProfile inspects whether a named lark-cli profile is configured and readable.
+func CheckCLIProfile(ctx context.Context, bin, profile string) (bool, string) {
+	if strings.TrimSpace(bin) == "" {
+		bin = "lark-cli"
+	}
+	if strings.TrimSpace(profile) == "" {
+		return false, "未设置 profile 名称"
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(runCtx, bin, "--profile", profile, "config", "show").CombinedOutput()
+	if err != nil {
+		return false, "尚未在 lark-cli 中初始化该 profile"
+	}
+	txt := strings.TrimSpace(string(out))
+	if txt == "" || strings.Contains(strings.ToLower(txt), "not configured") {
+		return false, "profile 未完成配置"
+	}
+	return true, "lark-cli profile 已就绪"
+}
+
 // RecommendedScopesJSON returns minimal Feishu/Lark Open Platform scope JSON for Command & Digest bots.
 func RecommendedScopesJSON() map[string]any {
 	return map[string]any{

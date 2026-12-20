@@ -145,9 +145,9 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
           <div class="kpi-sub" id="kpi-persona">正在探测 Persona Hub…</div>
         </div>
         <div class="card">
-          <div class="kpi-label">主模型配额余量</div>
-          <div class="kpi-val" id="kpi-quota">87%</div>
-          <div class="kpi-sub" id="kpi-fallback">自动回落免费替补：待命</div>
+          <div class="kpi-label">主模型实时配额余量</div>
+          <div class="kpi-val" id="kpi-quota">--</div>
+          <div class="kpi-sub" id="kpi-fallback">正在读取 Persona 配额窗口…</div>
         </div>
         <div class="card">
           <div class="kpi-label">6-CLI 版本健康</div>
@@ -175,6 +175,13 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
           <div id="audit-list" style="max-height:220px;overflow:auto;font-size:12.5px"></div>
         </div>
       </div>
+      <div class="card">
+        <h3>后台内置定时任务（早晚报 / 周报 / PG 备份 / 6-CLI 巡检）</h3>
+        <table>
+          <thead><tr><th>任务</th><th>调度时间</th><th>状态</th><th>最近触发</th></tr></thead>
+          <tbody id="sched-tbody"></tbody>
+        </table>
+      </div>
     </section>
 
     <!-- 6-Step Wizard -->
@@ -195,6 +202,13 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
         <button class="wiz-step" data-step="6">6 体检发卡</button>
       </div>
       <div class="card" id="wiz-body"></div>
+      <div class="card">
+        <h3>后台内置定时任务（早晚报 / 周报 / PG 备份 / 6-CLI 巡检）</h3>
+        <table>
+          <thead><tr><th>任务</th><th>调度时间</th><th>状态</th><th>最近触发</th></tr></thead>
+          <tbody id="sched-tbody"></tbody>
+        </table>
+      </div>
     </section>
 
     <!-- Models -->
@@ -219,6 +233,13 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
         <table>
           <thead><tr><th>角色</th><th>提供商</th><th>模型标识</th><th>权限属性</th></tr></thead>
           <tbody id="models-tbody"></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h3>后台内置定时任务（早晚报 / 周报 / PG 备份 / 6-CLI 巡检）</h3>
+        <table>
+          <thead><tr><th>任务</th><th>调度时间</th><th>状态</th><th>最近触发</th></tr></thead>
+          <tbody id="sched-tbody"></tbody>
         </table>
       </div>
     </section>
@@ -249,6 +270,13 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
           <tbody id="kb-tbody"></tbody>
         </table>
       </div>
+      <div class="card">
+        <h3>后台内置定时任务（早晚报 / 周报 / PG 备份 / 6-CLI 巡检）</h3>
+        <table>
+          <thead><tr><th>任务</th><th>调度时间</th><th>状态</th><th>最近触发</th></tr></thead>
+          <tbody id="sched-tbody"></tbody>
+        </table>
+      </div>
     </section>
 
     <!-- CLIs -->
@@ -265,8 +293,15 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
       </div>
       <div class="card">
         <table>
-          <thead><tr><th>CLI</th><th>用途</th><th>当前版本</th><th>忙闲状态</th><th>操作</th></tr></thead>
+          <thead><tr><th>CLI</th><th>安装源与更新命令</th><th>当前版本</th><th>忙闲状态</th><th>操作</th></tr></thead>
           <tbody id="cli-tbody"></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h3>后台内置定时任务（早晚报 / 周报 / PG 备份 / 6-CLI 巡检）</h3>
+        <table>
+          <thead><tr><th>任务</th><th>调度时间</th><th>状态</th><th>最近触发</th></tr></thead>
+          <tbody id="sched-tbody"></tbody>
         </table>
       </div>
     </section>
@@ -283,11 +318,20 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
         </div>
       </div>
       <div class="card">
-        <h3>免费替补回落演练（拖动模拟剩余配额）</h3>
+        <h3>免费替补回落演练（拖动模拟剩余配额，不改真实采样）</h3>
         <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
-          <input type="range" id="quota-slider" min="0" max="100" value="87" style="width:260px">
-          <strong class="mono" id="quota-slider-val">87%</strong>
+          <input type="range" id="quota-slider" min="0" max="100" value="80" style="width:260px">
+          <strong class="mono" id="quota-slider-val">80%</strong>
+          <button class="btn" id="btn-quota-reset">恢复真实采样</button>
           <span id="quota-sim-out" style="color:var(--ink-2)"></span>
+        </div>
+      </div>
+      <div class="card">
+        <h3>P0 只读异常告警 Webhook 入口（POST /api/alerts/incident）</h3>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <input type="text" id="al-title" placeholder="告警标题（如：网关 5xx 突发）" style="flex:1;min-width:200px">
+          <input type="text" id="al-scope" placeholder="受影响接口/范围" style="flex:1;min-width:200px">
+          <button class="btn btn-danger" id="btn-alert-test">记录并演练只读告警</button>
         </div>
       </div>
       <div class="card">
@@ -295,6 +339,13 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
         <table>
           <thead><tr><th>文件名</th><th>大小</th><th>SHA-256 指纹</th><th>时间</th></tr></thead>
           <tbody id="bk-tbody"></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h3>后台内置定时任务（早晚报 / 周报 / PG 备份 / 6-CLI 巡检）</h3>
+        <table>
+          <thead><tr><th>任务</th><th>调度时间</th><th>状态</th><th>最近触发</th></tr></thead>
+          <tbody id="sched-tbody"></tbody>
         </table>
       </div>
     </section>
@@ -324,6 +375,13 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
             <button class="btn btn-dark" id="btn-save-cfg">原子保存设置</button>
           </div>
         </div>
+      </div>
+      <div class="card">
+        <h3>后台内置定时任务（早晚报 / 周报 / PG 备份 / 6-CLI 巡检）</h3>
+        <table>
+          <thead><tr><th>任务</th><th>调度时间</th><th>状态</th><th>最近触发</th></tr></thead>
+          <tbody id="sched-tbody"></tbody>
+        </table>
       </div>
     </section>
   </main>
@@ -396,8 +454,19 @@ async function loadOverview() {
     document.getElementById('vault-label').textContent = '密文保险箱：' + d.vault_backend;
     document.getElementById('kpi-svc').textContent = `${d.services_online} / ${d.services_total}`;
     document.getElementById('kpi-persona').textContent = d.persona_online ? `Persona ${d.persona_version} 在线` : 'Persona Hub 未在线（可在向导启动）';
-    document.getElementById('kpi-quota').textContent = `${d.quota.remaining_pct}%`;
-    document.getElementById('kpi-fallback').textContent = d.quota.fallback_active ? `已回落 → ${d.quota.active_fallback_model}` : `自动回落待命（阈值 ≤${d.quota.fallback_threshold_pct}%）`;
+    document.getElementById('kpi-quota').textContent = d.quota.remaining_pct >= 0 ? `${d.quota.remaining_pct}%` : '暂无采样';
+    const winTag = d.quota.simulated ? '模拟演练中' : (d.quota.window_label ? `真实采样 · ${d.quota.window_label}` : `来源：${d.quota.live_source || 'unavailable'}`);
+    document.getElementById('kpi-fallback').textContent = d.quota.fallback_active
+      ? `已回落 → ${d.quota.active_fallback_model}（${winTag}）`
+      : `${winTag} · 阈值 ≤${d.quota.fallback_threshold_pct}%`;
+    document.getElementById('sched-tbody').innerHTML = (d.schedules || []).map(sc => `
+      <tr>
+        <td><strong>${esc(sc.name)}</strong></td>
+        <td class="mono">${esc(sc.schedule)}</td>
+        <td><span class="pill ${sc.enabled ? 'pill-ok' : 'pill-warn'}">${sc.enabled ? '已启用' : '已停用'}</span></td>
+        <td class="mono">${esc(sc.last_run_on || '待首次触发')}</td>
+      </tr>
+    `).join('');
     document.getElementById('kpi-cli').textContent = `${d.clis_installed} / ${d.clis_total}`;
     document.getElementById('kpi-bk').textContent = d.backup_count;
 
@@ -512,6 +581,7 @@ async function renderWizard(step) {
       </div>
       <div class="form-row"><label>负责人 Open ID</label><input type="text" id="w-owner" placeholder="ou_xxxx（白名单，仅允许本人派活）"></div>
       <div class="form-row"><label>接收私聊 Chat ID</label><input type="text" id="w-chat" placeholder="oc_xxxx（用于早晚报与验收卡）"></div>
+      <div class="form-row"><label>联动 lark-cli Profile</label><label><input type="checkbox" id="w-syncli" checked> 保存时自动通过 --app-secret-stdin 写入指挥/日报两个 lark-cli profile</label></div>
       <details style="margin:10px 0"><summary style="cursor:pointer;font-weight:600">查看飞书开放平台最小 Scopes 模板 JSON</summary><pre class="code">${esc(JSON.stringify(sc.scopes, null, 2))}</pre></details>
       <div style="margin-top:14px;display:flex;justify-content:space-between">
         <button class="btn" onclick="renderWizard(2)">← 上一步</button>
@@ -585,6 +655,7 @@ window.saveBots = async function() {
         digest_bot_secret: document.getElementById('w-dsec').value,
         owner_open_id: document.getElementById('w-owner').value,
         owner_chat_id: document.getElementById('w-chat').value,
+        sync_lark_cli: !!document.getElementById('w-syncli')?.checked,
       }
     });
     document.getElementById('w-csec').value = '';
@@ -717,7 +788,7 @@ async function loadCLIs() {
   document.getElementById('cli-tbody').innerHTML = d.items.map(c => `
     <tr>
       <td><strong>${esc(c.name)}</strong><div class="mono" style="font-size:11px;color:var(--ink-3)">${esc(c.binary)}</div></td>
-      <td>${esc(c.role_hint)}</td>
+      <td><div><span class="pill pill-accent">${esc(c.install_source || '未安装')}</span> ${esc(c.role_hint)}</div><div class="mono" style="font-size:11px;color:var(--ink-3);margin-top:3px">${esc(c.update_preview || '-')}</div></td>
       <td class="mono">${esc(c.version || '未安装')}</td>
       <td><span class="pill ${c.busy ? 'pill-warn' : (c.installed ? 'pill-ok' : 'pill-err')}">${c.busy ? '繁忙(将跳过)' : (c.installed ? '空闲就绪' : '缺失')}</span></td>
       <td><button class="btn" onclick="updateCLI('${esc(c.id)}', false)">安全更新</button></td>
@@ -759,6 +830,24 @@ document.getElementById('quota-slider').oninput = async (ev) => {
     document.getElementById('quota-sim-out').textContent = r.second_fallback
       ? `⚡ 已触发免费替补回落 → second_review: ${r.second_review.provider}/${r.second_review.model}`
       : `✓ 配额充足 → second_review: ${r.second_review.provider}/${r.second_review.model}`;
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+document.getElementById('btn-quota-reset').onclick = async () => {
+  try {
+    const r = await api('/api/quota/simulate', { method: 'POST', body: { reset_live: true } });
+    document.getElementById('quota-sim-out').textContent = r.quota.remaining_pct >= 0
+      ? `已恢复真实采样（${r.quota.window_label || r.quota.live_source}：${r.quota.remaining_pct}%）`
+      : '已恢复真实采样模式（本机暂无配额窗口数据）';
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+document.getElementById('btn-alert-test').onclick = async () => {
+  const title = document.getElementById('al-title').value.trim() || '网关 5xx 异常演练';
+  const scope = document.getElementById('al-scope').value.trim() || 'GET /api/v1/health（只读排障演练）';
+  try {
+    const r = await api('/api/alerts/incident', { method: 'POST', body: { severity: 'P0', title, scope, push_to_lark: false } });
+    toast(r.message);
     loadOverview();
   } catch (e) { toast(e.message); }
 };

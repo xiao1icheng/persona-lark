@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -309,5 +310,21 @@ func TestAdversarialStopCardPreservesStoppedStatus(t *testing.T) {
 	rec, _ := st.GetTask(tid)
 	if rec.Status != "stopped" {
 		t.Fatalf("expected stopped status to be preserved after stop card, got %q", rec.Status)
+	}
+}
+
+func TestKBInjectionRespectsRoleIsolation(t *testing.T) {
+	fp := &fakePersona{workDelay: 10 * time.Millisecond, finalText: "ok"}
+	eng, _, _, _ := newTestEngine(t, fp, true)
+	eng.cfg.Knowledge = []config.KnowledgeSource{
+		{ID: "k1", Title: "研发规范库", Type: "wiki_space", Token: "sp_dev", Roles: []string{"main", "worker"}, Enabled: true},
+		{ID: "k2", Title: "仅日报摘要文档", Type: "docx", Token: "doc_digest", Roles: []string{"digest"}, Enabled: true},
+	}
+	prompt := eng.buildInitialPrompt("/tmp/ws", "帮我查规范")
+	if !strings.Contains(prompt, "研发规范库") {
+		t.Fatalf("expected authorized main KB in prompt, got: %s", prompt)
+	}
+	if strings.Contains(prompt, "仅日报摘要文档") {
+		t.Fatalf("unauthorized digest-only KB leaked into main prompt: %s", prompt)
 	}
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark-studio/internal/kb"
 	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
 	"github.com/xiao1icheng/persona-lark-studio/internal/store"
@@ -384,7 +385,7 @@ func (e *Engine) runTask(rec store.TaskRecord, prompt string) {
 	var err error
 	wasNew := rec.PersonaSessionID == "" || rec.PersonaMachineID == ""
 	if wasNew {
-		fullPrompt := fmt.Sprintf("[飞书任务｜工作目录：%s]\n%s\n\n任务内容：\n%s", rec.CWD, e.cfg.PromptTemplate, prompt)
+		fullPrompt := e.buildInitialPrompt(rec.CWD, prompt)
 		rec.PersonaMachineID, rec.PersonaSessionID, err = e.persona.StartConversation(ctx, fullPrompt, clientMsgID)
 	} else {
 		err = e.persona.SendMessage(ctx, rec.PersonaMachineID, rec.PersonaSessionID, prompt, clientMsgID)
@@ -627,6 +628,24 @@ func (e *Engine) patchProgress(ctx context.Context, rec store.TaskRecord, curren
 	}
 	c := cards.ProgressCard(rec.Title, rec.Status, current, body, rec.TaskID, time.Since(rec.CreatedAt))
 	_ = e.commandBot.PatchCard(ctx, rec.ProgressCardID, c)
+}
+
+func (e *Engine) buildInitialPrompt(cwd, userPrompt string) string {
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("[飞书任务｜工作目录：%s]\n%s\n", cwd, e.cfg.PromptTemplate))
+	if authKB := kb.FilterForRole(e.cfg.Knowledge, "main"); len(authKB) > 0 {
+		sb.WriteString("\n[已授权 Lark 知识库（角色：main，仅可读取以下授权范围）]\n")
+		for _, k := range authKB {
+			ref := k.URL
+			if ref == "" {
+				ref = k.Token
+			}
+			sb.WriteString(fmt.Sprintf("- [%s] %s (%s)\n", k.Type, k.Title, ref))
+		}
+	}
+	sb.WriteString("\n任务内容：\n")
+	sb.WriteString(userPrompt)
+	return sb.String()
 }
 
 func (e *Engine) isAuthorizedOwner(senderOpenID string) bool {

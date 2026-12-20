@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xiao1icheng/persona-lark-studio/internal/alerts"
 	"github.com/xiao1icheng/persona-lark-studio/internal/backup"
 	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
@@ -29,6 +30,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/models"
 	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+	"github.com/xiao1icheng/persona-lark-studio/internal/scheduler"
 	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
 	"github.com/xiao1icheng/persona-lark-studio/internal/service"
 	"github.com/xiao1icheng/persona-lark-studio/internal/store"
@@ -49,7 +51,7 @@ type Server struct {
 	sessionToken string
 	binPath      string
 	presetsDir   string
-	quotaPct     int
+	simQuotaPct  int // < 0 means use real Persona quota windows (never fake)
 }
 
 // NewServer initializes the local Studio control center server.
@@ -67,7 +69,7 @@ func NewServer(version string, cfg *config.Config, vault *secrets.Vault, st *sto
 		sessionToken: hex.EncodeToString(tokBytes),
 		binPath:      binPath,
 		presetsDir:   presetsDir,
-		quotaPct:     87,
+		simQuotaPct:  -1,
 	}, nil
 }
 
@@ -106,6 +108,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/doctor", s.authed(s.handleDoctor))
 	mux.HandleFunc("/api/doctor/test-card", s.authed(s.handleDoctorTestCard))
 	mux.HandleFunc("/api/triage/run", s.authed(s.handleTriageRun))
+	mux.HandleFunc("/api/schedules", s.authed(s.handleSchedules))
+	mux.HandleFunc("/api/alerts/incident", s.authed(s.handleAlertIncident))
 	mux.HandleFunc("/api/backups", s.authed(s.handleBackupsList))
 	mux.HandleFunc("/api/backups/run", s.authed(s.handleBackupsRun))
 	mux.HandleFunc("/api/presets", s.authed(s.handlePresetsList))
@@ -182,10 +186,48 @@ func (s *Server) authed(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) resolveQuota(ctx context.Context, cfg *config.Config, pc *persona.Client) (models.QuotaSnapshot, persona.UsageSummary) {
+	usage := pc.GetUsage(ctx, cfg.PersonaHome)
+	s.mu.Lock()
+	sim := s.simQuotaPct
+	s.mu.Unlock()
+	if sim >= 0 {
+		q := models.BuildQuotaSnapshot(cfg.Models, sim)
+		q.LiveSource = "simulation"
+		q.Simulated = true
+		return q, usage
+	}
+	wantProvider := "agy"
+	if cfg.Models.Mode == "codex" {
+		wantProvider = "codex"
+	}
+	var picked *persona.QuotaWindow
+	for i := range usage.Windows {
+		w := &usage.Windows[i]
+		if w.Provider == wantProvider {
+			if picked == nil || w.WindowMinutes < picked.WindowMinutes {
+				picked = w
+			}
+		}
+	}
+	if picked == nil && len(usage.Windows) > 0 {
+		picked = &usage.Windows[0]
+	}
+	if picked == nil {
+		q := models.BuildQuotaSnapshot(cfg.Models, -1)
+		q.LiveSource = usage.Source
+		return q, usage
+	}
+	q := models.BuildQuotaSnapshot(cfg.Models, picked.RemainingPct)
+	q.LiveSource = usage.Source
+	q.WindowLabel = fmt.Sprintf("%s %s", picked.Provider, picked.Label)
+	q.ResetsAt = picked.ResetsAt
+	return q, usage
+}
+
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	cfg := *s.cfg
-	qPct := s.quotaPct
 	s.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -193,13 +235,16 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 	personaOnline := false
 	personaVer := ""
-	if pc, err := persona.NewFromConfig(&cfg); err == nil {
-		if h, err := pc.Health(ctx); err == nil && h.OK {
+	var pc *persona.Client
+	if c, err := persona.NewFromConfig(&cfg); err == nil {
+		pc = c
+		if h, err := c.Health(ctx); err == nil && h.OK {
 			personaOnline = true
 			personaVer = h.Version
 		}
 	}
 
+	quotaSnap, usageSum := s.resolveQuota(ctx, &cfg, pc)
 	services := service.ProbeAll(ctx, &cfg, personaOnline)
 	onlineServices := 0
 	for _, sv := range services {
@@ -216,6 +261,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	snaps, _ := backup.ListSnapshots(cfg.Backup.BackupDir)
 	vaultMeta := s.vault.Status([]string{"command_bot_secret", "digest_bot_secret", "tracker_token"})
+	scheds := scheduler.New(&cfg, s.store, scheduler.JobHandlers{}).ListStatus()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
@@ -227,7 +273,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"services_total":   len(services),
 		"clis_installed":   cliInstalled,
 		"clis_total":       len(clis),
-		"quota":            models.BuildQuotaSnapshot(cfg.Models, qPct),
+		"quota":            quotaSnap,
+		"usage":            usageSum,
+		"schedules":        scheds,
 		"models":           cfg.Models,
 		"knowledge_count":  len(cfg.Knowledge),
 		"backup_count":     len(snaps),
@@ -314,6 +362,7 @@ func (s *Server) handleBotSave(w http.ResponseWriter, r *http.Request) {
 		DigestBotSecret  string           `json:"digest_bot_secret"`
 		OwnerOpenID      string           `json:"owner_open_id"`
 		OwnerChatID      string           `json:"owner_chat_id"`
+		SyncLarkCLI      bool             `json:"sync_lark_cli"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
@@ -373,11 +422,30 @@ func (s *Server) handleBotSave(w http.ResponseWriter, r *http.Request) {
 	}
 	*s.cfg = next
 	s.mu.Unlock()
+
+	var cliSyncNotes []string
+	if req.SyncLarkCLI {
+		if strings.TrimSpace(req.CommandBotSecret) != "" && next.CommandBot.AppID != "" {
+			if err := lark.InitCLIProfile(r.Context(), next.LarkBin, next.CommandBot.Profile, next.CommandBot.Domain, next.CommandBot.AppID, req.CommandBotSecret); err != nil {
+				cliSyncNotes = append(cliSyncNotes, "指挥 Bot lark-cli 绑定失败："+err.Error())
+			} else {
+				cliSyncNotes = append(cliSyncNotes, "已写入 lark-cli profile: "+next.CommandBot.Profile)
+			}
+		}
+		if strings.TrimSpace(req.DigestBotSecret) != "" && next.DigestBot.AppID != "" {
+			if err := lark.InitCLIProfile(r.Context(), next.LarkBin, next.DigestBot.Profile, next.DigestBot.Domain, next.DigestBot.AppID, req.DigestBotSecret); err != nil {
+				cliSyncNotes = append(cliSyncNotes, "日报 Bot lark-cli 绑定失败："+err.Error())
+			} else {
+				cliSyncNotes = append(cliSyncNotes, "已写入 lark-cli profile: "+next.DigestBot.Profile)
+			}
+		}
+	}
 	_ = s.store.AddAudit("bot_save", "已更新飞书双 Bot 配置（密钥已加密落盘，绝不明文保存）")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":     true,
-		"backup": bak,
-		"vault":  s.vault.Status([]string{"command_bot_secret", "digest_bot_secret"}),
+		"ok":             true,
+		"backup":         bak,
+		"vault":          s.vault.Status([]string{"command_bot_secret", "digest_bot_secret"}),
+		"cli_sync_notes": cliSyncNotes,
 	})
 }
 
@@ -483,16 +551,27 @@ func (s *Server) handleKBSave(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "items": items, "backup": bak})
 }
 
-func (s *Server) handleModelsGet(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleModelsGet(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	m := s.cfg.Models
-	qPct := s.quotaPct
+	cfg := *s.cfg
 	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	var pc *persona.Client
+	var personaRoles *persona.ModelRolesSnapshot
+	if c, err := persona.NewFromConfig(&cfg); err == nil {
+		pc = c
+		if snap, err := c.GetModelRoles(ctx); err == nil {
+			personaRoles = snap
+		}
+	}
+	q, _ := s.resolveQuota(ctx, &cfg, pc)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":     true,
-		"models": m,
-		"drift":  models.CheckDrift(m),
-		"quota":  models.BuildQuotaSnapshot(m, qPct),
+		"ok":            true,
+		"models":        cfg.Models,
+		"drift":         models.CheckDrift(cfg.Models),
+		"quota":         q,
+		"persona_roles": personaRoles,
 	})
 }
 
@@ -522,18 +601,29 @@ func (s *Server) handleModelsMode(w http.ResponseWriter, r *http.Request) {
 	}
 	s.cfg.Models = next
 	bak, err := config.Save(s.cfg)
-	qPct := s.quotaPct
+	cfgCopy := *s.cfg
 	s.mu.Unlock()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	_ = s.store.AddAudit("model_mode", "切换模型路由模式为："+req.Mode)
+	syncedCount, personaSynced := 0, false
+	var pc *persona.Client
+	if c, cErr := persona.NewFromConfig(&cfgCopy); cErr == nil {
+		pc = c
+		if n, ok, _ := c.SyncRoleModelsToPersona(r.Context(), next.Roles); ok {
+			syncedCount, personaSynced = n, true
+		}
+	}
+	q, _ := s.resolveQuota(r.Context(), &cfgCopy, pc)
+	_ = s.store.AddAudit("model_mode", fmt.Sprintf("切换模型路由模式为：%s（Persona同步=%v）", req.Mode, personaSynced))
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":     true,
-		"models": next,
-		"backup": bak,
-		"quota":  models.BuildQuotaSnapshot(next, qPct),
+		"ok":             true,
+		"models":         next,
+		"backup":         bak,
+		"quota":          q,
+		"persona_synced": personaSynced,
+		"synced_count":   syncedCount,
 	})
 }
 
@@ -561,18 +651,29 @@ func (s *Server) handleModelsSave(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.cfg.Models = req.Models
 	bak, err := config.Save(s.cfg)
-	qPct := s.quotaPct
+	cfgCopy := *s.cfg
 	s.mu.Unlock()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	_ = s.store.AddAudit("model_save", "原子保存 9 角色模型路由矩阵（已自动备份历史版本）")
+	syncedCount, personaSynced := 0, false
+	var pc *persona.Client
+	if c, cErr := persona.NewFromConfig(&cfgCopy); cErr == nil {
+		pc = c
+		if n, ok, _ := c.SyncRoleModelsToPersona(r.Context(), req.Models.Roles); ok {
+			syncedCount, personaSynced = n, true
+		}
+	}
+	q, _ := s.resolveQuota(r.Context(), &cfgCopy, pc)
+	_ = s.store.AddAudit("model_save", fmt.Sprintf("原子保存 9 角色模型路由矩阵（Persona同步=%v，变更 %d 项）", personaSynced, syncedCount))
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":     true,
-		"models": req.Models,
-		"backup": bak,
-		"quota":  models.BuildQuotaSnapshot(req.Models, qPct),
+		"ok":             true,
+		"models":         req.Models,
+		"backup":         bak,
+		"quota":          q,
+		"persona_synced": personaSynced,
+		"synced_count":   syncedCount,
 	})
 }
 
@@ -582,21 +683,35 @@ func (s *Server) handleQuotaSimulate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		RemainingPct int `json:"remaining_pct"`
+		RemainingPct int  `json:"remaining_pct"`
+		ResetLive    bool `json:"reset_live"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RemainingPct < 0 || req.RemainingPct > 100 {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || (!req.ResetLive && (req.RemainingPct < 0 || req.RemainingPct > 100)) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "remaining_pct 需在 0~100 之间"})
 		return
 	}
 	s.mu.Lock()
-	s.quotaPct = req.RemainingPct
-	m := s.cfg.Models
+	if req.ResetLive {
+		s.simQuotaPct = -1
+	} else {
+		s.simQuotaPct = req.RemainingPct
+	}
+	cfgCopy := *s.cfg
 	s.mu.Unlock()
-	effSecond, fbSecond := models.ResolveEffectiveRole(m, "second_review", req.RemainingPct)
-	effDigest, fbDigest := models.ResolveEffectiveRole(m, "digest", req.RemainingPct)
+	var pc *persona.Client
+	if c, err := persona.NewFromConfig(&cfgCopy); err == nil {
+		pc = c
+	}
+	q, _ := s.resolveQuota(r.Context(), &cfgCopy, pc)
+	effPct := q.RemainingPct
+	if effPct < 0 {
+		effPct = 100
+	}
+	effSecond, fbSecond := models.ResolveEffectiveRole(cfgCopy.Models, "second_review", effPct)
+	effDigest, fbDigest := models.ResolveEffectiveRole(cfgCopy.Models, "digest", effPct)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
-		"quota":            models.BuildQuotaSnapshot(m, req.RemainingPct),
+		"quota":            q,
 		"second_review":    effSecond,
 		"second_fallback":  fbSecond,
 		"digest_effective": effDigest,
@@ -688,6 +803,7 @@ func (s *Server) handleTriageRun(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Items      []triage.RawInboxItem `json:"items"`
 		PushToChat bool                  `json:"push_to_chat"`
+		UsePersona bool                  `json:"use_persona"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
@@ -707,13 +823,52 @@ func (s *Server) handleTriageRun(w http.ResponseWriter, r *http.Request) {
 	if req.PushToChat && cfg.DigestBot.Enabled {
 		digestClient = lark.NewCLIClient(cfg.LarkBin, cfg.DigestBot.Profile)
 	}
-	runner := triage.NewRunner(&cfg, s.store, digestClient, nil)
+	var verifier triage.BatchVerifier
+	if req.UsePersona {
+		if pc, err := persona.NewFromConfig(&cfg); err == nil {
+			verifier = triage.NewPersonaBatchVerifier(pc, &cfg, time.Second)
+		}
+	}
+	runner := triage.NewRunner(&cfg, s.store, digestClient, verifier)
 	rep, err := runner.Run(r.Context(), req.Items, req.PushToChat)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": redact.Text(err.Error()), "report": rep})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "report": rep})
+}
+
+func (s *Server) handleSchedules(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	cfg := *s.cfg
+	s.mu.Unlock()
+	jobs := scheduler.New(&cfg, s.store, scheduler.JobHandlers{}).ListStatus()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "schedules": jobs})
+}
+
+func (s *Server) handleAlertIncident(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var payload alerts.IncidentPayload
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效告警 JSON"})
+		return
+	}
+	s.mu.Lock()
+	cfg := *s.cfg
+	s.mu.Unlock()
+	var digestClient *lark.CLIClient
+	if cfg.DigestBot.Enabled {
+		digestClient = lark.NewCLIClient(cfg.LarkBin, cfg.DigestBot.Profile)
+	}
+	res, err := alerts.HandleIncident(r.Context(), &cfg, s.store, digestClient, payload)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": redact.Text(err.Error()), "result": res})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleBackupsList(w http.ResponseWriter, _ *http.Request) {

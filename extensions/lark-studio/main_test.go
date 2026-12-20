@@ -13,6 +13,7 @@ import (
 
 func TestConformance(t *testing.T) {
 	exttest.Check(t, manifest, exttest.Serve(t, program()))
+	exttest.CheckMCPTools(t, manifest, exttest.Serve(t, program()))
 }
 
 func TestReadsStudioConfigAndSearchesKB(t *testing.T) {

@@ -33,3 +33,24 @@ func TestBusyCLIUpdateDeferredSafely(t *testing.T) {
 		t.Fatalf("expected updated when idle, got %+v invoked=%d", out2, invoked.Load())
 	}
 }
+
+func TestDetectInstallSourceChoosesRealChannel(t *testing.T) {
+	specs := DefaultSpecs()
+	var codexSpec, larkSpec Spec
+	for _, s := range specs {
+		if s.ID == "codex" {
+			codexSpec = s
+		}
+		if s.ID == "lark-cli" {
+			larkSpec = s
+		}
+	}
+	src, cmd := DetectInstallSource(codexSpec, "/opt/homebrew/Caskroom/codex/0.177.4/bin/codex")
+	if src != "homebrew-cask" || len(cmd) < 4 || cmd[0] != "brew" || cmd[3] != "codex" {
+		t.Fatalf("expected brew cask upgrade, got src=%s cmd=%v", src, cmd)
+	}
+	src2, cmd2 := DetectInstallSource(larkSpec, "/usr/local/lib/node_modules/@larksuite/cli/scripts/run.js")
+	if src2 != "npm" || len(cmd2) < 4 || cmd2[3] != "@larksuite/cli@latest" {
+		t.Fatalf("expected @larksuite/cli@latest npm upgrade, got src=%s cmd=%v", src2, cmd2)
+	}
+}
