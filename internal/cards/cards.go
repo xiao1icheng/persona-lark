@@ -169,3 +169,22 @@ func SmokeTestCard(botRole, version string) map[string]any {
 	)
 	return baseCard("Persona Lark Studio · 验收通过", "green", []map[string]any{md(body)})
 }
+
+// PrivateReply renders untrusted message content as plain text only.
+func PrivateReply(name, source, reply, key, status string, evidence ...string) map[string]any {
+	plain := func(s string) map[string]any {
+		return map[string]any{"tag": "div", "text": map[string]string{"tag": "plain_text", "content": s}}
+	}
+	if status != "" {
+		return baseCard("私聊 · "+name, "grey", []map[string]any{plain(status), plain(reply)})
+	}
+	note := ""
+	if len(evidence) > 0 {
+		note = evidence[0]
+	}
+	return baseCard("私聊待确认 · "+name, "blue", []map[string]any{
+		plain("对方消息\n" + source), plain("仅你可见 · 核对依据\n" + note), {"tag": "hr"}, plain("确认发送仅发送文字，不授权其他操作\n" + reply),
+		button("确认发送", map[string]any{"inbox": key, "choice": "send"}, "primary"),
+		button("忽略", map[string]any{"inbox": key, "choice": "skip"}, "default"),
+	})
+}

@@ -44,5 +44,23 @@ go build -o dist/persona-lark-studio ./cmd/persona-lark-studio
 
 ## 平台路线图
 
-- **v1.0**：macOS（arm64 / amd64）与 Linux（amd64 / arm64）原生完整支持。
-- **v1.1（规划）**：Windows 10/11 WSL2 自动引导模式。
+- **v1.1（当前）**：macOS（Apple Silicon / Intel）与 Linux（amd64 / arm64）原生完整支持，新增个人私聊确认回复、四级模型自动降级拟稿（Codex → Gemini → GLM → 本地 Qwen）与外置只读取证插件协议。
+- **v1.2（规划）**：Windows 10/11 WSL2 自动引导模式。
+
+## 个人私聊确认回复（v1.1 新增）
+
+运行 Studio 时设置 `STUDIO_INBOX_PROFILE` 为已登录的个人 Lark CLI profile（默认不开启，与 bridge 任务通道分离）。需要个人私聊搜索、读取、回复权限；机器人仅用于向本人发确认卡，并启用长连接回调 `card.action.trigger`（回调不可用时也可在本机 Studio 首页直接点确认/忽略）。
+
+```sh
+STUDIO_INBOX_PROFILE='<profile>' \
+STUDIO_INBOX_DRAFTER=auto \
+STUDIO_INBOX_SIMPLE=1 \
+./dist/persona-lark-studio studio
+```
+
+- **定时扫描与防漏**：每轮结束间隔 30 秒查一次（开 `STUDIO_INBOX_GET=1` 为 10 秒），首次从启用后开始，后续重叠查 5 分钟，断线最多补查 24 小时。
+- **自动 `Get` 收到表情**：设置 `STUDIO_INBOX_GET=1` 后，只对启动后最近 5 分钟内的新真人私聊以本人身份添加 `Get` 表情，先查原消息与已有表情再登记去重，结果不确定不重发。
+- **四级自动降级拟稿（`STUDIO_INBOX_DRAFTER=auto`）**：按 **Codex（`gpt-6.3-astra · xhigh`）→ Gemini（`agy` `gemini-4-neon-xhigh · xhigh`）→ GLM（`claude -p` 复用本机 `glm-settings.json`）→ 本地 Qwen（`llama-completion` `~/.persona-lark-studio/qwen.gguf` 离线兜底）** 顺序自动降级；也可指定逗号顺序或单一档位。所有档位仅通过 stdin 接收脱敏上下文（近 30 分钟最多 12 条 / 18 KB），禁用工具调用与联网并强校验真实模型标识；上游模型明确输出 `SKIP` 判不安全拟稿时立即终止提示人工处理，绝不降级硬编。生成后回读原聊，有变化自动丢弃。
+- **纯寒暄安全自动回复**：`STUDIO_INBOX_SIMPLE=1` 仅对启动后 2 分钟内的独立问候/致谢短句用固定文案自动回复，同一私聊 30 分钟最多一次；上下文含业务内容、引用/编辑、待审批草稿或结果不明时退回确认卡。
+- **外置只读取证插件（零侵入接入公司/团队系统）**：默认探测 `~/.persona-lark-studio/hooks/evidence`（或通过 `STUDIO_INBOX_EVIDENCE_HOOK` 指定），经 JSON stdin/stdout 返回只读核验依据与事实摘要供四级模型拟稿参考，不进 Git 仓、不暴露私有业务规则。示例脚本见 `templates/evidence-hook.example.sh`。
+- **强确认底线**：确认发送仅以本人身份回复文字，不执行派活、审批或线上变更；本机 `inbox.json` 权限 0600，保留约 25 小时，停止进程即停止监控。

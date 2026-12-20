@@ -138,6 +138,11 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
         </div>
       </div>
 
+      <div class="card" id="inbox" hidden style="margin-bottom:16px">
+        <h3>个人私聊 · 确认后以本人身份发送文字，不授权其他操作</h3>
+        <div class="kpi-sub" id="inbox-status"></div>
+        <div id="drafts"></div>
+      </div>
       <div class="grid-4">
         <div class="card">
           <div class="kpi-label">服务在线拓扑</div>
@@ -908,6 +913,42 @@ document.getElementById('btn-uninstall-svc').onclick = async () => {
   } catch (e) { toast(e.message); }
 };
 
+async function loadInbox() {
+  const status = document.getElementById('inbox-status');
+  try {
+    const data = await api('/api/inbox');
+    if (data.disabled) return;
+    document.getElementById('inbox').hidden = false;
+    const drafts = data.drafts || [];
+    const pending = drafts.filter(d => d.Status === 'pending');
+    status.textContent = data.warning || ('上次检查 ' + new Date(data.cursor).toLocaleString() + ' · ' + pending.length + ' 条待确认');
+    document.getElementById('drafts').replaceChildren(...[...pending,...drafts.filter(d=>d.Status!=='pending').slice(0,3)].map(d=>{
+      const box = document.createElement('div');
+      box.style.cssText='border-top:1px solid #ddd;margin-top:14px;white-space:pre-wrap;overflow-wrap:anywhere';
+      for (const text of [d.Name+' · '+new Date(d.Created).toLocaleString(),d.Preview,'仅你可见 · '+(d.Evidence || '旧版草稿已失效'),'拟回复  '+d.Reply]) {
+        const line=document.createElement('p');
+        line.textContent=text;
+        box.append(line);
+      }
+      if(d.Status!=='pending') box.append(d.Status);
+      else for(const [choice,label] of [['send','确认发送'],['skip','忽略']]) {
+        const b=document.createElement('button');
+        b.className=choice==='send'?'btn btn-accent':'btn';
+        b.textContent=label;
+        b.onclick=async()=>{
+          box.querySelectorAll('button').forEach(btn=>btn.disabled=true);
+          try {toast((await api('/api/inbox',{method:'POST',body:{key:d.Key,choice}})).status)}
+          catch(e){toast(e.message)}
+          await loadInbox();
+        };
+        box.append(b);
+      }
+      return box;
+    }));
+  } catch(e) {status.textContent=e.message}
+}
+loadInbox();
+setInterval(loadInbox,15000);
 loadOverview();
 </script>
 </body>

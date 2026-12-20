@@ -25,6 +25,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 	"github.com/xiao1icheng/persona-lark-studio/internal/doctor"
 	"github.com/xiao1icheng/persona-lark-studio/internal/envcheck"
+	"github.com/xiao1icheng/persona-lark-studio/internal/inbox"
 	"github.com/xiao1icheng/persona-lark-studio/internal/kb"
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
 	"github.com/xiao1icheng/persona-lark-studio/internal/models"
@@ -42,6 +43,7 @@ var webFS embed.FS
 
 // Server hosts the 127.0.0.1 Studio console protected by a per-launch random session token and Host/Origin checks.
 type Server struct {
+	Inbox        *inbox.Monitor
 	mu           sync.Mutex
 	version      string
 	cfg          *config.Config
@@ -86,6 +88,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/", fileServer)
 
 	// Protected API routes
+	mux.HandleFunc("/api/inbox", s.authed(s.handleInbox))
 	mux.HandleFunc("/api/overview", s.authed(s.handleOverview))
 	mux.HandleFunc("/api/env", s.authed(s.handleEnv))
 	mux.HandleFunc("/api/clis", s.authed(s.handleCLIs))
@@ -127,6 +130,14 @@ func (s *Server) ListenAndServe(ctx context.Context, port int) (string, error) {
 		return "", err
 	}
 	actualAddr := ln.Addr().String()
+	if profile := strings.TrimSpace(os.Getenv("STUDIO_INBOX_PROFILE")); profile != "" {
+		s.Inbox, err = inbox.Open(ctx, s.cfg.StudioHome, profile)
+		if err != nil {
+			ln.Close()
+			return "", err
+		}
+		go s.Inbox.Run(ctx)
+	}
 	srv := &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -1041,3 +1052,25 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 // ErrPortInUse is returned when the requested loopback port cannot be bound.
 var ErrPortInUse = errors.New("port already in use")
+
+func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
+	if s.Inbox == nil {
+		writeJSON(w, 200, map[string]bool{"disabled": true})
+		return
+	}
+	if r.Method == "GET" {
+		writeJSON(w, 200, s.Inbox.Snapshot())
+		return
+	}
+	var a struct{ Key, Choice string }
+	if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&a) != nil {
+		http.Error(w, "invalid decision", 400)
+		return
+	}
+	status, err := s.Inbox.Decide(r.Context(), a.Key, a.Choice, "")
+	if err != nil {
+		writeJSON(w, 409, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]string{"status": status})
+}

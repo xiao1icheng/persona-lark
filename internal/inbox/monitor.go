@@ -1,0 +1,449 @@
+package inbox
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
+	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
+	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+)
+
+type Draft struct {
+	Key, Chat, Source, Hash, Name, Preview, Reply, Card, Status, Evidence string
+	Created                                                               time.Time
+}
+type state struct {
+	Owner, Profile string
+	Start, Cursor  time.Time
+	Drafts         map[string]Draft
+	GetHandled     map[string]time.Time `json:",omitempty"`
+}
+type Monitor struct {
+	mu          sync.Mutex
+	cli         *lark.CLIClient
+	path        string
+	lock        *os.File
+	data        state
+	warning     string
+	getSince    time.Time
+	simpleSince time.Time
+	generate    func(context.Context, []lark.PrivateMessage) proposal
+}
+
+func Open(ctx context.Context, home, profile string) (*Monitor, error) {
+	m := &Monitor{path: filepath.Join(home, "inbox.json"), cli: lark.NewCLIClient("", profile), generate: generate}
+	owner, err := m.cli.User(ctx)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(m.path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if syscall.Flock(int(f.Fd()), syscall.LOCK_NB|syscall.LOCK_EX) != nil {
+		f.Close()
+		return nil, errors.New("私聊监控已在运行")
+	}
+	m.lock = f
+	b, err := os.ReadFile(m.path)
+	if os.IsNotExist(err) {
+		start := time.Now().Truncate(time.Second).Add(time.Second)
+		m.data = state{Owner: owner, Profile: profile, Start: start, Cursor: start, Drafts: map[string]Draft{}}
+		err = m.save()
+	} else if err == nil {
+		err = json.Unmarshal(b, &m.data)
+		if m.data.Owner != owner || m.data.Profile != profile || m.data.Drafts == nil || m.data.Start.IsZero() {
+			err = errors.New("私聊账号或状态异常，停止处理")
+		}
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if os.Getenv("STUDIO_INBOX_SIMPLE") == "1" {
+		m.simpleSince = time.Now()
+	}
+	if os.Getenv("STUDIO_INBOX_GET") == "1" {
+		m.getSince = time.Now()
+		if m.data.GetHandled == nil {
+			m.data.GetHandled = make(map[string]time.Time)
+		}
+	}
+	return m, nil
+}
+
+func (m *Monitor) save() error {
+	b, err := json.Marshal(m.data)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(m.path), ".inbox-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(b); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), m.path)
+}
+
+func (m *Monitor) Run(ctx context.Context) {
+	interval := 30 * time.Second
+	if !m.getSince.IsZero() {
+		interval = 10 * time.Second
+	}
+	stream := lark.EventStream{Profile: m.data.Profile, EventKey: "card.action.trigger"}
+	go stream.Run(ctx, func(ev map[string]any) { m.card(ctx, ev) })
+	for {
+		err := m.scan(ctx, time.Now().Truncate(time.Second))
+		m.mu.Lock()
+		m.warning = ""
+		if err != nil {
+			m.warning = err.Error()
+			log.Print("私聊扫描未完成，稍后重试")
+		}
+		m.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(interval):
+		}
+	}
+}
+
+func (m *Monitor) check(ctx context.Context) error {
+	if id, err := m.cli.User(ctx); err != nil || id != m.data.Owner {
+		return errors.New("用户身份不可用或已切换")
+	}
+	return nil
+}
+
+func fingerprint(msg lark.PrivateMessage) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join([]string{msg.ID, msg.Chat, msg.Sender.ID, msg.Kind, msg.Content}, "\x00"))))
+}
+
+func (m *Monitor) scan(ctx context.Context, now time.Time) error {
+	if err := m.check(ctx); err != nil {
+		return err
+	}
+	start := m.data.Cursor.Add(-5 * time.Minute)
+	if start.Before(m.data.Start) {
+		start = m.data.Start
+	}
+	if start.Before(now.Add(-24 * time.Hour)) {
+		start = now.Add(-24 * time.Hour)
+	}
+	if !start.Before(now) {
+		return nil
+	}
+	msgs, err := m.cli.SearchPrivate(ctx, start, now)
+	if err != nil {
+		return err
+	}
+	chats := map[string]bool{}
+	var incoming []lark.PrivateMessage
+	m.mu.Lock()
+	for k, d := range m.data.Drafts {
+		if d.Status == "pending" && d.Evidence == "" {
+			d.Status = "旧版草稿失效，未发送"
+			m.data.Drafts[k] = d
+			if d.Card != "" {
+				_ = m.cli.PatchCard(ctx, d.Card, cards.PrivateReply(d.Name, "", d.Reply, d.Key, d.Status))
+			}
+		}
+		if d.Status == "pending" && now.Sub(d.Created) > 24*time.Hour {
+			d.Status = "已过期，未发送"
+			m.data.Drafts[k] = d
+		}
+		if now.Sub(d.Created) > 25*time.Hour {
+			delete(m.data.Drafts, k)
+		}
+	}
+	for _, msg := range msgs {
+		if msg.Type != "p2p" || msg.Deleted || msg.Sender.Type != "user" || !strings.HasPrefix(msg.Sender.ID, "ou_") || !strings.HasPrefix(msg.ID, "om_") || !strings.HasPrefix(msg.Chat, "oc_") {
+			continue
+		}
+		if msg.Sender.ID == m.data.Owner {
+			for _, d := range m.data.Drafts {
+				if d.Chat == msg.Chat && d.Status == "pending" {
+					chats[msg.Chat] = true
+					break
+				}
+			}
+			continue
+		}
+		if !m.getSince.IsZero() && !msg.Sender.Agent && msg.Kind != "" && msg.Kind != "system" {
+			if _, ok := m.data.GetHandled[msg.ID]; !ok {
+				incoming = append(incoming, msg)
+			}
+		}
+		if _, ok := m.data.Drafts[msg.ID]; !ok {
+			chats[msg.Chat] = true
+		}
+	}
+	m.mu.Unlock()
+	for _, msg := range incoming {
+		if err := m.acknowledge(ctx, msg, now); err != nil {
+			log.Print("Get 表情未确认，继续处理草稿")
+		}
+	}
+	var issue error
+	for chat := range chats {
+		if err := m.prepare(ctx, chat, msgs); err != nil {
+			issue = err
+		}
+	}
+	if issue != nil {
+		return issue
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, t := range m.data.GetHandled {
+		if now.Sub(t) > 25*time.Hour {
+			delete(m.data.GetHandled, id)
+		}
+	}
+	m.data.Cursor = now
+	return m.save()
+}
+
+func (m *Monitor) prepare(ctx context.Context, chat string, msgs []lark.PrivateMessage) error {
+	history, err := m.cli.Recent(ctx, chat)
+	if err != nil {
+		return err
+	}
+	last := history[0]
+	if last.Sender.ID == m.data.Owner {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for id, d := range m.data.Drafts {
+			if d.Chat == chat && d.Status == "pending" {
+				d.Status = "你已回复，未代发"
+				m.data.Drafts[id] = d
+				if d.Card != "" {
+					_ = m.cli.PatchCard(ctx, d.Card, cards.PrivateReply(d.Name, "", d.Reply, d.Key, d.Status))
+				}
+			}
+		}
+		return m.save()
+	}
+	if last.Deleted || last.Sender.Agent || last.Sender.Type != "user" || !slices.ContainsFunc(msgs, func(v lark.PrivateMessage) bool {
+		return v.Type == "p2p" && v.Sender.Type == "user" && strings.HasPrefix(v.ID, "om_") && v.ID == last.ID && v.Chat == chat && v.Sender.ID == last.Sender.ID && strings.HasPrefix(v.Sender.ID, "ou_") && !v.Deleted
+	}) {
+		return nil
+	}
+	m.mu.Lock()
+	_, exists := m.data.Drafts[last.ID]
+	m.mu.Unlock()
+	if exists {
+		return nil
+	}
+	simple := simpleReply(history, m.data.Owner)
+	if !slices.ContainsFunc(msgs, func(msg lark.PrivateMessage) bool {
+		return msg.Type == "p2p" && !msg.Deleted && !msg.Updated && !msg.Sender.Agent && msg.Sender.Type == "user" && fingerprint(msg) == fingerprint(last)
+	}) {
+		simple = ""
+	}
+	for i, msg := range history {
+		if msg.Sender.ID != last.Sender.ID && msg.Sender.ID != m.data.Owner {
+			history = history[:i]
+			break
+		}
+	}
+	var draft proposal
+	if simple != "" {
+		draft = proposal{simple, "独立寒暄或致谢。"}
+	} else {
+		draft = m.generate(ctx, history)
+	}
+	if draft.Evidence == "" {
+		return errors.New("缺少拟稿或依据")
+	}
+	nonce := make([]byte, 16)
+	if _, err = rand.Read(nonce); err != nil {
+		return err
+	}
+	name := last.Sender.Name
+	if name == "" {
+		name = "联系人 " + last.Sender.ID[max(0, len(last.Sender.ID)-5):]
+	}
+	preview := redact.Text(last.Content)
+	if last.Kind != "text" && last.Kind != "post" {
+		preview = "[" + last.Kind + "]"
+	}
+	if r := []rune(preview); len(r) > 500 {
+		preview = string(r[:500]) + "…"
+	}
+	d := Draft{Key: hex.EncodeToString(nonce), Name: name, Chat: chat, Source: last.ID, Hash: fingerprint(last), Preview: preview, Reply: draft.Reply, Evidence: draft.Evidence, Created: time.Now(), Status: "pending"}
+	cardStatus := ""
+	if draft.Reply == "" {
+		d.Status = draft.Evidence
+		cardStatus = d.Status
+	}
+	if simple == "" && hasModelDrafter() {
+		current, e := m.cli.Recent(ctx, chat)
+		if e != nil {
+			return e
+		}
+		if current[0].Deleted || fingerprint(current[0]) != d.Hash {
+			return nil
+		}
+	}
+	if err = m.check(ctx); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.data.Drafts[last.ID]; exists {
+		return nil
+	}
+	if simple != "" && m.allowSimple(ctx, history, simple) {
+		d.Evidence = "自动回复 · 仅独立寒暄或致谢。"
+		return m.sendLocked(ctx, &d, "已自动回复")
+	}
+	for id, prev := range m.data.Drafts {
+		if prev.Chat == chat && prev.Status == "pending" {
+			prev.Status = "新消息已到，草稿失效"
+			m.data.Drafts[id] = prev
+			if prev.Card != "" {
+				_ = m.cli.PatchCard(ctx, prev.Card, cards.PrivateReply(prev.Name, "", prev.Reply, prev.Key, prev.Status))
+			}
+		}
+	}
+	m.data.Drafts[last.ID] = d
+	if err = m.save(); err != nil {
+		delete(m.data.Drafts, last.ID)
+		return err
+	}
+	d.Card, err = m.cli.PrivateCard(ctx, m.data.Owner, "card-"+d.Key, cards.PrivateReply(name, preview, d.Reply, d.Key, cardStatus, d.Evidence))
+	m.data.Drafts[last.ID] = d
+	if saveErr := m.save(); saveErr != nil {
+		return saveErr
+	}
+	return err
+}
+
+func (m *Monitor) card(ctx context.Context, ev map[string]any) {
+	if ev["operator_id"] != m.data.Owner || ev["action_tag"] != "button" || ev["type"] != "card.action.trigger" {
+		return
+	}
+	var action struct{ Inbox, Choice string }
+	raw, _ := ev["action_value"].(string)
+	id, _ := ev["message_id"].(string)
+	if id == "" || json.Unmarshal([]byte(raw), &action) != nil || action.Inbox == "" {
+		return
+	}
+	if _, err := m.Decide(ctx, action.Inbox, action.Choice, id); err != nil {
+		log.Print("私聊确认未完成，请检查 Studio")
+	}
+}
+
+func (m *Monitor) Decide(ctx context.Context, key, choice, card string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, d := range m.data.Drafts {
+		if key == "" || d.Key != key || card != "" && d.Card != card || d.Status != "pending" {
+			continue
+		}
+		switch choice {
+		case "skip":
+			d.Status = "已忽略"
+		case "send":
+			if d.Evidence == "" || d.Reply == "" {
+				return "", errors.New("旧版草稿失效，未发送")
+			}
+			if err := m.check(ctx); err != nil {
+				return "", err
+			}
+			recent, err := m.cli.Recent(ctx, d.Chat)
+			if err != nil {
+				return "", err
+			}
+			if time.Since(d.Created) > 24*time.Hour || recent[0].Deleted || fingerprint(recent[0]) != d.Hash {
+				d.Status = "消息已变化或过期，未发送"
+			} else {
+				if err = m.sendLocked(ctx, &d, "已发送"); err != nil {
+					return "", err
+				}
+			}
+		default:
+			return "", errors.New("无效操作")
+		}
+		m.data.Drafts[id] = d
+		if err := m.save(); err != nil {
+			return "", err
+		}
+		if d.Card != "" {
+			if err := m.cli.PatchCard(ctx, d.Card, cards.PrivateReply(d.Name, "", d.Reply, key, d.Status)); err != nil {
+				log.Print("私聊卡片状态更新失败")
+			}
+		}
+		return d.Status, nil
+	}
+	return "", errors.New("草稿已处理或失效")
+}
+
+func (m *Monitor) Snapshot() any {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var list []Draft
+	for _, d := range m.data.Drafts {
+		list = append(list, d)
+	}
+	slices.SortFunc(list, func(a, b Draft) int { return b.Created.Compare(a.Created) })
+	return map[string]any{"drafts": list, "warning": m.warning, "cursor": m.data.Cursor}
+}
+
+// Claim each message before the external write. A timeout or a restart must never
+// re-add a reaction that the owner removed.
+func (m *Monitor) acknowledge(ctx context.Context, msg lark.PrivateMessage, now time.Time) error {
+	since := now.Add(-5 * time.Minute)
+	if since.Before(m.getSince) {
+		since = m.getSince
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	needed, err := m.cli.GetNeeded(ctx, msg, m.data.Owner, since)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if _, done := m.data.GetHandled[msg.ID]; done {
+		m.mu.Unlock()
+		return nil
+	}
+	m.data.GetHandled[msg.ID] = now
+	if needed {
+		err = m.save()
+	}
+	m.mu.Unlock()
+	if err != nil || !needed {
+		return err
+	}
+	if err = m.check(ctx); err != nil {
+		return err
+	}
+	return m.cli.AddGet(ctx, msg.ID, m.data.Owner)
+}
