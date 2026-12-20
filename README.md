@@ -44,10 +44,10 @@ go build -o dist/persona-lark-studio ./cmd/persona-lark-studio
 
 ## 平台路线图
 
-- **v1.1（当前）**：macOS（Apple Silicon / Intel）与 Linux（amd64 / arm64）原生完整支持，新增个人私聊确认回复、四级模型自动降级拟稿（Codex → Gemini → GLM → 本地 Qwen）与外置只读取证插件协议。
-- **v1.2（规划）**：Windows 10/11 WSL2 自动引导模式。
+- **v1.2（当前）**：macOS（Apple Silicon / Intel）与 Linux（amd64 / arm64）原生完整支持；在 v1.1 四级拟稿与外置只读取证插件基础上，新增 **12s 私聊连发防抖合并（45s 防饿死 + 合并预览）** 与 **本地脱敏风格自学习（`style_memory.json` 0600，11 类敏感/注入拦截）**，并全新重做产品官网。
+- **v1.3（规划）**：Windows 10/11 WSL2 自动引导模式与更多外置只读取证插件模板。
 
-## 个人私聊确认回复（v1.1 新增）
+## 个人私聊确认回复与本地风格自学习（v1.1 → v1.2）
 
 运行 Studio 时设置 `STUDIO_INBOX_PROFILE` 为已登录的个人 Lark CLI profile（默认不开启，与 bridge 任务通道分离）。需要个人私聊搜索、读取、回复权限；机器人仅用于向本人发确认卡，并启用长连接回调 `card.action.trigger`（回调不可用时也可在本机 Studio 首页直接点确认/忽略）。
 
@@ -55,8 +55,12 @@ go build -o dist/persona-lark-studio ./cmd/persona-lark-studio
 STUDIO_INBOX_PROFILE='<profile>' \
 STUDIO_INBOX_DRAFTER=auto \
 STUDIO_INBOX_SIMPLE=1 \
+STUDIO_INBOX_DEBOUNCE_SEC=12 \
 ./dist/persona-lark-studio studio
 ```
+
+- **连发防抖合并（`STUDIO_INBOX_DEBOUNCE_SEC=12`，v1.2 新增）**：同一私聊对方连续发多条消息时等待静默窗口后再合并拟稿（有待定消息时自动缩短轮询间隔，最长等待上限 45 秒防饿死），显著减少“新消息已到导致草稿作废”，并将连发正文合并展示在确认卡片预览中；若静默期内本人已回复则直接取消拟稿。
+- **本地脱敏风格自学习（v1.2 新增）**：持续统计直接发送、本人手动回复、忽略、作废与防抖省调用次数，并在本人直接回复后对比「AI 原稿 vs 本人真实回复」，经 11 类隐私/凭证/线上变更/Prompt 注入过滤后写入本机 `~/.persona-lark-studio/style_memory.json`（权限 0600，最多 40 条环形样本、绝不进仓库），自动提炼回复长度与口吻特征反哺四级拟稿引擎。
 
 - **定时扫描与防漏**：每轮结束间隔 30 秒查一次（开 `STUDIO_INBOX_GET=1` 为 10 秒），首次从启用后开始，后续重叠查 5 分钟，断线最多补查 24 小时。
 - **自动 `Get` 收到表情**：设置 `STUDIO_INBOX_GET=1` 后，只对启动后最近 5 分钟内的新真人私聊以本人身份添加 `Get` 表情，先查原消息与已有表情再登记去重，结果不确定不重发。

@@ -3,272 +3,1198 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Persona Lark Studio — 把 Persona 多模型 AI 团队装进飞书 / Lark</title>
-<meta name="description" content="面向 macOS 与 Linux 的轻量级一键部署中枢：Persona SuperAgent 底座、飞书双 Bot 读写分轨、早间未读实证分拣、Lark 云文档知识库编排、6-CLI 忙时跳过更新与零泄露打包门禁。">
+<title>Persona Lark Studio — 把你的多模型 AI 团队装进飞书 / Lark</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d1017'/%3E%3Cpath d='M8 23V9.5C8 8.4 8.9 7.5 10 7.5H17.5C21.1 7.5 24 10.4 24 14C24 17.6 21.1 20.5 17.5 20.5H13' stroke='%23fff' stroke-width='3' stroke-linecap='round' fill='none'/%3E%3Ccircle cx='22.5' cy='23.5' r='3' fill='%23e4521f'/%3E%3C/svg%3E">
+<meta name="description" content="不足 10 MB 的本地单二进制 AI 协作中枢：私聊连发防抖合并、四级模型降级拟稿、本地脱敏风格自学习、外置只读取证插件、早间未读实证分拣与零泄露硬门禁。">
 <style>
 :root {
-  --bg: #fafafa;
-  --surface: #ffffff;
-  --surface-2: #f3f3f6;
-  --ink: #0f0f12;
-  --ink-2: #52525b;
-  --ink-3: #8a8a94;
-  --line: rgba(15, 15, 18, 0.08);
-  --line-strong: rgba(15, 15, 18, 0.15);
-  --accent: #ef5b25;
-  --accent-hover: #d84914;
-  --accent-soft: #fff2ec;
-  --ok: #16a34a;
-  --ok-soft: #e7f9ee;
-  --sans: "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
-  --shadow: 0 24px 64px -24px rgba(15, 15, 18, 0.16);
+  --paper: #f7f6f2;
+  --paper-2: #efede6;
+  --card: #ffffff;
+  --ink: #111215;
+  --ink-2: #4b4e57;
+  --ink-3: #7c808b;
+  --line: rgba(17, 18, 21, 0.09);
+  --line-strong: rgba(17, 18, 21, 0.16);
+
+  --obs: #0d1017;
+  --obs-2: #141923;
+  --obs-3: #1b2230;
+  --obs-line: rgba(255, 255, 255, 0.09);
+  --obs-line-strong: rgba(255, 255, 255, 0.16);
+  --obs-ink: #f3f5f8;
+  --obs-muted: #98a2b3;
+  --obs-dim: #667085;
+
+  --accent: #e4521f;
+  --accent-hover: #c94314;
+  --accent-soft: rgba(228, 82, 31, 0.09);
+  --accent-dark-soft: rgba(228, 82, 31, 0.16);
+  --ok: #159947;
+  --ok-bright: #34d399;
+  --ok-soft: rgba(21, 153, 71, 0.10);
+  --ok-dark-soft: rgba(52, 211, 153, 0.14);
+  --blue: #3b82f6;
+  --blue-dark-soft: rgba(59, 130, 246, 0.16);
+  --amber: #f59e0b;
+
+  --sans: "PingFang SC", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --radius-xl: 24px;
+  --radius-lg: 18px;
+  --radius-md: 12px;
 }
+
 * { box-sizing: border-box; }
 html { scroll-behavior: smooth; }
-body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 15px; line-height: 1.65; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
 a { color: inherit; text-decoration: none; }
-.wrap { width: min(1140px, 92vw); margin: 0 auto; }
-.mono { font-family: var(--mono); }
+button { font-family: inherit; }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.wrap { width: min(1160px, 92vw); margin: 0 auto; }
 
-.nav { position: sticky; top: 0; z-index: 40; background: rgba(250,250,250,0.92); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
-.nav-in { height: 62px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-.brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 15.5px; letter-spacing: -0.02em; }
-.brand-mark { width: 28px; height: 28px; border-radius: 8px; background: linear-gradient(135deg, #ef5b25, #ff8748); color: #fff; display: grid; place-items: center; font-weight: 800; }
-.nav-links { display: flex; gap: 24px; font-size: 14px; font-weight: 500; color: var(--ink-2); }
+/* Navigation */
+.nav {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  background: rgba(247, 246, 242, 0.86);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--line);
+}
+.nav-in {
+  height: 64px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 800;
+  font-size: 15.5px;
+  letter-spacing: -0.025em;
+  white-space: nowrap;
+}
+.brand-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: var(--obs);
+  display: grid;
+  place-items: center;
+  box-shadow: 0 4px 12px -4px rgba(13, 16, 23, 0.4);
+}
+.nav-links {
+  display: flex;
+  gap: 26px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+.nav-links a { transition: color 140ms; }
 .nav-links a:hover { color: var(--ink); }
-.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 11px 22px; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink); font-size: 14.5px; font-weight: 600; cursor: pointer; transition: transform 140ms, background 140ms; }
-.btn:hover { transform: translateY(-1px); }
-.btn-accent { background: var(--accent); color: #fff; border-color: transparent; box-shadow: 0 10px 26px -10px rgba(239, 91, 37, 0.55); }
-.btn-accent:hover { background: var(--accent-hover); }
+.nav-right { display: flex; align-items: center; gap: 10px; }
+
+/* Buttons */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 11px 22px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--card);
+  color: var(--ink);
+  font-size: 14.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 140ms ease, background 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+  white-space: nowrap;
+}
+.btn:hover { transform: translateY(-1px); border-color: rgba(17, 18, 21, 0.28); }
+.btn-accent {
+  background: var(--accent);
+  color: #fff;
+  border-color: transparent;
+  box-shadow: 0 12px 28px -12px rgba(228, 82, 31, 0.65);
+}
+.btn-accent:hover { background: var(--accent-hover); border-color: transparent; }
+.btn-dark {
+  background: var(--obs);
+  color: #fff;
+  border-color: transparent;
+}
+.btn-dark:hover { background: #1a2030; border-color: transparent; }
 .btn-sm { padding: 7px 15px; font-size: 13px; }
+.btn-ghost-dark {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--obs-ink);
+  border: 1px solid var(--obs-line-strong);
+}
+.btn-ghost-dark:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.28);
+}
 
-.hero { padding: 84px 0 42px; text-align: center; max-width: 840px; margin: 0 auto; }
-.eyebrow { display: inline-flex; align-items: center; gap: 8px; padding: 5px 14px 5px 8px; border-radius: 999px; background: var(--surface); border: 1px solid var(--line-strong); font-size: 13px; font-weight: 600; color: var(--ink-2); margin-bottom: 24px; }
-.eyebrow-tag { padding: 2px 9px; border-radius: 999px; background: var(--accent); color: #fff; font-size: 11.5px; font-family: var(--mono); }
-.hero h1 { margin: 0 0 18px; font-size: clamp(36px, 5.6vw, 66px); line-height: 1.08; letter-spacing: -0.04em; font-weight: 800; }
-.hero h1 .hl { background: linear-gradient(120deg, #ef5b25, #ff7a3b 55%, #c2410c); -webkit-background-clip: text; background-clip: text; color: transparent; }
-.hero-lead { margin: 0 auto 30px; max-width: 640px; font-size: 17px; color: var(--ink-2); }
-.hero-actions { display: flex; justify-content: center; gap: 12px; flex-wrap: wrap; }
-.hero-meta { margin-top: 20px; display: flex; justify-content: center; gap: 18px; flex-wrap: wrap; font-size: 12.5px; color: var(--ink-3); font-family: var(--mono); }
+/* Hero */
+.hero {
+  padding: 78px 0 46px;
+  text-align: center;
+  max-width: 880px;
+  margin: 0 auto;
+}
+.release-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 15px 5px 7px;
+  border-radius: 999px;
+  background: var(--card);
+  border: 1px solid var(--line-strong);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-2);
+  margin-bottom: 26px;
+  box-shadow: 0 4px 16px -10px rgba(17, 18, 21, 0.14);
+}
+.release-tag {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--obs);
+  color: #fff;
+  font-size: 11.5px;
+  font-family: var(--mono);
+  letter-spacing: 0.02em;
+}
+.release-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.hero h1 {
+  margin: 0 0 20px;
+  font-size: clamp(36px, 5.4vw, 64px);
+  line-height: 1.09;
+  letter-spacing: -0.042em;
+  font-weight: 800;
+  color: var(--ink);
+}
+.hero h1 .hl {
+  background: linear-gradient(125deg, #e4521f 0%, #f97316 55%, #b9380f 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.hero-lead {
+  margin: 0 auto 32px;
+  max-width: 660px;
+  font-size: 17px;
+  line-height: 1.72;
+  color: var(--ink-2);
+}
+.hero-actions {
+  display: flex;
+  justify-content: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.proof-strip {
+  margin-top: 30px;
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px 22px;
+  font-size: 12.5px;
+  color: var(--ink-3);
+  font-family: var(--mono);
+}
+.proof-strip span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.proof-strip i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  display: inline-block;
+}
 
-.sec { padding: 56px 0; }
-.sec-head { text-align: center; max-width: 680px; margin: 0 auto 32px; }
-.sec-eyebrow { font-family: var(--mono); font-size: 12px; font-weight: 700; letter-spacing: 0.08em; color: var(--accent); }
-.sec-head h2 { margin: 8px 0 10px; font-size: clamp(26px, 3.6vw, 38px); letter-spacing: -0.03em; }
-.sec-head p { margin: 0; color: var(--ink-2); }
+/* Section Headers */
+section[id] { scroll-margin-top: 76px; }
+.sec { padding: 68px 0; }
+.sec-tight { padding: 40px 0 68px; }
+.sec-head {
+  text-align: center;
+  max-width: 680px;
+  margin: 0 auto 38px;
+}
+.sec-eyebrow {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+.sec-head h2 {
+  margin: 10px 0 12px;
+  font-size: clamp(26px, 3.6vw, 40px);
+  line-height: 1.16;
+  letter-spacing: -0.034em;
+  font-weight: 800;
+}
+.sec-head p {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 15.5px;
+}
 
-/* Interactive 3D Stage */
-.tabs { display: inline-flex; gap: 4px; padding: 5px; border-radius: 999px; background: var(--surface); border: 1px solid var(--line-strong); margin-bottom: 20px; flex-wrap: wrap; }
-.tabs-wrap { display: flex; justify-content: center; }
-.tab { border: none; background: transparent; padding: 8px 16px; border-radius: 999px; font-weight: 600; font-size: 13.5px; color: var(--ink-2); cursor: pointer; }
-.tab.active { background: var(--ink); color: #fff; }
-.stage-rig { perspective: 1400px; max-width: 980px; margin: 0 auto; }
-.stage { background: var(--surface); border: 1px solid var(--line-strong); border-radius: 22px; box-shadow: var(--shadow); overflow: hidden; transform: rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)); transition: transform 180ms ease-out; }
-.stage-bar { height: 40px; padding: 0 16px; border-bottom: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; background: var(--surface-2); font-size: 12.5px; color: var(--ink-3); }
-.dots { display: flex; gap: 7px; }
-.dots span { width: 10px; height: 10px; border-radius: 50%; background: #d4d4d8; }
-.stage-body { padding: 24px; min-height: 320px; }
+/* Obsidian Engineering Stage */
+.stage-shell {
+  background: var(--obs);
+  background-image:
+    radial-gradient(ellipse 68% 50% at 50% -10%, rgba(228, 82, 31, 0.18), transparent 65%),
+    radial-gradient(rgba(255, 255, 255, 0.055) 1px, transparent 1px);
+  background-size: 100% 100%, 24px 24px;
+  color: var(--obs-ink);
+  border-radius: 28px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 36px 90px -30px rgba(13, 16, 23, 0.45);
+  overflow: hidden;
+}
+.stage-topbar {
+  padding: 14px 22px;
+  border-bottom: 1px solid var(--obs-line);
+  background: rgba(13, 16, 23, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.win-dots { display: flex; gap: 7px; align-items: center; }
+.win-dots span { width: 10px; height: 10px; border-radius: 50%; background: rgba(255, 255, 255, 0.18); }
+.win-dots span:first-child { background: #ef5350; }
+.win-dots span:nth-child(2) { background: #f5b942; }
+.win-dots span:nth-child(3) { background: #34d399; }
+.stage-addr {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--obs-muted);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--obs-line);
+  padding: 4px 12px;
+  border-radius: 999px;
+}
+.stage-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-family: var(--mono);
+  color: var(--ok-bright);
+}
+.stage-live::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok-bright);
+  box-shadow: 0 0 10px var(--ok-bright);
+}
 
-.grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
-.grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
-.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
-.card { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 20px; }
-.card h3 { margin: 0 0 8px; font-size: 16px; }
-.card p { margin: 0; color: var(--ink-2); font-size: 13.5px; }
-.metric { font-size: 28px; font-weight: 800; font-family: var(--mono); letter-spacing: -0.03em; }
-.chip { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: var(--accent-soft); color: var(--accent); margin: 2px 4px 2px 0; }
-.chip-ok { background: var(--ok-soft); color: var(--ok); }
+.stage-nav {
+  padding: 14px 22px;
+  border-bottom: 1px solid var(--obs-line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: rgba(20, 25, 35, 0.65);
+}
+.stage-tabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.stab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--obs-muted);
+  padding: 8px 15px;
+  border-radius: 999px;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms, color 140ms, border-color 140ms;
+}
+.stab:hover { color: var(--obs-ink); background: rgba(255, 255, 255, 0.05); }
+.stab.active {
+  background: #fff;
+  color: var(--obs);
+  border-color: transparent;
+}
+.stage-body {
+  padding: 26px 24px 28px;
+  min-height: 450px;
+}
 
-/* Architecture Blueprint */
-.arch-layer { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 16px 18px; margin-bottom: 12px; display: grid; grid-template-columns: 180px 1fr; gap: 16px; align-items: center; }
-.arch-nodes { display: flex; gap: 10px; flex-wrap: wrap; }
-.arch-node { padding: 8px 14px; border-radius: 11px; border: 1px solid var(--line-strong); background: var(--bg); font-size: 13px; font-weight: 600; cursor: pointer; transition: border-color 140ms, background 140ms; }
-.arch-node:hover, .arch-node.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
-.arch-inspector { background: #121216; color: #f4f4f6; border-radius: 16px; padding: 20px 24px; margin-top: 14px; }
-.arch-inspector h4 { margin: 4px 0 8px; font-size: 17px; }
-.arch-inspector p { margin: 0; color: #c4c4cf; font-size: 14px; }
+/* Stage Pane 1: Private Reply Live Simulator */
+.sim-grid {
+  display: grid;
+  grid-template-columns: 1.08fr 0.92fr;
+  gap: 20px;
+  align-items: stretch;
+}
+.obs-panel {
+  background: var(--obs-2);
+  border: 1px solid var(--obs-line);
+  border-radius: var(--radius-lg);
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.obs-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--obs-muted);
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--obs-line);
+}
+.obs-panel-head strong { color: var(--obs-ink); font-size: 13.5px; }
+.chat-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.bubble-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  opacity: 0.35;
+  transform: translateY(4px);
+  transition: opacity 240ms ease, transform 240ms ease;
+}
+.bubble-row.shown { opacity: 1; transform: translateY(0); }
+.bubble-meta {
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--obs-dim);
+}
+.bubble {
+  background: var(--obs-3);
+  border: 1px solid var(--obs-line);
+  padding: 8px 13px;
+  border-radius: 12px 12px 12px 4px;
+  font-size: 13.5px;
+  color: var(--obs-ink);
+  max-width: 92%;
+}
+.bubble.owner {
+  align-self: flex-end;
+  background: rgba(52, 211, 153, 0.13);
+  border-color: rgba(52, 211, 153, 0.28);
+  border-radius: 12px 12px 4px 12px;
+  color: #d1fae5;
+}
+.pipe-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+}
+.pstep {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--obs-line);
+  font-size: 12.5px;
+  color: var(--obs-muted);
+  transition: border-color 180ms, background 180ms, color 180ms;
+}
+.pstep.active {
+  border-color: rgba(228, 82, 31, 0.55);
+  background: rgba(228, 82, 31, 0.10);
+  color: #fff;
+}
+.pstep.done {
+  border-color: rgba(52, 211, 153, 0.35);
+  background: rgba(52, 211, 153, 0.07);
+  color: var(--obs-ink);
+}
+.pstep-badge {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--obs-muted);
+  white-space: nowrap;
+}
+.pstep.done .pstep-badge { background: var(--ok-dark-soft); color: var(--ok-bright); }
+.pstep.active .pstep-badge { background: var(--accent-dark-soft); color: #ff8e66; }
 
-.dl-box { background: #111115; color: #fff; border-radius: 22px; padding: 36px; text-align: center; }
-.dl-box p { color: #b4b4c0; max-width: 620px; margin: 10px auto 24px; }
-.hash-bar { display: inline-flex; align-items: center; gap: 10px; background: rgba(255,255,255,0.08); padding: 8px 14px; border-radius: 12px; font-family: var(--mono); font-size: 12px; color: #e4e4ec; max-width: 100%; overflow: auto; }
-.support-card { max-width: 760px; margin: 0 auto; background: var(--surface); border: 1px solid var(--line-strong); border-radius: 22px; padding: 32px; display: grid; grid-template-columns: 220px 1fr; gap: 28px; align-items: center; box-shadow: 0 12px 36px -22px rgba(15,15,18,0.14); }
-.qr-frame { background: #fff; border: 1px solid var(--line); border-radius: 16px; padding: 10px; text-align: center; }
+.sim-controls {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+.ctrl-chip {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--obs-line-strong);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--obs-ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms, border-color 140ms;
+}
+.ctrl-chip:hover { background: rgba(255, 255, 255, 0.1); }
+.ctrl-chip.on {
+  background: var(--accent-dark-soft);
+  border-color: rgba(228, 82, 31, 0.5);
+  color: #ff9c78;
+}
+.ctrl-chip.ok-on {
+  background: var(--ok-dark-soft);
+  border-color: rgba(52, 211, 153, 0.45);
+  color: var(--ok-bright);
+}
+
+/* Realistic Lark Card 2.0 inside Obsidian Stage */
+.lark-card {
+  background: #ffffff;
+  color: var(--ink);
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  box-shadow: 0 20px 44px -18px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+}
+.lark-card-head {
+  background: linear-gradient(90deg, #161b26, #242d40);
+  color: #fff;
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 700;
+}
+.lark-card-body {
+  padding: 15px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  font-size: 13.5px;
+}
+.lark-label {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--ink-3);
+  text-transform: uppercase;
+  margin-bottom: 3px;
+}
+.lark-quote {
+  background: #f5f6f8;
+  border-left: 3px solid #cbd5e1;
+  padding: 8px 11px;
+  border-radius: 0 8px 8px 0;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  white-space: pre-line;
+}
+.lark-evidence {
+  background: #fff7f4;
+  border: 1px solid rgba(228, 82, 31, 0.2);
+  padding: 8px 11px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: #7c2d12;
+  line-height: 1.55;
+}
+.lark-draft {
+  background: #f0fdf4;
+  border: 1px solid rgba(21, 153, 71, 0.24);
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #14532d;
+  line-height: 1.55;
+}
+.lark-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+.lark-btn {
+  padding: 7px 14px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid var(--line-strong);
+  background: #fff;
+  color: var(--ink);
+  transition: background 120ms, transform 120ms;
+}
+.lark-btn:hover { background: #f3f4f6; }
+.lark-btn-primary {
+  background: var(--accent);
+  color: #fff;
+  border-color: transparent;
+}
+.lark-btn-primary:hover { background: var(--accent-hover); }
+.lark-status-banner {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #f1f5f9;
+  color: #334155;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.learn-bar {
+  margin-top: auto;
+  padding: 11px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--obs-line);
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  text-align: center;
+}
+.learn-bar b { display: block; font-family: var(--mono); font-size: 17px; color: #fff; }
+.learn-bar span { font-size: 11px; color: var(--obs-muted); }
+
+/* Stage Other Panes */
+.obs-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.obs-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.obs-card {
+  background: var(--obs-2);
+  border: 1px solid var(--obs-line);
+  border-radius: 14px;
+  padding: 16px;
+}
+.obs-card h4 { margin: 6px 0 6px; font-size: 15px; color: #fff; }
+.obs-card p { margin: 0; font-size: 13px; color: var(--obs-muted); line-height: 1.6; }
+.obs-tag {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-dark-soft);
+  color: #ff9c78;
+}
+.obs-tag-ok { background: var(--ok-dark-soft); color: var(--ok-bright); }
+.obs-tag-blue { background: var(--blue-dark-soft); color: #93c5fd; }
+
+.roster-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.role-tile {
+  text-align: left;
+  background: var(--obs-2);
+  border: 1px solid var(--obs-line);
+  border-radius: 12px;
+  padding: 12px;
+  cursor: pointer;
+  color: var(--obs-ink);
+  transition: border-color 140ms, background 140ms, transform 140ms;
+}
+.role-tile:hover { border-color: var(--obs-line-strong); transform: translateY(-1px); }
+.role-tile.active {
+  border-color: var(--accent);
+  background: rgba(228, 82, 31, 0.12);
+}
+.role-tile .rh { font-family: var(--mono); font-weight: 700; font-size: 13.5px; color: #fff; }
+.role-tile .rn { font-size: 12px; color: var(--obs-muted); margin-top: 2px; }
+.role-tile .rp { margin-top: 8px; font-size: 10.5px; font-family: var(--mono); }
+
+/* Bento Grid (Warm Light Section) */
+.bento {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 16px;
+}
+.bento-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xl);
+  padding: 26px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 16px;
+  transition: border-color 160ms, box-shadow 160ms;
+}
+.bento-card:hover {
+  border-color: var(--line-strong);
+  box-shadow: 0 20px 44px -28px rgba(17, 18, 21, 0.16);
+}
+.bento-span-3 { grid-column: span 3; }
+.bento-span-2 { grid-column: span 2; }
+.bento-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+}
+.bento-card h3 {
+  margin: 0 0 8px;
+  font-size: 18px;
+  letter-spacing: -0.02em;
+  font-weight: 750;
+}
+.bento-card p {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 14px;
+  line-height: 1.65;
+}
+.bento-pills {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pill {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--paper-2);
+  color: var(--ink-2);
+  font-weight: 600;
+}
+.pill-accent { background: var(--accent-soft); color: var(--accent); }
+.pill-ok { background: var(--ok-soft); color: var(--ok); }
+
+/* Architecture 2-column Split */
+.arch-split {
+  display: grid;
+  grid-template-columns: 1.25fr 0.75fr;
+  gap: 20px;
+  align-items: start;
+}
+.arch-stack { display: flex; flex-direction: column; gap: 10px; }
+.arch-row {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 14px 16px;
+  display: grid;
+  grid-template-columns: 156px 1fr;
+  gap: 14px;
+  align-items: center;
+}
+.arch-label strong { display: block; font-size: 13px; letter-spacing: -0.01em; }
+.arch-label span { font-size: 11.5px; color: var(--ink-3); font-family: var(--mono); }
+.arch-nodes { display: flex; gap: 8px; flex-wrap: wrap; }
+.anode {
+  padding: 7px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--paper);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color 140ms, background 140ms, color 140ms;
+}
+.anode:hover, .anode.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.arch-panel {
+  position: sticky;
+  top: 84px;
+  background: var(--obs);
+  color: var(--obs-ink);
+  border-radius: 20px;
+  padding: 24px;
+  border: 1px solid var(--obs-line);
+  box-shadow: 0 24px 60px -26px rgba(13, 16, 23, 0.4);
+}
+.arch-panel .ap-tag {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #ff8e66;
+}
+.arch-panel h3 { margin: 8px 0 10px; font-size: 19px; letter-spacing: -0.02em; }
+.arch-panel p { margin: 0 0 16px; font-size: 13.5px; color: var(--obs-muted); line-height: 1.7; }
+.arch-meta {
+  border-top: 1px solid var(--obs-line);
+  padding-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  font-family: var(--mono);
+  color: var(--obs-muted);
+}
+.arch-meta div { display: flex; justify-content: space-between; gap: 10px; }
+.arch-meta b { color: var(--ok-bright); font-weight: 600; }
+
+/* 6-Step Onboarding */
+.steps-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+.step-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 22px;
+}
+.step-num {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+  margin-bottom: 10px;
+}
+.step-card h3 { margin: 0 0 6px; font-size: 16px; font-weight: 750; }
+.step-card p { margin: 0; font-size: 13.5px; color: var(--ink-2); }
+
+/* Obsidian Download Section */
+.dl-shell {
+  background: var(--obs);
+  background-image: radial-gradient(ellipse 65% 60% at 50% 0%, rgba(228, 82, 31, 0.16), transparent 65%);
+  color: var(--obs-ink);
+  border-radius: 28px;
+  padding: 46px 38px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 32px 80px -30px rgba(13, 16, 23, 0.45);
+}
+.dl-head { text-align: center; max-width: 680px; margin: 0 auto 28px; }
+.dl-head h2 { margin: 10px 0 10px; font-size: clamp(26px, 3.6vw, 38px); letter-spacing: -0.03em; }
+.dl-head p { margin: 0; color: var(--obs-muted); }
+.plat-tabs {
+  display: inline-flex;
+  gap: 6px;
+  padding: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--obs-line);
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.ptab {
+  border: none;
+  background: transparent;
+  color: var(--obs-muted);
+  padding: 8px 16px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ptab.active { background: #fff; color: var(--obs); }
+.dl-body {
+  max-width: 820px;
+  margin: 24px auto 0;
+  background: var(--obs-2);
+  border: 1px solid var(--obs-line);
+  border-radius: 18px;
+  padding: 24px;
+}
+.dl-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+.cmd-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: #080a0f;
+  border: 1px solid var(--obs-line);
+  border-radius: 12px;
+  padding: 12px 14px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: #e2e8f0;
+  overflow-x: auto;
+}
+.cmd-box code { white-space: pre; }
+.dl-notes {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--obs-line);
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  font-size: 12.5px;
+  color: var(--obs-muted);
+}
+.dl-notes b { display: block; color: #fff; margin-bottom: 2px; font-size: 13px; }
+
+/* Support Card */
+.support-card {
+  max-width: 820px;
+  margin: 0 auto;
+  background: var(--card);
+  border: 1px solid var(--line-strong);
+  border-radius: 24px;
+  padding: 34px;
+  display: grid;
+  grid-template-columns: 224px 1fr;
+  gap: 32px;
+  align-items: center;
+  box-shadow: 0 18px 44px -28px rgba(17, 18, 21, 0.16);
+}
+.qr-frame {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 10px;
+  text-align: center;
+}
 .qr-frame img { width: 100%; height: auto; border-radius: 10px; display: block; }
 .qr-cap { margin-top: 8px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
-footer { padding: 36px 0 48px; text-align: center; color: var(--ink-3); font-size: 13px; border-top: 1px solid var(--line); }
-@media (max-width: 820px) {
-  .grid-4, .grid-3, .grid-2, .arch-layer, .support-card { grid-template-columns: 1fr; }
-  .qr-frame { max-width: 240px; margin: 0 auto; }
-  .nav-links { display: none; }
+
+footer {
+  padding: 36px 0 52px;
+  text-align: center;
+  color: var(--ink-3);
+  font-size: 13px;
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 960px) {
+  .sim-grid, .arch-split, .obs-grid-3, .obs-grid-2, .dl-notes { grid-template-columns: 1fr; }
+  .roster-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bento-span-3, .bento-span-2 { grid-column: span 6; }
+  .steps-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .arch-panel { position: static; }
+}
+@media (max-width: 680px) {
+  .nav-links, #nav-gh { display: none; }
+  .brand { font-size: 14.5px; }
+  .hero { padding: 48px 0 30px; }
+  .hero h1 { font-size: clamp(29px, 7.6vw, 40px); line-height: 1.16; }
+  .release-pill { font-size: 12px; gap: 7px; padding: 5px 12px 5px 6px; }
+  .steps-grid, .arch-row, .support-card { grid-template-columns: 1fr; }
+  .qr-frame { max-width: 230px; margin: 0 auto; }
+  .stage-body { padding: 18px 16px; }
+  .dl-shell { padding: 32px 20px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; scroll-behavior: auto !important; }
 }
 </style>
 </head>
 <body>
+
 <header class="nav">
   <div class="wrap nav-in">
-    <a href="#" class="brand"><span class="brand-mark">P</span><span>Persona Lark Studio</span></a>
+    <a href="#" class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+          <path d="M5 17.5V6.5C5 5.67 5.67 5 6.5 5H13.5C16.54 5 19 7.46 19 10.5C19 13.54 16.54 16 13.5 16H9.5" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/>
+          <circle cx="17.5" cy="18" r="2.5" fill="#e4521f"/>
+        </svg>
+      </span>
+      <span>Persona Lark Studio</span>
+    </a>
     <nav class="nav-links">
-      <a href="#preview">交互预览</a>
-      <a href="#workflow">实战闭环</a>
+      <a href="#playground">互动演练台</a>
+      <a href="#features">核心能力</a>
       <a href="#architecture">五层架构</a>
-      <a href="#wizard">6 步向导</a>
-      <a href="#download">下载与校验</a>
+      <a href="#wizard">6 步部署</a>
       <a href="#support">支持作者</a>
     </nav>
-    <a href="#download" class="btn btn-accent btn-sm">下载 v1.1.0</a>
+    <div class="nav-right">
+      <a id="nav-gh" href="https://github.com/xiao1icheng/persona-lark-studio" target="_blank" rel="noopener" class="btn btn-sm">GitHub</a>
+      <a href="#download" class="btn btn-accent btn-sm">下载 v1.2.0</a>
+    </div>
   </div>
 </header>
 
 <section class="wrap hero">
-  <div class="eyebrow"><span class="eyebrow-tag">v1.1.0</span><span>macOS (Apple Silicon) &amp; Linux 原生轻量中枢 · 新增个人私聊四级降级拟稿与外置取证插件</span></div>
-  <h1>把 Persona 多模型 AI 团队，<br>装进你的 <span class="hl">飞书 / Lark</span></h1>
-  <p class="hero-lead">不足 10 MB 的单二进制安装器与控制中枢。零命令行完成飞书双 Bot 读写分轨、个人私聊四级模型降级拟稿（Codex → Gemini → GLM → 本地 Qwen）、外置只读取证插件、早间未读实证分拣与零泄露打包门禁。</p>
+  <div class="release-pill">
+    <span class="release-tag">v1.2.0</span>
+    <span class="release-dot"></span>
+    <span>新增 12s 私聊连发防抖合并 &amp; 本地脱敏风格自学习</span>
+  </div>
+  <h1>把你的多模型 AI 团队，<br>装进 <span class="hl">飞书 / Lark</span></h1>
+  <p class="hero-lead">不足 10 MB 的本地单二进制控制中枢。同事连发消息自动防抖合并、四级模型链脱敏接力拟稿、从你的真实回复越学越像你——全程零明文、零私密入仓，你点确认才以本人身份发消息。</p>
   <div class="hero-actions">
-    <a href="#download" class="btn btn-accent">下载 macOS / Linux 安装包</a>
-    <a href="#preview" class="btn">体验交互预览</a>
+    <a href="#download" class="btn btn-accent">下载 macOS / Linux（v1.2.0）</a>
+    <a href="#playground" class="btn">体验实时互动演练台 ↓</a>
   </div>
-  <div class="hero-meta">
-    <span>● macOS .dmg / Linux .tar.gz</span>
-    <span>● Keychain / AES-256-GCM 零明文</span>
-    <span>● 原地升级 · 卸载不删数据</span>
-    <span>● 配套 Persona 官方侧边栏扩展</span>
+  <div class="proof-strip">
+    <span><i></i>单二进制 &lt; 10 MB</span>
+    <span><i></i>Codex → Gemini → GLM → 本地 Qwen</span>
+    <span><i></i>0600 本机自学习 · 零数据上传</span>
+    <span><i></i>145 文件零泄露硬门禁</span>
   </div>
 </section>
 
-<section id="preview" class="wrap sec">
-  <div class="tabs-wrap">
-    <div class="tabs" id="stage-tabs">
-      <button class="tab active" data-pane="dash">总览仪表盘</button>
-      <button class="tab" data-pane="wiz">6 步部署向导</button>
-      <button class="tab" data-pane="kb">Lark 知识库编排</button>
-      <button class="tab" data-pane="models">9 角色模型路由</button>
+<section id="playground" class="wrap sec-tight">
+  <div class="stage-shell">
+    <div class="stage-topbar">
+      <div class="win-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+      <div class="stage-addr">http://127.0.0.1:18770 · Session Token Guarded</div>
+      <div class="stage-live">LIVE INTERACTIVE DEMO</div>
     </div>
-  </div>
-  <div class="stage-rig" id="stage-rig">
-    <div class="stage" id="stage">
-      <div class="stage-bar">
-        <div class="dots"><span></span><span></span><span></span></div>
-        <div class="mono">Persona Lark Studio · 127.0.0.1 (随机 Session Token)</div>
-        <div>移动鼠标体验 3D 视差</div>
+
+    <div class="stage-nav">
+      <div class="stage-tabs" id="stage-tabs" role="tablist">
+        <button class="stab active" data-tab="sim" role="tab">私聊防抖 &amp; 自学习演练</button>
+        <button class="stab" data-tab="triage" role="tab">早间未读 37 → 2</button>
+        <button class="stab" data-tab="roles" role="tab">10 角色异构协作</button>
+        <button class="stab" data-tab="plugin" role="tab">开源内核 + 外置取证插件</button>
       </div>
-      <div class="stage-body" id="stage-body"></div>
+      <div class="mono" style="font-size:12px;color:var(--obs-dim)" id="stage-hint">点击下方按钮可直接体验真实链路</div>
     </div>
+
+    <div class="stage-body" id="stage-body"></div>
   </div>
 </section>
 
-<section id="workflow" class="wrap sec">
+<section id="features" class="wrap sec">
   <div class="sec-head">
-    <div class="sec-eyebrow">REAL-WORLD LOOP</div>
-    <h2>从早间未读炸屏到晚间日报，全程实证有据可查</h2>
-    <p>复用 Persona SuperAgent 的独立 worktree 隔离与异构对抗审查，拒绝“嘴上已处理”。</p>
+    <div class="sec-eyebrow">BUILT FOR DAILY REALITY</div>
+    <h2>不是又一个聊天机器人，是替你兜底的本地工作台</h2>
+    <p>每一条能力都从真实高频痛点里长出来：不乱发消息、不浪费高阶额度、不把公司私有逻辑写进开源代码。</p>
   </div>
-  <div class="grid-3">
-    <div class="card">
-      <span class="chip">01 · 双 Bot 读写分轨</span>
-      <h3>指挥与汇报彻底物理隔离</h3>
-      <p>指挥 Bot 通过官方长连接接入免公网域名，只接受白名单负责人指令；只读日报 Bot 独立身份专发早晚报与拍板卡，杜绝刷屏串线。</p>
-    </div>
-    <div class="card">
-      <span class="chip">02 · 实证未读分拣</span>
-      <h3>37 条消息浓缩成 2 件拍板事</h3>
-      <p>先核验群聊、私聊、文档与工单的实际落地态，剔除已结案旧账，发 Card 2.0 拍板清单；你点确认后才代发正式对接消息。</p>
-    </div>
-    <div class="card">
-      <span class="chip">03 · 私聊四级降级拟稿</span>
-      <h3>Codex → Gemini → GLM → 本地 Qwen</h3>
-      <p>实时巡检个人私聊、防重自动点 Get、纯寒暄安全自动回复；业务私聊脱敏走四级模型自动降级拟稿，支持外置只读取证插件（零私有信息入仓），点「确认发送」才以本人身份回复。</p>
-    </div>
+
+  <div class="bento">
+    <article class="bento-card bento-span-3">
+      <div>
+        <div class="bento-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.93 4.93l2.83 2.83"/><path d="M16.24 16.24l2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><circle cx="12" cy="12" r="3"/></svg>
+        </div>
+        <h3 style="margin-top:16px">连发防抖合并 + 本地越拟越像你</h3>
+        <p>同事先发“在吗”再补两句正文？开启 12s 静默窗口自动合并，避免 17%+ 的作废草稿与重复提醒；超过 45s 自动强制冲刷防饿死。当你自己回复时，本机自动对比「AI 原稿 vs 你的真实回复」，过滤 11 类敏感/注入内容后沉淀至 0600 本地记忆，越用越精炼像你本人。</p>
+      </div>
+      <div class="bento-pills">
+        <span class="pill pill-accent">STUDIO_INBOX_DEBOUNCE_SEC=12</span>
+        <span class="pill pill-ok">style_memory.json · 0600</span>
+        <span class="pill">40 条环形样本</span>
+      </div>
+    </article>
+
+    <article class="bento-card bento-span-3">
+      <div>
+        <div class="bento-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16"/><path d="M4 12h10"/><path d="M4 18h6"/><path d="M16 14l4 4-4 4"/></svg>
+        </div>
+        <h3 style="margin-top:16px">四级模型自动降级，全档位 0 工具只读沙盒</h3>
+        <p>按 <strong>Codex (xhigh) → Gemini (xhigh) → GLM → 本地 Qwen 离线模型</strong> 顺序接力拟稿。每一档都严格禁用文件/命令/联网工具并校验真实模型指纹；一旦上游判断安全边界不足输出 <code>SKIP</code>，立即止步提醒人工处理，绝不降级到弱模型瞎编。</p>
+      </div>
+      <div class="bento-pills">
+        <span class="pill pill-accent">STUDIO_INBOX_DRAFTER=auto</span>
+        <span class="pill">0 Tool Sandbox</span>
+        <span class="pill pill-ok">离线 Qwen 兜底</span>
+      </div>
+    </article>
+
+    <article class="bento-card bento-span-2">
+      <div>
+        <div class="bento-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="7" height="16" rx="2"/><rect x="14" y="4" width="7" height="16" rx="2"/></svg>
+        </div>
+        <h3 style="margin-top:16px">双 Bot 读写物理分轨</h3>
+        <p>指挥 Bot 走官方长连接接任务，免公网域名、只认白名单负责人；只读日报 Bot 独立 AppID 专发早晚报与拍板卡，永不刷屏串线。</p>
+      </div>
+      <div class="bento-pills"><span class="pill">免公网长连接</span><span class="pill">独立 AppID</span></div>
+    </article>
+
+    <article class="bento-card bento-span-2">
+      <div>
+        <div class="bento-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        </div>
+        <h3 style="margin-top:16px">开源内核 + 外置只读取证</h3>
+        <p>把公司私有工单/数据只读查询放在本机 <code>hooks/evidence</code>，走标准 JSON stdin/stdout 协议；开源仓构建前强制过 145 文件零泄露硬门禁。</p>
+      </div>
+      <div class="bento-pills"><span class="pill pill-ok">0 泄露命中</span><span class="pill">JSON Hook</span></div>
+    </article>
+
+    <article class="bento-card bento-span-2">
+      <div>
+        <div class="bento-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+        </div>
+        <h3 style="margin-top:16px">原地升级 · 6-CLI 忙时跳过</h3>
+        <p>纳管 6 个原生 CLI，更新前实时检查进程活跃度，繁忙自动 <code>deferred_busy</code> 跳过；原地覆盖升级与卸载均完整保留你的配置、记忆与快照。</p>
+      </div>
+      <div class="bento-pills"><span class="pill">--drain 排空</span><span class="pill">卸载不删数据</span></div>
+    </article>
   </div>
 </section>
 
 <section id="architecture" class="wrap sec">
   <div class="sec-head">
     <div class="sec-eyebrow">SYSTEM BLUEPRINT</div>
-    <h2>五层工程架构蓝图</h2>
-    <p>点击任意模块查看它的安全边界与工程职责。</p>
+    <h2>五层工程架构与安全边界</h2>
+    <p>点击左侧任意模块，右侧即时查看它的职责范围与隔离护栏。</p>
   </div>
-  <div class="arch-layer">
-    <div><strong>LAYER 01 · 接入层</strong><div style="font-size:12px;color:var(--ink-3)">双 Bot 分轨 · 白名单</div></div>
-    <div class="arch-nodes">
-      <button class="arch-node active" data-node="cmdbot">指挥 Bot（长连接写）</button>
-      <button class="arch-node" data-node="digbot">只读日报 Bot（推送读）</button>
-      <button class="arch-node" data-node="ext">Persona 官方侧边栏扩展</button>
+
+  <div class="arch-split">
+    <div class="arch-stack">
+      <div class="arch-row">
+        <div class="arch-label"><strong>LAYER 01 · 接入层</strong><span>双 Bot · 扩展</span></div>
+        <div class="arch-nodes">
+          <button class="anode active" data-node="cmdbot">指挥 Bot（长连接写）</button>
+          <button class="anode" data-node="digbot">只读日报 Bot（推送读）</button>
+          <button class="anode" data-node="ext">Persona 官方侧边栏扩展</button>
+        </div>
+      </div>
+      <div class="arch-row">
+        <div class="arch-label"><strong>LAYER 02 · 常驻服务</strong><span>launchd / systemd</span></div>
+        <div class="arch-nodes">
+          <button class="anode" data-node="debounce">私聊防抖 &amp; 风格学习</button>
+          <button class="anode" data-node="bridge">Bridge 并发调度 + 定时</button>
+          <button class="anode" data-node="triage">未读实证分拣 + P0 告警</button>
+          <button class="anode" data-node="drain">平滑排空 --drain</button>
+        </div>
+      </div>
+      <div class="arch-row">
+        <div class="arch-label"><strong>LAYER 03 · 模型与知识</strong><span>4 档链 · 插件</span></div>
+        <div class="arch-nodes">
+          <button class="anode" data-node="router">10 角色路由 &amp; 4 档拟稿链</button>
+          <button class="anode" data-node="evhook">外置只读取证插件协议</button>
+          <button class="anode" data-node="kb">Lark Wiki/Docx 编排</button>
+        </div>
+      </div>
+      <div class="arch-row">
+        <div class="arch-label"><strong>LAYER 04 · 状态与安全</strong><span>零明文 · 回环</span></div>
+        <div class="arch-nodes">
+          <button class="anode" data-node="vault">Keychain / AES-256-GCM</button>
+          <button class="anode" data-node="acl">127.0.0.1 随机令牌守卫</button>
+        </div>
+      </div>
+      <div class="arch-row">
+        <div class="arch-label"><strong>LAYER 05 · 运维与分发</strong><span>忙时跳过 · 门禁</span></div>
+        <div class="arch-nodes">
+          <button class="anode" data-node="cliupd">6-CLI 统一更新</button>
+          <button class="anode" data-node="backup">PG 定时快照轮转</button>
+          <button class="anode" data-node="leakgate">构建期零泄露硬门禁</button>
+        </div>
+      </div>
     </div>
+
+    <aside class="arch-panel" id="arch-panel"></aside>
   </div>
-  <div class="arch-layer">
-    <div><strong>LAYER 02 · 常驻服务</strong><div style="font-size:12px;color:var(--ink-3)">launchd / systemd</div></div>
-    <div class="arch-nodes">
-      <button class="arch-node" data-node="bridge">Bridge 并发调度 + 会话锁</button>
-      <button class="arch-node" data-node="triage">Triage 未读实证分拣</button>
-      <button class="arch-node" data-node="drain">平滑排空 --drain</button>
-    </div>
-  </div>
-  <div class="arch-layer">
-    <div><strong>LAYER 03 · 模型与知识</strong><div style="font-size:12px;color:var(--ink-3)">四级降级 · 角色授权</div></div>
-    <div class="arch-nodes">
-      <button class="arch-node" data-node="router">9 角色路由 + 四级私聊拟稿链</button>
-      <button class="arch-node" data-node="kb">Lark Wiki/Docx 编排</button>
-      <button class="arch-node" data-node="evhook">外置只读取证插件协议</button>
-    </div>
-  </div>
-  <div class="arch-layer">
-    <div><strong>LAYER 04 · 状态与安全</strong><div style="font-size:12px;color:var(--ink-3)">零明文 · 回环边界</div></div>
-    <div class="arch-nodes">
-      <button class="arch-node" data-node="vault">Keychain / AES-256-GCM</button>
-      <button class="arch-node" data-node="acl">127.0.0.1 随机令牌 + Host 校验</button>
-    </div>
-  </div>
-  <div class="arch-layer">
-    <div><strong>LAYER 05 · 运维与分发</strong><div style="font-size:12px;color:var(--ink-3)">忙时跳过 · 零泄露</div></div>
-    <div class="arch-nodes">
-      <button class="arch-node" data-node="cliupd">6-CLI 统一更新 (deferred_busy)</button>
-      <button class="arch-node" data-node="backup">PostgreSQL 定时快照轮转</button>
-      <button class="arch-node" data-node="leakgate">构建期零泄露打包门禁</button>
-    </div>
-  </div>
-  <div class="arch-inspector" id="arch-inspector"></div>
 </section>
 
 <section id="wizard" class="wrap sec">
   <div class="sec-head">
     <div class="sec-eyebrow">6-STEP ONBOARDING</div>
-    <h2>6 步图形向导，从空机或已有 Persona 安全接管</h2>
-    <p>检测到已有 Persona Hub 时自动走「安全接管模式」，保留全部历史数据与会话。</p>
+    <h2>6 步图形向导，10 分钟安全接管</h2>
+    <p>检测到已有 Persona Hub 时自动进入「安全接管模式」，保留全部既有对话、角色与本地记忆。</p>
   </div>
-  <div class="grid-3">
-    <div class="card"><span class="chip">STEP 01</span><h3>运行环境体检</h3><p>自动检测 OS、Persona Hub、lark-cli、Git、Node 与 pg_dump，已达标项自动绿勾跳过。</p></div>
-    <div class="card"><span class="chip">STEP 02</span><h3>6-CLI 全家桶就位</h3><p>统一检查与更新 agy、codex、claude、codebuddy、lark-cli、agent-browser，忙时跳过。</p></div>
-    <div class="card"><span class="chip">STEP 03</span><h3>飞书双 Bot 验真绑定</h3><p>内置最小 Scopes 模板，调用开放平台验真抓取 bot_open_id，凭据加密进入保险箱。</p></div>
-    <div class="card"><span class="chip">STEP 04</span><h3>知识库与外置模板</h3><p>复用已登录 lark-cli 枚举 Wiki 空间，按角色勾选授权，可选导入通用或研发预设模板。</p></div>
-    <div class="card"><span class="chip">STEP 05</span><h3>原生后台服务注册</h3><p>macOS 注册 launchd，Linux 注册 systemd --user，默认开启崩溃自启与平滑排空。</p></div>
-    <div class="card"><span class="chip">STEP 06</span><h3>7 项体检与发卡验收</h3><p>全部自检项核验后，一键分别经指挥 Bot 与只读日报 Bot 发 Card 2.0 验收卡。</p></div>
+  <div class="steps-grid">
+    <div class="step-card"><div class="step-num">STEP 01</div><h3>运行环境体检</h3><p>自动检测 OS、Persona Hub、lark-cli、Git、Node 与 pg_dump，已达标项绿勾直过。</p></div>
+    <div class="step-card"><div class="step-num">STEP 02</div><h3>6-CLI 全家桶就位</h3><p>统一检查与更新 agy、codex、claude、codebuddy、lark-cli、agent-browser，忙时自动跳过。</p></div>
+    <div class="step-card"><div class="step-num">STEP 03</div><h3>飞书双 Bot 验真绑定</h3><p>内置最小 Scopes 模板，调用开放平台验真抓取 bot_open_id，Secret 加密入保险箱。</p></div>
+    <div class="step-card"><div class="step-num">STEP 04</div><h3>知识库与外置插件</h3><p>复用已登录 lark-cli 枚举 Wiki 空间按角色授权，按需挂载本机 <code>hooks/evidence</code>。</p></div>
+    <div class="step-card"><div class="step-num">STEP 05</div><h3>原生后台服务注册</h3><p>macOS 注册 launchd，Linux 注册 systemd --user，默认开启崩溃自启与平滑排空。</p></div>
+    <div class="step-card"><div class="step-num">STEP 06</div><h3>7 项体检与发卡验收</h3><p>自检全绿后，一键向手机飞书分别发出指挥 Bot 与日报 Bot 的 Card 2.0 验收卡。</p></div>
   </div>
 </section>
 
 <section id="download" class="wrap sec">
-  <div class="dl-box">
-    <h2 style="margin:0;font-size:32px;letter-spacing:-0.03em">准备好上线你的 Persona 飞书中枢了吗？</h2>
-    <p>开源脱敏分发版，构建期强制通过零泄露门禁扫描。需自备飞书 / Lark 开放平台双应用及本地 Persona Hub。</p>
-    <div class="hero-actions" style="margin-bottom:22px">
-      <a id="dl-macos" href="https://github.com/xiao1icheng/persona-lark-studio/releases/download/v1.1.0/PersonaLarkStudio-v1.1.0-macos-arm64.dmg" target="_blank" rel="noopener" class="btn btn-accent">下载 macOS .dmg（Apple Silicon · v1.1.0）</a>
-      <a id="dl-linux-amd64" href="https://github.com/xiao1icheng/persona-lark-studio/releases/download/v1.1.0/PersonaLarkStudio-v1.1.0-linux-amd64.tar.gz" target="_blank" rel="noopener" class="btn" style="background:rgba(255,255,255,0.1);color:#fff;border-color:rgba(255,255,255,0.2)">下载 Linux amd64 (.tar.gz)</a>
-      <a id="dl-release" href="https://github.com/xiao1icheng/persona-lark-studio/releases/tag/v1.1.0" target="_blank" rel="noopener" class="btn" style="background:rgba(255,255,255,0.06);color:#e4e4ec;border-color:rgba(255,255,255,0.14)">查看 GitHub Release</a>
+  <div class="dl-shell">
+    <div class="dl-head">
+      <div class="sec-eyebrow" style="color:#ff8e66">INSTALL &amp; VERIFY · v1.2.0</div>
+      <h2>准备好让飞书真正替你干活了吗？</h2>
+      <p>开源脱敏分发版，构建期强制通过零泄露门禁扫描；需自备飞书 / Lark 开放平台应用及本地 Persona Hub。</p>
+      <div style="margin-top:22px">
+        <div class="plat-tabs" id="plat-tabs">
+          <button class="ptab active" data-plat="macos">macOS Apple Silicon (.dmg)</button>
+          <button class="ptab" data-plat="linux-amd64">Linux amd64</button>
+          <button class="ptab" data-plat="linux-arm64">Linux arm64</button>
+          <button class="ptab" data-plat="ext">Persona 侧边栏扩展</button>
+        </div>
+      </div>
     </div>
-    <div class="hash-bar">
-      <span id="cmd-preview">shasum -a 256 PersonaLarkStudio-v1.1.0-macos-arm64.dmg</span>
-      <button class="btn btn-sm" style="padding:4px 12px" onclick="copyCmd(document.getElementById('cmd-preview').textContent)">复制</button>
+
+    <div class="dl-body">
+      <div class="dl-row">
+        <div>
+          <div style="font-size:17px;font-weight:700;color:#fff" id="dl-title">PersonaLarkStudio-v1.2.0-macos-arm64.dmg</div>
+          <div style="font-size:12.5px;color:var(--obs-muted);margin-top:3px" id="dl-sub">macOS 13+ · 拖拽到 Applications 启动，原地升级保留全部历史配置与风格记忆</div>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap">
+          <a id="dl-primary" href="https://github.com/xiao1icheng/persona-lark-studio/releases/download/v1.2.0/PersonaLarkStudio-v1.2.0-macos-arm64.dmg" target="_blank" rel="noopener" class="btn btn-accent">立即下载安装包</a>
+          <a id="dl-release" href="https://github.com/xiao1icheng/persona-lark-studio/releases/tag/v1.2.0" target="_blank" rel="noopener" class="btn btn-ghost-dark">全部 Release 资产</a>
+        </div>
+      </div>
+
+      <div class="cmd-box">
+        <code id="dl-cmd">shasum -a 256 PersonaLarkStudio-v1.2.0-macos-arm64.dmg</code>
+        <button class="btn btn-sm btn-ghost-dark" id="btn-copy">复制命令</button>
+      </div>
+      <div class="mono" style="margin-top:10px;font-size:11.5px;color:var(--obs-dim);word-break:break-all" id="dl-sha">SHA-256: c0ec10c17daaf90687bdf715800972fa55ec32ca2d0251be735dfcc19d7b2715</div>
+
+      <div class="dl-notes">
+        <div><b>v1.2.0 · 连发防抖合并</b>开启 12s 静默窗口（环境变量可调），自动合并连发消息并附 45s 防饿死上限。</div>
+        <div><b>v1.2.0 · 本地风格自学习</b>对比 AI 原稿与你的真实回复，拦截 11 类敏感/注入内容，持续优化简洁度与口吻。</div>
+        <div><b>零泄露硬门禁</b>所有私有业务查询与风格样本均停留本机，公开仓 145 文件 0 命中门禁放行。</div>
+      </div>
     </div>
-    <div style="margin-top:12px;font-size:12px;color:#8e8e9c;font-family:var(--mono)" id="sha-display">macOS DMG SHA-256: e13c3e0fd28b0abc2a407c975664b884ac0c869ac51e617cc2b312da9f7f20ec</div>
-    <div style="margin-top:10px;font-size:12.5px;color:#8e8e9c">配套 Persona 扩展安装：<span class="mono">persona-manager extension install ./extensions/lark-studio</span></div>
   </div>
 </section>
 
-<section id="support" class="wrap sec" style="padding-top:12px">
+<section id="support" class="wrap sec" style="padding-top:16px">
   <div class="sec-head">
     <div class="sec-eyebrow">SUPPORT THE AUTHOR</div>
-    <h2>如果这套工具帮到你</h2>
-    <p>开源免费分享，欢迎请作者喝杯咖啡；也欢迎在 GitHub 提 Issue 交流使用反馈。</p>
+    <h2>如果这套工具每天帮你省下时间</h2>
+    <p>开源免费、零广告、零遥测追踪。欢迎请作者喝杯咖啡，也欢迎来 GitHub 提 Issue 一起打磨。</p>
   </div>
   <div class="support-card">
     <div class="qr-frame">
@@ -276,11 +1202,11 @@ footer { padding: 36px 0 48px; text-align: center; color: var(--ink-3); font-siz
       <div class="qr-cap">支付宝扫一扫支持作者</div>
     </div>
     <div>
-      <span class="chip chip-ok">开源免费 · 零广告 · 零追踪</span>
-      <h3 style="margin:12px 0 8px;font-size:20px;letter-spacing:-0.02em">持续打磨克制、可靠的本地 AI 中枢</h3>
-      <p style="color:var(--ink-2);margin:0 0 14px">后续版本将持续保持「原地覆盖升级、卸载完整保留数据、构建期零泄露硬门禁」的工程底线，并按路线图推进 Windows WSL2 自动引导支持。</p>
+      <span class="pill pill-ok">开源免费 · 零追踪 · 纯本地运行</span>
+      <h3 style="margin:14px 0 8px;font-size:21px;letter-spacing:-0.025em">持续打磨克制、可靠的本地 AI 中枢</h3>
+      <p style="color:var(--ink-2);margin:0 0 18px;font-size:14.5px">坚持「原地升级、卸载保留数据、个人数据绝不出本机、发包零泄露门禁」四条工程底线。下一阶段将推进 Windows WSL2 自动引导支持与更多外置只读取证插件模板。</p>
       <div style="display:flex;gap:10px;flex-wrap:wrap">
-        <a id="gh-repo-link" href="https://github.com/xiao1icheng/persona-lark-studio" target="_blank" rel="noopener" class="btn btn-sm">前往 GitHub 仓库</a>
+        <a id="gh-repo-link" href="https://github.com/xiao1icheng/persona-lark-studio" target="_blank" rel="noopener" class="btn btn-dark btn-sm">Star GitHub 仓库</a>
         <a id="gh-issues-link" href="https://github.com/xiao1icheng/persona-lark-studio/issues" target="_blank" rel="noopener" class="btn btn-sm">反馈建议 / Issue</a>
       </div>
     </div>
@@ -288,108 +1214,401 @@ footer { padding: 36px 0 48px; text-align: center; color: var(--ink-3); font-siz
 </section>
 
 <footer>
-  <div class="wrap">Persona Lark Studio · v1.1.0 · Built for Persona SuperAgent &amp; Lark / Feishu · Zero-Leak Certified</div>
+  <div class="wrap">Persona Lark Studio · v1.2.0 · Built for Persona SuperAgent &amp; Lark / Feishu · Zero-Leak Certified</div>
 </footer>
 
 <script>
-const PANES = {
-  dash: `
-    <div class="grid-4" style="margin-bottom:16px">
-      <div class="card"><div style="font-size:12px;color:var(--ink-3)">服务在线</div><div class="metric">5 / 5</div><div class="chip chip-ok">读写分轨在线</div></div>
-      <div class="card"><div style="font-size:12px;color:var(--ink-3)">主模型配额</div><div class="metric">87%</div><div style="font-size:12px;color:var(--ink-2)">免费替补自动待命</div></div>
-      <div class="card"><div style="font-size:12px;color:var(--ink-3)">6-CLI 健康</div><div class="metric">6 / 6</div><div style="font-size:12px;color:var(--ink-2)">忙时自动跳过更新</div></div>
-      <div class="card"><div style="font-size:12px;color:var(--ink-3)">PG 逻辑快照</div><div class="metric">14 天</div><div style="font-size:12px;color:var(--ink-2)">SHA-256 校验轮转</div></div>
-    </div>
-    <div class="grid-2">
-      <div class="card"><h3>早间未读实证分拣 · 37 → 2</h3><p>已结案剔除 29 · 推进中 6 · <strong>需拍板 2</strong>（Card 2.0 经只读日报 Bot 推送，点确认后由指挥 Bot 代发）</p></div>
-      <div class="card"><h3>零明文安全围栏</h3><p>macOS Keychain / Linux AES-256-GCM 密文落盘 · 仅监听 <code>127.0.0.1</code> + 256-bit 随机令牌 + Host 校验</p></div>
-    </div>`,
-  wiz: `
-    <div class="grid-3">
-      <div class="card"><span class="chip chip-ok">✓ STEP 1</span><h3>环境体检</h3><p>Persona / lark-cli / Git / Node / pg_dump 自动检测与接管判断。</p></div>
-      <div class="card"><span class="chip chip-ok">✓ STEP 2</span><h3>6-CLI 就位</h3><p>agy / codex / claude / codebuddy / lark-cli / agent-browser 统一跟随。</p></div>
-      <div class="card"><span class="chip chip-ok">✓ STEP 3</span><h3>双 Bot 绑定</h3><p>校验指挥 Bot 与日报 Bot 不同 AppID，Secret 加密入库绝不回显。</p></div>
-      <div class="card"><span class="chip chip-ok">✓ STEP 4</span><h3>知识库编排</h3><p>自动发现 Wiki 空间或粘贴链接识别类型，按角色勾选授权。</p></div>
-      <div class="card"><span class="chip chip-ok">✓ STEP 5</span><h3>后台服务</h3><p>原生 launchd / systemd 托管，支持 --drain 优雅排空。</p></div>
-      <div class="card"><span class="chip chip-ok">✓ STEP 6</span><h3>7 项体检</h3><p>全绿后一键发 Card 2.0 验收测试卡直达手机飞书。</p></div>
-    </div>`,
-  kb: `
-    <div class="grid-3">
-      <div class="card"><span class="chip">Wiki Space</span><h3>研发规范库</h3><p style="margin-top:8px"><span class="chip chip-ok">main</span><span class="chip chip-ok">worker</span><span class="chip chip-ok">digest</span></p></div>
-      <div class="card"><span class="chip">Docx</span><h3>排障与上线手册</h3><p style="margin-top:8px"><span class="chip chip-ok">main</span><span class="chip chip-ok">worker</span><span class="chip chip-ok">observer</span></p></div>
-      <div class="card"><span class="chip">Drive Folder</span><h3>产品需求空间</h3><p style="margin-top:8px"><span class="chip chip-ok">main</span><span class="chip chip-ok">digest</span><span class="chip chip-ok">observer</span></p></div>
-    </div>`,
-  models: `
-    <div class="grid-3">
-      <div class="card"><span class="chip">main · 主脑</span><h3>agy · gemini-pro-high</h3><p>多角色编排与任务拆解</p></div>
-      <div class="card"><span class="chip">worker_alt · 异构</span><h3>codex · codex-latest</h3><p>跨模型编码与对抗第二视角</p></div>
-      <div class="card"><span class="chip chip-ok">fallback · 替补</span><h3>codebuddy · free-flash</h3><p>配额低于阈值无缝接力</p></div>
-    </div>`
-};
-
-const NODES = {
-  cmdbot: ['LAYER 01 · WRITE LANE', '指挥 Bot（官方长连接）', '监听 im.message.receive_v1 与 card.action.trigger，严格校验负责人白名单，无需公网域名或内网穿透。'],
-  digbot: ['LAYER 01 · READ LANE', '只读日报 Bot（独立身份）', '强制要求与指挥 Bot 使用不同 AppID，专责推送早间分拣拍板卡、早晚报、周报与只读告警。'],
-  ext: ['LAYER 01 · PERSONA NATIVE', 'Persona 官方侧边栏扩展 + MCP 只读工具', '通过官方 Go SDK、exttest 与 CheckMCPTools 认证，在 Persona 侧边栏展示状态，并向主脑暴露 larkstudio_knowledge_list / larkstudio_status 只读工具。'],
-  bridge: ['LAYER 02 · SCHEDULER', 'Bridge 并发引擎 + 会话锁 + 内置定时调度', '全局并发池与同话题串行锁防竞态；内置定时调度自动跑早间实证分拣、晚间日报、周报、凌晨 PG 备份与每日 CLI 巡检。'],
-  triage: ['LAYER 02 · OBSERVER', 'Triage Persona 实证分拣 + P0 告警 Webhook', '调用 Persona 主脑结合 observer 授权知识库核验真实落地态并生成代发草稿；支持 POST /api/alerts/incident 与 CLI alert 触发只读 P0 告警卡。'],
-  drain: ['LAYER 02 · ZERO-DOWNTIME', '平滑排空 (--drain)', '收到 SIGHUP/SIGTERM 后拒绝新任务并等待全部在途任务完成收尾，绝不强杀脏状态。'],
-  router: ['LAYER 03 · ORCHESTRATION', '9 角色路由 + 私聊四级降级拟稿链', '支持 Codex (xhigh) → Gemini (xhigh) → GLM → 本地 Qwen 自动顺序降级拟稿，全档位 0 工具沙盒；上游判 SKIP 立即停下绝不降级硬编。'],
-  kb: ['LAYER 03 · KNOWLEDGE', 'Lark 云文档知识库编排', '复用已登录 lark-cli 发现 Wiki 空间，粘贴链接自动识别类型，点击胶囊按角色细粒度授权。'],
-  evhook: ['LAYER 03 · PLUGGABLE EVIDENCE', '外置只读取证插件协议', '通过 ~/.persona-lark-studio/hooks/evidence（JSON stdin/stdout）无缝挂载团队私有只读取证脚本，开源内核零私有业务耦合。'],
-  vault: ['LAYER 04 · SECRETS', 'macOS Keychain / Linux AES-256-GCM', 'Bot Secret 与外部令牌永不明文写入 config.json，前端接口仅返回 configured 状态与脱敏尾号。'],
-  acl: ['LAYER 04 · BOUNDARY', '127.0.0.1 回环令牌 & Host 守卫', '拒绝非回环 Host（防 DNS Rebinding）与跨站 Origin，每次启动刷新 256-bit 随机 Session Token。'],
-  cliupd: ['LAYER 05 · OPERATIONS', '6-CLI 忙时跳过更新', '统一管理 6 个原生 CLI，更新前实时检查进程活跃度，繁忙则返回 deferred_busy 安全跳过。'],
-  backup: ['LAYER 05 · DISASTER RECOVERY', 'PostgreSQL 定时逻辑快照', '调用 pg_dump 原子落盘并生成 SHA-256 校验文件，按保留天数自动轮转，凭据全程脱敏。'],
-  leakgate: ['LAYER 05 · SUPPLY CHAIN', '构建期零泄露硬门禁', '打包前全量正则扫描私钥、DSN 密码、真实 Lark ID、硬编码用户路径及自定义私密词表，命中即阻断。']
-};
-
-function showPane(k) {
-  document.querySelectorAll('#stage-tabs .tab').forEach(b => b.classList.toggle('active', b.dataset.pane === k));
-  document.getElementById('stage-body').innerHTML = PANES[k];
-}
-document.querySelectorAll('#stage-tabs .tab').forEach(b => b.onclick = () => showPane(b.dataset.pane));
-showPane('dash');
-
-function showNode(k) {
-  document.querySelectorAll('.arch-node').forEach(b => b.classList.toggle('active', b.dataset.node === k));
-  const [tag, title, desc] = NODES[k];
-  document.getElementById('arch-inspector').innerHTML = `<div class="mono" style="font-size:11.5px;color:#ff8748">${tag}</div><h4>${title}</h4><p>${desc}</p>`;
-}
-document.querySelectorAll('.arch-node').forEach(b => b.onclick = () => showNode(b.dataset.node));
-showNode('cmdbot');
-
-const rig = document.getElementById('stage-rig');
-const stage = document.getElementById('stage');
-rig.addEventListener('mousemove', (e) => {
-  const r = rig.getBoundingClientRect();
-  const x = (e.clientX - r.left) / r.width - 0.5;
-  const y = (e.clientY - r.top) / r.height - 0.5;
-  stage.style.setProperty('--ry', (x * 6).toFixed(2) + 'deg');
-  stage.style.setProperty('--rx', (-y * 5).toFixed(2) + 'deg');
-});
-rig.addEventListener('mouseleave', () => { stage.style.setProperty('--rx', '0deg'); stage.style.setProperty('--ry', '0deg'); });
-
-function copyCmd(txt) {
-  document.getElementById('cmd-preview').textContent = txt;
-  navigator.clipboard?.writeText(txt).catch(() => {});
-}
-
-// Auto-resolve GitHub repository & Release download links when hosted on GitHub Pages.
-(function wireReleaseLinks() {
+const VERSION = 'v1.2.0';
+const REPO_FALLBACK = 'https://github.com/xiao1icheng/persona-lark-studio';
+function resolveRepo() {
   const host = location.hostname || '';
   const m = host.match(/^([a-z0-9-]+)\.github\.io$/i);
   const seg = (location.pathname || '').split('/').filter(Boolean)[0] || 'persona-lark-studio';
-  if (!m) return;
-  const repoBase = `https://github.com/${m[1]}/${seg}`;
-  const relBase = `${repoBase}/releases/download/v1.1.0`;
-  const setHref = (id, href) => { const el = document.getElementById(id); if (el) { el.href = href; el.target = '_blank'; el.rel = 'noopener'; } };
-  setHref('dl-macos', `${relBase}/PersonaLarkStudio-v1.1.0-macos-arm64.dmg`);
-  setHref('dl-linux-amd64', `${relBase}/PersonaLarkStudio-v1.1.0-linux-amd64.tar.gz`);
-  setHref('dl-release', `${repoBase}/releases/tag/v1.1.0`);
-  setHref('gh-repo-link', repoBase);
-  setHref('gh-issues-link', `${repoBase}/issues`);
-})();
+  return m ? `https://github.com/${m[1]}/${seg}` : REPO_FALLBACK;
+}
+const REPO = resolveRepo();
+const REL_DL = `${REPO}/releases/download/${VERSION}`;
+const REL_TAG = `${REPO}/releases/tag/${VERSION}`;
+
+document.getElementById('nav-gh').href = REPO;
+document.getElementById('gh-repo-link').href = REPO;
+document.getElementById('gh-issues-link').href = `${REPO}/issues`;
+document.getElementById('dl-release').href = REL_TAG;
+
+// === Interactive Playground State ===
+const simState = {
+  learnOn: true,
+  fallbackTier: 0, // 0=Codex, 1=Gemini, 2=GLM, 3=Qwen
+  statusText: '',
+  coalesced: 2,
+  samples: 14,
+  adopted: 74,
+  ownerReplied: false,
+  timers: []
+};
+
+const TIERS = [
+  { name: 'Codex (GPT-6.3-Astra · xhigh)', badge: 'Tier 1 · 首选', note: 'Codex (GPT-6.3-Astra · xhigh) · 同一私聊 3 条 · 仅拟稿' },
+  { name: 'Gemini (gemini-4-neon-xhigh)', badge: 'Tier 2 · 由 codex 降级', note: 'Gemini (gemini-4-neon-xhigh)（由 codex 降级）· 同一私聊 3 条' },
+  { name: 'GLM (GLM-5.4)', badge: 'Tier 3 · 由 codex→gemini 降级', note: 'GLM (GLM-5.4)（由 codex→gemini 降级）· 同一私聊 3 条' },
+  { name: '本地 Qwen (GGUF 离线)', badge: 'Tier 4 · 本地离线兜底', note: '本地 Qwen（由 codex→gemini→glm 离线兜底）· 零外网依赖' }
+];
+
+function clearSimTimers() {
+  simState.timers.forEach(clearTimeout);
+  simState.timers = [];
+}
+
+function renderSimPane() {
+  clearSimTimers();
+  const tier = TIERS[simState.fallbackTier];
+  const draftText = simState.learnOn
+    ? '文档刚更新完了，下午 5 点前发你链接。'
+    : '你好！收到你的消息了，关于昨天提到的接口文档，我核实了一下目前进度，我会在今天下班之前整理好并同步给你，请放心！';
+  const styleNote = simState.learnOn
+    ? '风格记忆已注入：用户日常回复平均 13 字（AI 原稿 48 字），偏简短直给、少感叹号'
+    : '风格自学习已关闭：按默认礼貌完整口吻拟稿（48 字）';
+
+  document.getElementById('stage-hint').textContent = '试试切换「风格自学习」或「模拟模型降级」观察右侧确认卡实时变化';
+  document.getElementById('stage-body').innerHTML = `
+    <div class="sim-grid">
+      <div class="obs-panel">
+        <div class="obs-panel-head">
+          <strong>飞书私聊流 · 连发防抖与四级拟稿追踪</strong>
+          <span class="mono" style="color:var(--ok-bright)">debounce=12s · 0-tool</span>
+        </div>
+
+        <div class="chat-feed" id="sim-chat">
+          <div class="bubble-row shown" id="b1">
+            <span class="bubble-meta">Alex · 10:02:01</span>
+            <div class="bubble">在吗</div>
+          </div>
+          <div class="bubble-row shown" id="b2">
+            <span class="bubble-meta">Alex · 10:02:04 (+3s · 命中静默窗)</span>
+            <div class="bubble">昨天评审的那个接口文档</div>
+          </div>
+          <div class="bubble-row shown" id="b3">
+            <span class="bubble-meta">Alex · 10:02:06 (+2s · 重置计时，已省 2 次废稿)</span>
+            <div class="bubble">今天下班前能同步一下吗？</div>
+          </div>
+          ${simState.ownerReplied ? `
+          <div class="bubble-row shown" style="align-items:flex-end">
+            <span class="bubble-meta" style="color:var(--ok-bright)">你（本人直接回复）· 已脱敏回流至 style_memory.json</span>
+            <div class="bubble owner">刚更完，五点前发你。</div>
+          </div>` : ''}
+        </div>
+
+        <div class="pipe-steps">
+          <div class="pstep done" id="ps1">
+            <span>① 12s 连发防抖合并（3 条并 1 轮，防 45s 饿死）</span>
+            <span class="pstep-badge">省 2 次调用</span>
+          </div>
+          <div class="pstep done" id="ps2">
+            <span>② 外置只读取证插件（hooks/evidence）</span>
+            <span class="pstep-badge">文档已更新 ✓</span>
+          </div>
+          <div class="pstep done" id="ps3">
+            <span>③ 4 档只读拟稿链：${tier.name}</span>
+            <span class="pstep-badge">${tier.badge}</span>
+          </div>
+          <div class="pstep ${simState.learnOn ? 'done' : ''}" id="ps4">
+            <span>④ 本地风格自学习（style_memory.json · 0600）</span>
+            <span class="pstep-badge">${simState.learnOn ? '精炼模式 ON' : '已关闭'}</span>
+          </div>
+        </div>
+
+        <div class="sim-controls">
+          <button class="ctrl-chip" id="btn-replay">▶ 重演连发动画</button>
+          <button class="ctrl-chip ${simState.learnOn ? 'ok-on' : ''}" id="btn-toggle-learn">风格自学习：${simState.learnOn ? '开' : '关'}</button>
+          <button class="ctrl-chip ${simState.fallbackTier > 0 ? 'on' : ''}" id="btn-cycle-tier">切换模型档位 (${simState.fallbackTier + 1}/4)</button>
+        </div>
+      </div>
+
+      <div class="obs-panel" style="justify-content:space-between">
+        <div class="obs-panel-head">
+          <strong>手机飞书 Card 2.0 强确认卡（仅你可见）</strong>
+          <span class="mono">点确认才代发</span>
+        </div>
+
+        <div class="lark-card">
+          <div class="lark-card-head">
+            <span>私聊回复确认 · Alex</span>
+            <span class="mono" style="font-size:11px;opacity:.85">v1.2.0</span>
+          </div>
+          <div class="lark-card-body">
+            <div>
+              <div class="lark-label">对方连发合并预览（3 条）</div>
+              <div class="lark-quote">在吗
+昨天评审的那个接口文档
+今天下班前能同步一下吗？</div>
+            </div>
+            <div>
+              <div class="lark-label">核验依据与风格提示（仅你可见）</div>
+              <div class="lark-evidence">${tier.note}<br>外置取证：接口文档 10 分钟前已更新。<br>${styleNote}</div>
+            </div>
+            <div>
+              <div class="lark-label">拟发送正文（${draftText.length} 字）</div>
+              <div class="lark-draft">${draftText}</div>
+            </div>
+            ${simState.statusText ? `<div class="lark-status-banner">${simState.statusText}</div>` : `
+            <div class="lark-actions">
+              <button class="lark-btn lark-btn-primary" id="card-send">确认以本人身份发送</button>
+              <button class="lark-btn" id="card-manual">模拟我自己回（触发学习）</button>
+              <button class="lark-btn" id="card-skip">忽略</button>
+            </div>`}
+          </div>
+        </div>
+
+        <div class="learn-bar">
+          <div><b>${simState.coalesced}</b><span>连发合并省调用</span></div>
+          <div><b>${simState.samples}</b><span>本机风格样本 (0600)</span></div>
+          <div><b style="color:var(--ok-bright)">${simState.adopted}%</b><span>演示采纳率</span></div>
+        </div>
+      </div>
+    </div>`;
+
+  document.getElementById('btn-toggle-learn').onclick = () => {
+    simState.learnOn = !simState.learnOn;
+    simState.statusText = '';
+    renderSimPane();
+  };
+  document.getElementById('btn-cycle-tier').onclick = () => {
+    simState.fallbackTier = (simState.fallbackTier + 1) % TIERS.length;
+    simState.statusText = '';
+    renderSimPane();
+  };
+  document.getElementById('btn-replay').onclick = () => {
+    simState.statusText = '';
+    simState.ownerReplied = false;
+    renderSimPane();
+    ['b1','b2','b3'].forEach(id => document.getElementById(id)?.classList.remove('shown'));
+    ['ps1','ps2','ps3','ps4'].forEach(id => { const el = document.getElementById(id); if (el) el.className = 'pstep'; });
+    const seq = [
+      [120, () => { document.getElementById('b1')?.classList.add('shown'); document.getElementById('ps1')?.classList.add('active'); }],
+      [520, () => { document.getElementById('b2')?.classList.add('shown'); }],
+      [920, () => { document.getElementById('b3')?.classList.add('shown'); }],
+      [1350, () => { document.getElementById('ps1').className = 'pstep done'; document.getElementById('ps2').className = 'pstep active'; }],
+      [1800, () => { document.getElementById('ps2').className = 'pstep done'; document.getElementById('ps3').className = 'pstep active'; }],
+      [2250, () => { document.getElementById('ps3').className = 'pstep done'; document.getElementById('ps4').className = simState.learnOn ? 'pstep done' : 'pstep'; }]
+    ];
+    seq.forEach(([ms, fn]) => simState.timers.push(setTimeout(fn, ms)));
+  };
+  const sendBtn = document.getElementById('card-send');
+  if (sendBtn) sendBtn.onclick = () => {
+    simState.statusText = '✓ 已以本人身份回复文字 · 已计入采纳正向样本';
+    simState.adopted = Math.min(96, simState.adopted + 2);
+    simState.samples++;
+    renderSimPane();
+  };
+  const manBtn = document.getElementById('card-manual');
+  if (manBtn) manBtn.onclick = () => {
+    simState.ownerReplied = true;
+    simState.learnOn = true;
+    simState.samples++;
+    simState.statusText = '你已回复，未代发 · 已脱敏收录对照样本（下次拟稿更精炼）';
+    renderSimPane();
+  };
+  const skipBtn = document.getElementById('card-skip');
+  if (skipBtn) skipBtn.onclick = () => {
+    simState.statusText = '已忽略 · 不发送任何消息';
+    renderSimPane();
+  };
+}
+
+function renderTriagePane() {
+  clearSimTimers();
+  document.getElementById('stage-hint').textContent = '早间定时扫描群聊 / 私聊 / 文档落地态，只推真正等你拍板的事项';
+  document.getElementById('stage-body').innerHTML = `
+    <div class="obs-grid-3" style="margin-bottom:16px">
+      <div class="obs-card"><span class="obs-tag">原始未读</span><div class="mono" style="font-size:32px;font-weight:800;margin:8px 0 4px;color:#fff">37 条</div><p>覆盖 9 个项目群 + 4 条私聊 + 2 份云文档评论</p></div>
+      <div class="obs-card"><span class="obs-tag obs-tag-ok">实证自动剔除</span><div class="mono" style="font-size:32px;font-weight:800;margin:8px 0 4px;color:var(--ok-bright)">35 条</div><p>已结案旧账 29 条 + 推进中无需介入 6 条，不再刷屏打扰</p></div>
+      <div class="obs-card"><span class="obs-tag obs-tag-blue">需你拍板</span><div class="mono" style="font-size:32px;font-weight:800;margin:8px 0 4px;color:#93c5fd">2 件</div><p>附带实证来源与推荐动作，经只读日报 Bot 推 Card 2.0 拍板卡</p></div>
+    </div>
+    <div class="obs-grid-2">
+      <div class="obs-card">
+        <span class="obs-tag">拍板 01 · 需求口径</span>
+        <h4>导出报表默认时区口径确认</h4>
+        <p style="margin-top:6px"><strong>实证核查：</strong>后端已兼容 UTC 落库，前端待定展示时区。<br><strong>建议动作：</strong>统一按业务当地时区展示并标注时区缩写，点确认后由指挥 Bot 通知对接人。</p>
+      </div>
+      <div class="obs-card">
+        <span class="obs-tag obs-tag-ok">拍板 02 · 版本放行</span>
+        <h4>本周测试包回归全部通过，是否合入发布分支</h4>
+        <p style="margin-top:6px"><strong>实证核查：</strong>自动化单测与异构 Review 均已 Pass，0 冲突。<br><strong>建议动作：</strong>保留人工最终拍板权，绝不越权自动合并目标分支。</p>
+      </div>
+    </div>`;
+}
+
+const ROLES = [
+  ['@supervise', '总管统筹', '可写调度', 'agy/neon-xhigh → codex → glm', '按 8 步研发流程统筹分工、轻重分流给 @fast，并在任务收尾沉淀可复用避坑经验至助手记忆台账。'],
+  ['@fast', '轻量快手', '硬只读 · 省额度', 'agy/helium-medium → glm → codex', '专接资料检索、日志核查、会议纪要与快速预调研，避免把高阶重模型浪费在简单查询上。'],
+  ['@pm', '产品经理', '可写文档/流程图', 'agy/neon-high → codex → glm', '梳理业务边界与一次性待拍板清单，可直接落盘 PRD .md 与 Mermaid/SVG 流程图，严禁修改业务源码。'],
+  ['@design', 'UI/UX 设计', '可写原型/规范', 'agy/neon-high → codex → glm', '输出可交互 HTML 原型、SVG 视觉稿与全状态规范，对照实现做 ≥90% 还原度走查，严禁修改业务源码。'],
+  ['@dev1', '技术 1 (Gemini)', '独立 worktree', 'agy/neon-xhigh → codex → glm', '主力全栈实现；并与 Codex 组 @dev3/@dev4 结对执行跨模型逐行 Diff 审查与真跑对抗验证。'],
+  ['@dev2', '技术 2 (Gemini)', '独立 worktree', 'agy/neon-high → codex → glm', '并行负责多仓/多模块开发，并承担 Codex 组实现的异构交叉复核。'],
+  ['@dev3', '技术 3 (Codex)', '独立 worktree', 'codex/astra-xhigh → agy → glm', 'Codex 组主力研发，同时对 Gemini 组产出执行严格异构 Code Review 与本地 E2E 反例测试。'],
+  ['@dev4', '技术 4 (Codex)', '独立 worktree', 'codex/astra-high → agy → glm', '并行实现独立子模块，保障多仓需求与缺陷修复高速闭环。'],
+  ['@review1', '红队终审 1', '硬只读 · 红队', 'agy/neon-xhigh → codex → glm', '涉钱/核心架构/跨仓高危变更可选加挂，专注并发竞态、幂等、资金一致性与权限越权红队打击。'],
+  ['@review2', '独立复审 2', '硬只读 · 复核', 'codex/astra-xhigh → agy → glm', '双人异构终审第二视角，专查验收标准漏项与“验证本身是否造假”，未测风险如实披露。']
+];
+let activeRole = 0;
+
+function renderRolesPane() {
+  clearSimTimers();
+  document.getElementById('stage-hint').textContent = '10 个协作角色全员统一 ordered 顺序降级策略，点击任意角色查看权限边界';
+  const [handle, name, perm, chain, desc] = ROLES[activeRole];
+  document.getElementById('stage-body').innerHTML = `
+    <div class="roster-grid">
+      ${ROLES.map((r, i) => `
+        <button class="role-tile ${i === activeRole ? 'active' : ''}" data-ri="${i}">
+          <div class="rh">${r[0]}</div>
+          <div class="rn">${r[1]}</div>
+          <div class="rp" style="color:${r[2].includes('硬只读') ? '#93c5fd' : r[2].includes('文档') || r[2].includes('原型') ? '#ff9c78' : '#34d399'}">${r[2]}</div>
+        </button>`).join('')}
+    </div>
+    <div class="obs-card" style="display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap;align-items:center">
+      <div style="flex:1;min-width:260px">
+        <span class="obs-tag">${handle} · ${name}</span>
+        <span class="obs-tag obs-tag-ok" style="margin-left:6px">${perm}</span>
+        <h4 style="margin-top:10px;font-size:16px">${desc}</h4>
+      </div>
+      <div class="mono" style="background:#080a0f;border:1px solid var(--obs-line);padding:12px 16px;border-radius:12px;font-size:12px;color:var(--obs-muted)">
+        <div style="color:var(--obs-dim);margin-bottom:4px">ORDERED FALLBACK CHAIN</div>
+        <div style="color:#fff">${chain}</div>
+      </div>
+    </div>`;
+  document.querySelectorAll('.role-tile').forEach(btn => {
+    btn.onclick = () => { activeRole = Number(btn.dataset.ri); renderRolesPane(); };
+  });
+}
+
+function renderPluginPane() {
+  clearSimTimers();
+  document.getElementById('stage-hint').textContent = '开源通用内核与私有业务取证物理分离，一份代码安心开源、无缝自用';
+  document.getElementById('stage-body').innerHTML = `
+    <div class="obs-grid-2">
+      <div class="obs-card">
+        <span class="obs-tag obs-tag-ok">PUBLIC OPEN-SOURCE CORE</span>
+        <h4>通用开源内核（GitHub 公开仓）</h4>
+        <p style="margin-bottom:12px">包含双 Bot 网关、12s 防抖合并、4 档只读拟稿链、本地风格记忆引擎、6-CLI 忙时跳过与 145 文件零泄露硬门禁——零私有域名、零业务硬编码。</p>
+        <div class="mono" style="background:#080a0f;border:1px solid var(--obs-line);border-radius:10px;padding:12px;font-size:12px;color:#a5f3fc;overflow-x:auto">// stdin → 外置取证插件
+{"messages":[{"speaker":"peer","text":"工单 #1042 进度？"}]}
+
+// stdout ← 只读核验结果
+{"verified":true,"evidence":"工单 #1042 状态：已提测，待回归"}</div>
+      </div>
+      <div class="obs-card">
+        <span class="obs-tag">LOCAL PRIVATE ONLY (0600 / 0700)</span>
+        <h4>本机私有层（永不进入 Git 仓库）</h4>
+        <p style="margin-bottom:12px">你的团队只读取证脚本与个人风格学习样本全部锁在用户主目录，构建打包时由 <code>leak-check</code> 强制拦截任何敏感信息。</p>
+        <div class="mono" style="background:#080a0f;border:1px solid var(--obs-line);border-radius:10px;padding:12px;font-size:12px;color:#d1fae5;line-height:1.8">~/.persona-lark-studio/
+├── hooks/evidence        (0700 · 私有只读取证二进制/脚本)
+├── style_memory.json     (0600 · 脱敏风格样本 &amp; 采纳统计)
+├── inbox.json            (0600 · 25h 滚动确认状态)
+└── qwen.gguf             (离线兜底模型 · 无网可拟稿)</div>
+      </div>
+    </div>`;
+}
+
+const TAB_RENDERERS = { sim: renderSimPane, triage: renderTriagePane, roles: renderRolesPane, plugin: renderPluginPane };
+document.querySelectorAll('#stage-tabs .stab').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('#stage-tabs .stab').forEach(b => b.classList.toggle('active', b === btn));
+    TAB_RENDERERS[btn.dataset.tab]();
+  };
+});
+renderSimPane();
+
+// === Architecture Inspector ===
+const NODES = {
+  cmdbot: ['LAYER 01 · WRITE LANE', '指挥 Bot（官方长连接）', '监听 im.message.receive_v1 与 card.action.trigger，严格校验负责人白名单，无需公网域名或内网穿透。', '连接方式', 'Lark 官方长连接', '安全边界', '白名单单人授权'],
+  digbot: ['LAYER 01 · READ LANE', '只读日报 Bot（独立身份）', '强制要求与指挥 Bot 使用不同 AppID，专责推送早间分拣拍板卡、早晚报、周报与只读告警。', '身份隔离', '独立 AppID 校验', '写权限', '仅只读推送'],
+  ext: ['LAYER 01 · PERSONA NATIVE', 'Persona 官方侧边栏扩展 + MCP 工具', '通过官方 Go SDK 与 exttest 认证，在 Persona 侧边栏展示状态，并向主脑暴露 larkstudio_knowledge_list / larkstudio_status 只读工具。', '协议认证', 'Persona Ext SDK', 'MCP 权限', '严格只读'],
+  debounce: ['LAYER 02 · SELF-LEARNING INBOX', '12s 连发防抖 + 本地风格回流', '合并同一私聊的连续刷屏消息（45s 防饿死），避免废稿；捕获你手动回复与 AI 原稿的差异，拦截 11 类敏感/注入内容后沉淀本地 0600 风格记忆。', '存储权限', '0600 原子写入', '隐私防线', '11 类正则零入库'],
+  bridge: ['LAYER 02 · SCHEDULER', 'Bridge 并发引擎 + 内置定时调度', '全局并发池与同话题串行锁防竞态；内置定时任务自动驱动早间分拣、晚间日报、周报、PG 快照与每日 CLI 巡检。', '并发安全', '话题级串行锁', '运行形态', 'launchd / systemd'],
+  triage: ['LAYER 02 · OBSERVER', '未读实证分拣 + P0 告警 Webhook', '调用 Persona 结合授权知识库核验真实落地态，剔除已结案旧账；支持 POST /api/alerts/incident 触发只读 P0 告警卡。', '噪音压缩', '实证过滤已结案', '外发机制', '拍板卡二次确认'],
+  drain: ['LAYER 02 · ZERO-DOWNTIME', '平滑排空 (--drain)', '收到 SIGHUP/SIGTERM 后拒绝新任务并等待全部在途任务完成收尾，原地升级绝不强杀脏状态。', '停机方式', '优雅等待在途收尾', '数据保留', '100% 完整保留'],
+  router: ['LAYER 03 · ORCHESTRATION', '10 角色路由 & 四级私聊拟稿链', '统筹 10 角色 ordered 顺序降级（含 @fast 省额度）；私聊走 Codex → Gemini → GLM → 本地 Qwen，全档位 0 工具只读，遇 SKIP 立刻止步。', '降级策略', 'ordered 严格有序', '安全闸门', '0 工具 + SKIP 阻断'],
+  evhook: ['LAYER 03 · PLUGGABLE EVIDENCE', '外置只读取证插件协议', '通过 ~/.persona-lark-studio/hooks/evidence（JSON stdin/stdout）挂载私有只读取证逻辑，开源内核零私有业务耦合。', '解耦方式', 'JSON stdin/stdout', '业务隔离', '零私有代码入仓'],
+  kb: ['LAYER 03 · KNOWLEDGE', 'Lark Wiki / Docx 知识库编排', '复用已登录 lark-cli 自动发现 Wiki 空间，粘贴链接自动识别文档类型，按角色胶囊细粒度授权。', '授权粒度', '按角色独立勾选', '依赖方式', '复用 lark-cli'],
+  vault: ['LAYER 04 · SECRETS', 'macOS Keychain / Linux AES-256-GCM', 'Bot Secret 与外部令牌永不明文写入 config.json，前端接口仅返回 configured 状态与脱敏尾号。', '加密后端', 'Keychain / AES-256', '回显策略', '永不返回明文'],
+  acl: ['LAYER 04 · BOUNDARY', '127.0.0.1 回环令牌 & Host 守卫', '仅绑定本机回环地址，拒绝非回环 Host（防 DNS Rebinding）与跨站 Origin，每次启动刷新 256-bit 随机 Session Token。', '监听范围', '127.0.0.1 独占', '防重绑定', 'Host + Origin 校验'],
+  cliupd: ['LAYER 05 · OPERATIONS', '6-CLI 忙时跳过更新', '统一管理 6 个原生 CLI，更新前实时检查进程活跃度，繁忙则返回 deferred_busy 安全跳过。', '防打断', 'deferred_busy 跳过', '纳管数', '6 大原生 CLI'],
+  backup: ['LAYER 05 · DISASTER RECOVERY', 'PostgreSQL 定时逻辑快照', '调用 pg_dump 原子落盘并生成 SHA-256 校验文件，按保留天数自动轮转，连接凭据全程脱敏。', '完整性', 'SHA-256 校验文件', '轮转策略', '按天自动清理'],
+  leakgate: ['LAYER 05 · SUPPLY CHAIN', '构建期零泄露硬门禁', '发包前全量正则扫描私钥、DSN 密码、真实 Lark ID、硬编码用户路径及自定义私密词表，命中即阻断构建。', '覆盖范围', '全仓 145+ 文件', '阻断策略', '命中即非零退出']
+};
+
+function showNode(k) {
+  document.querySelectorAll('.anode').forEach(b => b.classList.toggle('active', b.dataset.node === k));
+  const [tag, title, desc, m1k, m1v, m2k, m2v] = NODES[k];
+  document.getElementById('arch-panel').innerHTML = `
+    <div class="ap-tag">${tag}</div>
+    <h3>${title}</h3>
+    <p>${desc}</p>
+    <div class="arch-meta">
+      <div><span>${m1k}</span><b>${m1v}</b></div>
+      <div><span>${m2k}</span><b>${m2v}</b></div>
+    </div>`;
+}
+document.querySelectorAll('.anode').forEach(b => b.onclick = () => showNode(b.dataset.node));
+showNode('cmdbot');
+
+// === Platform Download Switcher ===
+const PLATS = {
+  macos: {
+    title: `PersonaLarkStudio-${VERSION}-macos-arm64.dmg`,
+    sub: 'macOS 13+ (Apple Silicon) · 拖拽至 Applications 启动，原地覆盖升级保留全部配置与本地风格记忆',
+    href: `${REL_DL}/PersonaLarkStudio-${VERSION}-macos-arm64.dmg`,
+    btn: `下载 macOS .dmg (${VERSION})`,
+    cmd: `shasum -a 256 PersonaLarkStudio-${VERSION}-macos-arm64.dmg`,
+    sha: 'SHA-256: c0ec10c17daaf90687bdf715800972fa55ec32ca2d0251be735dfcc19d7b2715'
+  },
+  'linux-amd64': {
+    title: `PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz`,
+    sub: 'Linux x86_64 静态裁剪二进制 · 内含 install.sh 与 systemd --user 引导',
+    href: `${REL_DL}/PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz`,
+    btn: `下载 Linux amd64 (${VERSION})`,
+    cmd: `tar -xzf PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz && cd PersonaLarkStudio-${VERSION}-linux-amd64 && ./install.sh`,
+    sha: 'SHA-256: ebb9cce0c7ce26f750e94436645673a32f567c81d63d991820c02154f88f9a08'
+  },
+  'linux-arm64': {
+    title: `PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz`,
+    sub: 'Linux ARM64 静态裁剪二进制 · 适配树莓派 / ARM 云主机 / OrbStack',
+    href: `${REL_DL}/PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz`,
+    btn: `下载 Linux arm64 (${VERSION})`,
+    cmd: `tar -xzf PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz && cd PersonaLarkStudio-${VERSION}-linux-arm64 && ./install.sh`,
+    sha: 'SHA-256: 2a12f7d65733ea980b769f599bbc57650edf38447ccca58089e878cf70dc4d20'
+  },
+  ext: {
+    title: 'Persona 官方侧边栏扩展（extensions/lark-studio）',
+    sub: '直接嵌入 Persona App / Web 侧边栏，并向主脑提供只读知识库与状态 MCP 工具',
+    href: `${REPO}/tree/main/extensions/lark-studio`,
+    btn: '查看扩展源码',
+    cmd: 'persona-manager extension install ./extensions/lark-studio',
+    sha: '安装后可在 Persona 侧边栏实时查看 Studio 同步状态与知识库目录'
+  }
+};
+
+function selectPlat(p) {
+  const cfg = PLATS[p];
+  document.querySelectorAll('#plat-tabs .ptab').forEach(b => b.classList.toggle('active', b.dataset.plat === p));
+  document.getElementById('dl-title').textContent = cfg.title;
+  document.getElementById('dl-sub').textContent = cfg.sub;
+  const primary = document.getElementById('dl-primary');
+  primary.href = cfg.href;
+  primary.textContent = cfg.btn;
+  document.getElementById('dl-cmd').textContent = cfg.cmd;
+  document.getElementById('dl-sha').textContent = cfg.sha;
+}
+document.querySelectorAll('#plat-tabs .ptab').forEach(b => b.onclick = () => selectPlat(b.dataset.plat));
+selectPlat('macos');
+
+document.getElementById('btn-copy').onclick = async () => {
+  const btn = document.getElementById('btn-copy');
+  const txt = document.getElementById('dl-cmd').textContent;
+  try { await navigator.clipboard.writeText(txt); } catch (_) {}
+  btn.textContent = '已复制 ✓';
+  setTimeout(() => { btn.textContent = '复制命令'; }, 1600);
+};
 </script>
 </body>
 </html>
