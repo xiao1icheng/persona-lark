@@ -43,7 +43,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
 )
 
-var Version = "v1.8.0"
+var Version = "v1.9.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -69,6 +69,8 @@ func main() {
 		runSecondReview(args)
 	case "standalone-run":
 		runStandaloneCLI(args)
+	case "journal":
+		runJournal(args)
 	case "alert":
 		runAlert(args)
 	case "doctor":
@@ -118,6 +120,8 @@ func printUsage() {
                                  独立异构只读代码二审（零 Persona 依赖，内置 S/M/L 门禁与多号池自动容灾）
   persona-lark-studio standalone-run --prompt <文本> [--cwd .] [--readonly=true] [--provider auto|codex|agy|claude|codebuddy]
                                  免 Persona 独立轻量引擎直接执行任务（支持 Codex 多号池轮转与流式容灾）
+  persona-lark-studio journal [--home <dir>] [--lane command|digest] [--state <状态>] [--verify] [--limit 30]
+                                 查询投递审计 WAL（SHA-256 哈希链）并核验防篡改完整性
   persona-lark-studio alert --title <标题> [--severity P0] [--urgency app|sms|phone] [--scope <范围>] [--push]
                                  发送只读 P0 异常告警（支持 phone→sms→app 加急降级 DING）
   persona-lark-studio diff-tier [--repo .] [--base <ref>] [--head <ref>]
@@ -245,6 +249,50 @@ func runBridge(args []string) {
 
 	streamCtx, cancelStreams := context.WithCancel(context.Background())
 	defer cancelStreams()
+
+	// Single-writer leader lease with epoch fencing (fail-closed standby until lease is won).
+	eng.SetLeaderEpoch(store.StandbyEpoch)
+	hostName, _ := os.Hostname()
+	if strings.TrimSpace(hostName) == "" {
+		hostName = "local"
+	}
+	leaderOwnerID := fmt.Sprintf("%s:%d:%d", hostName, os.Getpid(), time.Now().UTC().UnixNano())
+	if lease, won, lErr := st.AcquireOrRenewLease(leaderOwnerID, os.Getpid(), 45*time.Second, time.Now().UTC()); lErr == nil {
+		if won {
+			eng.SetLeaderEpoch(lease.Epoch)
+			fmt.Fprintf(os.Stderr, "[bridge] acquired leader lease epoch=%d owner=%s\n", lease.Epoch, leaderOwnerID)
+		} else {
+			fmt.Fprintf(os.Stderr, "[bridge] standby mode: active leader is %s (epoch=%d), outbound fenced until lease expires\n", lease.OwnerID, lease.Epoch)
+		}
+	} else {
+		fmt.Fprintf(os.Stderr, "[bridge] standby mode: failed initial lease acquire (%v), will retry in 15s\n", lErr)
+	}
+	defer func() {
+		_ = st.ReleaseLease(leaderOwnerID)
+	}()
+	go func() {
+		tk := time.NewTicker(15 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-streamCtx.Done():
+				return
+			case <-tk.C:
+				lease, won, lErr := st.AcquireOrRenewLease(leaderOwnerID, os.Getpid(), 45*time.Second, time.Now().UTC())
+				if lErr != nil {
+					continue
+				}
+				if won {
+					if eng.LeaderEpoch() != lease.Epoch {
+						fmt.Fprintf(os.Stderr, "[bridge] promoted/renewed leader lease epoch=%d\n", lease.Epoch)
+					}
+					eng.SetLeaderEpoch(lease.Epoch)
+				} else {
+					eng.SetLeaderEpoch(store.StandbyEpoch)
+				}
+			}
+		}
+	}()
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
@@ -454,7 +502,7 @@ func runBridge(args []string) {
 			}
 			card := cards.IncidentAlertCard(title, "多模型配额熔断守护", body)
 			idem := fmt.Sprintf("quota-guard:%s:%d", title, time.Now().UTC().Unix()/300)
-			_, _ = bridge.ReliableSend(streamCtx, st, digBot, "digest", idem, "send_card", cfg.OwnerChatID, false, card, "")
+			_, _ = bridge.ReliableSendFenced(streamCtx, st, digBot, "digest", idem, "send_card", cfg.OwnerChatID, false, card, "", eng.LeaderEpoch())
 		}
 		for {
 			select {
@@ -1141,12 +1189,61 @@ func parseCardAction(ev map[string]any) (bridge.CardAction, bool) {
 	}, true
 }
 
+func runJournal(args []string) {
+	fs := flag.NewFlagSet("journal", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	lane := fs.String("lane", "", "按通道筛选（command | digest）")
+	state := fs.String("state", "", "按状态筛选（pending | sending | sent | verified | unknown | dead）")
+	event := fs.String("event", "", "按事件筛选（enqueued | claimed_sending | sent | verified | unknown | ...）")
+	outboxID := fs.String("outbox", "", "按 Outbox ID 筛选")
+	query := fs.String("q", "", "模糊关键词")
+	limit := fs.Int("limit", 30, "返回条数上限")
+	verify := fs.Bool("verify", false, "校验全量 WAL SHA-256 哈希链防篡改完整性")
+	_ = fs.Parse(args)
+
+	_, _, st := loadCore(*home)
+	recs, err := st.QueryJournal(store.JournalFilter{
+		Lane:     strings.TrimSpace(*lane),
+		State:    strings.TrimSpace(*state),
+		Event:    strings.TrimSpace(*event),
+		OutboxID: strings.TrimSpace(*outboxID),
+		Query:    strings.TrimSpace(*query),
+		Limit:    *limit,
+	})
+	if err != nil {
+		fatalf("查询投递审计 WAL 失败：%v", err)
+	}
+	out := map[string]any{
+		"ok":             true,
+		"outbox_metrics": st.OutboxStats(),
+		"write_gate":     st.WriteGateStatus(),
+		"leader_lease":   st.CurrentLease(),
+		"count":          len(recs),
+		"records":        recs,
+	}
+	if *verify {
+		rep, vErr := st.VerifyJournalChain()
+		if vErr != nil {
+			fatalf("核验投递审计 WAL 失败：%v", vErr)
+		}
+		out["verify"] = rep
+		printJSON(out)
+		if !rep.Intact {
+			os.Exit(1)
+		}
+		return
+	}
+	printJSON(out)
+}
+
 func openBrowser(u string) {
 	switch runtime.GOOS {
 	case "darwin":
 		_ = exec.Command("open", u).Start()
 	case "linux":
 		_ = exec.Command("xdg-open", u).Start()
+	case "windows":
+		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", u).Start()
 	}
 }
 

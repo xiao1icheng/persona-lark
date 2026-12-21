@@ -4,16 +4,56 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 )
 
-// ExtraBinDirs returns common user/Homebrew/nvm bin directories that macOS LaunchAgents
-// or Linux systemd user units often miss in their minimal default PATH.
+// ExtraBinDirs returns common user/Homebrew/nvm/Windows-npm/scoop/WinGet bin directories that
+// macOS LaunchAgents, Linux systemd user units, or Windows scheduled tasks often miss in default PATH.
 func ExtraBinDirs() []string {
 	var dirs []string
 	home, _ := os.UserHomeDir()
+
+	if runtime.GOOS == "windows" {
+		var cands []string
+		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+			cands = append(cands, filepath.Join(appData, "npm"))
+		}
+		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+			cands = append(cands,
+				filepath.Join(localApp, "Microsoft", "WinGet", "Links"),
+				filepath.Join(localApp, "Programs", "nodejs"),
+				filepath.Join(localApp, "Programs", "Git", "cmd"),
+				filepath.Join(localApp, "Programs"),
+			)
+		}
+		if nvmSym := strings.TrimSpace(os.Getenv("NVM_SYMLINK")); nvmSym != "" {
+			cands = append(cands, nvmSym)
+		}
+		if home != "" {
+			cands = append(cands,
+				filepath.Join(home, ".local", "bin"),
+				filepath.Join(home, "scoop", "shims"),
+				filepath.Join(home, "AppData", "Roaming", "npm"),
+			)
+		}
+		if pf := strings.TrimSpace(os.Getenv("ProgramFiles")); pf != "" {
+			cands = append(cands,
+				filepath.Join(pf, "nodejs"),
+				filepath.Join(pf, "Git", "cmd"),
+				filepath.Join(pf, "Git", "usr", "bin"),
+			)
+		}
+		for _, d := range cands {
+			if st, err := os.Stat(d); err == nil && st.IsDir() {
+				dirs = append(dirs, d)
+			}
+		}
+		return dirs
+	}
+
 	if home != "" {
 		dirs = append(dirs, filepath.Join(home, ".local", "bin"))
 		// Scan ~/.nvm/versions/node/*/bin sorted newest semver first
@@ -65,26 +105,56 @@ func EnrichedPATH() string {
 	return strings.Join(out, string(os.PathListSeparator))
 }
 
-// ResolveBinary locates a CLI binary across PATH and ExtraBinDirs (nvm / Homebrew / ~/.local/bin).
+// ResolveBinary locates a CLI binary across PATH and ExtraBinDirs (nvm / Homebrew / Windows npm / scoop / WinGet).
 // If name is already an explicit path or cannot be found, it returns name unchanged.
 func ResolveBinary(name string) string {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return ""
 	}
-	if strings.ContainsRune(name, os.PathSeparator) || strings.HasPrefix(name, "~") {
+	if strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, "~") {
 		return ExpandHome(name)
 	}
 	if found, err := exec.LookPath(name); err == nil && found != "" {
 		return found
 	}
-	for _, dir := range ExtraBinDirs() {
+	if found := resolveBinaryInDirs(name, ExtraBinDirs(), runtime.GOOS == "windows"); found != "" {
+		return found
+	}
+	return name
+}
+
+func resolveBinaryInDirs(name string, dirs []string, isWindows bool) string {
+	if isWindows {
+		lower := strings.ToLower(name)
+		hasWinExt := strings.HasSuffix(lower, ".exe") ||
+			strings.HasSuffix(lower, ".cmd") ||
+			strings.HasSuffix(lower, ".bat") ||
+			strings.HasSuffix(lower, ".com") ||
+			strings.HasSuffix(lower, ".ps1")
+		var cands []string
+		if hasWinExt {
+			cands = []string{name}
+		} else {
+			cands = []string{name + ".exe", name + ".cmd", name + ".bat", name + ".com", name}
+		}
+		for _, dir := range dirs {
+			for _, c := range cands {
+				full := filepath.Join(dir, c)
+				if info, err := os.Stat(full); err == nil && !info.IsDir() {
+					return full
+				}
+			}
+		}
+		return ""
+	}
+	for _, dir := range dirs {
 		cand := filepath.Join(dir, name)
 		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
 			return cand
 		}
 	}
-	return name
+	return ""
 }
 
 func compareSemverDesc(a, b string) bool {

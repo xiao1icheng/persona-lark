@@ -86,6 +86,9 @@ type OutboxItem struct {
 	LastError       string         `json:"last_error,omitempty"`
 	VerifyAttempts  int            `json:"verify_attempts,omitempty"`
 	VerifyError     string         `json:"verify_error,omitempty"`
+	LeaderEpoch     int64          `json:"leader_epoch,omitempty"`
+	DispatchGen     int64          `json:"dispatch_gen,omitempty"`
+	NextVerifyAt    time.Time      `json:"next_verify_at,omitempty"`
 	CreatedAt       time.Time      `json:"created_at"`
 	UpdatedAt       time.Time      `json:"updated_at"`
 	SentAt          *time.Time     `json:"sent_at,omitempty"`
@@ -94,6 +97,8 @@ type OutboxItem struct {
 
 type snapshot struct {
 	Revision    int64                 `json:"revision,omitempty"`
+	Leader      LeaderLease           `json:"leader,omitempty"`
+	WriteGate   *WriteGate            `json:"write_gate,omitempty"`
 	SeenEvents  map[string]int64      `json:"seen_events"`
 	Tasks       map[string]TaskRecord `json:"tasks"`
 	TriageItems map[string]TriageItem `json:"triage_items"`
@@ -135,6 +140,7 @@ func ensureMaps(d *snapshot) {
 // with cross-process advisory file locking (flock) and automatic dirty-file reload.
 type Store struct {
 	mu          sync.Mutex
+	journalMu   sync.Mutex
 	path        string
 	lockPath    string
 	data        snapshot
@@ -563,10 +569,28 @@ func (s *Store) EnqueueOutbox(item OutboxItem) (OutboxItem, bool, error) {
 	var result OutboxItem
 	created := false
 	err := s.withWriteLock(func() (bool, error) {
+		if item.PayloadHash == "" {
+			item.PayloadHash = ComputeOutboxPayloadHash(item.Op, item.TargetID, item.Card, item.Text)
+		}
 		if item.IdempotencyKey != "" {
 			for _, ex := range s.data.Outbox {
 				if ex.IdempotencyKey == item.IdempotencyKey {
 					result = ex
+					if ex.PayloadHash != "" && item.PayloadHash != "" && ex.PayloadHash != item.PayloadHash {
+						s.appendJournalLocked(JournalRecord{
+							Event:          "idempotency_conflict",
+							Epoch:          s.data.Leader.Epoch,
+							OutboxID:       ex.ID,
+							IdempotencyKey: ex.IdempotencyKey,
+							Lane:           ex.Lane,
+							Op:             ex.Op,
+							TargetID:       ex.TargetID,
+							State:          ex.State,
+							PayloadHash:    item.PayloadHash,
+							Detail:         "existing_hash=" + ex.PayloadHash + " incoming_hash=" + item.PayloadHash,
+						})
+						return false, ErrIdempotencyPayloadConflict
+					}
 					return false, nil
 				}
 			}
@@ -578,9 +602,6 @@ func (s *Store) EnqueueOutbox(item OutboxItem) (OutboxItem, bool, error) {
 		if item.MaxAttempts <= 0 {
 			item.MaxAttempts = 8
 		}
-		if item.PayloadHash == "" {
-			item.PayloadHash = ComputeOutboxPayloadHash(item.Op, item.TargetID, item.Card, item.Text)
-		}
 		item.State = "pending"
 		if item.CreatedAt.IsZero() {
 			item.CreatedAt = now
@@ -591,6 +612,17 @@ func (s *Store) EnqueueOutbox(item OutboxItem) (OutboxItem, bool, error) {
 		}
 		s.data.Outbox[item.ID] = item
 		s.pruneOutboxLocked(200)
+		s.appendJournalLocked(JournalRecord{
+			Event:          "enqueued",
+			Epoch:          s.data.Leader.Epoch,
+			OutboxID:       item.ID,
+			IdempotencyKey: item.IdempotencyKey,
+			Lane:           item.Lane,
+			Op:             item.Op,
+			TargetID:       item.TargetID,
+			State:          item.State,
+			PayloadHash:    item.PayloadHash,
+		})
 		result = item
 		created = true
 		return true, nil
@@ -649,23 +681,7 @@ func (s *Store) DueOutbox(now time.Time, limit int) []OutboxItem {
 // ClaimOutboxSending atomically transitions a pending outbox entry into "sending" on disk
 // before an external network call begins, so a mid-flight crash promotes to "unknown" instead of double-sending.
 func (s *Store) ClaimOutboxSending(id string) (OutboxItem, bool, error) {
-	var claimed OutboxItem
-	ok := false
-	err := s.withWriteLock(func() (bool, error) {
-		it, exists := s.data.Outbox[id]
-		if !exists || it.State != "pending" {
-			return false, nil
-		}
-		now := time.Now().UTC()
-		it.State = "sending"
-		it.Attempts++
-		it.UpdatedAt = now
-		s.data.Outbox[id] = it
-		claimed = it
-		ok = true
-		return true, nil
-	})
-	return claimed, ok, err
+	return s.ClaimOutboxSendingFenced(id, 0)
 }
 
 // MarkOutboxSent marks an outbox item delivered (unverified or verifier unavailable).
@@ -696,6 +712,20 @@ func (s *Store) MarkOutboxSentWithID(id, remoteMsgID, verifyErr string) error {
 		it.SentAt = &now
 		it.UpdatedAt = now
 		s.data.Outbox[id] = it
+		s.appendJournalLocked(JournalRecord{
+			Event:           "sent",
+			Epoch:           s.data.Leader.Epoch,
+			OutboxID:        it.ID,
+			IdempotencyKey:  it.IdempotencyKey,
+			Lane:            it.Lane,
+			Op:              it.Op,
+			TargetID:        it.TargetID,
+			RemoteMessageID: it.RemoteMessageID,
+			State:           it.State,
+			PayloadHash:     it.PayloadHash,
+			DispatchGen:     it.DispatchGen,
+			Detail:          verifyErr,
+		})
 		return true, nil
 	})
 }
@@ -722,8 +752,22 @@ func (s *Store) MarkOutboxVerified(id, remoteMsgID string) error {
 			it.SentAt = &now
 		}
 		it.VerifiedAt = &now
+		it.NextVerifyAt = time.Time{}
 		it.UpdatedAt = now
 		s.data.Outbox[id] = it
+		s.appendJournalLocked(JournalRecord{
+			Event:           "verified",
+			Epoch:           s.data.Leader.Epoch,
+			OutboxID:        it.ID,
+			IdempotencyKey:  it.IdempotencyKey,
+			Lane:            it.Lane,
+			Op:              it.Op,
+			TargetID:        it.TargetID,
+			RemoteMessageID: it.RemoteMessageID,
+			State:           it.State,
+			PayloadHash:     it.PayloadHash,
+			DispatchGen:     it.DispatchGen,
+		})
 		return true, nil
 	})
 }
@@ -746,8 +790,23 @@ func (s *Store) MarkOutboxUnknown(id, remoteMsgID, reason string) error {
 		}
 		it.LastError = reason
 		it.VerifyError = reason
+		it.NextVerifyAt = now.Add(5 * time.Second)
 		it.UpdatedAt = now
 		s.data.Outbox[id] = it
+		s.appendJournalLocked(JournalRecord{
+			Event:           "unknown",
+			Epoch:           s.data.Leader.Epoch,
+			OutboxID:        it.ID,
+			IdempotencyKey:  it.IdempotencyKey,
+			Lane:            it.Lane,
+			Op:              it.Op,
+			TargetID:        it.TargetID,
+			RemoteMessageID: it.RemoteMessageID,
+			State:           it.State,
+			PayloadHash:     it.PayloadHash,
+			DispatchGen:     it.DispatchGen,
+			Detail:          reason,
+		})
 		return true, nil
 	})
 }
@@ -761,9 +820,24 @@ func (s *Store) ReconcileSendingOutbox() ([]OutboxItem, error) {
 			if it.State == "sending" {
 				it.State = "unknown"
 				it.LastError = "进程在发送途中中断，为防重复发卡已转为 unknown（请回读核验或确认后处理）"
+				it.NextVerifyAt = now
 				it.UpdatedAt = now
 				s.data.Outbox[id] = it
 				promoted = append(promoted, it)
+				s.appendJournalLocked(JournalRecord{
+					Event:           "crash_reconciled_unknown",
+					Epoch:           s.data.Leader.Epoch,
+					OutboxID:        it.ID,
+					IdempotencyKey:  it.IdempotencyKey,
+					Lane:            it.Lane,
+					Op:              it.Op,
+					TargetID:        it.TargetID,
+					RemoteMessageID: it.RemoteMessageID,
+					State:           it.State,
+					PayloadHash:     it.PayloadHash,
+					DispatchGen:     it.DispatchGen,
+					Detail:          it.LastError,
+				})
 			}
 		}
 		return len(promoted) > 0, nil
@@ -797,6 +871,19 @@ func (s *Store) MarkOutboxFailed(id, errMsg string, backoff time.Duration) error
 			it.NextRetryAt = now.Add(backoff)
 		}
 		s.data.Outbox[id] = it
+		s.appendJournalLocked(JournalRecord{
+			Event:          "failed",
+			Epoch:          s.data.Leader.Epoch,
+			OutboxID:       it.ID,
+			IdempotencyKey: it.IdempotencyKey,
+			Lane:           it.Lane,
+			Op:             it.Op,
+			TargetID:       it.TargetID,
+			State:          it.State,
+			PayloadHash:    it.PayloadHash,
+			DispatchGen:    it.DispatchGen,
+			Detail:         errMsg,
+		})
 		return true, nil
 	})
 }
@@ -876,6 +963,18 @@ func (s *Store) RetryOutbox(id string, force bool) (OutboxItem, bool, error) {
 		}
 		it.UpdatedAt = now
 		s.data.Outbox[id] = it
+		s.appendJournalLocked(JournalRecord{
+			Event:          "retry_requested",
+			Epoch:          s.data.Leader.Epoch,
+			OutboxID:       it.ID,
+			IdempotencyKey: it.IdempotencyKey,
+			Lane:           it.Lane,
+			Op:             it.Op,
+			TargetID:       it.TargetID,
+			State:          it.State,
+			PayloadHash:    it.PayloadHash,
+			Detail:         fmt.Sprintf("force=%v", force),
+		})
 		res = it
 		return true, nil
 	})
@@ -886,10 +985,22 @@ func (s *Store) RetryOutbox(id string, force bool) (OutboxItem, bool, error) {
 func (s *Store) DeleteOutbox(id string) (bool, error) {
 	found := false
 	err := s.withWriteLock(func() (bool, error) {
-		if _, ok := s.data.Outbox[id]; !ok {
+		it, ok := s.data.Outbox[id]
+		if !ok {
 			return false, nil
 		}
 		delete(s.data.Outbox, id)
+		s.appendJournalLocked(JournalRecord{
+			Event:          "deleted",
+			Epoch:          s.data.Leader.Epoch,
+			OutboxID:       it.ID,
+			IdempotencyKey: it.IdempotencyKey,
+			Lane:           it.Lane,
+			Op:             it.Op,
+			TargetID:       it.TargetID,
+			State:          "deleted",
+			PayloadHash:    it.PayloadHash,
+		})
 		found = true
 		return true, nil
 	})

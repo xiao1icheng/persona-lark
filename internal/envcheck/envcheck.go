@@ -46,16 +46,20 @@ func Run(ctx context.Context, cfg *config.Config) Report {
 	rep := Report{
 		OS:                runtime.GOOS,
 		Arch:              runtime.GOARCH,
-		SupportedNative:   runtime.GOOS == "darwin" || runtime.GOOS == "linux",
+		SupportedNative:   runtime.GOOS == "darwin" || runtime.GOOS == "linux" || runtime.GOOS == "windows",
 		ExistingPersona:   personaErr == nil,
 		ExistingStudioCfg: studioErr == nil,
 	}
 	rep.TakeoverMode = rep.ExistingPersona || rep.ExistingStudioCfg
 
 	personaHubBin := filepath.Join(personaHome, "bin", "persona-hub")
+	if runtime.GOOS == "windows" {
+		personaHubBin += ".exe"
+	}
 	if _, err := os.Stat(personaHubBin); err != nil {
 		personaHubBin = "persona-hub"
 	}
+	standaloneMode := cfg.EffectiveExecution().Mode == "standalone" || runtime.GOOS == "windows"
 
 	checks := []struct {
 		id, name, bin string
@@ -63,13 +67,28 @@ func Run(ctx context.Context, cfg *config.Config) Report {
 		required      bool
 		installMac    string
 		installLinux  string
+		installWin    string
+		optionalNote  string
 	}{
-		{"persona", "Persona Hub", personaHubBin, []string{"version"}, true, "curl -fsSL https://personaside.com/install.sh | sh", "curl -fsSL https://personaside.com/install.sh | sh"},
-		{"lark-cli", "Lark / 飞书 CLI", cfg.LarkBin, []string{"--version"}, true, "npm i -g @larksuite/lark-cli", "npm i -g @larksuite/lark-cli"},
-		{"git", "Git", "git", []string{"--version"}, true, "brew install git", "sudo apt-get install -y git"},
-		{"node", "Node.js 20+", "node", []string{"--version"}, true, "brew install node@22", "curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs"},
-		{"pg_dump", "PostgreSQL 客户端 (pg_dump)", "pg_dump", []string{"--version"}, false, "brew install libpq", "sudo apt-get install -y postgresql-client"},
-		{"python3", "Python 3.11+（可选脚本）", "python3", []string{"--version"}, false, "brew install python", "sudo apt-get install -y python3"},
+		{"persona", "Persona Hub", personaHubBin, []string{"version"}, !standaloneMode, "curl -fsSL https://personaside.com/install.sh | sh", "curl -fsSL https://personaside.com/install.sh | sh", "可选：Windows 默认可走独立轻量引擎（Codex/Claude/AGY），或在 WSL2 中安装 Persona", "独立轻量模式可免装 Persona（本地 CLI 直跑）"},
+		{"lark-cli", "Lark / 飞书 CLI", cfg.LarkBin, []string{"--version"}, true, "npm i -g @larksuite/lark-cli", "npm i -g @larksuite/lark-cli", "npm i -g @larksuite/lark-cli", ""},
+		{"git", "Git", "git", []string{"--version"}, true, "brew install git", "sudo apt-get install -y git", "winget install -e --id Git.Git", ""},
+		{"node", "Node.js 20+", "node", []string{"--version"}, true, "brew install node@22", "curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs", "winget install -e --id OpenJS.NodeJS.LTS", ""},
+		{"pg_dump", "PostgreSQL 客户端 (pg_dump)", "pg_dump", []string{"--version"}, false, "brew install libpq", "sudo apt-get install -y postgresql-client", "winget install -e --id PostgreSQL.PostgreSQL", ""},
+		{"python3", "Python 3.11+（可选脚本）", "python3", []string{"--version"}, false, "brew install python", "sudo apt-get install -y python3", "winget install -e --id Python.Python.3.12", ""},
+	}
+	if runtime.GOOS == "windows" {
+		checks = append(checks, struct {
+			id, name, bin string
+			args          []string
+			required      bool
+			installMac    string
+			installLinux  string
+			installWin    string
+			optionalNote  string
+		}{
+			"wsl", "Windows WSL2（可选进阶环境）", "wsl", []string{"--status"}, false, "", "", "wsl --install", "未安装 WSL2 不影响原生 Windows 独立模式运行",
+		})
 	}
 
 	for _, c := range checks {
@@ -78,18 +97,27 @@ func Run(ctx context.Context, cfg *config.Config) Report {
 			Name:     c.name,
 			Required: c.required,
 		}
-		if runtime.GOOS == "darwin" {
+		switch runtime.GOOS {
+		case "darwin":
 			it.InstallCmd = c.installMac
-		} else {
+		case "windows":
+			it.InstallCmd = c.installWin
+		default:
 			it.InstallCmd = c.installLinux
 		}
-		ver, ok := probeVersion(ctx, c.bin, c.args...)
+		resolved := config.ResolveBinary(c.bin)
+		ver, ok := probeVersion(ctx, resolved, c.args...)
+		if !ok && c.id == "python3" && runtime.GOOS == "windows" {
+			ver, ok = probeVersion(ctx, config.ResolveBinary("python"), "--version")
+		}
 		it.OK = ok
 		it.Version = ver
 		if ok {
 			it.Note = "已就绪"
 		} else if c.required {
 			it.Note = "缺失，需在步骤 1/2 补齐"
+		} else if c.optionalNote != "" {
+			it.Note = c.optionalNote
 		} else {
 			it.Note = "未检测到（可选组件）"
 		}

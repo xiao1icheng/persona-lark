@@ -29,11 +29,12 @@ type Meta struct {
 	Backend    string `json:"backend"`
 }
 
-// Vault protects credentials using macOS Keychain (when enabled) or local 0600 AES-256-GCM encryption.
+// Vault protects credentials using macOS Keychain, Windows DPAPI, or local 0600 AES-256-GCM encryption.
 type Vault struct {
 	mu          sync.Mutex
 	dir         string
 	useKeychain bool
+	useDPAPI    bool
 }
 
 // New opens or initializes a secret vault under dir.
@@ -48,13 +49,17 @@ func New(dir string, preferKeychain bool) (*Vault, error) {
 			useKC = false
 		}
 	}
-	return &Vault{dir: dir, useKeychain: useKC}, nil
+	useDPAPI := preferKeychain && runtime.GOOS == "windows" && dpapiAvailable()
+	return &Vault{dir: dir, useKeychain: useKC, useDPAPI: useDPAPI}, nil
 }
 
 // BackendName describes the active storage backend.
 func (v *Vault) BackendName() string {
 	if v.useKeychain {
 		return "macos-keychain"
+	}
+	if v.useDPAPI {
+		return "windows-dpapi"
 	}
 	return "aes256-gcm-file"
 }
@@ -80,6 +85,13 @@ func (v *Vault) Set(key, value string) error {
 		// Fallback gracefully to encrypted local file in headless/CI environments.
 		v.useKeychain = false
 	}
+	if v.useDPAPI {
+		if err := v.setDPAPIFileLocked(key, value); err == nil {
+			return nil
+		}
+		// Fallback gracefully if DPAPI is unavailable in restricted service context.
+		v.useDPAPI = false
+	}
 	return v.setEncryptedFileLocked(key, value)
 }
 
@@ -94,6 +106,11 @@ func (v *Vault) Get(key string) (string, error) {
 
 	if v.useKeychain {
 		if val, err := v.getKeychain(key); err == nil {
+			return val, nil
+		}
+	}
+	if v.useDPAPI {
+		if val, err := v.getDPAPIFileLocked(key); err == nil {
 			return val, nil
 		}
 	}
@@ -118,6 +135,10 @@ func (v *Vault) Status(keys []string) []Meta {
 
 	idx := v.loadIndexLocked()
 	fileMap, _ := v.loadEncryptedMapLocked()
+	dpapiMap := map[string]string{}
+	if v.useDPAPI {
+		dpapiMap, _ = v.loadDPAPIMapLocked()
+	}
 	out := make([]Meta, 0, len(keys))
 	for _, k := range keys {
 		sk := sanitizeKey(k)
@@ -125,6 +146,9 @@ func (v *Vault) Status(keys []string) []Meta {
 		if preview, ok := idx[sk]; ok && preview != "" {
 			meta.Configured = true
 			meta.Preview = preview
+		} else if val, ok := dpapiMap[sk]; ok && val != "" {
+			meta.Configured = true
+			meta.Preview = redact.MaskTail(val)
 		} else if val, ok := fileMap[sk]; ok && val != "" {
 			meta.Configured = true
 			meta.Preview = redact.MaskTail(val)
@@ -142,6 +166,14 @@ func (v *Vault) deleteLocked(key string) error {
 	delete(idx, key)
 	_ = v.writeIndexLocked(idx)
 
+	if v.useDPAPI {
+		if data, err := v.loadDPAPIMapLocked(); err == nil {
+			if _, ok := data[key]; ok {
+				delete(data, key)
+				_ = v.writeDPAPIMapLocked(data)
+			}
+		}
+	}
 	data, err := v.loadEncryptedMapLocked()
 	if err == nil {
 		delete(data, key)
@@ -169,7 +201,71 @@ func (v *Vault) getKeychain(key string) (string, error) {
 
 func (v *Vault) masterKeyPath() string { return filepath.Join(v.dir, "vault.key") }
 func (v *Vault) encPath() string       { return filepath.Join(v.dir, "vault.enc") }
+func (v *Vault) dpapiPath() string     { return filepath.Join(v.dir, "vault.dpapi") }
 func (v *Vault) indexPath() string     { return filepath.Join(v.dir, "vault.index.json") }
+
+func (v *Vault) setDPAPIFileLocked(key, value string) error {
+	m, err := v.loadDPAPIMapLocked()
+	if err != nil {
+		m = map[string]string{}
+	}
+	m[key] = value
+	if err := v.writeDPAPIMapLocked(m); err != nil {
+		return err
+	}
+	return v.saveIndexLocked(key, redact.MaskTail(value))
+}
+
+func (v *Vault) getDPAPIFileLocked(key string) (string, error) {
+	m, err := v.loadDPAPIMapLocked()
+	if err != nil {
+		return "", err
+	}
+	val, ok := m[key]
+	if !ok {
+		return "", os.ErrNotExist
+	}
+	return val, nil
+}
+
+func (v *Vault) loadDPAPIMapLocked() (map[string]string, error) {
+	raw, err := os.ReadFile(v.dpapiPath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]string{}, nil
+		}
+		return nil, err
+	}
+	blob, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return nil, err
+	}
+	plain, err := dpapiUnprotect(blob)
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]string
+	if err := json.Unmarshal(plain, &m); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		m = map[string]string{}
+	}
+	return m, nil
+}
+
+func (v *Vault) writeDPAPIMapLocked(m map[string]string) error {
+	plain, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	protected, err := dpapiProtect(plain)
+	if err != nil {
+		return err
+	}
+	encoded := []byte(base64.StdEncoding.EncodeToString(protected) + "\n")
+	return writeAtomic(v.dpapiPath(), encoded, 0o600)
+}
 
 func (v *Vault) ensureMasterKeyLocked() ([]byte, error) {
 	p := v.masterKeyPath()

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/scheduler"
 	"github.com/xiao1icheng/persona-lark-studio/internal/secondreview"
 	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
+	"github.com/xiao1icheng/persona-lark-studio/internal/store"
 )
 
 func (s *Server) buildDigestDeps(ctx context.Context, cfg *config.Config, pc *persona.Client) scheduler.DigestDeps {
@@ -221,7 +223,7 @@ func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
 		err := scheduler.PushUnifiedDigest(r.Context(), &cfg, s.store, digBot, deps, slot, title, window, time.Now())
 		if err != nil {
 			status := http.StatusInternalServerError
-			if errors.Is(err, bridge.ErrDeliveryUnknown) {
+			if errors.Is(err, bridge.ErrDeliveryUnknown) || errors.Is(err, store.ErrWriteGateClosed) || errors.Is(err, store.ErrIdempotencyPayloadConflict) {
 				status = http.StatusConflict
 			}
 			writeJSON(w, status, map[string]any{"ok": false, "error": redact.Text(err.Error())})
@@ -633,4 +635,96 @@ func (s *Server) handleExecution(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	_ = s.store.AddAudit("execution_save", fmt.Sprintf("更新执行模式与续办策略（mode=%s / auto_handoff=%v / max=%d）", ec.Mode, ec.AutoHandoff, ec.MaxHandoffs))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存执行引擎与自动续办策略", "backup": bak, "execution": ec})
+}
+
+func (s *Server) handleOutboxJournal(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET required"})
+		return
+	}
+	q := r.URL.Query()
+	limit := 50
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	recs, err := s.store.QueryJournal(store.JournalFilter{
+		Lane:           strings.TrimSpace(q.Get("lane")),
+		State:          strings.TrimSpace(q.Get("state")),
+		Event:          strings.TrimSpace(q.Get("event")),
+		OutboxID:       strings.TrimSpace(q.Get("outbox_id")),
+		IdempotencyKey: strings.TrimSpace(q.Get("idempotency_key")),
+		Query:          strings.TrimSpace(q.Get("q")),
+		Limit:          limit,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	resp := map[string]any{
+		"ok":             true,
+		"records":        recs,
+		"count":          len(recs),
+		"outbox_metrics": s.store.OutboxStats(),
+		"write_gate":     s.store.WriteGateStatus(),
+		"leader_lease":   s.store.CurrentLease(),
+	}
+	if q.Get("verify") == "1" || strings.EqualFold(q.Get("verify"), "true") {
+		rep, vErr := s.store.VerifyJournalChain()
+		if vErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": vErr.Error()})
+			return
+		}
+		resp["verify"] = rep
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleOutboxWriteGate(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"write_gate":     s.store.WriteGateStatus(),
+			"leader_lease":   s.store.CurrentLease(),
+			"outbox_metrics": s.store.OutboxStats(),
+		})
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET or POST required"})
+		return
+	}
+	var req struct {
+		Open   bool   `json:"open"`
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		if req.Open {
+			reason = "studio_manual_resume"
+		} else {
+			reason = "studio_manual_freeze"
+		}
+	}
+	wg, err := s.store.SetWriteGate(req.Open, reason)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	stateText := "已恢复外发写闸门（允许自动投递）"
+	if !wg.Open {
+		stateText = "已关闭紧急外发写闸门（进入只读冻结态，仅保留后台只读回读核验）"
+	}
+	_ = s.store.AddAudit("write_gate", fmt.Sprintf("%s · reason=%s", stateText, reason))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"message":        stateText,
+		"write_gate":     wg,
+		"outbox_metrics": s.store.OutboxStats(),
+	})
 }

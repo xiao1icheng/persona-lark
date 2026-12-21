@@ -99,6 +99,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/events", s.authed(s.handleEvents))
 	mux.HandleFunc("/api/logs", s.authed(s.handleLogs))
 	mux.HandleFunc("/api/outbox/action", s.authed(s.handleOutboxAction))
+	mux.HandleFunc("/api/outbox/journal", s.authed(s.handleOutboxJournal))
+	mux.HandleFunc("/api/outbox/write-gate", s.authed(s.handleOutboxWriteGate))
 	mux.HandleFunc("/api/inbox", s.authed(s.handleInbox))
 	mux.HandleFunc("/api/inbox/prefs", s.authed(s.handleInboxPrefs))
 	mux.HandleFunc("/api/todos", s.authed(s.handleTodos))
@@ -329,6 +331,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"tasks":            s.store.ListTasks(15),
 		"outbox_pending":   s.store.PendingOutboxCount(),
 		"outbox_unknown":   s.store.UnknownOutboxCount(),
+		"outbox_metrics":   s.store.OutboxStats(),
+		"write_gate":       s.store.WriteGateStatus(),
+		"leader_lease":     s.store.CurrentLease(),
 		"outbox":           s.store.ListOutbox(15),
 		"disk_watermark":   diskgc.CheckWatermark(cfg.StudioHome),
 		"resolved_lark_bin": config.ResolveBinary(cfg.LarkBin),

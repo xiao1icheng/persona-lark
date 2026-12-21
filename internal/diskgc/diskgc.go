@@ -25,6 +25,7 @@ var protectedTopNames = map[string]bool{
 	"codex-pool.json":      true,
 	"codex-pool.json.lock": true,
 	"archive":              true,
+	"journal":              true,
 	"inbox.json":           true,
 	"inbox.json.lock":   true,
 	"style_memory.json": true,

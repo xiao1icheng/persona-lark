@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Author: xiaolicheng
-# Cross-compile zero-dependency Windows (amd64 & arm64) release zips with zero-leak gate.
+# Cross-compile zero-dependency Windows (amd64 & arm64) release zips with GUI installer & zero-leak gate.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-v1.8.0}"
+VERSION="${VERSION:-v1.9.0}"
 DIST="$ROOT/dist"
 mkdir -p "$DIST"
 
@@ -15,12 +15,22 @@ build_arch() {
   local arch="$1"
   local stage="$DIST/stage-win-${arch}"
   rm -rf "$stage"
-  mkdir -p "$stage"
+  mkdir -p "$stage/templates"
 
   echo "[2/3] Building windows/${arch}..."
   CGO_ENABLED=0 GOOS=windows GOARCH="$arch" \
     go -C "$ROOT" build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" \
     -o "$stage/persona-lark-studio.exe" ./cmd/persona-lark-studio
+
+  cp "$ROOT"/templates/*.json "$stage/templates/"
+  cp "$ROOT/packaging/windows/Install-LarkStudio-GUI.ps1" "$stage/"
+  cp "$ROOT/packaging/windows/Uninstall-LarkStudio.ps1" "$stage/"
+
+  cat > "$stage/Install-Wizard.bat" <<'EOF'
+@echo off
+cd /d "%~dp0"
+powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0Install-LarkStudio-GUI.ps1"
+EOF
 
   cat > "$stage/Start-Studio.bat" <<'EOF'
 @echo off
@@ -40,19 +50,25 @@ EOF
 Persona Lark Studio ${VERSION} for Windows (${arch})
 ====================================================
 Zero external runtime dependencies (single native .exe).
+Includes Windows DPAPI secret vault, Win32 JobObject child-tree isolation, and silent background Task Scheduler service.
 
-Quick Start:
-1. Double-click Start-Studio.bat to open the 127.0.0.1 Control Center.
-2. In "配额容灾与备份 -> 执行引擎模式", select:
-   - "standalone" (30MB lightweight standalone mode, zero Persona Hub required, directly runs Codex multi-account pool / AGY / Claude / CodeBuddy)
-   - OR "auto_fallback" (connects to Persona Hub in WSL2 when available, seamlessly falls back to standalone CLI when offline)
-3. Install background service via "persona-lark-studio.exe service install" (Windows Task Scheduler).
+Quick Start (GUI Wizard):
+1. Double-click "Install-Wizard.bat" to launch the native Windows GUI installer (no admin UAC required).
+   - Installs to %LOCALAPPDATA%\PersonaLarkStudio
+   - Configures "standalone" (30MB lightweight mode, zero Persona Hub needed) or "auto_fallback" (WSL2 Persona Hub + automatic standalone failover)
+   - Creates Desktop/Start Menu shortcuts and registers a zero-flash background bridge task.
+
+Quick Start (Portable):
+1. Double-click Start-Studio.bat to open http://127.0.0.1:18770 immediately.
+2. Uninstall cleanly anytime via Uninstall-LarkStudio.ps1 (strictly preserves %USERPROFILE%\.persona-lark-studio).
 EOF
 
   local out_zip="$DIST/PersonaLarkStudio-${VERSION}-windows-${arch}.zip"
   rm -f "$out_zip"
   (cd "$stage" && zip -q -r "$out_zip" .)
-  rm -rf "$stage"
+  if [[ "${KEEP_STAGE:-0}" != "1" ]]; then
+    rm -rf "$stage"
+  fi
   echo "Built: $out_zip"
 }
 

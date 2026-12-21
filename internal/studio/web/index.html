@@ -215,11 +215,28 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
         </table>
       </div>
       <div class="card">
-        <h3>可靠投递 Outbox 队列（发后回读核验 · unknown 防重发） <span class="pill pill-ok" id="outbox-pill">0 条</span></h3>
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+          <h3 style="margin:0">可靠投递 Outbox 队列（租约防脑裂 · 写闸门 · 自动回读核验）
+            <span class="pill pill-ok" id="outbox-pill">0 条</span>
+            <span class="pill pill-accent" id="outbox-epoch-pill">Epoch #0</span>
+            <span class="pill pill-ok" id="outbox-gate-pill">写闸门：放行</span>
+          </h3>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn" id="btn-toggle-write-gate" onclick="toggleWriteGate()">冻结外发</button>
+            <button class="btn" id="btn-verify-journal" onclick="loadOutboxJournal(true)">核验审计 WAL</button>
+          </div>
+        </div>
         <table>
           <thead><tr><th>ID / 操作 / 远端 ID</th><th>状态 & 次数</th><th>最近错误 / 核验说明</th><th>操作</th></tr></thead>
           <tbody id="outbox-tbody"><tr><td colspan="4" style="color:var(--ink-3)">投递队列畅通，当前无待重发或失败记录。</td></tr></tbody>
         </table>
+        <div id="outbox-journal-box" style="display:none;margin-top:10px;padding:10px;border-radius:10px;background:var(--surface-2);font-size:12px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+            <strong id="journal-verify-summary">投递审计 WAL（SHA-256 哈希链）</strong>
+            <button class="btn" onclick="document.getElementById('outbox-journal-box').style.display='none'">收起</button>
+          </div>
+          <div id="journal-rows" class="mono" style="max-height:220px;overflow:auto;line-height:1.5"></div>
+        </div>
       </div>
       <div class="card">
         <h3>后台内置定时任务（早晚报 / 周报 / PG 备份 / 6-CLI 巡检 / 磁盘 GC）</h3>
@@ -607,8 +624,33 @@ async function loadOverview() {
       : '忙时自动跳过（deferred_busy）';
     const obPend = d.outbox_pending || 0;
     const obUnk = d.outbox_unknown || 0;
-    document.getElementById('kpi-outbox').textContent = obUnk > 0 ? `${obUnk} 未知 / ${obPend} 待发` : `${obPend} 待重发`;
-    document.getElementById('kpi-bk-sub').textContent = `备份快照 ${d.backup_count} 份 · ${obUnk ? '有结果未知消息需核验' : (obPend ? '断线重试中' : '投递队列畅通')}`;
+    const wg = d.write_gate || { open: true };
+    const lease = d.leader_lease || {};
+    window.__writeGateOpen = wg.open !== false;
+    document.getElementById('kpi-outbox').textContent = !window.__writeGateOpen
+      ? '写闸门冻结'
+      : (obUnk > 0 ? `${obUnk} 未知 / ${obPend} 待发` : `${obPend} 待重发`);
+    document.getElementById('kpi-bk-sub').textContent = `备份快照 ${d.backup_count} 份 · ${!window.__writeGateOpen ? '紧急只读冻结中（后台回读仍运行）' : (obUnk ? '有结果未知消息需核验' : (obPend ? '断线重试中' : '投递队列畅通'))}`;
+
+    const epPill = document.getElementById('outbox-epoch-pill');
+    if (epPill) {
+      epPill.textContent = lease.epoch ? `Leader Epoch #${lease.epoch}` : 'Epoch #0（单进程）';
+    }
+    const gatePill = document.getElementById('outbox-gate-pill');
+    const gateBtn = document.getElementById('btn-toggle-write-gate');
+    if (gatePill && gateBtn) {
+      if (window.__writeGateOpen) {
+        gatePill.textContent = '写闸门：放行';
+        gatePill.className = 'pill pill-ok';
+        gateBtn.textContent = '紧急冻结外发';
+        gateBtn.className = 'btn btn-danger';
+      } else {
+        gatePill.textContent = '写闸门：只读冻结';
+        gatePill.className = 'pill pill-err';
+        gateBtn.textContent = '恢复外发放行';
+        gateBtn.className = 'btn btn-primary';
+      }
+    }
     const tasks = d.tasks || [];
     document.getElementById('tasks-pill').textContent = `${tasks.length} 条`;
     document.getElementById('tasks-tbody').innerHTML = tasks.length
@@ -1114,6 +1156,42 @@ window.outboxAction = async function(id, action, force) {
     toast(r.message || '操作已完成');
     loadOverview();
   } catch (e) { toast(e.message); }
+};
+
+window.toggleWriteGate = async function() {
+  const nextOpen = !window.__writeGateOpen;
+  if (!nextOpen && !confirm('确认关闭紧急外发写闸门？关闭后暂停一切自动外发卡片，仅保留后台只读回读对账。')) return;
+  try {
+    const r = await api('/api/outbox/write-gate', {
+      method: 'POST',
+      body: { open: nextOpen, reason: nextOpen ? 'ui_resume' : 'ui_emergency_freeze' }
+    });
+    toast(r.message || '写闸门状态已更新');
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+
+window.loadOutboxJournal = async function(verify) {
+  const box = document.getElementById('outbox-journal-box');
+  const sum = document.getElementById('journal-verify-summary');
+  const rows = document.getElementById('journal-rows');
+  box.style.display = 'block';
+  sum.textContent = '正在核验 SHA-256 哈希链并加载最近投递审计记录…';
+  try {
+    const r = await api(`/api/outbox/journal?limit=30&verify=${verify ? '1' : '0'}`);
+    const v = r.verify;
+    if (v) {
+      sum.innerHTML = v.intact
+        ? `<span class="pill pill-ok">WAL 哈希链完整</span> 共核验 ${v.files_checked} 个文件 / ${v.records_checked} 条记录 · last_seq=${v.last_seq} · hash=${esc((v.last_hash||'genesis').slice(0,12))}`
+        : `<span class="pill pill-err">检测到 WAL 篡改/断裂</span> seq=${v.first_broken_seq} · ${esc(v.broken_reason)}`;
+    }
+    const recs = r.records || [];
+    rows.innerHTML = recs.length
+      ? recs.map(it => `<div>#${it.seq} [${esc((it.time||'').slice(0,19).replace('T',' '))}] <strong>${esc(it.event)}</strong> ep=${it.epoch||0} ${esc(it.outbox_id||'')} ${esc(it.state||'')} ${esc(it.remote_message_id||'')} ${esc(it.detail||'')}</div>`).join('')
+      : '<div style="color:var(--ink-3)">暂无投递审计记录（发生任意入队/发送/闸门切换后自动落盘）。</div>';
+  } catch (e) {
+    sum.textContent = '加载失败：' + e.message;
+  }
 };
 
 document.getElementById('btn-second-review').onclick = async () => {

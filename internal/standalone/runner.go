@@ -283,7 +283,8 @@ func defaultExecCLI(ctx context.Context, provider, codexHome string, req RunRequ
 	if err := cmd.Start(); err != nil {
 		return "", err
 	}
-	applyLowPriority(cmd)
+	cleanupGuard := attachProcessGuard(cmd)
+	defer cleanupGuard()
 
 	var fullOut strings.Builder
 	sc := bufio.NewScanner(stdoutPipe)

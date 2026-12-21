@@ -103,7 +103,21 @@ WantedBy=default.target
 `, binPath, studioHome, studioHome)
 }
 
-// Install registers and starts the native OS user daemon (launchd on macOS, systemd --user on Linux).
+// RenderWindowsLauncherCmd builds the Windows cmd launcher with enriched PATH and log redirection.
+func RenderWindowsLauncherCmd(binPath, studioHome string) string {
+	return fmt.Sprintf("@echo off\r\nsetlocal\r\nset PERSONA_LARK_STUDIO_HOME=%s\r\n\"%s\" bridge --home \"%s\" >> \"%s\" 2>> \"%s\"\r\n",
+		studioHome, binPath, studioHome,
+		filepath.Join(studioHome, "logs", "bridge.out.log"),
+		filepath.Join(studioHome, "logs", "bridge.err.log"))
+}
+
+// RenderWindowsHiddenVBS builds a zero-flash WSH wrapper so Windows schtasks runs the bridge silently without a black console window.
+func RenderWindowsHiddenVBS(cmdPath string) string {
+	escaped := strings.ReplaceAll(cmdPath, `"`, `""`)
+	return fmt.Sprintf("Set WshShell = CreateObject(\"WScript.Shell\")\r\nWshShell.Run \"\"\"%s\"\"\", 0, False\r\n", escaped)
+}
+
+// Install registers and starts the native OS user daemon (launchd on macOS, systemd --user on Linux, hidden schtasks on Windows).
 func Install(ctx context.Context, binPath, studioHome string) (string, error) {
 	if err := os.MkdirAll(filepath.Join(studioHome, "logs"), 0o700); err != nil {
 		return "", err
@@ -146,19 +160,20 @@ func Install(ctx context.Context, binPath, studioHome string) (string, error) {
 		return unitPath, nil
 	case "windows":
 		launcher := filepath.Join(studioHome, "start-bridge.cmd")
-		script := fmt.Sprintf("@echo off\r\nset PERSONA_LARK_STUDIO_HOME=%s\r\n\"%s\" bridge --home \"%s\" >> \"%s\" 2>> \"%s\"\r\n",
-			studioHome, binPath, studioHome,
-			filepath.Join(studioHome, "logs", "bridge.out.log"),
-			filepath.Join(studioHome, "logs", "bridge.err.log"))
-		if err := os.WriteFile(launcher, []byte(script), 0o600); err != nil {
+		vbsLauncher := filepath.Join(studioHome, "start-bridge.vbs")
+		if err := os.WriteFile(launcher, []byte(RenderWindowsLauncherCmd(binPath, studioHome)), 0o600); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(vbsLauncher, []byte(RenderWindowsHiddenVBS(launcher)), 0o600); err != nil {
 			return "", err
 		}
 		_ = exec.CommandContext(ctx, "schtasks", "/Delete", "/TN", WinBridgeTask, "/F").Run()
-		if out, err := exec.CommandContext(ctx, "schtasks", "/Create", "/TN", WinBridgeTask, "/TR", fmt.Sprintf(`"%s"`, launcher), "/SC", "ONLOGON", "/RL", "LIMITED", "/F").CombinedOutput(); err != nil {
-			return launcher, fmt.Errorf("schtasks 注册失败：%v (%s)", err, strings.TrimSpace(string(out)))
+		tr := fmt.Sprintf(`wscript.exe //B //NoLogo "%s"`, vbsLauncher)
+		if out, err := exec.CommandContext(ctx, "schtasks", "/Create", "/TN", WinBridgeTask, "/TR", tr, "/SC", "ONLOGON", "/RL", "LIMITED", "/F").CombinedOutput(); err != nil {
+			return vbsLauncher, fmt.Errorf("schtasks 注册失败：%v (%s)", err, strings.TrimSpace(string(out)))
 		}
 		_ = exec.CommandContext(ctx, "schtasks", "/Run", "/TN", WinBridgeTask).Run()
-		return launcher, nil
+		return vbsLauncher, nil
 	default:
 		return "", fmt.Errorf("当前系统 %s 暂未启用原生服务注册", runtime.GOOS)
 	}
@@ -184,6 +199,12 @@ func Uninstall(ctx context.Context) error {
 	case "windows":
 		_ = exec.CommandContext(ctx, "schtasks", "/End", "/TN", WinBridgeTask).Run()
 		_ = exec.CommandContext(ctx, "schtasks", "/Delete", "/TN", WinBridgeTask, "/F").Run()
+		studioHome := strings.TrimSpace(os.Getenv("PERSONA_LARK_STUDIO_HOME"))
+		if studioHome == "" {
+			studioHome = filepath.Join(home, ".persona-lark-studio")
+		}
+		_ = os.Remove(filepath.Join(studioHome, "start-bridge.vbs"))
+		_ = os.Remove(filepath.Join(studioHome, "start-bridge.cmd"))
 		return nil
 	default:
 		return nil

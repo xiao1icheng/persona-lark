@@ -100,8 +100,10 @@ type RuntimeStatus struct {
 	Draining       bool `json:"draining"`
 	ActiveTasks    int  `json:"active_tasks"`
 	PendingAnswers int  `json:"pending_answers"`
-	PendingOutbox  int  `json:"pending_outbox"`
-	MaxConcurrent  int  `json:"max_concurrent"`
+	PendingOutbox  int   `json:"pending_outbox"`
+	MaxConcurrent  int   `json:"max_concurrent"`
+	LeaderEpoch    int64 `json:"leader_epoch,omitempty"`
+	WriteGateOpen  bool  `json:"write_gate_open"`
 }
 
 type pendingQuestion struct {
@@ -128,6 +130,7 @@ type Engine struct {
 	sem                  chan struct{}
 	draining             atomic.Bool
 	activeCount          atomic.Int64
+	leaderEpoch          atomic.Int64
 	wg                   sync.WaitGroup
 	mu                   sync.Mutex
 	sessionLocks         map[string]*sync.Mutex
@@ -188,6 +191,8 @@ func (e *Engine) Status() RuntimeStatus {
 		PendingAnswers: pq,
 		PendingOutbox:  e.store.PendingOutboxCount(),
 		MaxConcurrent:  cap(e.sem),
+		LeaderEpoch:    e.leaderEpoch.Load(),
+		WriteGateOpen:  e.store.WriteGateStatus().Open,
 	}
 }
 

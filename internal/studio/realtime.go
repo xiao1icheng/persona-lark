@@ -156,7 +156,11 @@ func (s *Server) handleOutboxAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = s.store.AddAudit("outbox_retry", fmt.Sprintf("手动触发 Outbox 立即重试：%s（force=%v）", id, req.Force))
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已重置为立即重发状态", "item": item})
+		msg := "已重置为立即重发状态"
+		if !s.store.WriteGateStatus().Open {
+			msg = "已重置为待重发状态（当前紧急外发写闸门处于只读冻结态，恢复放行后将自动发出）"
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg, "item": item})
 	case "verify":
 		it, ok := s.store.GetOutbox(id)
 		if !ok {
