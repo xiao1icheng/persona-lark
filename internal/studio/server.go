@@ -301,7 +301,14 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"backup_count":     len(snaps),
 		"vault":            vaultMeta,
 		"vault_backend":    s.vault.BackendName(),
-		"tasks":            s.store.ListTasks(10),
+		"tasks":            s.store.ListTasks(15),
+		"outbox_pending":   s.store.PendingOutboxCount(),
+		"outbox":           s.store.ListOutbox(15),
+		"disk_watermark":   diskgc.CheckWatermark(cfg.StudioHome),
+		"resolved_lark_bin": config.ResolveBinary(cfg.LarkBin),
+		"allow_group_at":   cfg.AllowGroupAt,
+		"allowed_group_ids": cfg.AllowedGroupIDs,
+		"catchup_interval_s": cfg.CatchupIntervalS,
 		"triage_items":     s.store.ListTriageItems(10),
 		"audit":            s.store.ListAudit(20),
 		"preset":           cfg.PresetName,
@@ -982,12 +989,15 @@ func (s *Server) handleConfigGetSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		PersonaURL     string            `json:"persona_url"`
-		PersonaHome    string            `json:"persona_home"`
-		DefaultCWD     string            `json:"default_cwd"`
-		Workspaces     map[string]string `json:"workspaces"`
-		MaxConcurrent  int               `json:"max_concurrent"`
-		PromptTemplate string            `json:"prompt_template"`
+		PersonaURL       string            `json:"persona_url"`
+		PersonaHome      string            `json:"persona_home"`
+		DefaultCWD       string            `json:"default_cwd"`
+		Workspaces       map[string]string `json:"workspaces"`
+		MaxConcurrent    int               `json:"max_concurrent"`
+		PromptTemplate   string            `json:"prompt_template"`
+		AllowGroupAt     *bool             `json:"allow_group_at"`
+		AllowedGroupIDs  *[]string         `json:"allowed_group_ids"`
+		CatchupIntervalS int               `json:"catchup_interval_s"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
@@ -1012,6 +1022,21 @@ func (s *Server) handleConfigGetSave(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.PromptTemplate != "" {
 		next.PromptTemplate = req.PromptTemplate
+	}
+	if req.AllowGroupAt != nil {
+		next.AllowGroupAt = *req.AllowGroupAt
+	}
+	if req.AllowedGroupIDs != nil {
+		var clean []string
+		for _, id := range *req.AllowedGroupIDs {
+			if s := strings.TrimSpace(id); s != "" {
+				clean = append(clean, s)
+			}
+		}
+		next.AllowedGroupIDs = clean
+	}
+	if req.CatchupIntervalS >= 15 && req.CatchupIntervalS <= 600 {
+		next.CatchupIntervalS = req.CatchupIntervalS
 	}
 	bak, err := config.Save(&next)
 	if err != nil {

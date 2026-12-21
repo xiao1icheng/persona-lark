@@ -37,7 +37,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
 )
 
-var Version = "v1.4.1"
+var Version = "v1.5.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -210,7 +210,8 @@ func runBridge(args []string) {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 
 	if cfg.CommandBot.Enabled {
-		msgStream := &lark.EventStream{Bin: cfg.LarkBin, Profile: cfg.CommandBot.Profile, EventKey: "im.message.receive_v1"}
+		resolvedLark := config.ResolveBinary(cfg.LarkBin)
+		msgStream := &lark.EventStream{Bin: resolvedLark, Profile: cfg.CommandBot.Profile, EventKey: "im.message.receive_v1"}
 		go func() {
 			_ = msgStream.Run(streamCtx, func(ev map[string]any) {
 				if im, ok := parseInboundMessage(ev); ok {
@@ -218,7 +219,7 @@ func runBridge(args []string) {
 				}
 			})
 		}()
-		cardStream := &lark.EventStream{Bin: cfg.LarkBin, Profile: cfg.CommandBot.Profile, EventKey: "card.action.trigger"}
+		cardStream := &lark.EventStream{Bin: resolvedLark, Profile: cfg.CommandBot.Profile, EventKey: "card.action.trigger"}
 		go func() {
 			_ = cardStream.Run(streamCtx, func(ev map[string]any) {
 				if act, ok := parseCardAction(ev); ok {
@@ -226,7 +227,9 @@ func runBridge(args []string) {
 				}
 			})
 		}()
+		go eng.StartCatchupLoop(streamCtx)
 	}
+	go eng.StartOutboxWorker(streamCtx, 5*time.Second)
 
 	// Built-in background scheduler: daily morning triage, evening/weekly digests, PG backup, 6-CLI busy-aware updates.
 	morningJob := func(ctx context.Context) error {

@@ -144,7 +144,7 @@ func TestInlineCommandsTodoInboxHelpTriageAndCardActions(t *testing.T) {
 	for i, cmd := range []string{"/help", "/todo", "/inbox pause", "/triage"} {
 		tid, err := eng.HandleMessage(t.Context(), InboundMessage{
 			EventID:      "ev_cmd_" + cmd + string(rune('0'+i)),
-			MessageID:    "om_c",
+			MessageID:    "om_c_" + string(rune('0'+i)),
 			ChatID:       "oc_1",
 			ChatType:     "p2p",
 			SenderOpenID: "owner_001",

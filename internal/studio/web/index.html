@@ -24,6 +24,31 @@
   --sans: "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
 }
+html[data-theme="dark"] {
+  --bg: #0f1014;
+  --surface: #171920;
+  --surface-2: #21242e;
+  --ink: #f3f4f8;
+  --ink-2: #b4b8c8;
+  --ink-3: #7e8499;
+  --line: rgba(255, 255, 255, 0.1);
+  --accent: #ff6b35;
+  --accent-soft: rgba(255, 107, 53, 0.16);
+  --ok: #22c55e;
+  --ok-soft: rgba(34, 197, 94, 0.15);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.15);
+  --err: #f87171;
+  --err-soft: rgba(248, 113, 113, 0.16);
+}
+.bar-track { height: 7px; border-radius: 999px; background: var(--surface-2); overflow: hidden; margin: 8px 0 6px; }
+.bar-fill { height: 100%; border-radius: 999px; background: var(--ok); transition: width 260ms ease; }
+.bar-fill.warn { background: var(--warn); }
+.bar-fill.err { background: var(--err); }
+.tier-badge { display: inline-grid; place-items: center; width: 34px; height: 34px; border-radius: 10px; font-family: var(--mono); font-weight: 800; font-size: 16px; }
+.tier-S { background: var(--ok-soft); color: var(--ok); }
+.tier-M { background: var(--warn-soft); color: var(--warn); }
+.tier-L { background: var(--err-soft); color: var(--err); }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 14px; line-height: 1.55; }
 .app { display: grid; grid-template-columns: 232px 1fr; min-height: 100vh; }
@@ -133,6 +158,7 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
             <button data-mode="agy">agy 优先</button>
             <button data-mode="codex">codex 优先</button>
           </div>
+          <button class="btn" id="btn-theme">🌙 炭黑</button>
           <button class="btn" id="btn-drain">↻ 平滑重载 (--drain)</button>
           <button class="btn btn-accent" id="btn-triage-demo">早间实证分拣演练</button>
         </div>
@@ -152,17 +178,18 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
         <div class="card">
           <div class="kpi-label">主模型实时配额余量</div>
           <div class="kpi-val" id="kpi-quota">--</div>
+          <div class="bar-track"><div class="bar-fill" id="kpi-quota-bar" style="width:0%"></div></div>
           <div class="kpi-sub" id="kpi-fallback">正在读取 Persona 配额窗口…</div>
         </div>
         <div class="card">
-          <div class="kpi-label">6-CLI 版本健康</div>
+          <div class="kpi-label">6-CLI · 磁盘水位</div>
           <div class="kpi-val" id="kpi-cli">- / 6</div>
-          <div class="kpi-sub">忙时自动跳过（deferred_busy）</div>
+          <div class="kpi-sub" id="kpi-disk">忙时自动跳过（deferred_busy）</div>
         </div>
         <div class="card">
-          <div class="kpi-label">逻辑快照备份</div>
-          <div class="kpi-val" id="kpi-bk">0</div>
-          <div class="kpi-sub">Persona PostgreSQL 幂等备份</div>
+          <div class="kpi-label">可靠投递 Outbox · 备份</div>
+          <div class="kpi-val" id="kpi-outbox">0 待重发</div>
+          <div class="kpi-sub" id="kpi-bk-sub">备份快照 0 份 · 断线补偿就绪</div>
         </div>
       </div>
 
@@ -181,7 +208,14 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
         </div>
       </div>
       <div class="card">
-        <h3>后台内置定时任务（早晚报 / 周报 / PG 备份 / 6-CLI 巡检）</h3>
+        <h3>近期飞书派活任务 & 断线补偿队列 <span class="pill pill-accent" id="tasks-pill">0 条</span></h3>
+        <table>
+          <thead><tr><th>任务</th><th>工作区</th><th>状态</th><th>更新时间</th></tr></thead>
+          <tbody id="tasks-tbody"><tr><td colspan="4" style="color:var(--ink-3)">当前无飞书派活任务</td></tr></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h3>后台内置定时任务（早晚报 / 周报 / PG 备份 / 6-CLI 巡检 / 磁盘 GC）</h3>
         <table>
           <thead><tr><th>任务</th><th>调度时间</th><th>状态</th><th>最近触发</th></tr></thead>
           <tbody id="sched-tbody"></tbody>
@@ -207,13 +241,6 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
         <button class="wiz-step" data-step="6">6 体检发卡</button>
       </div>
       <div class="card" id="wiz-body"></div>
-      <div class="card">
-        <h3>后台内置定时任务（早晚报 / 周报 / PG 备份 / 6-CLI 巡检）</h3>
-        <table>
-          <thead><tr><th>任务</th><th>调度时间</th><th>状态</th><th>最近触发</th></tr></thead>
-          <tbody id="sched-tbody"></tbody>
-        </table>
-      </div>
     </section>
 
     <!-- Models -->
@@ -240,25 +267,26 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
           <tbody id="models-tbody"></tbody>
         </table>
       </div>
-      <div class="card">
-        <h3>后台内置定时任务（早晚报 / 周报 / PG 备份 / 6-CLI 巡检）</h3>
-        <table>
-          <thead><tr><th>任务</th><th>调度时间</th><th>状态</th><th>最近触发</th></tr></thead>
-          <tbody id="sched-tbody"></tbody>
-        </table>
-      </div>
     </section>
 
     <!-- KB -->
     <section id="pane-kb" class="pane">
       <div class="topbar">
         <div>
-          <h1>Lark 云文档知识库 · 自由编排</h1>
-          <p>直接复用已登录的 lark-cli 枚举知识空间，粘贴链接自动识别类型，点击角色胶囊切换授权</p>
+          <h1>Lark 云文档 & 本地知识库 · 自由编排与检索</h1>
+          <p>支持飞书 Wiki/文档发现 + 零依赖中文双字/英文标识符本地 Markdown 即时检索</p>
         </div>
         <div class="actions">
           <button class="btn" id="btn-kb-discover">复用 lark-cli 自动发现 Wiki</button>
         </div>
+      </div>
+      <div class="card">
+        <h3>本地 Markdown 知识即时检索（零依赖 CJK 双字 + ASCII BM25）</h3>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <input type="text" id="kb-search-in" placeholder="输入中英文关键词（如：防抖、Wallet、架构）回车检索…" style="flex:2;min-width:260px">
+          <button class="btn btn-accent" id="btn-kb-search">立即检索</button>
+        </div>
+        <div id="kb-search-out" style="margin-top:10px;font-size:13px;color:var(--ink-2)">索引范围：已配置工作区 + 本地 local_md 知识源 + 助理长期记忆目录。</div>
       </div>
       <div class="card">
         <h3>粘贴 Lark / 飞书链接新增知识源</h3>
@@ -273,13 +301,6 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
         <table>
           <thead><tr><th>顺序</th><th>名称与来源</th><th>类型</th><th>角色读取授权</th><th>操作</th></tr></thead>
           <tbody id="kb-tbody"></tbody>
-        </table>
-      </div>
-      <div class="card">
-        <h3>后台内置定时任务（早晚报 / 周报 / PG 备份 / 6-CLI 巡检）</h3>
-        <table>
-          <thead><tr><th>任务</th><th>调度时间</th><th>状态</th><th>最近触发</th></tr></thead>
-          <tbody id="sched-tbody"></tbody>
         </table>
       </div>
     </section>
@@ -302,24 +323,38 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
           <tbody id="cli-tbody"></tbody>
         </table>
       </div>
-      <div class="card">
-        <h3>后台内置定时任务（早晚报 / 周报 / PG 备份 / 6-CLI 巡检）</h3>
-        <table>
-          <thead><tr><th>任务</th><th>调度时间</th><th>状态</th><th>最近触发</th></tr></thead>
-          <tbody id="sched-tbody"></tbody>
-        </table>
-      </div>
     </section>
 
     <!-- Ops & Backup -->
     <section id="pane-ops" class="pane">
       <div class="topbar">
         <div>
-          <h1>配额容灾与 PostgreSQL 逻辑备份</h1>
-          <p>配额耗尽无缝回落演练 · 定时逻辑快照轮转与 SHA-256 校验</p>
+          <h1>配额容灾、风险门禁、磁盘 GC 与备份</h1>
+          <p>免费替补演练 · 零 LLM S/M/L Diff 风险分层 · 保守磁盘 GC · 逻辑快照轮转</p>
         </div>
         <div class="actions">
           <button class="btn btn-accent" id="btn-run-backup">立即执行逻辑备份</button>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>S / M / L 确定性 Diff 风险分层门禁（零 LLM 成本）</h3>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <input type="text" id="dt-repo" placeholder="Git 仓库路径（留空用默认工作区）" style="flex:2;min-width:180px">
+            <input type="text" id="dt-base" placeholder="base ref（可选）" style="flex:1;min-width:100px">
+            <input type="text" id="dt-head" placeholder="head ref（可选）" style="flex:1;min-width:100px">
+            <button class="btn btn-dark" id="btn-diff-tier">计算风险档位</button>
+          </div>
+          <div id="dt-out" style="font-size:13px;color:var(--ink-2)">按文件路径、SQL/资金/权限关键字与改动行数确定性分级，返回推荐验收门禁。</div>
+        </div>
+        <div class="card">
+          <h3>保守型磁盘 GC 与空间水位巡检 <span class="pill pill-ok" id="gc-level-pill">检测中</span></h3>
+          <div class="kpi-sub" id="gc-summary">仅扫描 logs/、tmp/、cache/ 与超 24h 孤儿临时文件，绝不触碰配置与密钥。</div>
+          <div class="bar-track"><div class="bar-fill" id="gc-bar" style="width:0%"></div></div>
+          <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+            <button class="btn" id="btn-gc-dry">干跑演练 (Dry-Run)</button>
+            <button class="btn btn-danger" id="btn-gc-apply">执行安全清理 (Apply)</button>
+          </div>
         </div>
       </div>
       <div class="card">
@@ -332,10 +367,16 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
         </div>
       </div>
       <div class="card">
-        <h3>P0 只读异常告警 Webhook 入口（POST /api/alerts/incident）</h3>
+        <h3>P0 只读异常告警 & 加急 DING 降级链（POST /api/alerts/incident）</h3>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <input type="text" id="al-title" placeholder="告警标题（如：网关 5xx 突发）" style="flex:1;min-width:200px">
-          <input type="text" id="al-scope" placeholder="受影响接口/范围" style="flex:1;min-width:200px">
+          <input type="text" id="al-title" placeholder="告警标题（如：网关 5xx 突发）" style="flex:1;min-width:180px">
+          <input type="text" id="al-scope" placeholder="受影响接口/范围" style="flex:1;min-width:180px">
+          <select id="al-urgency" style="width:170px">
+            <option value="auto">加急：auto（P0 自动 app）</option>
+            <option value="app">加急：应用内 DING</option>
+            <option value="sms">加急：短信→应用降级</option>
+            <option value="phone">加急：电话→短信→应用</option>
+          </select>
           <button class="btn btn-danger" id="btn-alert-test">记录并演练只读告警</button>
         </div>
       </div>
@@ -346,20 +387,13 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
           <tbody id="bk-tbody"></tbody>
         </table>
       </div>
-      <div class="card">
-        <h3>后台内置定时任务（早晚报 / 周报 / PG 备份 / 6-CLI 巡检）</h3>
-        <table>
-          <thead><tr><th>任务</th><th>调度时间</th><th>状态</th><th>最近触发</th></tr></thead>
-          <tbody id="sched-tbody"></tbody>
-        </table>
-      </div>
     </section>
 
     <!-- Settings & Presets -->
     <section id="pane-settings" class="pane">
       <div class="topbar">
         <div>
-          <h1>基础设置、工作区与外置预设模板</h1>
+          <h1>基础设置、群聊灰度与外置预设模板</h1>
           <p>零私有标记设计：安装包本身不含任何公司或个人数据，团队工作流通过外置模板一键导入</p>
         </div>
       </div>
@@ -369,11 +403,14 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
           <div id="presets-list"></div>
         </div>
         <div class="card">
-          <h3>本机安全与基础配置</h3>
+          <h3>本机安全、群聊灰度与基础配置</h3>
           <div class="form-row"><label>Persona 地址</label><input type="text" id="cfg-purl"></div>
           <div class="form-row"><label>Persona 目录</label><input type="text" id="cfg-phome"></div>
           <div class="form-row"><label>默认工作目录</label><input type="text" id="cfg-cwd"></div>
           <div class="form-row"><label>最大并发数</label><input type="number" id="cfg-conc" min="1" max="16"></div>
+          <div class="form-row"><label>P2P 断线补采周期(秒)</label><input type="number" id="cfg-catchup" min="15" max="600"></div>
+          <div class="form-row"><label>群聊 @机器人灰度开关</label><label><input type="checkbox" id="cfg-group-at"> 允许负责人在群聊 @机器人 派发指令（默认关闭）</label></div>
+          <div class="form-row"><label>群聊白名单 Chat IDs</label><input type="text" id="cfg-group-ids" placeholder="逗号分隔 oc_xxx（留空不限群，仅限负责人本人触发）"></div>
           <div class="form-row"><label>任务提示词模板</label><textarea id="cfg-prompt"></textarea></div>
           <div style="display:flex;justify-content:space-between;margin-top:12px">
             <button class="btn btn-danger" id="btn-uninstall-svc">卸载后台自启（保留数据）</button>
@@ -381,28 +418,34 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
           </div>
         </div>
       </div>
-      <div class="card">
-        <h3>后台内置定时任务（早晚报 / 周报 / PG 备份 / 6-CLI 巡检）</h3>
-        <table>
-          <thead><tr><th>任务</th><th>调度时间</th><th>状态</th><th>最近触发</th></tr></thead>
-          <tbody id="sched-tbody"></tbody>
-        </table>
-      </div>
     </section>
   </main>
 </div>
 <div class="toast" id="toast"></div>
 
 <script>
-// Capture one-time launch token from URL hash and scrub it from browser history immediately.
+// Capture one-time launch token from either URL hash (#token=) or query (?token=) and scrub it from history immediately.
 (function initToken() {
-  const hash = location.hash || '';
-  const m = hash.match(/token=([a-f0-9]+)/i);
+  const src = (location.hash || '') + '&' + (location.search || '');
+  const m = src.match(/token=([a-f0-9]+)/i);
   if (m) {
     sessionStorage.setItem('studio_token', m[1]);
-    history.replaceState(null, '', location.pathname + location.search);
+    history.replaceState(null, '', location.pathname);
   }
 })();
+
+// Light / Charcoal Dark theme toggle persisted locally.
+function applyTheme(t) {
+  const dark = t === 'dark';
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  localStorage.setItem('studio_theme', dark ? 'dark' : 'light');
+  const b = document.getElementById('btn-theme');
+  if (b) b.textContent = dark ? '☀️ 浅色' : '🌙 炭黑';
+}
+applyTheme(localStorage.getItem('studio_theme') || 'light');
+document.getElementById('btn-theme').onclick = () => {
+  applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+};
 
 const TOKEN = sessionStorage.getItem('studio_token') || '';
 let STATE = { overview: null, env: null, clis: [], kb: [], models: null, cfg: null, wizStep: 1 };
@@ -442,7 +485,7 @@ document.querySelectorAll('.nav-item').forEach(btn => {
     if (btn.dataset.pane === 'models') loadModels();
     if (btn.dataset.pane === 'kb') loadKB();
     if (btn.dataset.pane === 'clis') loadCLIs();
-    if (btn.dataset.pane === 'ops') loadBackups();
+    if (btn.dataset.pane === 'ops') { loadBackups(); runDiskGC(false); }
     if (btn.dataset.pane === 'settings') loadSettings();
   };
 });
@@ -459,7 +502,13 @@ async function loadOverview() {
     document.getElementById('vault-label').textContent = '密文保险箱：' + d.vault_backend;
     document.getElementById('kpi-svc').textContent = `${d.services_online} / ${d.services_total}`;
     document.getElementById('kpi-persona').textContent = d.persona_online ? `Persona ${d.persona_version} 在线` : 'Persona Hub 未在线（可在向导启动）';
-    document.getElementById('kpi-quota').textContent = d.quota.remaining_pct >= 0 ? `${d.quota.remaining_pct}%` : '暂无采样';
+    const pct = d.quota.remaining_pct;
+    document.getElementById('kpi-quota').textContent = pct >= 0 ? `${pct}%` : '暂无采样';
+    const qbar = document.getElementById('kpi-quota-bar');
+    if (qbar) {
+      qbar.style.width = pct >= 0 ? `${Math.max(2, Math.min(100, pct))}%` : '0%';
+      qbar.className = 'bar-fill' + (pct >= 0 && pct < 15 ? ' err' : (pct >= 0 && pct < 35 ? ' warn' : ''));
+    }
     const winTag = d.quota.simulated ? '模拟演练中' : (d.quota.window_label ? `真实采样 · ${d.quota.window_label}` : `来源：${d.quota.live_source || 'unavailable'}`);
     document.getElementById('kpi-fallback').textContent = d.quota.fallback_active
       ? `已回落 → ${d.quota.active_fallback_model}（${winTag}）`
@@ -473,7 +522,18 @@ async function loadOverview() {
       </tr>
     `).join('');
     document.getElementById('kpi-cli').textContent = `${d.clis_installed} / ${d.clis_total}`;
-    document.getElementById('kpi-bk').textContent = d.backup_count;
+    const wm = d.disk_watermark || {};
+    document.getElementById('kpi-disk').textContent = wm.total_gib > 0
+      ? `磁盘剩余 ${wm.free_gib} / ${wm.total_gib} GiB（${wm.level}）`
+      : '忙时自动跳过（deferred_busy）';
+    const obPend = d.outbox_pending || 0;
+    document.getElementById('kpi-outbox').textContent = `${obPend} 待重发`;
+    document.getElementById('kpi-bk-sub').textContent = `备份快照 ${d.backup_count} 份 · ${obPend ? '断线重试中' : '投递队列畅通'}`;
+    const tasks = d.tasks || [];
+    document.getElementById('tasks-pill').textContent = `${tasks.length} 条`;
+    document.getElementById('tasks-tbody').innerHTML = tasks.length
+      ? tasks.map(t => `<tr><td><strong>${esc(t.title || t.task_id)}</strong><div class="mono" style="font-size:11px;color:var(--ink-3)">${esc(t.task_id)}</div></td><td class="mono" style="font-size:11.5px">${esc(t.cwd || '-')}</td><td><span class="pill ${t.status==='done'?'pill-ok':(t.status==='error'||t.status==='stopped'?'pill-err':'pill-warn')}">${esc(t.status)}</span></td><td class="mono">${esc((t.updated_at||'').slice(0,19).replace('T',' '))}</td></tr>`).join('')
+      : '<tr><td colspan="4" style="color:var(--ink-3)">当前无飞书派活任务 · 双 Bot 桥接就绪后发消息即在此展示</td></tr>';
 
     document.querySelectorAll('#mode-seg button').forEach(b => {
       b.classList.toggle('active', b.dataset.mode === d.models.mode);
@@ -787,6 +847,33 @@ document.getElementById('btn-kb-discover').onclick = async () => {
   } catch (e) { toast(e.message); }
 };
 
+async function runLocalKBSearch() {
+  const q = document.getElementById('kb-search-in').value.trim();
+  const out = document.getElementById('kb-search-out');
+  if (!q) { out.textContent = '请输入关键词进行本地 Markdown 知识检索。'; return; }
+  out.textContent = '检索中…';
+  try {
+    const r = await api('/api/kb/search?q=' + encodeURIComponent(q) + '&limit=8');
+    const hits = r.hits || [];
+    if (!hits.length) {
+      out.textContent = `未找到「${q}」的相关条目（已索引 ${r.total_chunks || 0} 个切片）。`;
+      return;
+    }
+    out.innerHTML = `<div style="margin-bottom:6px;font-weight:600">命中 ${hits.length} 条（共索引 ${r.total_chunks} 个切片）：</div>` + hits.map(h => `
+      <div style="padding:10px 12px;border:1px solid var(--line);border-radius:10px;margin-bottom:8px;background:var(--surface-2)">
+        <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+          <strong>${esc(h.title)}${h.heading && h.heading !== h.title ? ' · ' + esc(h.heading) : ''}</strong>
+          <span class="pill pill-accent mono">score ${esc(h.score)}</span>
+        </div>
+        <div style="margin-top:4px;color:var(--ink-2)">${esc(h.snippet)}</div>
+        <div class="mono" style="margin-top:4px;font-size:11px;color:var(--ink-3)">${esc(h.path)}</div>
+      </div>
+    `).join('');
+  } catch (e) { out.textContent = '检索失败：' + e.message; }
+}
+document.getElementById('btn-kb-search').onclick = runLocalKBSearch;
+document.getElementById('kb-search-in').addEventListener('keydown', ev => { if (ev.key === 'Enter') runLocalKBSearch(); });
+
 // CLIs
 async function loadCLIs() {
   const d = await api('/api/clis');
@@ -850,12 +937,62 @@ document.getElementById('btn-quota-reset').onclick = async () => {
 document.getElementById('btn-alert-test').onclick = async () => {
   const title = document.getElementById('al-title').value.trim() || '网关 5xx 异常演练';
   const scope = document.getElementById('al-scope').value.trim() || 'GET /api/v1/health（只读排障演练）';
+  const urgency = document.getElementById('al-urgency').value || 'auto';
   try {
-    const r = await api('/api/alerts/incident', { method: 'POST', body: { severity: 'P0', title, scope, push_to_lark: false } });
+    const r = await api('/api/alerts/incident', { method: 'POST', body: { severity: 'P0', title, scope, urgency, push_to_lark: false } });
     toast(r.message);
     loadOverview();
   } catch (e) { toast(e.message); }
 };
+
+document.getElementById('btn-diff-tier').onclick = async () => {
+  const out = document.getElementById('dt-out');
+  out.textContent = '分析中…';
+  try {
+    const r = await api('/api/diff-tier', {
+      method: 'POST',
+      body: {
+        repo: document.getElementById('dt-repo').value.trim(),
+        base: document.getElementById('dt-base').value.trim(),
+        head: document.getElementById('dt-head').value.trim(),
+      }
+    });
+    const t = r.tier || 'M';
+    out.innerHTML = `
+      <div style="display:flex;gap:12px;align-items:flex-start;margin-top:6px">
+        <div class="tier-badge tier-${esc(t)}">${esc(t)}</div>
+        <div>
+          <div><strong>变更体量：${r.files_changed} 文件（+${r.additions} / -${r.deletions}）</strong></div>
+          <div style="margin-top:4px">${(r.reasons || []).map(x => '• ' + esc(x)).join('<br>')}</div>
+          <div style="margin-top:6px;color:var(--ink-3)">推荐门禁：${(r.recommended_gates || []).map(esc).join(' → ')}</div>
+        </div>
+      </div>`;
+  } catch (e) { out.textContent = '分级失败：' + e.message; }
+};
+
+async function runDiskGC(apply) {
+  if (apply && !confirm('确认执行保守磁盘 GC？\n仅清理 logs/、tmp/、cache/ 中超 14 天临时文件及超 24h 孤儿临时文件，绝不动任何配置、密钥与记忆数据。')) return;
+  try {
+    const r = apply
+      ? await api('/api/disk-gc', { method: 'POST', body: { apply: true, days: 14 } })
+      : await api('/api/disk-gc');
+    const wm = r.watermark || {};
+    const pill = document.getElementById('gc-level-pill');
+    pill.textContent = wm.level || 'ok';
+    pill.className = 'pill ' + (wm.level === 'critical' ? 'pill-err' : (wm.level === 'warn' ? 'pill-warn' : 'pill-ok'));
+    const usedPct = wm.total_gib > 0 ? Math.round(((wm.total_gib - wm.free_gib) / wm.total_gib) * 100) : 0;
+    const bar = document.getElementById('gc-bar');
+    bar.style.width = `${Math.max(2, Math.min(100, usedPct))}%`;
+    bar.className = 'bar-fill' + (wm.level === 'critical' ? ' err' : (wm.level === 'warn' ? ' warn' : ''));
+    const cands = (r.candidates || []).length;
+    document.getElementById('gc-summary').textContent = apply
+      ? `已清理 ${r.deleted_count} 个临时文件（回收 ${r.reclaimed_bytes} B），剩余空间 ${wm.free_gib} / ${wm.total_gib} GiB。`
+      : `当前可用 ${wm.free_gib} / ${wm.total_gib} GiB（已用 ${usedPct}%），发现 ${cands} 个可清理临时文件（跳过软链 ${r.skipped_links || 0}）。`;
+    if (apply) { toast(`磁盘 GC 完成：清理 ${r.deleted_count} 个临时文件`); loadOverview(); }
+  } catch (e) { toast(e.message); }
+}
+document.getElementById('btn-gc-dry').onclick = () => runDiskGC(false);
+document.getElementById('btn-gc-apply').onclick = () => runDiskGC(true);
 
 // Settings & Presets
 async function loadSettings() {
@@ -865,6 +1002,9 @@ async function loadSettings() {
   document.getElementById('cfg-phome').value = cfg.persona_home || '';
   document.getElementById('cfg-cwd').value = cfg.default_cwd || '';
   document.getElementById('cfg-conc').value = cfg.max_concurrent || 3;
+  document.getElementById('cfg-catchup').value = cfg.catchup_interval_s || 45;
+  document.getElementById('cfg-group-at').checked = !!cfg.allow_group_at;
+  document.getElementById('cfg-group-ids').value = (cfg.allowed_group_ids || []).join(', ');
   document.getElementById('cfg-prompt').value = cfg.prompt_template || '';
   document.getElementById('presets-list').innerHTML = (p.presets || []).map(it => `
     <div style="padding:12px;border:1px solid var(--line);border-radius:12px;margin-bottom:10px">
@@ -888,6 +1028,7 @@ window.applyPreset = async function(name) {
 };
 
 document.getElementById('btn-save-cfg').onclick = async () => {
+  const rawGids = document.getElementById('cfg-group-ids').value.split(',').map(s => s.trim()).filter(Boolean);
   try {
     await api('/api/config', {
       method: 'POST',
@@ -896,10 +1037,13 @@ document.getElementById('btn-save-cfg').onclick = async () => {
         persona_home: document.getElementById('cfg-phome').value.trim(),
         default_cwd: document.getElementById('cfg-cwd').value.trim(),
         max_concurrent: Number(document.getElementById('cfg-conc').value) || 3,
+        catchup_interval_s: Number(document.getElementById('cfg-catchup').value) || 45,
+        allow_group_at: !!document.getElementById('cfg-group-at').checked,
+        allowed_group_ids: rawGids,
         prompt_template: document.getElementById('cfg-prompt').value,
       }
     });
-    toast('基础配置已原子保存');
+    toast('基础与群聊灰度配置已原子保存');
     loadOverview();
   } catch (e) { toast(e.message); }
 };
@@ -952,7 +1096,7 @@ async function loadInbox(force) {
     const todos = data.todos || [];
     if (todos.length > 0) {
       const tbox = document.createElement('div');
-      tbox.style.cssText = 'border:1px solid #e5e7eb;border-radius:10px;padding:10px 12px;margin:8px 0;background:#fafafa';
+      tbox.style.cssText = 'border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:8px 0;background:var(--surface-2)';
       const th = document.createElement('div');
       th.style.cssText = 'font-weight:700;font-size:13px;margin-bottom:6px';
       th.textContent = '本机待办清单（' + todos.length + ' 项未完成）';
@@ -979,7 +1123,7 @@ async function loadInbox(force) {
 
     for (const d of [...pending, ...snoozed, ...drafts.filter(x => x.Status !== 'pending' && x.Status !== 'investigating' && x.Status !== 'redrafting' && x.Status !== 'snoozed').slice(0, 3)]) {
       const box = document.createElement('div');
-      box.style.cssText = 'border-top:1px solid #ddd;margin-top:14px;padding-top:10px;white-space:pre-wrap;overflow-wrap:anywhere';
+      box.style.cssText = 'border-top:1px solid var(--line);margin-top:14px;padding-top:10px;white-space:pre-wrap;overflow-wrap:anywhere';
       for (const text of [d.Name + ' · ' + new Date(d.Created).toLocaleString(), d.Preview, '仅你可见 · ' + (d.Evidence || '旧版草稿已失效'), '拟回复  ' + d.Reply]) {
         const line = document.createElement('p');
         line.textContent = text;
@@ -995,7 +1139,7 @@ async function loadInbox(force) {
         ta.dataset.draftEdit = d.Key;
         ta.rows = 2;
         ta.value = d.Reply || '';
-        ta.style.cssText = 'width:100%;padding:8px 10px;border:1px solid #d4d4d8;border-radius:8px;font-family:inherit;font-size:13.5px;margin:4px 0 8px';
+        ta.style.cssText = 'width:100%;padding:8px 10px;border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:8px;font-family:inherit;font-size:13.5px;margin:4px 0 8px';
         box.append(ta);
 
         const row = document.createElement('div');

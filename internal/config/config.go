@@ -84,9 +84,12 @@ type Config struct {
 	DefaultCWD    string            `json:"default_cwd"`
 	Workspaces    map[string]string `json:"workspaces"`
 	MaxConcurrent int               `json:"max_concurrent"`
-	DrainTimeoutS int               `json:"drain_timeout_s"`
-	TurnTimeoutS  int               `json:"turn_timeout_s"`
-	PollIntervalS float64           `json:"poll_interval_s"`
+	DrainTimeoutS    int               `json:"drain_timeout_s"`
+	TurnTimeoutS     int               `json:"turn_timeout_s"`
+	PollIntervalS    float64           `json:"poll_interval_s"`
+	CatchupIntervalS int               `json:"catchup_interval_s,omitempty"`
+	AllowGroupAt     bool              `json:"allow_group_at,omitempty"`
+	AllowedGroupIDs  []string          `json:"allowed_group_ids,omitempty"`
 
 	CommandBot BotConfig `json:"command_bot"`
 	DigestBot  BotConfig `json:"digest_bot"`
@@ -148,10 +151,12 @@ func Default(studioHome string) *Config {
 		Workspaces: map[string]string{
 			"default": filepath.Join(home, "workspace"),
 		},
-		MaxConcurrent: 3,
-		DrainTimeoutS: 120,
-		TurnTimeoutS:  1800,
-		PollIntervalS: 1.0,
+		MaxConcurrent:    3,
+		DrainTimeoutS:    120,
+		TurnTimeoutS:     1800,
+		PollIntervalS:    1.0,
+		CatchupIntervalS: 45,
+		AllowGroupAt:     false,
 		CommandBot: BotConfig{
 			Enabled: true,
 			Profile: "command-bot",

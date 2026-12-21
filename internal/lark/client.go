@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
 )
 
@@ -50,13 +51,13 @@ type CLIClient struct {
 	Timeout time.Duration
 }
 
-// NewCLIClient constructs a lark-cli wrapper.
+// NewCLIClient constructs a lark-cli wrapper, automatically resolving nvm/Homebrew PATH if bare name is given.
 func NewCLIClient(bin, profile string) *CLIClient {
 	if strings.TrimSpace(bin) == "" {
 		bin = "lark-cli"
 	}
 	return &CLIClient{
-		Bin:     bin,
+		Bin:     config.ResolveBinary(bin),
 		Profile: strings.TrimSpace(profile),
 		Timeout: 40 * time.Second,
 	}

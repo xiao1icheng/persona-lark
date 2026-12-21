@@ -37,7 +37,7 @@ type ServiceStatus struct {
 // RenderMacPlist builds a launchd LaunchAgent plist for the bridge daemon (restarts on crash, drains cleanly on SIGTERM).
 func RenderMacPlist(binPath, studioHome string) string {
 	logDir := filepath.Join(studioHome, "logs")
-	pathEnv := os.Getenv("PATH")
+	pathEnv := config.EnrichedPATH()
 	if pathEnv == "" {
 		pathEnv = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 	}

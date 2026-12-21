@@ -73,6 +73,7 @@ type RuntimeStatus struct {
 	Draining       bool `json:"draining"`
 	ActiveTasks    int  `json:"active_tasks"`
 	PendingAnswers int  `json:"pending_answers"`
+	PendingOutbox  int  `json:"pending_outbox"`
 	MaxConcurrent  int  `json:"max_concurrent"`
 }
 
@@ -128,6 +129,7 @@ func (e *Engine) Status() RuntimeStatus {
 		Draining:       e.draining.Load(),
 		ActiveTasks:    int(e.activeCount.Load()),
 		PendingAnswers: pq,
+		PendingOutbox:  e.store.PendingOutboxCount(),
 		MaxConcurrent:  cap(e.sem),
 	}
 }
@@ -162,6 +164,16 @@ func (e *Engine) Drain(timeout time.Duration) error {
 
 // HandleMessage validates whitelist, deduplicates event, resolves workspace & session, and dispatches async.
 func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string, error) {
+	// Deduplicate by MessageID first so real-time WebSocket and P2P catch-up tail-sweep never double-dispatch.
+	if msg.MessageID != "" {
+		fresh, err := e.store.MarkEventOnce("mid:" + msg.MessageID)
+		if err != nil {
+			return "", err
+		}
+		if !fresh {
+			return "", nil
+		}
+	}
 	if msg.EventID != "" {
 		fresh, err := e.store.MarkEventOnce("msg:" + msg.EventID)
 		if err != nil {
@@ -175,7 +187,26 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 		_ = e.store.AddAudit("auth_deny", "拦截未授权发送者的消息")
 		return "", errors.New("unauthorized sender")
 	}
-	if msg.ChatType == "group" && e.cfg.CommandBot.BotOpenID != "" {
+	if msg.ChatType == "group" {
+		if !e.cfg.AllowGroupAt {
+			_ = e.store.AddAudit("group_gate", "群聊 @机器人 指令默认关闭（灰度开关未开启）")
+			return "", nil
+		}
+		if len(e.cfg.AllowedGroupIDs) > 0 {
+			allowed := false
+			for _, gid := range e.cfg.AllowedGroupIDs {
+				if strings.TrimSpace(gid) == strings.TrimSpace(msg.ChatID) {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				return "", nil
+			}
+		}
+		if strings.TrimSpace(e.cfg.CommandBot.BotOpenID) == "" {
+			return "", nil
+		}
 		mentioned := false
 		for _, id := range msg.MentionBotIDs {
 			if id == e.cfg.CommandBot.BotOpenID {
@@ -307,7 +338,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			rec.Status = "stopped"
 			rec.LastSummary = "已由负责人在飞书手动停止"
 			_ = e.store.UpsertTask(rec)
-			e.patchProgress(ctx, rec, "", rec.LastSummary)
+			e.deliverFinalCard(ctx, rec, rec.LastSummary)
 		}
 		return nil
 
@@ -451,7 +482,7 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 		rec.Status = "error"
 		rec.LastSummary = redact.Text(err.Error())
 		_ = e.store.UpsertTask(rec)
-		e.patchProgress(ctx, rec, "", rec.LastSummary)
+		e.deliverFinalCard(ctx, rec, rec.LastSummary)
 		return
 	}
 	_ = e.store.UpsertTask(rec)
@@ -468,6 +499,7 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 	handledPlans := map[string]bool{}
 	sawWorking := false
 	startedAt := time.Now()
+	streamer, setStep := e.newProgressStreamer(ctx, &rec)
 
 	for {
 		if ctx.Err() != nil {
@@ -477,7 +509,7 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 			rec.Status = "error"
 			rec.LastSummary = "任务等待超时或被取消"
 			_ = e.store.UpsertTask(rec)
-			e.patchProgress(ctx, rec, "", rec.LastSummary)
+			e.deliverFinalCard(ctx, rec, rec.LastSummary)
 			return
 		}
 
@@ -500,13 +532,13 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 				seenItems[iid] = true
 				if it.Role == "assistant" && it.Kind == "text" && strings.TrimSpace(it.Text) != "" {
 					lastText = strings.TrimSpace(it.Text)
-					e.patchProgress(ctx, rec, "收到阶段进展", lastText)
+					_ = streamer.Add(lastText)
 				} else if it.Kind == "tool_use" {
 					cur := it.Summary
 					if cur == "" {
 						cur = it.ToolName
 					}
-					e.patchProgress(ctx, rec, cur, lastText)
+					setStep(cur)
 				}
 			}
 		}
@@ -531,6 +563,7 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 
 		progressed := sawWorking || lastText != "" || (wasNew && time.Since(startedAt) >= 4*time.Second)
 		if progressed && (status == "idle" || status == "done" || status == "error") {
+			_ = streamer.Flush()
 			// Recover compacted/rotated final turn text if after_seq missed it.
 			if snap, sErr := e.persona.GetLatestTurnItems(ctx, rec.PersonaMachineID, rec.PersonaSessionID); sErr == nil {
 				if recovered := persona.ExtractLatestTurnText(snap, clientMsgID, prompt); recovered != "" {
@@ -548,7 +581,7 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 				rec.LastSummary = redact.Text(lastText)
 			}
 			_ = e.store.UpsertTask(rec)
-			e.patchProgress(ctx, rec, "", rec.LastSummary)
+			e.deliverFinalCard(ctx, rec, rec.LastSummary)
 			_ = e.store.AddAudit("task_done", fmt.Sprintf("完成任务 %s (%s)", rec.TaskID, rec.Title))
 			return
 		}
