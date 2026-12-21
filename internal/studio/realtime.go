@@ -2,6 +2,7 @@ package studio
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,7 +12,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xiao1icheng/persona-lark-studio/internal/bridge"
+	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+	"github.com/xiao1icheng/persona-lark-studio/internal/store"
 )
 
 func (s *Server) resolveLogPath(source string) (string, string, bool) {
@@ -123,8 +127,9 @@ func (s *Server) handleOutboxAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Action string `json:"action"` // retry | discard
+		Action string `json:"action"` // retry | verify | mark_verified | discard
 		ID     string `json:"id"`
+		Force  bool   `json:"force"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
@@ -137,7 +142,11 @@ func (s *Server) handleOutboxAction(w http.ResponseWriter, r *http.Request) {
 	}
 	switch strings.ToLower(strings.TrimSpace(req.Action)) {
 	case "retry":
-		item, found, err := s.store.RetryOutboxNow(id)
+		item, found, err := s.store.RetryOutbox(id, req.Force)
+		if errors.Is(err, store.ErrOutboxUnknownRequiresForce) {
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error(), "requires_force": true, "item": item})
+			return
+		}
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -146,8 +155,41 @@ func (s *Server) handleOutboxAction(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "未找到该 Outbox 条目"})
 			return
 		}
-		_ = s.store.AddAudit("outbox_retry", "手动触发 Outbox 立即重试："+id)
+		_ = s.store.AddAudit("outbox_retry", fmt.Sprintf("手动触发 Outbox 立即重试：%s（force=%v）", id, req.Force))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已重置为立即重发状态", "item": item})
+	case "verify":
+		it, ok := s.store.GetOutbox(id)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "未找到该 Outbox 条目"})
+			return
+		}
+		s.mu.Lock()
+		cfg := *s.cfg
+		s.mu.Unlock()
+		profile := cfg.CommandBot.Profile
+		if it.Lane == "digest" && cfg.DigestBot.Profile != "" {
+			profile = cfg.DigestBot.Profile
+		}
+		bot := lark.NewCLIClient(cfg.LarkBin, profile)
+		updated, msg, vErr := bridge.VerifyOutboxItem(r.Context(), s.store, bot, id)
+		if vErr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "message": msg, "error": redact.Text(vErr.Error()), "item": updated})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg, "item": updated})
+	case "mark_verified":
+		it, ok := s.store.GetOutbox(id)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "未找到该 Outbox 条目"})
+			return
+		}
+		if err := s.store.MarkOutboxVerified(id, it.RemoteMessageID); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		_ = s.store.AddAudit("outbox_manual_verified", "负责人手动确认已送达："+id)
+		cur, _ := s.store.GetOutbox(id)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已手动标记为 verified（不再重发）", "item": cur})
 	case "discard":
 		found, err := s.store.DeleteOutbox(id)
 		if err != nil {
@@ -161,7 +203,7 @@ func (s *Server) handleOutboxAction(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.AddAudit("outbox_discard", "手动丢弃 Outbox 条目："+id)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已丢弃该 Outbox 条目"})
 	default:
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "不支持的操作（仅支持 retry / discard）"})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "不支持的操作（仅支持 retry / verify / mark_verified / discard）"})
 	}
 }
 
@@ -239,7 +281,7 @@ func (s *Server) liveFingerprint() (ovSig, inboxSig, logSig string) {
 	if len(outbox) > 0 {
 		oTS = outbox[0].UpdatedAt.UnixNano()
 	}
-	ovSig = fmt.Sprintf("%d:%d:%d:%d:%d", s.store.PendingOutboxCount(), len(s.store.ListOutbox(200)), tTS, aTS, oTS)
+	ovSig = fmt.Sprintf("%d:%d:%d:%d:%d:%d", s.store.PendingOutboxCount(), s.store.UnknownOutboxCount(), len(s.store.ListOutbox(200)), tTS, aTS, oTS)
 
 	s.mu.Lock()
 	home := s.cfg.StudioHome

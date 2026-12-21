@@ -1,0 +1,51 @@
+// Author: xiaolicheng
+package models
+
+import (
+	"testing"
+	"time"
+
+	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+)
+
+func TestQuotaFailoverDwellAndHysteresisAntiThrashing(t *testing.T) {
+	m := config.DefaultModels()
+	m.AutoFailoverEnabled = true
+	m.FallbackThreshold = 15
+	m.RecoveryPct = 25
+	m.MinDwellMin = 60
+	m.BackupMode = "codex"
+
+	t0 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	st := FailoverState{LastRemainingPct: -1}
+
+	// 1. Healthy 40% -> noop.
+	dec, st := EvaluateQuotaFailover(m, st, 40, "agy", t0)
+	if dec.Changed || st.Active {
+		t.Fatalf("expected noop at 40%%, got dec=%+v st=%+v", dec, st)
+	}
+
+	// 2. Drops to 12% (<= 15%) -> failover to codex, 60m dwell until 11:00.
+	dec, st = EvaluateQuotaFailover(m, st, 12, "agy", t0.Add(2*time.Minute))
+	if !dec.Changed || dec.Action != "failover" || dec.TargetMode != "codex" || !st.Active {
+		t.Fatalf("expected failover to codex, got dec=%+v st=%+v", dec, st)
+	}
+
+	// 3. Quota spikes back to 80% after 10 minutes -> MUST HOLD during 60m dwell (anti-thrashing!).
+	dec, st = EvaluateQuotaFailover(m, st, 80, "agy", t0.Add(12*time.Minute))
+	if dec.Changed || dec.Action != "hold_dwell" || !st.Active {
+		t.Fatalf("expected hold_dwell during anti-thrashing window, got dec=%+v st=%+v", dec, st)
+	}
+
+	// 4. After 65 minutes dwell expired, quota is 20% (< 25% recovery hysteresis) -> MUST HOLD.
+	dec, st = EvaluateQuotaFailover(m, st, 20, "agy", t0.Add(65*time.Minute))
+	if dec.Changed || dec.Action != "hold_hysteresis" || !st.Active {
+		t.Fatalf("expected hold_hysteresis at 20%% < 25%%, got dec=%+v st=%+v", dec, st)
+	}
+
+	// 5. After 67 minutes, quota reaches 30% (>= 25%) -> auto-recover back to origin "auto"!
+	dec, st = EvaluateQuotaFailover(m, st, 30, "agy", t0.Add(67*time.Minute))
+	if !dec.Changed || dec.Action != "recover" || dec.TargetMode != "auto" || st.Active {
+		t.Fatalf("expected recover to auto, got dec=%+v st=%+v", dec, st)
+	}
+}

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xiao1icheng/persona-lark-studio/internal/codexpool"
+	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
 )
@@ -244,9 +246,44 @@ func safeSubprocessEnv(home, tmpDir string, extra ...string) []string {
 }
 
 func (a analyst) runCodexTier(ctx context.Context, prompt string) tierResult {
+	studioHome := strings.TrimSpace(os.Getenv("PERSONA_LARK_STUDIO_HOME"))
+	if studioHome == "" && a.home != "" {
+		studioHome = filepath.Join(a.home, ".persona-lark-studio")
+	}
+	if studioHome == "" {
+		studioHome = config.DefaultHome()
+	}
+	pool := codexpool.OpenWithUserHome(studioHome, a.home, config.CodexPoolConfig{AutoDiscover: true})
+	candidates := pool.SelectOrdered(time.Now().UTC(), false)
+	if len(candidates) == 0 {
+		return a.runCodexOnce(ctx, prompt, "", "")
+	}
+	for idx, acc := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		res, diagText := a.runCodexOnceWithDiag(ctx, prompt, acc.Home, acc.Label)
+		if res.status == draftOK || res.status == draftSkip {
+			_ = pool.RecordSuccess(acc.ID, time.Now().UTC())
+			if idx > 0 && res.status == draftOK && acc.Label != "" {
+				res.label = fmt.Sprintf("%s [%s]", res.label, acc.Label)
+			}
+			return res
+		}
+		_, _, _ = pool.RecordFailure(acc.ID, diagText, time.Now().UTC())
+	}
+	return tierResult{status: draftRetryNext}
+}
+
+func (a analyst) runCodexOnce(ctx context.Context, prompt, codexHome, _ string) tierResult {
+	res, _ := a.runCodexOnceWithDiag(ctx, prompt, codexHome, "")
+	return res
+}
+
+func (a analyst) runCodexOnceWithDiag(ctx context.Context, prompt, codexHome, _ string) (tierResult, string) {
 	dir, err := os.MkdirTemp("", "persona-draft-codex-")
 	if err != nil {
-		return tierResult{status: draftRetryNext}
+		return tierResult{status: draftRetryNext}, err.Error()
 	}
 	defer os.RemoveAll(dir)
 	runCtx, stop := context.WithTimeout(ctx, 65*time.Second)
@@ -266,18 +303,26 @@ func (a analyst) runCodexTier(ctx context.Context, prompt string) tierResult {
 		"-c", "features.memories=false",
 		"-c", "features.code_mode=false", "--color", "never", "-")
 	cmd.Dir = dir
-	cmd.Env = safeSubprocessEnv(a.home, dir, "RUST_LOG=error")
+	extraEnv := []string{"RUST_LOG=error"}
+	if strings.TrimSpace(codexHome) != "" {
+		extraEnv = append(extraEnv, "CODEX_HOME="+codexHome)
+	}
+	cmd.Env = safeSubprocessEnv(a.home, dir, extraEnv...)
 	cmd.Stdin = strings.NewReader(prompt)
 	configureBackgroundCmd(cmd)
 	var diagnostic bytes.Buffer
 	cmd.Stderr = &diagnostic
 	out, err := cmd.Output()
-	header, _, _ := strings.Cut(diagnostic.String(), "\nuser\n")
+	diag := diagnostic.String()
+	header, _, _ := strings.Cut(diag, "\nuser\n")
 	if err != nil || !strings.Contains(header, "\nmodel: "+codexModel+"\n") || !strings.Contains(header+"\n", "\nreasoning effort: xhigh\n") {
-		return tierResult{status: draftRetryNext}
+		if err != nil {
+			return tierResult{status: draftRetryNext}, diag + " " + err.Error()
+		}
+		return tierResult{status: draftRetryNext}, diag
 	}
 	reply, st := validateDraftReply(string(out))
-	return tierResult{reply: reply, label: codexLabel, status: st}
+	return tierResult{reply: reply, label: codexLabel, status: st}, diag
 }
 
 func (a analyst) runGeminiTier(ctx context.Context, prompt string) tierResult {

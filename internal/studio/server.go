@@ -22,8 +22,10 @@ import (
 	"time"
 
 	"github.com/xiao1icheng/persona-lark-studio/internal/alerts"
+	"github.com/xiao1icheng/persona-lark-studio/internal/archive"
 	"github.com/xiao1icheng/persona-lark-studio/internal/backup"
 	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
+	"github.com/xiao1icheng/persona-lark-studio/internal/codexpool"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 	"github.com/xiao1icheng/persona-lark-studio/internal/difftier"
 	"github.com/xiao1icheng/persona-lark-studio/internal/diskgc"
@@ -100,6 +102,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/inbox/prefs", s.authed(s.handleInboxPrefs))
 	mux.HandleFunc("/api/todos", s.authed(s.handleTodos))
 	mux.HandleFunc("/api/diff-tier", s.authed(s.handleDiffTier))
+	mux.HandleFunc("/api/second-review", s.authed(s.handleSecondReview))
+	mux.HandleFunc("/api/digest", s.authed(s.handleDigest))
+	mux.HandleFunc("/api/codex-pool", s.authed(s.handleCodexPool))
+	mux.HandleFunc("/api/models/failover", s.authed(s.handleModelsFailover))
+	mux.HandleFunc("/api/archive", s.authed(s.handleArchive))
 	mux.HandleFunc("/api/disk-gc", s.authed(s.handleDiskGC))
 	mux.HandleFunc("/api/kb/search", s.authed(s.handleLocalKBSearch))
 	mux.HandleFunc("/api/overview", s.authed(s.handleOverview))
@@ -286,8 +293,12 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	snaps, _ := backup.ListSnapshots(cfg.Backup.BackupDir)
-	vaultMeta := s.vault.Status([]string{"command_bot_secret", "digest_bot_secret", "tracker_token"})
+	dcfg := cfg.EffectiveDigest()
+	vaultMeta := s.vault.Status([]string{"command_bot_secret", "digest_bot_secret", "tracker_token", dcfg.Yunxiao.TokenKey})
 	scheds := scheduler.New(&cfg, s.store, scheduler.JobHandlers{}).ListStatus()
+	codexSnap := codexpool.Open(cfg.StudioHome, cfg.EffectiveCodexPool()).Snapshot(time.Now().UTC())
+	failoverState := models.LoadFailoverState(s.store)
+	archiveStats := archive.Open(cfg.StudioHome).Stats()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
@@ -303,12 +314,17 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"usage":            usageSum,
 		"schedules":        scheds,
 		"models":           cfg.Models,
+		"codex_pool":       codexSnap,
+		"failover":         failoverState,
+		"digest":           dcfg,
+		"archive":          archiveStats,
 		"knowledge_count":  len(cfg.Knowledge),
 		"backup_count":     len(snaps),
 		"vault":            vaultMeta,
 		"vault_backend":    s.vault.BackendName(),
 		"tasks":            s.store.ListTasks(15),
 		"outbox_pending":   s.store.PendingOutboxCount(),
+		"outbox_unknown":   s.store.UnknownOutboxCount(),
 		"outbox":           s.store.ListOutbox(15),
 		"disk_watermark":   diskgc.CheckWatermark(cfg.StudioHome),
 		"resolved_lark_bin": config.ResolveBinary(cfg.LarkBin),
@@ -1270,6 +1286,9 @@ func (s *Server) handleLocalKBSearch(w http.ResponseWriter, r *http.Request) {
 				addRoot(ks.URL)
 			}
 		}
+	}
+	if s.cfg.EffectiveArchive().IndexToKB {
+		addRoot(archive.Open(studioHome).MarkdownDir())
 	}
 	s.mu.Unlock()
 	if home, err := os.UserHomeDir(); err == nil {

@@ -46,10 +46,55 @@ type RoleModel struct {
 
 // ModelRoutingConfig is the single source of truth for multi-model orchestration and fallback.
 type ModelRoutingConfig struct {
-	Mode              string      `json:"mode"` // auto | agy | codex
-	AutoFallbackFree  bool        `json:"auto_fallback_free"`
-	FallbackThreshold int         `json:"fallback_threshold_pct"`
-	Roles             []RoleModel `json:"roles"`
+	Mode                string      `json:"mode"` // auto | agy | codex
+	AutoFallbackFree    bool        `json:"auto_fallback_free"`
+	FallbackThreshold   int         `json:"fallback_threshold_pct"`
+	AutoFailoverEnabled bool        `json:"auto_failover_enabled,omitempty"`
+	MinDwellMin         int         `json:"min_dwell_min,omitempty"` // anti-thrashing dwell minutes; default 60
+	RecoveryPct         int         `json:"recovery_pct,omitempty"`  // hysteresis recovery threshold; default threshold+10
+	BackupMode          string      `json:"backup_mode,omitempty"`   // codex | agy
+	Roles               []RoleModel `json:"roles"`
+}
+
+// YunxiaoDigestConfig stores sanitized, read-only Yunxiao OpenAPI settings (token lives in Vault, never here).
+type YunxiaoDigestConfig struct {
+	Enabled    bool   `json:"enabled"`
+	APIBase    string `json:"api_base,omitempty"`   // default https://openapi-rdc.aliyuncs.com
+	OrgID      string `json:"org_id,omitempty"`     // organization ID
+	AssigneeID string `json:"assignee_id,omitempty"` // owner assignee user ID
+	TokenKey   string `json:"token_key,omitempty"`  // Vault key, default "yunxiao_token"
+}
+
+// DigestConfig governs unified 4-in-1 morning/evening/weekly digest delivery and catch-up window.
+type DigestConfig struct {
+	CatchupWindowMin int                 `json:"catchup_window_min,omitempty"` // default 90 minutes
+	Timezone         string              `json:"timezone,omitempty"`           // default Asia/Shanghai
+	IncludeWeekends  *bool               `json:"include_weekends,omitempty"`   // default true
+	HookPath         string              `json:"hook_path,omitempty"`          // optional ~/.persona-lark-studio/hooks/digest
+	Yunxiao          YunxiaoDigestConfig `json:"yunxiao,omitempty"`
+}
+
+// CodexAccountConfig describes one isolated CODEX_HOME directory in the multi-account rotation pool.
+type CodexAccountConfig struct {
+	ID       string `json:"id"`
+	Label    string `json:"label"`
+	Home     string `json:"home"`
+	Priority int    `json:"priority,omitempty"`
+	Enabled  bool   `json:"enabled"`
+}
+
+// CodexPoolConfig governs multi-account Codex CLI rotation with per-error cooldowns.
+type CodexPoolConfig struct {
+	AutoDiscover bool                 `json:"auto_discover"`
+	Accounts     []CodexAccountConfig `json:"accounts,omitempty"`
+}
+
+// ArchiveConfig controls incremental group chat archiving and local KB indexing.
+type ArchiveConfig struct {
+	Enabled       bool `json:"enabled"`
+	IntervalMin   int  `json:"interval_min,omitempty"`   // default 10
+	RetentionDays int  `json:"retention_days,omitempty"` // default 90
+	IndexToKB     bool `json:"index_to_kb"`
 }
 
 // BackupConfig governs scheduled PostgreSQL logical snapshots.
@@ -150,6 +195,9 @@ type Config struct {
 	Models        ModelRoutingConfig   `json:"models"`
 	Knowledge     []KnowledgeSource    `json:"knowledge"`
 	Triage        TriageConfig         `json:"triage"`
+	Digest        *DigestConfig        `json:"digest,omitempty"`
+	CodexPool     *CodexPoolConfig     `json:"codex_pool,omitempty"`
+	Archive       *ArchiveConfig       `json:"archive,omitempty"`
 	Backup        BackupConfig         `json:"backup"`
 	Notifications *NotificationsConfig `json:"notifications,omitempty"`
 
@@ -236,11 +284,14 @@ func Default(studioHome string) *Config {
 		},
 		Triage: TriageConfig{
 			Enabled:         true,
-			MorningTime:     "09:00",
-			EveningTime:     "20:00",
+			MorningTime:     "09:30",
+			EveningTime:     "19:30",
 			WeeklyDay:       "Friday",
 			RequireApproval: true,
 		},
+		Digest:    DefaultDigest(),
+		CodexPool: DefaultCodexPool(),
+		Archive:   DefaultArchive(),
 		Backup: BackupConfig{
 			Enabled:   true,
 			Schedule:  "03:30",
@@ -256,9 +307,13 @@ func Default(studioHome string) *Config {
 // DefaultModels returns the 9-role single-source-of-truth model routing matrix.
 func DefaultModels() ModelRoutingConfig {
 	return ModelRoutingConfig{
-		Mode:              "auto",
-		AutoFallbackFree:  true,
-		FallbackThreshold: 15,
+		Mode:                "auto",
+		AutoFallbackFree:    true,
+		FallbackThreshold:   15,
+		AutoFailoverEnabled: true,
+		MinDwellMin:         60,
+		RecoveryPct:         25,
+		BackupMode:          "codex",
 		Roles: []RoleModel{
 			{Role: "main", Label: "main · 主脑编排", Provider: "agy", Model: "gemini-pro-high"},
 			{Role: "planner", Label: "planner · 需求拆解", Provider: "agy", Model: "gemini-pro-high", ReadOnly: true},
@@ -313,7 +368,102 @@ func (c *Config) Validate() error {
 		c.CommandBot.AppID == c.DigestBot.AppID {
 		return errors.New("双 Bot 读写分轨要求指挥 Bot 与只读日报 Bot 使用不同的 AppID")
 	}
+	if c.Digest != nil && c.Digest.Yunxiao.Enabled {
+		if base := strings.TrimSpace(c.Digest.Yunxiao.APIBase); base != "" {
+			yu, err := url.Parse(base)
+			if err != nil || (yu.Scheme != "https" && yu.Scheme != "http") || yu.Hostname() == "" {
+				return fmt.Errorf("invalid digest.yunxiao.api_base: %q", base)
+			}
+			yh := strings.ToLower(yu.Hostname())
+			if yu.Scheme == "http" && yh != "127.0.0.1" && yh != "localhost" && yh != "::1" {
+				return errors.New("non-loopback digest.yunxiao.api_base must use https://")
+			}
+		}
+	}
 	return nil
+}
+
+// DefaultDigest returns default 4-in-1 digest and 90-minute catch-up window settings.
+func DefaultDigest() *DigestConfig {
+	inc := true
+	return &DigestConfig{
+		CatchupWindowMin: 90,
+		Timezone:         "Asia/Shanghai",
+		IncludeWeekends:  &inc,
+		Yunxiao: YunxiaoDigestConfig{
+			Enabled:  false,
+			APIBase:  "https://openapi-rdc.aliyuncs.com",
+			TokenKey: "yunxiao_token",
+		},
+	}
+}
+
+// EffectiveDigest resolves digest settings with safe backward-compatible defaults.
+func (c *Config) EffectiveDigest() DigestConfig {
+	def := *DefaultDigest()
+	if c == nil || c.Digest == nil {
+		return def
+	}
+	d := *c.Digest
+	if d.CatchupWindowMin <= 0 {
+		d.CatchupWindowMin = def.CatchupWindowMin
+	} else if d.CatchupWindowMin > 360 {
+		d.CatchupWindowMin = 360
+	}
+	if strings.TrimSpace(d.Timezone) == "" {
+		d.Timezone = def.Timezone
+	}
+	if d.IncludeWeekends == nil {
+		d.IncludeWeekends = def.IncludeWeekends
+	}
+	if strings.TrimSpace(d.Yunxiao.APIBase) == "" {
+		d.Yunxiao.APIBase = def.Yunxiao.APIBase
+	}
+	if strings.TrimSpace(d.Yunxiao.TokenKey) == "" {
+		d.Yunxiao.TokenKey = def.Yunxiao.TokenKey
+	}
+	return d
+}
+
+// DefaultCodexPool returns auto-discovery Codex multi-account pool defaults.
+func DefaultCodexPool() *CodexPoolConfig {
+	return &CodexPoolConfig{AutoDiscover: true}
+}
+
+// EffectiveCodexPool resolves Codex multi-account pool settings safely.
+func (c *Config) EffectiveCodexPool() CodexPoolConfig {
+	if c == nil || c.CodexPool == nil {
+		return *DefaultCodexPool()
+	}
+	return *c.CodexPool
+}
+
+// DefaultArchive returns incremental group chat archive defaults.
+func DefaultArchive() *ArchiveConfig {
+	return &ArchiveConfig{
+		Enabled:       true,
+		IntervalMin:   10,
+		RetentionDays: 90,
+		IndexToKB:     true,
+	}
+}
+
+// EffectiveArchive resolves incremental group archive settings safely.
+func (c *Config) EffectiveArchive() ArchiveConfig {
+	def := *DefaultArchive()
+	if c == nil || c.Archive == nil {
+		return def
+	}
+	a := *c.Archive
+	if a.IntervalMin <= 0 {
+		a.IntervalMin = def.IntervalMin
+	} else if a.IntervalMin > 1440 {
+		a.IntervalMin = 1440
+	}
+	if a.RetentionDays <= 0 {
+		a.RetentionDays = def.RetentionDays
+	}
+	return a
 }
 
 // Load reads config.json, creating defaults when absent.

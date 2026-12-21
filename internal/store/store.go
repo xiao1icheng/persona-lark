@@ -1,14 +1,22 @@
+// Author: xiaolicheng
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
 	"time"
 )
+
+// ErrOutboxUnknownRequiresForce is returned when attempting to retry an outbox item
+// in ambiguous "unknown" state without explicit owner force confirmation.
+var ErrOutboxUnknownRequiresForce = errors.New("该条消息处于结果未知状态（unknown），为防重复发送禁止直接重试；请先点“回读核验”或在确认未送达后强制重发")
 
 // TaskRecord tracks one delegated command-lane task and its Persona session binding.
 type TaskRecord struct {
@@ -55,27 +63,34 @@ type AuditEntry struct {
 	Message string    `json:"message"`
 }
 
-// OutboxItem stores a durable outbound Lark card/message delivery with idempotency and retry backoff.
+// OutboxItem stores a durable outbound Lark card/message delivery with idempotency,
+// post-send readback verification, and unknown-state duplicate-send protection.
 type OutboxItem struct {
-	ID             string         `json:"id"`
-	IdempotencyKey string         `json:"idempotency_key"`
-	Lane           string         `json:"lane"` // command | digest
-	Op             string         `json:"op"`   // send_card | reply_card | patch_card | send_text
-	TargetID       string         `json:"target_id"`
-	InThread       bool           `json:"in_thread,omitempty"`
-	Card           map[string]any `json:"card,omitempty"`
-	Text           string         `json:"text,omitempty"`
-	State          string         `json:"state"` // pending | sent | dead
-	Attempts       int            `json:"attempts"`
-	MaxAttempts    int            `json:"max_attempts"`
-	NextRetryAt    time.Time      `json:"next_retry_at"`
-	LastError      string         `json:"last_error,omitempty"`
-	CreatedAt      time.Time      `json:"created_at"`
-	UpdatedAt      time.Time      `json:"updated_at"`
-	SentAt         *time.Time     `json:"sent_at,omitempty"`
+	ID              string         `json:"id"`
+	IdempotencyKey  string         `json:"idempotency_key"`
+	Lane            string         `json:"lane"` // command | digest
+	Op              string         `json:"op"`   // send_card | reply_card | patch_card | send_text
+	TargetID        string         `json:"target_id"`
+	InThread        bool           `json:"in_thread,omitempty"`
+	Card            map[string]any `json:"card,omitempty"`
+	Text            string         `json:"text,omitempty"`
+	PayloadHash     string         `json:"payload_hash,omitempty"`
+	State           string         `json:"state"` // pending | sending | sent | verified | unknown | dead
+	RemoteMessageID string         `json:"remote_message_id,omitempty"`
+	Attempts        int            `json:"attempts"`
+	MaxAttempts     int            `json:"max_attempts"`
+	NextRetryAt     time.Time      `json:"next_retry_at"`
+	LastError       string         `json:"last_error,omitempty"`
+	VerifyAttempts  int            `json:"verify_attempts,omitempty"`
+	VerifyError     string         `json:"verify_error,omitempty"`
+	CreatedAt       time.Time      `json:"created_at"`
+	UpdatedAt       time.Time      `json:"updated_at"`
+	SentAt          *time.Time     `json:"sent_at,omitempty"`
+	VerifiedAt      *time.Time     `json:"verified_at,omitempty"`
 }
 
 type snapshot struct {
+	Revision    int64                 `json:"revision,omitempty"`
 	SeenEvents  map[string]int64      `json:"seen_events"`
 	Tasks       map[string]TaskRecord `json:"tasks"`
 	TriageItems map[string]TriageItem `json:"triage_items"`
@@ -84,11 +99,45 @@ type snapshot struct {
 	Audit       []AuditEntry          `json:"audit"`
 }
 
-// Store is a lightweight, zero-CGO transactional state store persisted atomically on disk.
+func emptySnapshot() snapshot {
+	return snapshot{
+		SeenEvents:  map[string]int64{},
+		Tasks:       map[string]TaskRecord{},
+		TriageItems: map[string]TriageItem{},
+		Outbox:      map[string]OutboxItem{},
+		KV:          map[string]string{},
+		Audit:       []AuditEntry{},
+	}
+}
+
+func ensureMaps(d *snapshot) {
+	if d.SeenEvents == nil {
+		d.SeenEvents = map[string]int64{}
+	}
+	if d.Tasks == nil {
+		d.Tasks = map[string]TaskRecord{}
+	}
+	if d.TriageItems == nil {
+		d.TriageItems = map[string]TriageItem{}
+	}
+	if d.Outbox == nil {
+		d.Outbox = map[string]OutboxItem{}
+	}
+	if d.KV == nil {
+		d.KV = map[string]string{}
+	}
+}
+
+// Store is a lightweight, zero-CGO transactional state store persisted atomically on disk
+// with cross-process advisory file locking (flock) and automatic dirty-file reload.
 type Store struct {
-	mu   sync.Mutex
-	path string
-	data snapshot
+	mu          sync.Mutex
+	path        string
+	lockPath    string
+	data        snapshot
+	lastModNano int64
+	lastSize    int64
+	loaded      bool
 }
 
 // Open loads or creates the state file at path.
@@ -97,44 +146,116 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{
-		path: path,
-		data: snapshot{
-			SeenEvents:  map[string]int64{},
-			Tasks:       map[string]TaskRecord{},
-			TriageItems: map[string]TriageItem{},
-			Outbox:      map[string]OutboxItem{},
-			KV:          map[string]string{},
-			Audit:       []AuditEntry{},
-		},
+		path:     path,
+		lockPath: path + ".lock",
+		data:     emptySnapshot(),
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return s, nil
-		}
+	if err := s.withReadLockErr(func() error { return nil }); err != nil {
 		return nil, err
 	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &s.data); err != nil {
-			return nil, err
-		}
-		if s.data.SeenEvents == nil {
-			s.data.SeenEvents = map[string]int64{}
-		}
-		if s.data.Tasks == nil {
-			s.data.Tasks = map[string]TaskRecord{}
-		}
-		if s.data.TriageItems == nil {
-			s.data.TriageItems = map[string]TriageItem{}
-		}
-		if s.data.Outbox == nil {
-			s.data.Outbox = map[string]OutboxItem{}
-		}
-		if s.data.KV == nil {
-			s.data.KV = map[string]string{}
-		}
-	}
 	return s, nil
+}
+
+// Path returns the underlying state file path.
+func (s *Store) Path() string {
+	return s.path
+}
+
+func (s *Store) withReadLock(fn func()) {
+	_ = s.withReadLockErr(func() error {
+		fn()
+		return nil
+	})
+}
+
+func (s *Store) withReadLockErr(fn func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lf, err := lockFile(s.lockPath, false)
+	if err == nil {
+		defer unlockFile(lf)
+	}
+	if reloadErr := s.reloadIfChangedLocked(); reloadErr != nil {
+		return reloadErr
+	}
+	return fn()
+}
+
+func (s *Store) withWriteLock(fn func() (bool, error)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lf, err := lockFile(s.lockPath, true)
+	if err != nil {
+		return fmt.Errorf("acquire store lock: %w", err)
+	}
+	defer unlockFile(lf)
+	// Always reload from disk under exclusive flock before mutating so even
+	// same-tick, same-byte-length writes from another process are never clobbered.
+	if reloadErr := s.reloadLocked(true); reloadErr != nil {
+		return reloadErr
+	}
+	dirty, err := fn()
+	if err != nil {
+		return err
+	}
+	if dirty {
+		return s.flushLocked()
+	}
+	return nil
+}
+
+func (s *Store) reloadIfChangedLocked() error {
+	return s.reloadLocked(false)
+}
+
+func (s *Store) reloadLocked(force bool) error {
+	fi, err := os.Stat(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if !s.loaded {
+				s.data = emptySnapshot()
+				s.loaded = true
+			}
+			return nil
+		}
+		return err
+	}
+	modNano := fi.ModTime().UnixNano()
+	sz := fi.Size()
+	if !force && s.loaded && modNano == s.lastModNano && sz == s.lastSize {
+		return nil
+	}
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	next := emptySnapshot()
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &next); err != nil {
+			return err
+		}
+		ensureMaps(&next)
+	}
+	s.data = next
+	s.lastModNano = modNano
+	s.lastSize = sz
+	s.loaded = true
+	return nil
+}
+
+// ComputeOutboxPayloadHash returns a stable SHA-256 fingerprint of an outbound payload.
+func ComputeOutboxPayloadHash(op, targetID string, card map[string]any, text string) string {
+	b, _ := json.Marshal(map[string]any{
+		"op":     op,
+		"target": targetID,
+		"card":   card,
+		"text":   text,
+	})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16])
 }
 
 // MarkEventOnce atomically checks and marks an event ID for deduplication.
@@ -143,85 +264,96 @@ func (s *Store) MarkEventOnce(eventID string) (bool, error) {
 	if eventID == "" {
 		return false, errors.New("empty eventID")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, exists := s.data.SeenEvents[eventID]; exists {
-		return false, nil
-	}
-	now := time.Now().Unix()
-	s.data.SeenEvents[eventID] = now
-	if len(s.data.SeenEvents) > 5000 {
-		cutoff := now - 7*86400
-		for k, ts := range s.data.SeenEvents {
-			if ts < cutoff {
-				delete(s.data.SeenEvents, k)
+	created := false
+	err := s.withWriteLock(func() (bool, error) {
+		if _, exists := s.data.SeenEvents[eventID]; exists {
+			return false, nil
+		}
+		now := time.Now().Unix()
+		s.data.SeenEvents[eventID] = now
+		if len(s.data.SeenEvents) > 5000 {
+			cutoff := now - 7*86400
+			for k, ts := range s.data.SeenEvents {
+				if ts < cutoff {
+					delete(s.data.SeenEvents, k)
+				}
 			}
 		}
-	}
-	return true, s.flushLocked()
+		created = true
+		return true, nil
+	})
+	return created, err
 }
 
 // UpsertTask saves a task record atomically.
 func (s *Store) UpsertTask(t TaskRecord) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if t.CreatedAt.IsZero() {
-		t.CreatedAt = time.Now()
-	}
-	t.UpdatedAt = time.Now()
-	s.data.Tasks[t.TaskID] = t
-	return s.flushLocked()
+	return s.withWriteLock(func() (bool, error) {
+		if t.CreatedAt.IsZero() {
+			t.CreatedAt = time.Now()
+		}
+		t.UpdatedAt = time.Now()
+		s.data.Tasks[t.TaskID] = t
+		return true, nil
+	})
 }
 
 // GetTask returns a task by ID.
 func (s *Store) GetTask(taskID string) (TaskRecord, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	t, ok := s.data.Tasks[taskID]
+	var t TaskRecord
+	var ok bool
+	s.withReadLock(func() {
+		t, ok = s.data.Tasks[taskID]
+	})
 	return t, ok
 }
 
 // FindTaskByRootMessage locates a thread's task by Lark root_message_id.
 func (s *Store) FindTaskByRootMessage(rootID string) (TaskRecord, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, t := range s.data.Tasks {
-		if t.RootMessageID == rootID {
-			return t, true
+	var found TaskRecord
+	var ok bool
+	s.withReadLock(func() {
+		for _, t := range s.data.Tasks {
+			if t.RootMessageID == rootID {
+				found = t
+				ok = true
+				return
+			}
 		}
-	}
-	return TaskRecord{}, false
+	})
+	return found, ok
 }
 
 // ListTasks returns tasks sorted newest first.
 func (s *Store) ListTasks(limit int) []TaskRecord {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]TaskRecord, 0, len(s.data.Tasks))
-	for _, t := range s.data.Tasks {
-		out = append(out, t)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	var out []TaskRecord
+	s.withReadLock(func() {
+		out = make([]TaskRecord, 0, len(s.data.Tasks))
+		for _, t := range s.data.Tasks {
+			out = append(out, t)
+		}
+		sort.Slice(out, func(i, j int) bool {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		})
+		if limit > 0 && len(out) > limit {
+			out = out[:limit]
+		}
 	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
-	}
 	return out
 }
 
 // ListActiveTasks returns tasks currently in queued/running/waiting states sorted oldest first.
 func (s *Store) ListActiveTasks() []TaskRecord {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]TaskRecord, 0)
-	for _, t := range s.data.Tasks {
-		if t.Status == "queued" || t.Status == "running" || t.Status == "waiting" {
-			out = append(out, t)
+	var out []TaskRecord
+	s.withReadLock(func() {
+		out = make([]TaskRecord, 0)
+		for _, t := range s.data.Tasks {
+			if t.Status == "queued" || t.Status == "running" || t.Status == "waiting" {
+				out = append(out, t)
+			}
 		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].CreatedAt.Before(out[j].CreatedAt)
+		sort.Slice(out, func(i, j int) bool {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		})
 	})
 	return out
 }
@@ -229,126 +361,190 @@ func (s *Store) ListActiveTasks() []TaskRecord {
 // ReconcileStaleTasks marks any persisted queued/running/waiting tasks left over from a prior
 // bridge process as interrupted so restarts never leave ghost active tasks behind.
 func (s *Store) ReconcileStaleTasks(reason string) []TaskRecord {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if reason == "" {
 		reason = "服务重启前未完成，已自动收口（如需继续请直接重发或在原话题追问）"
 	}
-	now := time.Now()
-	reconciled := make([]TaskRecord, 0)
-	for id, t := range s.data.Tasks {
-		if t.Status == "queued" || t.Status == "running" || t.Status == "waiting" {
-			t.Status = "interrupted"
-			t.CurrentStep = ""
-			t.QueuePos = 0
-			if t.LastSummary == "" {
-				t.LastSummary = reason
-			} else {
-				t.LastSummary = t.LastSummary + "\n\n（" + reason + "）"
+	var reconciled []TaskRecord
+	_ = s.withWriteLock(func() (bool, error) {
+		now := time.Now()
+		for id, t := range s.data.Tasks {
+			if t.Status == "queued" || t.Status == "running" || t.Status == "waiting" {
+				t.Status = "interrupted"
+				t.CurrentStep = ""
+				t.QueuePos = 0
+				if t.LastSummary == "" {
+					t.LastSummary = reason
+				} else {
+					t.LastSummary = t.LastSummary + "\n\n（" + reason + "）"
+				}
+				t.UpdatedAt = now
+				s.data.Tasks[id] = t
+				reconciled = append(reconciled, t)
 			}
-			t.UpdatedAt = now
-			s.data.Tasks[id] = t
-			reconciled = append(reconciled, t)
 		}
-	}
-	if len(reconciled) > 0 {
-		sort.Slice(reconciled, func(i, j int) bool {
-			return reconciled[i].CreatedAt.Before(reconciled[j].CreatedAt)
-		})
-		_ = s.flushLocked()
-	}
+		if len(reconciled) > 0 {
+			sort.Slice(reconciled, func(i, j int) bool {
+				return reconciled[i].CreatedAt.Before(reconciled[j].CreatedAt)
+			})
+			return true, nil
+		}
+		return false, nil
+	})
 	return reconciled
 }
 
 // UpsertTriageItem stores a triage item.
 func (s *Store) UpsertTriageItem(item TriageItem) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if item.CreatedAt.IsZero() {
-		item.CreatedAt = time.Now()
-	}
-	s.data.TriageItems[item.ID] = item
-	return s.flushLocked()
+	return s.withWriteLock(func() (bool, error) {
+		if item.CreatedAt.IsZero() {
+			item.CreatedAt = time.Now()
+		}
+		s.data.TriageItems[item.ID] = item
+		return true, nil
+	})
 }
 
 // GetTriageItem retrieves a triage item by ID.
 func (s *Store) GetTriageItem(id string) (TriageItem, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	it, ok := s.data.TriageItems[id]
+	var it TriageItem
+	var ok bool
+	s.withReadLock(func() {
+		it, ok = s.data.TriageItems[id]
+	})
 	return it, ok
 }
 
 // ListTriageItems returns recent triage items sorted newest first.
 func (s *Store) ListTriageItems(limit int) []TriageItem {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]TriageItem, 0, len(s.data.TriageItems))
-	for _, it := range s.data.TriageItems {
-		out = append(out, it)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].CreatedAt.After(out[j].CreatedAt)
+	var out []TriageItem
+	s.withReadLock(func() {
+		out = make([]TriageItem, 0, len(s.data.TriageItems))
+		for _, it := range s.data.TriageItems {
+			out = append(out, it)
+		}
+		sort.Slice(out, func(i, j int) bool {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		})
+		if limit > 0 && len(out) > limit {
+			out = out[:limit]
+		}
 	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
-	}
 	return out
 }
 
 // SetKV stores a string key/value pair.
 func (s *Store) SetKV(k, v string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.data.KV[k] = v
-	return s.flushLocked()
+	return s.withWriteLock(func() (bool, error) {
+		s.data.KV[k] = v
+		return true, nil
+	})
 }
 
 // GetKV reads a string key/value pair.
 func (s *Store) GetKV(k string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.data.KV[k]
+	var val string
+	s.withReadLock(func() {
+		val = s.data.KV[k]
+	})
+	return val
 }
 
 // DeleteKV removes a string key/value pair if present.
 func (s *Store) DeleteKV(k string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.data.KV[k]; !ok {
+	return s.withWriteLock(func() (bool, error) {
+		if _, ok := s.data.KV[k]; !ok {
+			return false, nil
+		}
+		delete(s.data.KV, k)
+		return true, nil
+	})
+}
+
+// ClaimScheduleSlot atomically checks and claims a daily/slot key under cross-process flock.
+// Returns true iff this caller won the claim (never previously claimed for dayKey).
+func (s *Store) ClaimScheduleSlot(slotID, dayKey string) (bool, error) {
+	if slotID == "" || dayKey == "" {
+		return false, errors.New("empty schedule slot or day key")
+	}
+	kvKey := "sched:last:" + slotID
+	won := false
+	err := s.withWriteLock(func() (bool, error) {
+		if s.data.KV[kvKey] == dayKey {
+			return false, nil
+		}
+		s.data.KV[kvKey] = dayKey
+		won = true
+		return true, nil
+	})
+	return won, err
+}
+
+// ReleaseScheduleSlot rolls back a claimed schedule slot iff it currently matches dayKey
+// (used when a pre-delivery error prevents sending and catch-up retry is still desired).
+func (s *Store) ReleaseScheduleSlot(slotID, dayKey string) error {
+	if slotID == "" || dayKey == "" {
 		return nil
 	}
-	delete(s.data.KV, k)
-	return s.flushLocked()
+	kvKey := "sched:last:" + slotID
+	return s.withWriteLock(func() (bool, error) {
+		if s.data.KV[kvKey] != dayKey {
+			return false, nil
+		}
+		delete(s.data.KV, kvKey)
+		return true, nil
+	})
+}
+
+// SetJSON serializes v into KV under cross-process lock.
+func (s *Store) SetJSON(k string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return s.SetKV(k, string(b))
+}
+
+// GetJSON deserializes KV[k] into out. Returns false if key is absent.
+func (s *Store) GetJSON(k string, out any) (bool, error) {
+	raw := s.GetKV(k)
+	if raw == "" {
+		return false, nil
+	}
+	if err := json.Unmarshal([]byte(raw), out); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 // AddAudit appends a redacted operational audit event (keeping latest 300).
 func (s *Store) AddAudit(kind, message string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.data.Audit = append(s.data.Audit, AuditEntry{
-		Time:    time.Now(),
-		Kind:    kind,
-		Message: message,
+	return s.withWriteLock(func() (bool, error) {
+		s.data.Audit = append(s.data.Audit, AuditEntry{
+			Time:    time.Now(),
+			Kind:    kind,
+			Message: message,
+		})
+		if len(s.data.Audit) > 300 {
+			s.data.Audit = s.data.Audit[len(s.data.Audit)-300:]
+		}
+		return true, nil
 	})
-	if len(s.data.Audit) > 300 {
-		s.data.Audit = s.data.Audit[len(s.data.Audit)-300:]
-	}
-	return s.flushLocked()
 }
 
 // ListAudit returns latest audit events newest first.
 func (s *Store) ListAudit(limit int) []AuditEntry {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n := len(s.data.Audit)
-	if limit <= 0 || limit > n {
-		limit = n
-	}
-	out := make([]AuditEntry, 0, limit)
-	for i := n - 1; i >= n-limit; i-- {
-		out = append(out, s.data.Audit[i])
-	}
+	var out []AuditEntry
+	s.withReadLock(func() {
+		n := len(s.data.Audit)
+		l := limit
+		if l <= 0 || l > n {
+			l = n
+		}
+		out = make([]AuditEntry, 0, l)
+		for i := n - 1; i >= n-l; i-- {
+			out = append(out, s.data.Audit[i])
+		}
+	})
 	return out
 }
 
@@ -361,167 +557,346 @@ func (s *Store) EnqueueOutbox(item OutboxItem) (OutboxItem, bool, error) {
 	if item.Op == "" || item.TargetID == "" {
 		return OutboxItem{}, false, errors.New("outbox requires op and target_id")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if item.IdempotencyKey != "" {
-		for _, ex := range s.data.Outbox {
-			if ex.IdempotencyKey == item.IdempotencyKey {
-				return ex, false, nil
+	var result OutboxItem
+	created := false
+	err := s.withWriteLock(func() (bool, error) {
+		if item.IdempotencyKey != "" {
+			for _, ex := range s.data.Outbox {
+				if ex.IdempotencyKey == item.IdempotencyKey {
+					result = ex
+					return false, nil
+				}
 			}
 		}
+		now := time.Now().UTC()
+		if item.Lane == "" {
+			item.Lane = "command"
+		}
+		if item.MaxAttempts <= 0 {
+			item.MaxAttempts = 8
+		}
+		if item.PayloadHash == "" {
+			item.PayloadHash = ComputeOutboxPayloadHash(item.Op, item.TargetID, item.Card, item.Text)
+		}
+		item.State = "pending"
+		if item.CreatedAt.IsZero() {
+			item.CreatedAt = now
+		}
+		item.UpdatedAt = now
+		if item.NextRetryAt.IsZero() {
+			item.NextRetryAt = now
+		}
+		s.data.Outbox[item.ID] = item
+		s.pruneOutboxLocked(200)
+		result = item
+		created = true
+		return true, nil
+	})
+	return result, created, err
+}
+
+// GetOutbox retrieves an outbox item by ID.
+func (s *Store) GetOutbox(id string) (OutboxItem, bool) {
+	var it OutboxItem
+	var ok bool
+	s.withReadLock(func() {
+		it, ok = s.data.Outbox[id]
+	})
+	return it, ok
+}
+
+// FindOutboxByKey locates an outbox entry by its IdempotencyKey.
+func (s *Store) FindOutboxByKey(idemKey string) (OutboxItem, bool) {
+	if idemKey == "" {
+		return OutboxItem{}, false
 	}
-	now := time.Now().UTC()
-	if item.Lane == "" {
-		item.Lane = "command"
-	}
-	if item.MaxAttempts <= 0 {
-		item.MaxAttempts = 8
-	}
-	item.State = "pending"
-	if item.CreatedAt.IsZero() {
-		item.CreatedAt = now
-	}
-	item.UpdatedAt = now
-	if item.NextRetryAt.IsZero() {
-		item.NextRetryAt = now
-	}
-	s.data.Outbox[item.ID] = item
-	s.pruneOutboxLocked(200)
-	return item, true, s.flushLocked()
+	var found OutboxItem
+	var ok bool
+	s.withReadLock(func() {
+		for _, it := range s.data.Outbox {
+			if it.IdempotencyKey == idemKey {
+				found = it
+				ok = true
+				return
+			}
+		}
+	})
+	return found, ok
 }
 
 // DueOutbox returns pending outbox items whose NextRetryAt <= now, oldest first.
 func (s *Store) DueOutbox(now time.Time, limit int) []OutboxItem {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	var out []OutboxItem
-	for _, it := range s.data.Outbox {
-		if it.State == "pending" && !it.NextRetryAt.After(now) {
-			out = append(out, it)
+	s.withReadLock(func() {
+		for _, it := range s.data.Outbox {
+			if it.State == "pending" && !it.NextRetryAt.After(now) {
+				out = append(out, it)
+			}
 		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].CreatedAt.Before(out[j].CreatedAt)
+		sort.Slice(out, func(i, j int) bool {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		})
+		if limit > 0 && len(out) > limit {
+			out = out[:limit]
+		}
 	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
-	}
 	return out
 }
 
-// MarkOutboxSent marks an outbox item delivered.
-func (s *Store) MarkOutboxSent(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	it, ok := s.data.Outbox[id]
-	if !ok {
-		return nil
-	}
-	now := time.Now().UTC()
-	it.State = "sent"
-	it.Attempts++
-	it.LastError = ""
-	it.SentAt = &now
-	it.UpdatedAt = now
-	s.data.Outbox[id] = it
-	return s.flushLocked()
+// ClaimOutboxSending atomically transitions a pending outbox entry into "sending" on disk
+// before an external network call begins, so a mid-flight crash promotes to "unknown" instead of double-sending.
+func (s *Store) ClaimOutboxSending(id string) (OutboxItem, bool, error) {
+	var claimed OutboxItem
+	ok := false
+	err := s.withWriteLock(func() (bool, error) {
+		it, exists := s.data.Outbox[id]
+		if !exists || it.State != "pending" {
+			return false, nil
+		}
+		now := time.Now().UTC()
+		it.State = "sending"
+		it.Attempts++
+		it.UpdatedAt = now
+		s.data.Outbox[id] = it
+		claimed = it
+		ok = true
+		return true, nil
+	})
+	return claimed, ok, err
 }
 
-// MarkOutboxFailed records a failed delivery attempt and schedules next retry or marks dead once MaxAttempts is reached.
-func (s *Store) MarkOutboxFailed(id, errMsg string, backoff time.Duration) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	it, ok := s.data.Outbox[id]
-	if !ok {
-		return nil
-	}
-	now := time.Now().UTC()
-	it.Attempts++
-	it.LastError = errMsg
-	it.UpdatedAt = now
-	if it.MaxAttempts <= 0 {
-		it.MaxAttempts = 8
-	}
-	if it.Attempts >= it.MaxAttempts {
-		it.State = "dead"
-	} else {
-		it.State = "pending"
-		if backoff <= 0 {
-			backoff = 5 * time.Second
+// MarkOutboxSent marks an outbox item delivered (unverified or verifier unavailable).
+func (s *Store) MarkOutboxSent(id string) error {
+	return s.MarkOutboxSentWithID(id, "", "")
+}
+
+// MarkOutboxSentWithID marks an outbox item delivered with its remote message ID and optional verify note.
+func (s *Store) MarkOutboxSentWithID(id, remoteMsgID, verifyErr string) error {
+	return s.withWriteLock(func() (bool, error) {
+		it, ok := s.data.Outbox[id]
+		if !ok {
+			return false, nil
 		}
-		it.NextRetryAt = now.Add(backoff)
-	}
-	s.data.Outbox[id] = it
-	return s.flushLocked()
+		now := time.Now().UTC()
+		if it.State != "sending" {
+			it.Attempts++
+		}
+		it.State = "sent"
+		if remoteMsgID != "" {
+			it.RemoteMessageID = remoteMsgID
+		}
+		it.LastError = ""
+		it.VerifyError = verifyErr
+		if verifyErr != "" {
+			it.VerifyAttempts++
+		}
+		it.SentAt = &now
+		it.UpdatedAt = now
+		s.data.Outbox[id] = it
+		return true, nil
+	})
+}
+
+// MarkOutboxVerified marks an outbox item as delivered AND confirmed via post-send readback.
+func (s *Store) MarkOutboxVerified(id, remoteMsgID string) error {
+	return s.withWriteLock(func() (bool, error) {
+		it, ok := s.data.Outbox[id]
+		if !ok {
+			return false, nil
+		}
+		now := time.Now().UTC()
+		if it.State != "sending" && it.SentAt == nil {
+			it.Attempts++
+		}
+		it.State = "verified"
+		if remoteMsgID != "" {
+			it.RemoteMessageID = remoteMsgID
+		}
+		it.LastError = ""
+		it.VerifyError = ""
+		it.VerifyAttempts++
+		if it.SentAt == nil {
+			it.SentAt = &now
+		}
+		it.VerifiedAt = &now
+		it.UpdatedAt = now
+		s.data.Outbox[id] = it
+		return true, nil
+	})
+}
+
+// MarkOutboxUnknown freezes an outbox item in ambiguous "unknown" state so automatic retries
+// never duplicate a message that may already have been accepted remotely.
+func (s *Store) MarkOutboxUnknown(id, remoteMsgID, reason string) error {
+	return s.withWriteLock(func() (bool, error) {
+		it, ok := s.data.Outbox[id]
+		if !ok {
+			return false, nil
+		}
+		now := time.Now().UTC()
+		if it.State != "sending" {
+			it.Attempts++
+		}
+		it.State = "unknown"
+		if remoteMsgID != "" {
+			it.RemoteMessageID = remoteMsgID
+		}
+		it.LastError = reason
+		it.VerifyError = reason
+		it.UpdatedAt = now
+		s.data.Outbox[id] = it
+		return true, nil
+	})
+}
+
+// ReconcileSendingOutbox promotes any crash-interrupted "sending" items to "unknown" on startup.
+func (s *Store) ReconcileSendingOutbox() ([]OutboxItem, error) {
+	var promoted []OutboxItem
+	err := s.withWriteLock(func() (bool, error) {
+		now := time.Now().UTC()
+		for id, it := range s.data.Outbox {
+			if it.State == "sending" {
+				it.State = "unknown"
+				it.LastError = "进程在发送途中中断，为防重复发卡已转为 unknown（请回读核验或确认后处理）"
+				it.UpdatedAt = now
+				s.data.Outbox[id] = it
+				promoted = append(promoted, it)
+			}
+		}
+		return len(promoted) > 0, nil
+	})
+	return promoted, err
+}
+
+// MarkOutboxFailed records a failed pre-delivery attempt and schedules next retry or marks dead once MaxAttempts is reached.
+func (s *Store) MarkOutboxFailed(id, errMsg string, backoff time.Duration) error {
+	return s.withWriteLock(func() (bool, error) {
+		it, ok := s.data.Outbox[id]
+		if !ok {
+			return false, nil
+		}
+		now := time.Now().UTC()
+		if it.State != "sending" {
+			it.Attempts++
+		}
+		it.LastError = errMsg
+		it.UpdatedAt = now
+		if it.MaxAttempts <= 0 {
+			it.MaxAttempts = 8
+		}
+		if it.Attempts >= it.MaxAttempts {
+			it.State = "dead"
+		} else {
+			it.State = "pending"
+			if backoff <= 0 {
+				backoff = 5 * time.Second
+			}
+			it.NextRetryAt = now.Add(backoff)
+		}
+		s.data.Outbox[id] = it
+		return true, nil
+	})
 }
 
 // ListOutbox returns recent outbox items newest first.
 func (s *Store) ListOutbox(limit int) []OutboxItem {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]OutboxItem, 0, len(s.data.Outbox))
-	for _, it := range s.data.Outbox {
-		out = append(out, it)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	var out []OutboxItem
+	s.withReadLock(func() {
+		out = make([]OutboxItem, 0, len(s.data.Outbox))
+		for _, it := range s.data.Outbox {
+			out = append(out, it)
+		}
+		sort.Slice(out, func(i, j int) bool {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		})
+		if limit > 0 && len(out) > limit {
+			out = out[:limit]
+		}
 	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
-	}
 	return out
 }
 
 // PendingOutboxCount returns the number of undelivered pending outbox items.
 func (s *Store) PendingOutboxCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	n := 0
-	for _, it := range s.data.Outbox {
-		if it.State == "pending" {
-			n++
+	s.withReadLock(func() {
+		for _, it := range s.data.Outbox {
+			if it.State == "pending" {
+				n++
+			}
 		}
-	}
+	})
 	return n
 }
 
-// RetryOutboxNow resets an outbox entry (including dead-lettered items) so it is eligible for immediate redelivery.
+// UnknownOutboxCount returns the number of ambiguous outbox entries awaiting readback verification.
+func (s *Store) UnknownOutboxCount() int {
+	n := 0
+	s.withReadLock(func() {
+		for _, it := range s.data.Outbox {
+			if it.State == "unknown" || it.State == "sending" {
+				n++
+			}
+		}
+	})
+	return n
+}
+
+// RetryOutboxNow resets an outbox entry (including dead-lettered items) for immediate redelivery.
+// Ambiguous "unknown" entries are blocked unless RetryOutbox(id, true) is explicitly called.
 func (s *Store) RetryOutboxNow(id string) (OutboxItem, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	it, ok := s.data.Outbox[id]
-	if !ok {
-		return OutboxItem{}, false, nil
-	}
-	now := time.Now().UTC()
-	it.State = "pending"
-	it.NextRetryAt = now
-	if it.MaxAttempts <= 0 {
-		it.MaxAttempts = 8
-	}
-	if it.Attempts >= it.MaxAttempts {
-		it.MaxAttempts = it.Attempts + 3
-	}
-	it.UpdatedAt = now
-	s.data.Outbox[id] = it
-	return it, true, s.flushLocked()
+	return s.RetryOutbox(id, false)
+}
+
+// RetryOutbox resets an outbox entry for immediate redelivery; force=true is required for "unknown" items.
+func (s *Store) RetryOutbox(id string, force bool) (OutboxItem, bool, error) {
+	var res OutboxItem
+	found := false
+	err := s.withWriteLock(func() (bool, error) {
+		it, ok := s.data.Outbox[id]
+		if !ok {
+			return false, nil
+		}
+		found = true
+		if it.State == "unknown" && !force {
+			res = it
+			return false, ErrOutboxUnknownRequiresForce
+		}
+		now := time.Now().UTC()
+		it.State = "pending"
+		it.NextRetryAt = now
+		if it.MaxAttempts <= 0 {
+			it.MaxAttempts = 8
+		}
+		if it.Attempts >= it.MaxAttempts {
+			it.MaxAttempts = it.Attempts + 3
+		}
+		it.UpdatedAt = now
+		s.data.Outbox[id] = it
+		res = it
+		return true, nil
+	})
+	return res, found, err
 }
 
 // DeleteOutbox permanently discards an outbox entry by ID.
 func (s *Store) DeleteOutbox(id string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.data.Outbox[id]; !ok {
-		return false, nil
-	}
-	delete(s.data.Outbox, id)
-	return true, s.flushLocked()
+	found := false
+	err := s.withWriteLock(func() (bool, error) {
+		if _, ok := s.data.Outbox[id]; !ok {
+			return false, nil
+		}
+		delete(s.data.Outbox, id)
+		found = true
+		return true, nil
+	})
+	return found, err
 }
 
 func (s *Store) pruneOutboxLocked(maxTerminal int) {
 	var terminal []OutboxItem
 	for _, it := range s.data.Outbox {
-		if it.State != "pending" {
+		if it.State != "pending" && it.State != "unknown" && it.State != "sending" {
 			terminal = append(terminal, it)
 		}
 	}
@@ -537,11 +912,12 @@ func (s *Store) pruneOutboxLocked(maxTerminal int) {
 }
 
 func (s *Store) flushLocked() error {
+	s.data.Revision++
 	b, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
+	tmp := fmt.Sprintf("%s.tmp.%d.%d", s.path, os.Getpid(), time.Now().UnixNano())
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
@@ -561,5 +937,14 @@ func (s *Store) flushLocked() error {
 		return err
 	}
 	_ = os.Chmod(tmp, 0o600)
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if fi, err := os.Stat(s.path); err == nil {
+		s.lastModNano = fi.ModTime().UnixNano()
+		s.lastSize = fi.Size()
+		s.loaded = true
+	}
+	return nil
 }

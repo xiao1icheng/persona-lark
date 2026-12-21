@@ -13,7 +13,6 @@ import (
 
 	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
 	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
 	"github.com/xiao1icheng/persona-lark-studio/internal/store"
 )
 
@@ -367,23 +366,16 @@ func (e *Engine) sendCardDurable(ctx context.Context, chatID, idemKey string, ca
 	if e.commandBot == nil || strings.TrimSpace(chatID) == "" {
 		return
 	}
-	if _, err := e.commandBot.SendCard(ctx, chatID, card); err != nil {
-		_, _, _ = e.store.EnqueueOutbox(store.OutboxItem{
-			ID:             "obx_" + shortHex(6),
-			IdempotencyKey: idemKey,
-			Lane:           "command",
-			Op:             "send_card",
-			TargetID:       chatID,
-			Card:           card,
-			NextRetryAt:    time.Now().UTC().Add(retryBackoff(0)),
-			LastError:      redact.Text(err.Error()),
-		})
-	}
+	_, _ = ReliableSend(ctx, e.store, e.commandBot, "command", idemKey, "send_card", chatID, false, card, "")
 }
 
 // ReconcileOnStartup cleans up any persisted ghost queued/running/waiting tasks left by an abrupt restart,
+// promotes crash-interrupted "sending" outbox rows to "unknown" to prevent duplicate sends,
 // updates their original cards, and notifies the owner once with a concise recovery summary card.
 func (e *Engine) ReconcileOnStartup(ctx context.Context) int {
+	if promoted, err := e.store.ReconcileSendingOutbox(); err == nil && len(promoted) > 0 {
+		_ = e.store.AddAudit("outbox_reconcile", fmt.Sprintf("重启发现 %d 条发送中断的 Outbox 记录，已转为 unknown 防重发", len(promoted)))
+	}
 	reconciled := e.store.ReconcileStaleTasks("服务重启前未完成，已自动收口（如需继续请直接重发或在原话题追问）")
 	if len(reconciled) == 0 {
 		return 0

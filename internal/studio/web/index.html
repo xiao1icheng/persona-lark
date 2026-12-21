@@ -215,9 +215,9 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
         </table>
       </div>
       <div class="card">
-        <h3>可靠投递 Outbox 队列（支持死信手动重发 / 丢弃） <span class="pill pill-ok" id="outbox-pill">0 条</span></h3>
+        <h3>可靠投递 Outbox 队列（发后回读核验 · unknown 防重发） <span class="pill pill-ok" id="outbox-pill">0 条</span></h3>
         <table>
-          <thead><tr><th>ID / 操作</th><th>状态 & 次数</th><th>最近错误</th><th>操作</th></tr></thead>
+          <thead><tr><th>ID / 操作 / 远端 ID</th><th>状态 & 次数</th><th>最近错误 / 核验说明</th><th>操作</th></tr></thead>
           <tbody id="outbox-tbody"><tr><td colspan="4" style="color:var(--ink-3)">投递队列畅通，当前无待重发或失败记录。</td></tr></tbody>
         </table>
       </div>
@@ -345,14 +345,15 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
       </div>
       <div class="grid-2">
         <div class="card">
-          <h3>S / M / L 确定性 Diff 风险分层门禁（零 LLM 成本）</h3>
+          <h3>S / M / L Diff 风险分层 & 独立异构二审（零 Persona 依赖）</h3>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
             <input type="text" id="dt-repo" placeholder="Git 仓库路径（留空用默认工作区）" style="flex:2;min-width:180px">
             <input type="text" id="dt-base" placeholder="base ref（可选）" style="flex:1;min-width:100px">
             <input type="text" id="dt-head" placeholder="head ref（可选）" style="flex:1;min-width:100px">
             <button class="btn btn-dark" id="btn-diff-tier">计算风险档位</button>
+            <button class="btn btn-accent" id="btn-second-review">独立异构二审</button>
           </div>
-          <div id="dt-out" style="font-size:13px;color:var(--ink-2)">按文件路径、SQL/资金/权限关键字与改动行数确定性分级，返回推荐验收门禁。</div>
+          <div id="dt-out" style="font-size:13px;color:var(--ink-2)">按文件路径、SQL/资金/权限关键字与改动行数确定性分级；支持独立跨模型只读二审（Codex多号池 → AGY → CodeBuddy）。</div>
         </div>
         <div class="card">
           <h3>保守型磁盘 GC 与空间水位巡检 <span class="pill pill-ok" id="gc-level-pill">检测中</span></h3>
@@ -362,6 +363,50 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
             <button class="btn" id="btn-gc-dry">干跑演练 (Dry-Run)</button>
             <button class="btn btn-danger" id="btn-gc-apply">执行安全清理 (Apply)</button>
           </div>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Codex 多账号池 & 分错冷却轮转 <button class="btn" id="btn-codex-reset-all">全部解除冷却</button></h3>
+          <div class="kpi-sub" id="codex-pool-summary">自动发现本机 ~/.codex* 账号目录，按 quota(30m) / auth(60m) / unavailable(5m) 独立冷却轮转。</div>
+          <table style="margin-top:8px">
+            <thead><tr><th>账号 / 目录</th><th>状态</th><th>成功/失败</th><th>操作</th></tr></thead>
+            <tbody id="codex-pool-tbody"><tr><td colspan="4" style="color:var(--ink-3)">加载中…</td></tr></tbody>
+          </table>
+        </div>
+        <div class="card">
+          <h3>配额自动熔断 & 60 分钟防抖驻留守护 <span class="pill pill-ok" id="fo-pill">待机</span></h3>
+          <div class="kpi-sub" id="fo-summary" style="margin-bottom:10px">主力配额 ≤ 阈值时自动热切备用引擎并锁定驻留期，防反复横跳；恢复达标后自动回切。</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-dark" id="btn-fo-eval">立即检测配额</button>
+            <button class="btn" id="btn-fo-recover">手动解除驻留回切</button>
+          </div>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>四合一云效只读早晚报（含 90 分钟补跑与防重）</h3>
+          <div class="form-row"><label>启用云效未完结汇总</label><label><input type="checkbox" id="dg-yx-en"> 只读拉取本人未完结需求与缺陷（凭据存保险箱）</label></div>
+          <div class="form-row"><label>云效组织 ID</label><input type="text" id="dg-yx-org" placeholder="organizationId"></div>
+          <div class="form-row"><label>本人负责人 ID</label><input type="text" id="dg-yx-user" placeholder="assignee userId"></div>
+          <div class="form-row"><label>云效 Token（仅写入）</label><input type="password" id="dg-yx-tok" placeholder="留空保持已保存密文；永不回显"></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+            <input type="text" id="dg-morn" value="09:30" style="width:82px" title="早报时间">
+            <input type="text" id="dg-even" value="19:30" style="width:82px" title="晚报时间">
+            <input type="number" id="dg-win" value="90" min="5" max="360" style="width:92px" title="补跑窗口(分钟)">
+            <button class="btn btn-dark" id="btn-dg-save">保存配置</button>
+            <button class="btn" id="btn-dg-preview">干跑预览早报</button>
+            <button class="btn btn-accent" id="btn-dg-send">二次确认立即发送</button>
+          </div>
+          <div id="dg-out" class="kpi-sub" style="margin-top:8px"></div>
+        </div>
+        <div class="card">
+          <h3>群聊增量归档（自动接入本地知识库） <button class="btn btn-dark" id="btn-arch-sync">立即增量同步</button></h3>
+          <div class="kpi-sub" id="arch-summary">按群维护游标与编辑/撤回修订记录，并自动投影每日脱敏 Markdown 到本地知识库检索。</div>
+          <table style="margin-top:8px">
+            <thead><tr><th>群标识</th><th>消息 / 修订</th><th>最近同步</th></tr></thead>
+            <tbody id="arch-tbody"><tr><td colspan="3" style="color:var(--ink-3)">暂无归档游标</td></tr></tbody>
+          </table>
         </div>
       </div>
       <div class="card">
@@ -505,7 +550,7 @@ document.querySelectorAll('.nav-item').forEach(btn => {
     if (btn.dataset.pane === 'models') loadModels();
     if (btn.dataset.pane === 'kb') loadKB();
     if (btn.dataset.pane === 'clis') loadCLIs();
-    if (btn.dataset.pane === 'ops') { loadBackups(); runDiskGC(false); loadLogs(); }
+    if (btn.dataset.pane === 'ops') { loadBackups(); runDiskGC(false); loadLogs(); loadHardeningOps(); }
     if (btn.dataset.pane === 'settings') loadSettings();
   };
 });
@@ -547,8 +592,9 @@ async function loadOverview() {
       ? `磁盘剩余 ${wm.free_gib} / ${wm.total_gib} GiB（${wm.level}）`
       : '忙时自动跳过（deferred_busy）';
     const obPend = d.outbox_pending || 0;
-    document.getElementById('kpi-outbox').textContent = `${obPend} 待重发`;
-    document.getElementById('kpi-bk-sub').textContent = `备份快照 ${d.backup_count} 份 · ${obPend ? '断线重试中' : '投递队列畅通'}`;
+    const obUnk = d.outbox_unknown || 0;
+    document.getElementById('kpi-outbox').textContent = obUnk > 0 ? `${obUnk} 未知 / ${obPend} 待发` : `${obPend} 待重发`;
+    document.getElementById('kpi-bk-sub').textContent = `备份快照 ${d.backup_count} 份 · ${obUnk ? '有结果未知消息需核验' : (obPend ? '断线重试中' : '投递队列畅通')}`;
     const tasks = d.tasks || [];
     document.getElementById('tasks-pill').textContent = `${tasks.length} 条`;
     document.getElementById('tasks-tbody').innerHTML = tasks.length
@@ -557,15 +603,31 @@ async function loadOverview() {
 
     const outboxList = d.outbox || [];
     const obPill = document.getElementById('outbox-pill');
-    obPill.textContent = `${outboxList.length} 条`;
-    obPill.className = 'pill ' + (obPend > 0 ? 'pill-warn' : 'pill-ok');
+    obPill.textContent = `${outboxList.length} 条` + (obUnk ? `（${obUnk} 未知）` : '');
+    obPill.className = 'pill ' + (obUnk > 0 ? 'pill-err' : (obPend > 0 ? 'pill-warn' : 'pill-ok'));
     document.getElementById('outbox-tbody').innerHTML = outboxList.length
-      ? outboxList.map(it => `<tr>
-          <td><strong class="mono">${esc(it.id)}</strong><div class="mono" style="font-size:11px;color:var(--ink-3)">${esc(it.lane)} · ${esc(it.op)} → ${esc(it.target_id)}</div></td>
-          <td><span class="pill ${it.state==='sent'?'pill-ok':(it.state==='dead'?'pill-err':'pill-warn')}">${esc(it.state)}</span> <span class="mono" style="font-size:11.5px">${it.attempts}/${it.max_attempts}</span></td>
-          <td style="font-size:12px;color:var(--ink-2)">${esc(it.last_error || '-')}</td>
-          <td>${it.state !== 'sent' ? `<button class="btn" onclick="outboxAction('${esc(it.id)}','retry')">立即重发</button> ` : ''}<button class="btn" onclick="outboxAction('${esc(it.id)}','discard')">丢弃</button></td>
-        </tr>`).join('')
+      ? outboxList.map(it => {
+          const pillCls = (it.state==='verified'||it.state==='sent') ? 'pill-ok' : ((it.state==='dead'||it.state==='unknown') ? 'pill-err' : 'pill-warn');
+          const msgTag = it.remote_message_id ? ` · msg=${esc(it.remote_message_id.slice(0,18))}` : '';
+          const note = it.verify_error || it.last_error || '-';
+          let btns = '';
+          if (it.state === 'unknown') {
+            btns += `<button class="btn" onclick="outboxAction('${esc(it.id)}','verify')">回读核验</button> `;
+            btns += `<button class="btn" onclick="outboxAction('${esc(it.id)}','mark_verified')">标已送达</button> `;
+            btns += `<button class="btn btn-danger" onclick="outboxAction('${esc(it.id)}','retry',true)">强制重发</button> `;
+          } else if (it.state === 'sent' && it.verify_error) {
+            btns += `<button class="btn" onclick="outboxAction('${esc(it.id)}','verify')">回读核验</button> `;
+          } else if (it.state !== 'verified' && it.state !== 'sent') {
+            btns += `<button class="btn" onclick="outboxAction('${esc(it.id)}','retry',false)">立即重发</button> `;
+          }
+          btns += `<button class="btn" onclick="outboxAction('${esc(it.id)}','discard')">丢弃</button>`;
+          return `<tr>
+            <td><strong class="mono">${esc(it.id)}</strong><div class="mono" style="font-size:11px;color:var(--ink-3)">${esc(it.lane)} · ${esc(it.op)} → ${esc(it.target_id)}${msgTag}</div></td>
+            <td><span class="pill ${pillCls}">${esc(it.state)}</span> <span class="mono" style="font-size:11.5px">${it.attempts}/${it.max_attempts}</span></td>
+            <td style="font-size:12px;color:var(--ink-2)">${esc(note)}</td>
+            <td>${btns}</td>
+          </tr>`;
+        }).join('')
       : '<tr><td colspan="4" style="color:var(--ink-3)">投递队列畅通，当前无待重发或失败记录。</td></tr>';
 
     document.querySelectorAll('#mode-seg button').forEach(b => {
@@ -1027,11 +1089,152 @@ async function runDiskGC(apply) {
 document.getElementById('btn-gc-dry').onclick = () => runDiskGC(false);
 document.getElementById('btn-gc-apply').onclick = () => runDiskGC(true);
 
-window.outboxAction = async function(id, action) {
+window.outboxAction = async function(id, action, force) {
+  if (action === 'retry' && force && !confirm('该条目处于 unknown（结果未知），确认已在飞书核对未收到并强制重发？')) return;
   try {
-    const r = await api('/api/outbox/action', { method: 'POST', body: { id, action } });
+    const r = await api('/api/outbox/action', { method: 'POST', body: { id, action, force: !!force } });
     toast(r.message || '操作已完成');
     loadOverview();
+  } catch (e) { toast(e.message); }
+};
+
+document.getElementById('btn-second-review').onclick = async () => {
+  const out = document.getElementById('dt-out');
+  out.textContent = '正在执行独立异构只读二审（零 Persona 依赖）…';
+  try {
+    const r = await api('/api/second-review', {
+      method: 'POST',
+      body: {
+        repo: document.getElementById('dt-repo').value.trim(),
+        base: document.getElementById('dt-base').value.trim(),
+        head: document.getElementById('dt-head').value.trim(),
+        provider: 'auto',
+      }
+    });
+    const rep = r.report || {};
+    const vCls = rep.verdict === 'pass' ? 'pill-ok' : 'pill-err';
+    const findings = (rep.findings || []).map(f =>
+      `<div style="margin-top:6px;padding:6px 8px;border-radius:8px;background:var(--surface-2)"><strong>[${esc(f.severity)}] ${esc(f.title)}</strong> <span class="mono">${esc(f.file)}${f.line ? ':'+f.line : ''}</span><div>${esc(f.evidence)}</div><div style="color:var(--ink-3)">建议：${esc(f.suggestion)}</div></div>`
+    ).join('');
+    out.innerHTML = `<div style="margin-top:6px"><span class="pill ${vCls}">${esc(rep.verdict || 'done')}</span> 档位 <strong>${esc(rep.diff_report?.tier || '-')}</strong> · 引擎 <span class="mono">${esc(rep.provider_used || 'gate-skip')}${rep.account_used ? '/' + esc(rep.account_used) : ''}</span> · ${rep.duration_ms || 0}ms<div style="margin-top:4px">${esc(rep.summary || '')}</div>${findings}</div>`;
+  } catch (e) { out.textContent = '独立二审失败：' + e.message; }
+};
+
+async function loadHardeningOps() {
+  try {
+    const [cp, fo, dg, ar] = await Promise.all([
+      api('/api/codex-pool'),
+      api('/api/models/failover'),
+      api('/api/digest'),
+      api('/api/archive'),
+    ]);
+    const pool = cp.pool || {};
+    document.getElementById('codex-pool-summary').textContent = `已纳管 ${pool.total || 0} 个 Codex 账号：可用 ${pool.healthy || 0} / 冷却中 ${pool.cooling || 0}。`;
+    const accs = pool.accounts || [];
+    document.getElementById('codex-pool-tbody').innerHTML = accs.length
+      ? accs.map(a => `<tr>
+          <td><strong>${esc(a.label)}</strong><div class="mono" style="font-size:11px;color:var(--ink-3)">${esc(a.display_home)}</div></td>
+          <td><span class="pill ${a.healthy ? 'pill-ok' : 'pill-warn'}">${a.healthy ? '可用' : ('冷却 ' + Math.ceil((a.cooldown_remain_s||0)/60) + 'm · ' + esc(a.last_error_kind || ''))}</span></td>
+          <td class="mono">${a.successes || 0} / ${a.failures || 0}</td>
+          <td><button class="btn" onclick="resetCodexAccount('${esc(a.id)}')">解冷却</button></td>
+        </tr>`).join('')
+      : '<tr><td colspan="4" style="color:var(--ink-3)">未发现本机 ~/.codex* 账号目录</td></tr>';
+
+    const st = fo.state || {};
+    const fp = document.getElementById('fo-pill');
+    fp.textContent = st.active ? '熔断驻留中' : '正常待机';
+    fp.className = 'pill ' + (st.active ? 'pill-warn' : 'pill-ok');
+    document.getElementById('fo-summary').textContent = st.active
+      ? `${st.reason || '已触发熔断'}（驻留至 ${st.dwell_until ? st.dwell_until.slice(0,19).replace('T',' ') : '-'}）`
+      : `自动熔断：${fo.enabled ? '已开启' : '未开启'} · 防抖驻留 ${fo.dwell || 60}m · 恢复阈值 ≥${fo.recovery || 25}% · 备用模式 ${fo.backup || 'codex'}`;
+
+    const dcfg = dg.digest || {};
+    const yx = dcfg.yunxiao || {};
+    document.getElementById('dg-yx-en').checked = !!yx.enabled;
+    document.getElementById('dg-yx-org').value = yx.org_id || '';
+    document.getElementById('dg-yx-user').value = yx.assignee_id || '';
+    document.getElementById('dg-yx-tok').placeholder = dg.token_configured ? `已保存（${dg.token_preview}），留空不变` : '输入云效个人访问令牌（仅写入保险箱）';
+    document.getElementById('dg-morn').value = dg.morning_time || '09:30';
+    document.getElementById('dg-even').value = dg.evening_time || '19:30';
+    document.getElementById('dg-win').value = dcfg.catchup_window_min || 90;
+
+    const ast = ar.stats || {};
+    document.getElementById('arch-summary').textContent = `已归档 ${ast.chat_count || 0} 个群 · ${ast.message_count || 0} 条消息 · ${ast.revision_count || 0} 次修订记录（已接入本地知识库检索）。`;
+    const curs = ast.cursors || [];
+    document.getElementById('arch-tbody').innerHTML = curs.length
+      ? curs.map(c => `<tr><td class="mono">${esc(c.safe_id || c.chat_id)}</td><td class="mono">${c.message_count} / ${c.revision_count}</td><td class="mono">${esc((c.last_synced_at||'').slice(0,19).replace('T',' '))}</td></tr>`).join('')
+      : '<tr><td colspan="3" style="color:var(--ink-3)">暂无归档游标（配置关注群后自动增量归档）</td></tr>';
+  } catch (e) { toast(e.message); }
+}
+
+window.resetCodexAccount = async function(id) {
+  try {
+    const r = await api('/api/codex-pool', { method: 'POST', body: { action: 'reset', account_id: id } });
+    toast(r.message);
+    loadHardeningOps();
+  } catch (e) { toast(e.message); }
+};
+document.getElementById('btn-codex-reset-all').onclick = () => resetCodexAccount('all');
+document.getElementById('btn-fo-eval').onclick = async () => {
+  try {
+    const r = await api('/api/models/failover', { method: 'POST', body: { action: 'evaluate' } });
+    toast('配额评估完成：' + (r.result?.decision?.action || 'noop'));
+    loadHardeningOps();
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+document.getElementById('btn-fo-recover').onclick = async () => {
+  if (!confirm('确认立即解除配额熔断防抖驻留并切回原路由模式？')) return;
+  try {
+    const r = await api('/api/models/failover', { method: 'POST', body: { action: 'recover' } });
+    toast(r.message || '已手动恢复');
+    loadHardeningOps();
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+document.getElementById('btn-dg-save').onclick = async () => {
+  try {
+    const r = await api('/api/digest', {
+      method: 'POST',
+      body: {
+        action: 'save',
+        morning_time: document.getElementById('dg-morn').value.trim(),
+        evening_time: document.getElementById('dg-even').value.trim(),
+        catchup_window_min: Number(document.getElementById('dg-win').value) || 90,
+        yunxiao_enabled: document.getElementById('dg-yx-en').checked,
+        yunxiao_org_id: document.getElementById('dg-yx-org').value.trim(),
+        yunxiao_assignee_id: document.getElementById('dg-yx-user').value.trim(),
+        yunxiao_token: document.getElementById('dg-yx-tok').value.trim(),
+      }
+    });
+    document.getElementById('dg-yx-tok').value = '';
+    toast(r.message);
+    loadHardeningOps();
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+document.getElementById('btn-dg-preview').onclick = async () => {
+  const out = document.getElementById('dg-out');
+  out.textContent = '正在实时汇总四合一早报（不发送）…';
+  try {
+    const r = await api('/api/digest', { method: 'POST', body: { action: 'preview', slot: 'morning' } });
+    const res = r.result || {};
+    out.textContent = `预览成功：${res.preview || ''}（卡片 ${res.byte_size || 0} B · 压缩等级 L${res.compact_level || 0}）`;
+  } catch (e) { out.textContent = '预览失败：' + e.message; }
+};
+document.getElementById('btn-dg-send').onclick = async () => {
+  if (!confirm('确认通过只读日报 Bot 立即发送一张四合一早报到你的飞书私聊？')) return;
+  try {
+    const r = await api('/api/digest', { method: 'POST', body: { action: 'send', slot: 'morning', confirmed: true } });
+    toast(r.message);
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+document.getElementById('btn-arch-sync').onclick = async () => {
+  try {
+    const r = await api('/api/archive', { method: 'POST', body: { action: 'sync' } });
+    toast(r.message || `增量归档完成：新增 ${r.report?.total_added || 0} / 修订 ${r.report?.total_revised || 0}`);
+    loadHardeningOps();
   } catch (e) { toast(e.message); }
 };
 

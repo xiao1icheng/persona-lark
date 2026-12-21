@@ -15,21 +15,26 @@ import (
 	"time"
 
 	"github.com/xiao1icheng/persona-lark-studio/internal/alerts"
+	"github.com/xiao1icheng/persona-lark-studio/internal/archive"
 	"github.com/xiao1icheng/persona-lark-studio/internal/backup"
 	"github.com/xiao1icheng/persona-lark-studio/internal/bridge"
 	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
 	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
+	"github.com/xiao1icheng/persona-lark-studio/internal/codexpool"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 	"github.com/xiao1icheng/persona-lark-studio/internal/difftier"
+	"github.com/xiao1icheng/persona-lark-studio/internal/digest"
 	"github.com/xiao1icheng/persona-lark-studio/internal/diskgc"
 	"github.com/xiao1icheng/persona-lark-studio/internal/doctor"
 	"github.com/xiao1icheng/persona-lark-studio/internal/inbox"
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
 	"github.com/xiao1icheng/persona-lark-studio/internal/leakgate"
 	"github.com/xiao1icheng/persona-lark-studio/internal/localkb"
+	"github.com/xiao1icheng/persona-lark-studio/internal/models"
 	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
 	"github.com/xiao1icheng/persona-lark-studio/internal/scheduler"
+	"github.com/xiao1icheng/persona-lark-studio/internal/secondreview"
 	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
 	"github.com/xiao1icheng/persona-lark-studio/internal/service"
 	"github.com/xiao1icheng/persona-lark-studio/internal/store"
@@ -37,7 +42,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
 )
 
-var Version = "v1.6.0"
+var Version = "v1.7.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -53,6 +58,14 @@ func main() {
 		runBridge(args)
 	case "triage":
 		runTriage(args)
+	case "digest":
+		runDigest(args)
+	case "codex-pool":
+		runCodexPool(args)
+	case "archive-sync":
+		runArchiveSync(args)
+	case "second-review":
+		runSecondReview(args)
 	case "alert":
 		runAlert(args)
 	case "doctor":
@@ -92,6 +105,14 @@ func printUsage() {
                                  运行双 Bot 常驻桥接引擎（支持 SIGHUP/SIGTERM --drain 排空）
   persona-lark-studio triage [--home <dir>] [--push] [--heuristic-only]
                                  运行未读实证分拣（默认调用 Persona 主脑核验，加 --push 经只读日报 Bot 发卡）
+  persona-lark-studio digest [--home <dir>] [--slot morning|evening|weekly] [--preview] [--push]
+                                 生成或推送四合一早晚报（Persona任务 + 云效未完结 + 私聊/待办 + 系统健康，带回读防重）
+  persona-lark-studio codex-pool [--home <dir>] [--reset <id|all>]
+                                 查看或重置 Codex 多账号池轮转与分错冷却状态
+  persona-lark-studio archive-sync [--home <dir>] [--lookback 24h]
+                                 增量归档关注群消息与修订历史，并自动投影至本地 Markdown 知识库
+  persona-lark-studio second-review [--repo .] [--base <ref>] [--head <ref>] [--provider auto|codex|agy|codebuddy] [--force]
+                                 独立异构只读代码二审（零 Persona 依赖，内置 S/M/L 门禁与多号池自动容灾）
   persona-lark-studio alert --title <标题> [--severity P0] [--urgency app|sms|phone] [--scope <范围>] [--push]
                                  发送只读 P0 异常告警（支持 phone→sms→app 加急降级 DING）
   persona-lark-studio diff-tier [--repo .] [--base <ref>] [--head <ref>]
@@ -182,7 +203,7 @@ func runBridge(args []string) {
 	home := fs.String("home", "", "Studio 数据目录")
 	_ = fs.Parse(args)
 
-	cfg, _, st := loadCore(*home)
+	cfg, vault, st := loadCore(*home)
 	pc, err := persona.NewFromConfig(cfg)
 	if err != nil {
 		fatalf("连接 Persona 配置失败：%v", err)
@@ -339,8 +360,120 @@ func runBridge(args []string) {
 		TriggerTriage: morningJob,
 	})
 
-	sched := scheduler.New(cfg, st, scheduler.DefaultHandlers(cfg, st, digBot, morningJob))
+	digestDeps := scheduler.DigestDeps{
+		Vault:   vault,
+		Persona: pc,
+		InboxSummary: func(ctx context.Context) *digest.InboxDigestSummary {
+			if bridgeInbox != nil {
+				s := bridgeInbox.StatusSummary()
+				todos, _ := bridgeInbox.ListOpenTodos(ctx)
+				var titles []string
+				for i, td := range todos {
+					if i >= 5 {
+						break
+					}
+					titles = append(titles, td.Summary)
+				}
+				return &digest.InboxDigestSummary{
+					Enabled: true, Paused: s.Paused, PendingDrafts: s.Pending,
+					SnoozedDrafts: s.Snoozed, OpenTodos: len(todos), TopTodoTitles: titles,
+				}
+			}
+			if v, ok := studioIPC.InboxStatus(ctx); ok {
+				todos, _, _ := studioIPC.ListTodos(ctx)
+				var titles []string
+				for i, td := range todos {
+					if i >= 5 {
+						break
+					}
+					titles = append(titles, td.Summary)
+				}
+				return &digest.InboxDigestSummary{
+					Enabled: true, Paused: v.Paused, PendingDrafts: v.Pending,
+					SnoozedDrafts: v.Snoozed, OpenTodos: len(todos), TopTodoTitles: titles,
+				}
+			}
+			return nil
+		},
+		SystemHealth: func(ctx context.Context) *digest.SystemDigestHealth {
+			usage := pc.GetUsage(ctx, cfg.PersonaHome)
+			fo := models.LoadFailoverState(st)
+			rem, prov := models.PrimaryRemainingQuota(cfg, fo, usage)
+			pool := codexpool.Open(cfg.StudioHome, cfg.EffectiveCodexPool()).Snapshot(time.Now().UTC())
+			dwell := ""
+			if fo.DwellUntil != nil {
+				dwell = fo.DwellUntil.Format(time.RFC3339)
+			}
+			return &digest.SystemDigestHealth{
+				RoutingMode:        cfg.Models.Mode,
+				RemainingQuotaPct:  rem,
+				QuotaWindowLabel:   prov,
+				FailoverActive:     fo.Active,
+				FailoverDwellUntil: dwell,
+				CodexPoolHealthy:   pool.Healthy,
+				CodexPoolTotal:     pool.Total,
+			}
+		},
+	}
+
+	sched := scheduler.New(cfg, st, scheduler.DefaultHandlersWithDeps(cfg, st, digBot, morningJob, digestDeps))
 	go sched.Run(streamCtx)
+
+	// Background QuotaGuard loop: checks real Persona quota every 2m and executes dwell-protected failover/recovery.
+	go func() {
+		ticker := time.NewTicker(2 * time.Minute)
+		defer ticker.Stop()
+		notifyQuota := func(title, body string) {
+			if digBot == nil || strings.TrimSpace(cfg.OwnerChatID) == "" {
+				return
+			}
+			card := cards.IncidentAlertCard(title, "多模型配额熔断守护", body)
+			idem := fmt.Sprintf("quota-guard:%s:%d", title, time.Now().UTC().Unix()/300)
+			_, _ = bridge.ReliableSend(streamCtx, st, digBot, "digest", idem, "send_card", cfg.OwnerChatID, false, card, "")
+		}
+		for {
+			select {
+			case <-streamCtx.Done():
+				return
+			case <-ticker.C:
+				if latestCfg, loadErr := config.Load(cfg.StudioHome); loadErr == nil {
+					models.RunQuotaGuard(streamCtx, latestCfg, st, pc, notifyQuota, time.Now().UTC())
+				} else {
+					cfgCopy := *cfg
+					models.RunQuotaGuard(streamCtx, &cfgCopy, st, pc, notifyQuota, time.Now().UTC())
+				}
+			}
+		}
+	}()
+
+	// Background incremental group chat archive loop (feeds localkb + triage with revision tracking).
+	if acfg := cfg.EffectiveArchive(); acfg.Enabled && cfg.CommandBot.Enabled && len(cfg.Triage.WatchChatIDs) > 0 {
+		go func() {
+			arch := archive.Open(cfg.StudioHome)
+			cli := lark.NewCLIClient(cfg.LarkBin, cfg.CommandBot.Profile)
+			interval := time.Duration(acfg.IntervalMin) * time.Minute
+			if interval < time.Minute {
+				interval = 10 * time.Minute
+			}
+			syncOnce := func() {
+				rep := arch.SyncAll(streamCtx, cli, cfg.Triage.WatchChatIDs, 24*time.Hour)
+				if rep.TotalAdded > 0 || rep.TotalRevised > 0 {
+					_ = st.AddAudit("archive_sync", fmt.Sprintf("增量归档 %d 个群：新增 %d 条，修订 %d 条", rep.ChatsSynced, rep.TotalAdded, rep.TotalRevised))
+				}
+			}
+			syncOnce()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-streamCtx.Done():
+					return
+				case <-ticker.C:
+					syncOnce()
+				}
+			}
+		}()
+	}
 
 	_ = st.AddAudit("bridge_start", fmt.Sprintf("双 Bot 桥接引擎与内置定时调度已启动（PID %d）", os.Getpid()))
 	fmt.Printf("Persona Lark Studio Bridge %s 运行中（PID %d，含内置定时调度），等待飞书长连接事件…\n", Version, os.Getpid())
@@ -358,6 +491,40 @@ func collectUnreadItems(ctx context.Context, cfg *config.Config) []triage.RawInb
 	var items []triage.RawInboxItem
 	if cfg.CommandBot.Enabled && len(cfg.Triage.WatchChatIDs) > 0 {
 		cli := lark.NewCLIClient(cfg.LarkBin, cfg.CommandBot.Profile)
+		if cfg.EffectiveArchive().Enabled {
+			arch := archive.Open(cfg.StudioHome)
+			rep := arch.SyncAll(ctx, cli, cfg.Triage.WatchChatIDs, 24*time.Hour)
+			for _, r := range rep.Results {
+				for _, m := range r.NewOrRevised {
+					if m.Deleted || strings.TrimSpace(m.Body) == "" {
+						continue
+					}
+					title := "群聊增量消息"
+					if len(m.Revisions) > 0 {
+						title = "群聊已修订消息"
+					}
+					items = append(items, triage.RawInboxItem{
+						Source: "group",
+						ChatID: m.ChatID,
+						Title:  title,
+						Body:   m.Body,
+					})
+				}
+			}
+			if len(items) > 0 {
+				return items
+			}
+			// Fallback to recent archived messages when no brand-new delta arrived in this instant.
+			for _, m := range arch.RecentMessages(cfg.Triage.WatchChatIDs, time.Now().Add(-16*time.Hour), 40) {
+				items = append(items, triage.RawInboxItem{
+					Source: "group",
+					ChatID: m.ChatID,
+					Title:  "群聊归档消息",
+					Body:   m.Body,
+				})
+			}
+			return items
+		}
 		since := time.Now().Add(-16 * time.Hour)
 		for _, cid := range cfg.Triage.WatchChatIDs {
 			msgs, err := cli.ListChatMessages(ctx, cid, since)
@@ -379,6 +546,101 @@ func collectUnreadItems(ctx context.Context, cfg *config.Config) []triage.RawInb
 		}
 	}
 	return items
+}
+
+func runDigest(args []string) {
+	fs := flag.NewFlagSet("digest", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	slot := fs.String("slot", "morning", "早晚报时段（morning | evening | weekly）")
+	preview := fs.Bool("preview", true, "仅生成预览 JSON，不发送飞书")
+	push := fs.Bool("push", false, "经只读日报 Bot 发送并回读核验")
+	_ = fs.Parse(args)
+
+	cfg, vault, st := loadCore(*home)
+	pc, _ := persona.NewFromConfig(cfg)
+	deps := scheduler.DigestDeps{Vault: vault, Persona: pc}
+	title, window := "每日早报", 24*time.Hour
+	switch strings.ToLower(strings.TrimSpace(*slot)) {
+	case "evening":
+		title = "每日晚报"
+	case "weekly":
+		title, window = "每周工作周报", 7*24*time.Hour
+	default:
+		*slot = "morning"
+	}
+	if *push {
+		if !cfg.DigestBot.Enabled {
+			fatalf("只读日报 Bot 未启用")
+		}
+		digBot := lark.NewCLIClient(cfg.LarkBin, cfg.DigestBot.Profile)
+		if err := scheduler.PushUnifiedDigest(context.Background(), cfg, st, digBot, deps, *slot, title, window, time.Now()); err != nil {
+			fatalf("四合一早晚报发送失败：%s", redact.Text(err.Error()))
+		}
+		fmt.Printf("已通过只读日报 Bot 投递 %s\n", title)
+		return
+	}
+	_ = preview
+	res := scheduler.BuildUnifiedDigest(context.Background(), cfg, st, deps, *slot, title, window, time.Now())
+	printJSON(res)
+}
+
+func runCodexPool(args []string) {
+	fs := flag.NewFlagSet("codex-pool", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	resetID := fs.String("reset", "", "重置冷却的账号 ID（或 all）")
+	_ = fs.Parse(args)
+
+	cfg, _, _ := loadCore(*home)
+	pool := codexpool.Open(cfg.StudioHome, cfg.EffectiveCodexPool())
+	if strings.TrimSpace(*resetID) != "" {
+		if err := pool.ResetCooldown(strings.TrimSpace(*resetID)); err != nil {
+			fatalf("重置 Codex 账号池失败：%v", err)
+		}
+	}
+	printJSON(pool.Snapshot(time.Now().UTC()))
+}
+
+func runArchiveSync(args []string) {
+	fs := flag.NewFlagSet("archive-sync", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	lookback := fs.Duration("lookback", 24*time.Hour, "首次归档回溯窗口")
+	_ = fs.Parse(args)
+
+	cfg, _, _ := loadCore(*home)
+	arch := archive.Open(cfg.StudioHome)
+	if !cfg.CommandBot.Enabled || len(cfg.Triage.WatchChatIDs) == 0 {
+		printJSON(arch.Stats())
+		return
+	}
+	cli := lark.NewCLIClient(cfg.LarkBin, cfg.CommandBot.Profile)
+	rep := arch.SyncAll(context.Background(), cli, cfg.Triage.WatchChatIDs, *lookback)
+	printJSON(map[string]any{"report": rep, "stats": arch.Stats()})
+}
+
+func runSecondReview(args []string) {
+	fs := flag.NewFlagSet("second-review", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	repo := fs.String("repo", ".", "Git 仓库路径")
+	base := fs.String("base", "", "基线 ref（留空比较工作区与 HEAD）")
+	head := fs.String("head", "", "目标 ref（配合 --base 使用）")
+	provider := fs.String("provider", "auto", "审查引擎（auto | codex | agy | codebuddy）")
+	force := fs.Bool("force", false, "即使是 S 级小改动也强制执行二审")
+	_ = fs.Parse(args)
+
+	cfg, _, _ := loadCore(*home)
+	rep, err := secondreview.Run(context.Background(), secondreview.Options{
+		RepoDir:    *repo,
+		BaseRef:    *base,
+		HeadRef:    *head,
+		Provider:   *provider,
+		Force:      *force,
+		StudioHome: cfg.StudioHome,
+		PoolCfg:    cfg.EffectiveCodexPool(),
+	})
+	printJSON(rep)
+	if err != nil {
+		fatalf("独立异构二审失败：%s", redact.Text(err.Error()))
+	}
 }
 
 func runTriage(args []string) {

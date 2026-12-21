@@ -1,0 +1,130 @@
+// Author: xiaolicheng
+package secondreview
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+)
+
+func initTempGitRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=tester", "GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=tester", "GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	run("init")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "payment"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "payment", "wallet.go"), []byte("package payment\nfunc Deduct(a int) int { return a }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".")
+	run("commit", "-m", "init")
+	return dir
+}
+
+func TestSecondReviewSkipsSTierAndTriggersLTierWithFailover(t *testing.T) {
+	repo := initTempGitRepo(t)
+	studioHome := t.TempDir()
+
+	// 1. Small doc change -> S-tier -> zero LLM calls!
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# demo\nminor note\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	called := 0
+	sRep, err := Run(context.Background(), Options{
+		RepoDir:    repo,
+		StudioHome: studioHome,
+		PoolCfg:    config.CodexPoolConfig{AutoDiscover: false},
+		ChunkRunner: func(_ context.Context, _, _, _ string) (string, error) {
+			called++
+			return `{"summary":"ok","findings":[]}`, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("S-tier review failed: %v", err)
+	}
+	if !sRep.SkippedByTier || sRep.Verdict != "pass" || called != 0 {
+		t.Fatalf("expected S-tier skip with 0 LLM calls, got %+v called=%d", sRep, called)
+	}
+
+	// 2. High-risk payment/wallet.go change -> L-tier -> Codex fails with 429, auto-fails over to agy!
+	if err := os.WriteFile(filepath.Join(repo, "payment", "wallet.go"), []byte("package payment\nfunc Deduct(a int) int { return a - 100 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var triedProviders []string
+	lRep, err := Run(context.Background(), Options{
+		RepoDir:    repo,
+		StudioHome: studioHome,
+		Provider:   "auto",
+		PoolCfg:    config.CodexPoolConfig{AutoDiscover: false},
+		ChunkRunner: func(_ context.Context, prov, _, prompt string) (string, error) {
+			triedProviders = append(triedProviders, prov)
+			if prov == "codex" {
+				return "", errors.New("HTTP 429 rate limit exceeded")
+			}
+			if !strings.Contains(prompt, "wallet.go") {
+				t.Errorf("expected wallet.go diff in prompt")
+			}
+			return `{"summary":"发现余额扣减缺少负数校验","findings":[{"severity":"P1","file":"payment/wallet.go","line":2,"title":"扣减未校验余额下限","evidence":"a - 100","suggestion":"校验 a >= 100"}]}`, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("L-tier review failed: %v", err)
+	}
+	if lRep.SkippedByTier || lRep.ProviderUsed != "agy" || !lRep.FallbackUsed {
+		t.Fatalf("expected failover to agy, got %+v", lRep)
+	}
+	if lRep.Verdict != "request_changes" || len(lRep.Findings) != 1 || lRep.Findings[0].Severity != "P1" {
+		t.Fatalf("expected request_changes with 1 P1 finding, got %+v", lRep)
+	}
+	if len(triedProviders) != 2 || triedProviders[0] != "codex" || triedProviders[1] != "agy" {
+		t.Fatalf("unexpected provider chain: %v", triedProviders)
+	}
+}
+
+func TestSplitDiffExcludesSecretsAndChunksLargeDiff(t *testing.T) {
+	raw := strings.Join([]string{
+		"diff --git a/secrets/config.json b/secrets/config.json\n+secret_token=abc",
+		"diff --git a/pkg/a.go b/pkg/a.go\n+" + strings.Repeat("x", 100),
+		"diff --git a/pkg/b.go b/pkg/b.go\n+" + strings.Repeat("y", 100),
+	}, "\n")
+	secs := SplitDiffSections(raw)
+	if len(secs) != 2 {
+		t.Fatalf("expected secrets/config.json excluded leaving 2 sections, got %d", len(secs))
+	}
+	chunks := ChunkSections(secs, 150)
+	if len(chunks) != 2 {
+		t.Fatalf("expected 2 chunks with limit 150, got %d", len(chunks))
+	}
+	// Adversarial UTF-8 check: huge single Chinese line must never produce invalid UTF-8 splits.
+	hugeZH := "diff --git a/pkg/zh.go b/pkg/zh.go\n+" + strings.Repeat("资金余额对账守卫", 40)
+	zhChunks := ChunkSections([]string{hugeZH}, 100)
+	if len(zhChunks) < 3 {
+		t.Fatalf("expected multiple chunks for huge Chinese diff, got %d", len(zhChunks))
+	}
+	for i, c := range zhChunks {
+		if strings.ContainsRune(c, '\uFFFD') {
+			t.Fatalf("chunk %d contains corrupted UTF-8 rune", i)
+		}
+	}
+}

@@ -253,6 +253,56 @@ func (c *CLIClient) AddReaction(ctx context.Context, messageID, emojiType string
 	return err
 }
 
+// GetMessage reads back a single message by message_id using bot identity (requires im:message:readonly or im:message).
+func (c *CLIClient) GetMessage(ctx context.Context, messageID string) (map[string]any, error) {
+	mid := strings.TrimSpace(messageID)
+	if mid == "" {
+		return nil, errors.New("message_id is required")
+	}
+	return c.runJSON(ctx, "", "api", "GET", fmt.Sprintf("/open-apis/im/v1/messages/%s", url.PathEscape(mid)), "--as", "bot")
+}
+
+// VerifyMessage performs post-send readback verification for a delivered message ID.
+// Returns (exists, scopeMissing, err). If bot lacks im:message:readonly (99991672),
+// scopeMissing=true so callers can record unverified delivery transparently without duplicate retries.
+func (c *CLIClient) VerifyMessage(ctx context.Context, messageID string) (bool, bool, error) {
+	mid := strings.TrimSpace(messageID)
+	if mid == "" {
+		return false, false, errors.New("empty message_id")
+	}
+	res, err := c.GetMessage(ctx, mid)
+	if err != nil {
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "99991672") || strings.Contains(low, "im:message:readonly") || strings.Contains(low, "missing scope") || strings.Contains(low, "access denied") {
+			return false, true, err
+		}
+		if strings.Contains(low, "230001") || strings.Contains(low, "230011") || strings.Contains(low, "not found") || strings.Contains(low, "deleted") {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	data, _ := res["data"].(map[string]any)
+	if items, ok := data["items"].([]any); ok {
+		for _, it := range items {
+			m, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			id, _ := m["message_id"].(string)
+			del, _ := m["deleted"].(bool)
+			if id == mid {
+				return !del, false, nil
+			}
+		}
+		return false, false, nil
+	}
+	if id, _ := data["message_id"].(string); id == mid {
+		del, _ := data["deleted"].(bool)
+		return !del, false, nil
+	}
+	return false, false, errors.New("unexpected get_message payload")
+}
+
 // ListChatMessages lists recent messages in a chat (oc_...) or P2P user (ou_...) for triage / catch-up.
 func (c *CLIClient) ListChatMessages(ctx context.Context, chatID string, since time.Time) ([]map[string]any, error) {
 	start := since.Format(time.RFC3339)
