@@ -114,6 +114,8 @@ func TestInlineCommandsTodoInboxHelpTriageAndCardActions(t *testing.T) {
 	eng.commandBot = cmdBot
 
 	paused := false
+	groupOn := false
+	autoOn := false
 	completedID := ""
 	triageTriggered := make(chan struct{}, 1)
 	eng.SetShortcuts(ShortcutDeps{
@@ -128,10 +130,21 @@ func TestInlineCommandsTodoInboxHelpTriageAndCardActions(t *testing.T) {
 			return nil
 		},
 		InboxStatus: func(context.Context) (InboxSnapshotView, bool) {
-			return InboxSnapshotView{Paused: paused, Pending: 2, Snoozed: 1, DebounceSec: 12, Coalesced: 5, Samples: 10, AdoptionPct: 75.0}, true
+			return InboxSnapshotView{
+				Paused: paused, Pending: 2, Snoozed: 1, DebounceSec: 12, Coalesced: 5, Samples: 10, AdoptionPct: 75.0,
+				GroupAtMe: groupOn, GroupSkipAtAll: true, AutoReply: autoOn, AutoReplyNotice: true, AlwaysReviewCount: 2,
+			}, true
 		},
 		SetInboxPause: func(_ context.Context, p bool) error {
 			paused = p
+			return nil
+		},
+		SetInboxGroup: func(_ context.Context, on bool) error {
+			groupOn = on
+			return nil
+		},
+		SetInboxAuto: func(_ context.Context, on bool) error {
+			autoOn = on
 			return nil
 		},
 		TriggerTriage: func(context.Context) error {
@@ -140,8 +153,8 @@ func TestInlineCommandsTodoInboxHelpTriageAndCardActions(t *testing.T) {
 		},
 	})
 
-	// /help, /todo, /inbox pause, /triage
-	for i, cmd := range []string{"/help", "/todo", "/inbox pause", "/triage"} {
+	// /help, /todo, /inbox pause, /inbox group on, /inbox auto on, /triage
+	for i, cmd := range []string{"/help", "/todo", "/inbox pause", "/inbox group on", "/inbox auto on", "/triage"} {
 		tid, err := eng.HandleMessage(t.Context(), InboundMessage{
 			EventID:      "ev_cmd_" + cmd + string(rune('0'+i)),
 			MessageID:    "om_c_" + string(rune('0'+i)),
@@ -157,13 +170,19 @@ func TestInlineCommandsTodoInboxHelpTriageAndCardActions(t *testing.T) {
 	if !paused {
 		t.Fatal("/inbox pause should pause inbox")
 	}
+	if !groupOn {
+		t.Fatal("/inbox group on should enable group @me")
+	}
+	if !autoOn {
+		t.Fatal("/inbox auto on should enable smart auto-reply")
+	}
 	select {
 	case <-triageTriggered:
 	case <-time.After(2 * time.Second):
 		t.Fatal("/triage did not trigger")
 	}
 
-	// Verify cards were sent for /help, /todo, /inbox pause
+	// Verify cards were sent for /help, /todo, /inbox pause, /inbox group on, /inbox auto on
 	cmdBot.mu.Lock()
 	cardJSON, _ := json.Marshal(cmdBot.cards)
 	cmdBot.mu.Unlock()
@@ -171,7 +190,7 @@ func TestInlineCommandsTodoInboxHelpTriageAndCardActions(t *testing.T) {
 		t.Fatalf("missing expected shortcut cards: %s", string(cardJSON))
 	}
 
-	// Card actions: unauthorized rejected; authorized complete_todo & inbox_resume work
+	// Card actions: unauthorized rejected; authorized complete_todo, inbox_resume, inbox_group_off, inbox_auto_off work
 	if err := eng.HandleCardAction(t.Context(), CardAction{
 		EventID: "ca_bad", SenderOpenID: "ou_attacker", Kind: "complete_todo", TodoID: "td_1", TodoSource: "local",
 	}); err == nil {
@@ -186,5 +205,15 @@ func TestInlineCommandsTodoInboxHelpTriageAndCardActions(t *testing.T) {
 		EventID: "ca_2", SenderOpenID: "owner_001", MessageID: "om_inbox_card", Kind: "inbox_resume",
 	}); err != nil || paused {
 		t.Fatalf("inbox_resume failed: paused=%v err=%v", paused, err)
+	}
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ca_3", SenderOpenID: "owner_001", MessageID: "om_inbox_card", Kind: "inbox_group_off",
+	}); err != nil || groupOn {
+		t.Fatalf("inbox_group_off failed: groupOn=%v err=%v", groupOn, err)
+	}
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ca_4", SenderOpenID: "owner_001", MessageID: "om_inbox_card", Kind: "inbox_auto_off",
+	}); err != nil || autoOn {
+		t.Fatalf("inbox_auto_off failed: autoOn=%v err=%v", autoOn, err)
 	}
 }

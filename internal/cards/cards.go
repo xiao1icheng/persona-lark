@@ -258,12 +258,26 @@ func PrivateReply(name, source, reply, key, status string, evidence ...string) m
 	plain := func(s string) map[string]any {
 		return map[string]any{"tag": "div", "text": map[string]string{"tag": "plain_text", "content": s}}
 	}
+	isGroup := strings.HasPrefix(name, "[群")
+	donePrefix, waitPrefix := "私聊 · ", "私聊待确认 · "
+	if isGroup {
+		donePrefix, waitPrefix = "群聊 · ", "群聊待确认 · "
+	}
 	if status != "" {
-		return baseCard("私聊 · "+name, "grey", []map[string]any{plain(status), plain(reply)})
+		return baseCard(donePrefix+name, "grey", []map[string]any{plain(status), plain(reply)})
 	}
 	note := ""
 	if len(evidence) > 0 {
 		note = evidence[0]
+	}
+	tailButtons := []map[string]any{
+		button("转 @fast 查证", map[string]any{"inbox": key, "choice": "investigate"}, "default"),
+		button("建待办", map[string]any{"inbox": key, "choice": "todo"}, "default"),
+		button("30分后提醒", map[string]any{"inbox": key, "choice": "snooze_30m"}, "default"),
+		button("忽略", map[string]any{"inbox": key, "choice": "skip"}, "default"),
+	}
+	if isGroup {
+		tailButtons = append(tailButtons, button("静音此群", map[string]any{"inbox": key, "choice": "mute_chat"}, "default"))
 	}
 	elems := []map[string]any{
 		plain("对方消息\n" + source),
@@ -301,14 +315,9 @@ func PrivateReply(name, source, reply, key, status string, evidence ...string) m
 				},
 			},
 		},
-		buttonRow(
-			button("转 @fast 查证", map[string]any{"inbox": key, "choice": "investigate"}, "default"),
-			button("建待办", map[string]any{"inbox": key, "choice": "todo"}, "default"),
-			button("30分后提醒", map[string]any{"inbox": key, "choice": "snooze_30m"}, "default"),
-			button("忽略", map[string]any{"inbox": key, "choice": "skip"}, "default"),
-		),
+		buttonRow(tailButtons...),
 	}
-	return baseCard("私聊待确认 · "+name, "blue", elems)
+	return baseCard(waitPrefix+name, "blue", elems)
 }
 
 // TodoCardItem represents a single open todo entry for Card 2.0 display.
@@ -355,21 +364,76 @@ func TodoListCard(title string, items []TodoCardItem, activeBridgeTasks int, not
 	return baseCard(title, "indigo", elems)
 }
 
+// InboxStatusMeta carries full live inbox telemetry for Card 2.0 display.
+type InboxStatusMeta struct {
+	Paused            bool
+	Pending           int
+	Snoozed           int
+	DebounceSec       int
+	Coalesced         int
+	Samples           int
+	AdoptionPct       float64
+	GroupAtMe         bool
+	GroupSkipAtAll    bool
+	GroupFocusMode    bool
+	FocusChatsCount   int
+	AutoReply         bool
+	AutoReplyNotice   bool
+	AlwaysReviewCount int
+}
+
 // InboxStatusCard renders live private-inbox stats with pause/resume toggles.
 func InboxStatusCard(paused bool, pending, snoozed, debounceSec, coalesced, samples int, adoptionPct float64) map[string]any {
+	return InboxStatusCardEx(InboxStatusMeta{
+		Paused:      paused,
+		Pending:     pending,
+		Snoozed:     snoozed,
+		DebounceSec: debounceSec,
+		Coalesced:   coalesced,
+		Samples:     samples,
+		AdoptionPct: adoptionPct,
+	})
+}
+
+// InboxStatusCardEx renders live inbox status including group @me and smart auto-reply controls.
+func InboxStatusCardEx(m InboxStatusMeta) map[string]any {
 	stateLabel := "运行中"
 	color := "green"
-	toggleBtn := button("暂停私聊监控", map[string]any{"action": "inbox_pause"}, "danger")
-	if paused {
+	toggleBtn := button("暂停监控", map[string]any{"action": "inbox_pause"}, "danger")
+	if m.Paused {
 		stateLabel = "已暂停"
 		color = "orange"
-		toggleBtn = button("恢复私聊监控", map[string]any{"action": "inbox_resume"}, "primary")
+		toggleBtn = button("恢复监控", map[string]any{"action": "inbox_resume"}, "primary")
+	}
+	groupLabel := "未开启"
+	groupBtn := button("开启群聊@我", map[string]any{"action": "inbox_group_on"}, "default")
+	if m.GroupAtMe {
+		scope := "全部未静音群"
+		if m.GroupFocusMode {
+			scope = fmt.Sprintf("仅核心群（%d 个）", m.FocusChatsCount)
+		}
+		atAll := "含@所有人"
+		if m.GroupSkipAtAll {
+			atAll = "过滤@所有人"
+		}
+		groupLabel = fmt.Sprintf("已开启（%s · %s）", scope, atAll)
+		groupBtn = button("关闭群聊@我", map[string]any{"action": "inbox_group_off"}, "default")
+	}
+	autoLabel := "未开启（全人工确认）"
+	autoBtn := button("开启私聊直回", map[string]any{"action": "inbox_auto_on"}, "default")
+	if m.AutoReply {
+		notice := "静默留痕"
+		if m.AutoReplyNotice {
+			notice = "发极简回执"
+		}
+		autoLabel = fmt.Sprintf("已开启（红线兜底 · 必审 %d 人 · %s）", m.AlwaysReviewCount, notice)
+		autoBtn = button("关闭私聊直回", map[string]any{"action": "inbox_auto_off"}, "default")
 	}
 	body := fmt.Sprintf(
-		"- **监控状态**：%s\n- **待确认草稿**：%d 条（已延后提醒 %d 条）\n- **防抖窗口**：%ds（已合并省调用 %d 次）\n- **本地风格自学习**：已积累 **%d** 条脱敏样本 · 综合采纳率 **%.1f%%**",
-		stateLabel, pending, snoozed, debounceSec, coalesced, samples, adoptionPct,
+		"- **监控状态**：%s\n- **群聊 @我**：%s\n- **私聊智能直回**：%s\n- **待确认草稿**：%d 条（已延后提醒 %d 条）\n- **防抖窗口**：%ds（已合并省调用 %d 次）\n- **本地风格自学习**：已积累 **%d** 条脱敏样本 · 综合采纳率 **%.1f%%**",
+		stateLabel, groupLabel, autoLabel, m.Pending, m.Snoozed, m.DebounceSec, m.Coalesced, m.Samples, m.AdoptionPct,
 	)
-	return baseCard("私聊智能回复中枢状态", color, []map[string]any{md(body), toggleBtn})
+	return baseCard("消息智能回复中枢状态", color, []map[string]any{md(body), buttonRow(toggleBtn, groupBtn, autoBtn)})
 }
 
 // TaskHistoryItem summarizes one recent Bridge task for Lark /history cards.
@@ -427,8 +491,8 @@ func ShortcutHelpCard() map[string]any {
 		"- `/new` — 开启干净新会话（清空上一轮上下文续聊）",
 		"- `/history [条数]` — 查看最近飞书任务记录与摘要",
 		"- `/todo`（或 `待办`）— 查看未完待办与在途任务，支持卡片点完成",
-		"- `/inbox`（`/inbox pause` / `/inbox resume`）— 查看私聊草稿与暂停/恢复监控",
-		"- `/triage` — 立即手动触发一次未读实证分拣",
+		"- `/inbox`（`/inbox pause|resume` · `/inbox group on|off` · `/inbox auto on|off`）— 查看/切换私聊与群聊 `@我` 监控",
+		"- `/triage`（或 `未读分拣`）— 立即扫描未回私聊与群聊 `@我` 并推送集中拍板卡",
 		"- `/progress`（或 `进度`）— 秒查所有在途与排队任务的实时进度、心跳和子计划步数",
 		"- `/status`（或 `状态`）— 卡片化查看引擎并发、目录锁、Outbox 与待拍板状态",
 		"",

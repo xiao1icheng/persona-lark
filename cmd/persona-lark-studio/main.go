@@ -417,24 +417,38 @@ func runBridge(args []string) {
 			if bridgeInbox != nil {
 				s := bridgeInbox.StatusSummary()
 				return bridge.InboxSnapshotView{
-					Paused:      s.Paused,
-					Pending:     s.Pending,
-					Snoozed:     s.Snoozed,
-					DebounceSec: s.Learning.DebounceSec,
-					Coalesced:   s.Learning.CoalescedSaved,
-					Samples:     s.Learning.ExamplesCount,
-					AdoptionPct: s.Learning.AdoptionRatePct,
+					Paused:            s.Paused,
+					Pending:           s.Pending,
+					Snoozed:           s.Snoozed,
+					DebounceSec:       s.Learning.DebounceSec,
+					Coalesced:         s.Learning.CoalescedSaved,
+					Samples:           s.Learning.ExamplesCount,
+					AdoptionPct:       s.Learning.AdoptionRatePct,
+					GroupAtMe:         s.GroupAtMe,
+					GroupSkipAtAll:    s.GroupSkipAtAll,
+					GroupFocusMode:    s.GroupFocusMode,
+					FocusChatsCount:   s.FocusChatsCount,
+					AutoReply:         s.AutoReply,
+					AutoReplyNotice:   s.AutoReplyNotice,
+					AlwaysReviewCount: s.AlwaysReviewCount,
 				}, true
 			}
 			if v, ok := studioIPC.InboxStatus(ctx); ok {
 				return bridge.InboxSnapshotView{
-					Paused:      v.Paused,
-					Pending:     v.Pending,
-					Snoozed:     v.Snoozed,
-					DebounceSec: v.DebounceSec,
-					Coalesced:   v.Coalesced,
-					Samples:     v.Samples,
-					AdoptionPct: v.AdoptionPct,
+					Paused:            v.Paused,
+					Pending:           v.Pending,
+					Snoozed:           v.Snoozed,
+					DebounceSec:       v.DebounceSec,
+					Coalesced:         v.Coalesced,
+					Samples:           v.Samples,
+					AdoptionPct:       v.AdoptionPct,
+					GroupAtMe:         v.GroupAtMe,
+					GroupSkipAtAll:    v.GroupSkipAtAll,
+					GroupFocusMode:    v.GroupFocusMode,
+					FocusChatsCount:   v.FocusChatsCount,
+					AutoReply:         v.AutoReply,
+					AutoReplyNotice:   v.AutoReplyNotice,
+					AlwaysReviewCount: v.AlwaysReviewCount,
 				}, true
 			}
 			return bridge.InboxSnapshotView{}, false
@@ -445,7 +459,33 @@ func runBridge(args []string) {
 			}
 			return studioIPC.SetInboxPause(ctx, paused)
 		},
-		TriggerTriage: morningJob,
+		SetInboxGroup: func(ctx context.Context, enabled bool) error {
+			if bridgeInbox != nil {
+				return bridgeInbox.SetGroupAtMe(enabled)
+			}
+			return studioIPC.SetInboxGroup(ctx, enabled)
+		},
+		SetInboxAuto: func(ctx context.Context, enabled bool) error {
+			if bridgeInbox != nil {
+				return bridgeInbox.SetAutoReply(enabled)
+			}
+			return studioIPC.SetInboxAuto(ctx, enabled)
+		},
+		TriggerTriage: func(ctx context.Context) error {
+			items := collectUnreadItems(ctx, cfg)
+			if len(items) == 0 {
+				if digBot != nil && strings.TrimSpace(cfg.OwnerChatID) != "" {
+					_, _ = digBot.SendText(ctx, cfg.OwnerChatID, "近 16 小时内暂无未回复的私聊或群聊 @我 消息，无需处理。")
+				}
+				return nil
+			}
+			var verifier triage.BatchVerifier
+			if pc != nil {
+				verifier = triage.NewPersonaBatchVerifier(pc, cfg, time.Second)
+			}
+			_, err := triage.NewRunner(cfg, st, digBot, verifier).Run(ctx, items, true)
+			return err
+		},
 	})
 
 	digestDeps := scheduler.DigestDeps{
@@ -608,11 +648,29 @@ func runBridge(args []string) {
 
 func collectUnreadItems(ctx context.Context, cfg *config.Config) []triage.RawInboxItem {
 	var items []triage.RawInboxItem
+	seen := map[string]bool{}
+	appendUnique := func(it triage.RawInboxItem, dedupKey string) {
+		if dedupKey != "" {
+			if seen[dedupKey] {
+				return
+			}
+			seen[dedupKey] = true
+		}
+		items = append(items, it)
+	}
+
+	// 1. Personal unreplied group @me and P2P messages (covers all non-muted groups, even outside FocusChats).
+	for _, it := range collectPersonalUnreadAtMe(ctx, cfg) {
+		appendUnique(it, it.Source+":"+it.ChatID+":"+it.Title+":"+it.Body)
+	}
+
+	// 2. Explicitly watched group archives (if WatchChatIDs are configured).
 	if cfg.CommandBot.Enabled && len(cfg.Triage.WatchChatIDs) > 0 {
 		cli := lark.NewCLIClient(cfg.LarkBin, cfg.CommandBot.Profile)
 		if cfg.EffectiveArchive().Enabled {
 			arch := archive.Open(cfg.StudioHome)
 			rep := arch.SyncAll(ctx, cli, cfg.Triage.WatchChatIDs, 24*time.Hour)
+			added := 0
 			for _, r := range rep.Results {
 				for _, m := range r.NewOrRevised {
 					if m.Deleted || strings.TrimSpace(m.Body) == "" {
@@ -622,25 +680,24 @@ func collectUnreadItems(ctx context.Context, cfg *config.Config) []triage.RawInb
 					if len(m.Revisions) > 0 {
 						title = "群聊已修订消息"
 					}
-					items = append(items, triage.RawInboxItem{
+					appendUnique(triage.RawInboxItem{
 						Source: "group",
 						ChatID: m.ChatID,
 						Title:  title,
 						Body:   m.Body,
-					})
+					}, "arch:"+m.ChatID+":"+m.MessageID)
+					added++
 				}
 			}
-			if len(items) > 0 {
-				return items
-			}
-			// Fallback to recent archived messages when no brand-new delta arrived in this instant.
-			for _, m := range arch.RecentMessages(cfg.Triage.WatchChatIDs, time.Now().Add(-16*time.Hour), 40) {
-				items = append(items, triage.RawInboxItem{
-					Source: "group",
-					ChatID: m.ChatID,
-					Title:  "群聊归档消息",
-					Body:   m.Body,
-				})
+			if added == 0 {
+				for _, m := range arch.RecentMessages(cfg.Triage.WatchChatIDs, time.Now().Add(-16*time.Hour), 40) {
+					appendUnique(triage.RawInboxItem{
+						Source: "group",
+						ChatID: m.ChatID,
+						Title:  "群聊归档消息",
+						Body:   m.Body,
+					}, "arch:"+m.ChatID+":"+m.MessageID)
+				}
 			}
 			return items
 		}
@@ -655,16 +712,160 @@ func collectUnreadItems(ctx context.Context, cfg *config.Config) []triage.RawInb
 				if body == "" {
 					body, _ = m["text"].(string)
 				}
-				items = append(items, triage.RawInboxItem{
+				appendUnique(triage.RawInboxItem{
 					Source: "group",
 					ChatID: cid,
 					Title:  "会话未读消息",
 					Body:   body,
-				})
+				}, "")
 			}
 		}
 	}
 	return items
+}
+
+// collectPersonalUnreadAtMe scans the owner's last 16h of group @me and P2P messages,
+// filtering out @all broadcasts, muted chats/senders, and items the owner already replied to.
+func collectPersonalUnreadAtMe(ctx context.Context, cfg *config.Config) []triage.RawInboxItem {
+	var prefs struct {
+		Profile        string            `json:"Profile"`
+		GroupSkipAtAll *bool             `json:"GroupSkipAtAll"`
+		MutedChats     map[string]string `json:"MutedChats"`
+		MutedSenders   map[string]string `json:"MutedSenders"`
+	}
+	if cfg != nil && strings.TrimSpace(cfg.StudioHome) != "" {
+		if raw, err := os.ReadFile(filepath.Join(cfg.StudioHome, "inbox.json")); err == nil {
+			_ = json.Unmarshal(raw, &prefs)
+		}
+	}
+	profile := strings.TrimSpace(os.Getenv("STUDIO_INBOX_PROFILE"))
+	if profile == "" {
+		profile = strings.TrimSpace(prefs.Profile)
+	}
+	if profile == "" && cfg != nil {
+		profile = strings.TrimSpace(cfg.KnowledgeSync.Profile)
+	}
+	if profile == "" && cfg != nil {
+		profile = strings.TrimSpace(cfg.TeamCollab.Profile)
+	}
+	if profile == "" {
+		return nil
+	}
+	skipAtAll := true
+	if prefs.GroupSkipAtAll != nil {
+		skipAtAll = *prefs.GroupSkipAtAll
+	}
+	larkBin := ""
+	if cfg != nil {
+		larkBin = cfg.LarkBin
+	}
+	cli := lark.NewCLIClient(larkBin, profile)
+	tCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	ownerID, err := cli.User(tCtx)
+	if err != nil || ownerID == "" {
+		return nil
+	}
+	now := time.Now().Truncate(time.Second)
+	since := now.Add(-16 * time.Hour)
+
+	var rawMsgs []lark.PrivateMessage
+	if gmsgs, gerr := cli.SearchGroupAtMe(tCtx, since, now); gerr == nil {
+		rawMsgs = append(rawMsgs, gmsgs...)
+	}
+	if pmsgs, perr := cli.SearchPrivate(tCtx, since, now); perr == nil {
+		rawMsgs = append(rawMsgs, pmsgs...)
+	}
+	if len(rawMsgs) == 0 {
+		return nil
+	}
+
+	// Keep the latest incoming candidate per (chat, sender) and verify via RecentFor whether owner already replied.
+	type cand struct {
+		msg lark.PrivateMessage
+	}
+	byChat := map[string][]cand{}
+	var chatOrder []string
+	seenMsg := map[string]bool{}
+	for _, m := range rawMsgs {
+		if m.Deleted || m.Sender.Type != "user" || m.Sender.Agent || m.Sender.ID == ownerID || strings.TrimSpace(m.Content) == "" {
+			continue
+		}
+		if m.Type == "group" && skipAtAll && m.IsAtAll(ownerID) {
+			continue
+		}
+		if _, muted := prefs.MutedChats[m.Chat]; muted {
+			continue
+		}
+		if _, muted := prefs.MutedSenders[m.Sender.ID]; muted {
+			continue
+		}
+		if seenMsg[m.ID] {
+			continue
+		}
+		seenMsg[m.ID] = true
+		if _, ok := byChat[m.Chat]; !ok {
+			chatOrder = append(chatOrder, m.Chat)
+		}
+		byChat[m.Chat] = append(byChat[m.Chat], cand{msg: m})
+	}
+
+	var out []triage.RawInboxItem
+	checkedChats := 0
+	for _, cid := range chatOrder {
+		if checkedChats >= 18 || len(out) >= 25 {
+			break
+		}
+		checkedChats++
+		cands := byChat[cid]
+		if len(cands) == 0 {
+			continue
+		}
+		ct := cands[0].msg.Type
+		recent, rErr := cli.RecentFor(tCtx, cid, ct)
+		// Determine which message IDs appear BEFORE any owner reply in recent (descending order).
+		unreplied := map[string]bool{}
+		if rErr == nil && len(recent) > 0 {
+			for _, rm := range recent {
+				if rm.Sender.ID == ownerID {
+					break
+				}
+				unreplied[rm.ID] = true
+			}
+		}
+		for _, c := range cands {
+			if rErr == nil && len(recent) > 0 && !unreplied[c.msg.ID] {
+				continue // owner already replied newer than this message
+			}
+			sender := strings.TrimSpace(c.msg.Sender.Name)
+			if sender == "" {
+				sender = c.msg.Sender.ID
+			}
+			src := "dm"
+			title := "[私聊] " + sender
+			hint := "近16h未回复私聊"
+			if c.msg.Type == "group" {
+				src = "group"
+				if strings.TrimSpace(c.msg.ChatName) != "" {
+					title = fmt.Sprintf("[群·%s] %s", c.msg.ChatName, sender)
+				} else {
+					title = "[群聊@我] " + sender
+				}
+				hint = "近16h未回复群聊@我"
+			}
+			out = append(out, triage.RawInboxItem{
+				Source:       src,
+				ChatID:       cid,
+				Title:        title,
+				Body:         redact.Text(c.msg.Content),
+				EvidenceHint: hint,
+			})
+			if len(out) >= 25 {
+				break
+			}
+		}
+	}
+	return out
 }
 
 func runDigest(args []string) {

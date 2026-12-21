@@ -173,9 +173,9 @@ func TestRedraftShortAndAltTierRotation(t *testing.T) {
 	m.redraft = func(_ context.Context, _ []lark.PrivateMessage, opts RedraftOpts) proposal {
 		gotOpts = append(gotOpts, opts)
 		if opts.ExtraHint != "" {
-			return proposal{"今天下午发你。", "Codex · 精简"}
+			return proposal{Reply: "今天下午发你。", Evidence: "Codex · 精简"}
 		}
-		return proposal{"好的，整理完马上同步。", "Gemini · 换档"}
+		return proposal{Reply: "好的，整理完马上同步。", Evidence: "Gemini · 换档"}
 	}
 
 	st, err := m.DecideWithText(t.Context(), d.Key, "redraft_short", "", "")
@@ -264,7 +264,7 @@ func TestInvestigateFastReadonlyAndFallback(t *testing.T) {
 		if !strings.Contains(opts.ExtraProof, "v2.3") {
 			t.Fatalf("missing @fast proof in redraft: %+v", opts)
 		}
-		return proposal{"v2.3 刚更新完，我把链接发你。", "Codex · 已附查证\n" + opts.ExtraProof}
+		return proposal{Reply: "v2.3 刚更新完，我把链接发你。", Evidence: "Codex · 已附查证\n" + opts.ExtraProof}
 	}
 	if _, err := m.DecideWithText(t.Context(), d.Key, "investigate", "", ""); err != nil {
 		t.Fatal(err)

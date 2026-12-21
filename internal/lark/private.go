@@ -4,25 +4,82 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 )
 
+// Mention represents one @mention entry returned by lark-cli message shortcuts.
+type Mention struct {
+	ID   string `json:"id"`
+	Key  string `json:"key"`
+	Name string `json:"name"`
+}
+
+// ChatItem summarizes a Lark chat returned by +chat-list for group management.
+type ChatItem struct {
+	ChatID      string `json:"chat_id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	External    bool   `json:"external,omitempty"`
+}
+
 type PrivateMessage struct {
-	ID      string `json:"message_id"`
-	Chat    string `json:"chat_id"`
-	Type    string `json:"chat_type"`
-	Kind    string `json:"msg_type"`
-	Content string `json:"content"`
-	Created string `json:"create_time"`
-	Updated bool   `json:"updated"`
-	ReplyTo string `json:"reply_to"`
-	Deleted bool   `json:"deleted"`
-	Sender  struct {
+	ID       string    `json:"message_id"`
+	Chat     string    `json:"chat_id"`
+	ChatName string    `json:"chat_name"`
+	Type     string    `json:"chat_type"`
+	Kind     string    `json:"msg_type"`
+	Content  string    `json:"content"`
+	Created  string    `json:"create_time"`
+	Updated  bool      `json:"updated"`
+	ReplyTo  string    `json:"reply_to"`
+	Deleted  bool      `json:"deleted"`
+	Mentions []Mention `json:"mentions"`
+	Sender   struct {
 		ID, Name string
 		Type     string `json:"sender_type"`
 		Agent    bool   `json:"is_agent"`
 	} `json:"sender"`
+}
+
+// MentionsUser reports whether the message explicitly @mentions the given user open_id.
+func (m PrivateMessage) MentionsUser(openID string) bool {
+	openID = strings.TrimSpace(openID)
+	if openID == "" {
+		return false
+	}
+	for _, mn := range m.Mentions {
+		if strings.TrimSpace(mn.ID) == openID {
+			return true
+		}
+	}
+	return false
+}
+
+// IsAtAll reports whether a group message is an @all / @everyone broadcast that does NOT explicitly @mention ownerOpenID.
+func (m PrivateMessage) IsAtAll(ownerOpenID string) bool {
+	if m.Type != "group" {
+		return false
+	}
+	if m.MentionsUser(ownerOpenID) {
+		return false
+	}
+	for _, mn := range m.Mentions {
+		if strings.EqualFold(strings.TrimSpace(mn.ID), "all") || strings.EqualFold(strings.TrimSpace(mn.Key), "@_all") {
+			return true
+		}
+	}
+	if strings.Contains(m.Content, "@_all") {
+		return true
+	}
+	if len(m.Mentions) == 0 {
+		low := strings.ToLower(m.Content)
+		if strings.Contains(m.Content, "@所有人") || strings.Contains(low, "@everyone") {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *CLIClient) User(ctx context.Context) (string, error) {
@@ -86,11 +143,51 @@ func (c *CLIClient) searchMessages(ctx context.Context, chatType string, atMe bo
 }
 
 func (c *CLIClient) Recent(ctx context.Context, chat string) ([]PrivateMessage, error) {
-	ms, _, err := c.privatePage(ctx, "im", "+chat-messages-list", "--order", "desc", "--page-size", "12", "--chat-id", chat)
+	return c.RecentN(ctx, chat, 12)
+}
+
+// RecentN fetches up to pageSize (1..50) latest messages in a chat as the authorized user.
+func (c *CLIClient) RecentN(ctx context.Context, chat string, pageSize int) ([]PrivateMessage, error) {
+	if pageSize <= 0 {
+		pageSize = 12
+	}
+	if pageSize > 50 {
+		pageSize = 50
+	}
+	ms, _, err := c.privatePage(ctx, "im", "+chat-messages-list", "--order", "desc", "--page-size", strconv.Itoa(pageSize), "--chat-id", chat)
 	if err != nil || len(ms) == 0 || ms[0].Chat != chat {
 		return nil, errors.New("无法核对最新消息")
 	}
 	return ms, nil
+}
+
+// RecentFor fetches a wider history window (40) for busy group chats and 12 for P2P chats.
+func (c *CLIClient) RecentFor(ctx context.Context, chat, chatType string) ([]PrivateMessage, error) {
+	if chatType == "group" {
+		return c.RecentN(ctx, chat, 40)
+	}
+	return c.RecentN(ctx, chat, 12)
+}
+
+// ListUserGroups lists group chats the authorized user belongs to (up to pageSize, max 100).
+func (c *CLIClient) ListUserGroups(ctx context.Context, pageSize int) ([]ChatItem, error) {
+	if pageSize <= 0 {
+		pageSize = 50
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+	r, err := c.runJSON(ctx, "", "im", "+chat-list", "--as", "user", "--types", "group", "--page-size", strconv.Itoa(pageSize))
+	if err != nil {
+		return nil, err
+	}
+	data, _ := r["data"].(map[string]any)
+	raw, _ := json.Marshal(data["chats"])
+	var items []ChatItem
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 func (c *CLIClient) PrivateCard(ctx context.Context, owner, key string, card map[string]any) (string, error) {
@@ -98,6 +195,15 @@ func (c *CLIClient) PrivateCard(ctx context.Context, owner, key string, card map
 	r, err := c.runJSON(ctx, string(b), "im", "+messages-send", "--as", "bot", "--user-id", owner, "--msg-type", "interactive", "--content", "-", "--idempotency-key", key)
 	if err != nil || extractMessageID(r) == "" {
 		return "", errors.New("卡片投递未确认，请在 Studio 处理")
+	}
+	return extractMessageID(r), nil
+}
+
+// PrivateNotice sends a compact plain-text audit receipt to the owner without interactive buttons.
+func (c *CLIClient) PrivateNotice(ctx context.Context, owner, key, text string) (string, error) {
+	r, err := c.runJSON(ctx, text, "im", "+messages-send", "--as", "bot", "--user-id", owner, "--text", "-", "--idempotency-key", key)
+	if err != nil || extractMessageID(r) == "" {
+		return "", errors.New("自动回复回执投递失败")
 	}
 	return extractMessageID(r), nil
 }

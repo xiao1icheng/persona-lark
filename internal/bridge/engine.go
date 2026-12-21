@@ -581,19 +581,46 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 		}
 		return nil
 
-	case "inbox_pause", "inbox_resume":
+	case "inbox_pause", "inbox_resume", "inbox_group_on", "inbox_group_off", "inbox_auto_on", "inbox_auto_off":
 		deps := e.getShortcuts()
-		paused := act.Kind == "inbox_pause"
-		if deps.SetInboxPause != nil {
-			if err := deps.SetInboxPause(ctx, paused); err != nil {
-				return err
+		switch act.Kind {
+		case "inbox_pause", "inbox_resume":
+			if deps.SetInboxPause != nil {
+				if err := deps.SetInboxPause(ctx, act.Kind == "inbox_pause"); err != nil {
+					return err
+				}
+			}
+		case "inbox_group_on", "inbox_group_off":
+			if deps.SetInboxGroup != nil {
+				if err := deps.SetInboxGroup(ctx, act.Kind == "inbox_group_on"); err != nil {
+					return err
+				}
+			}
+		case "inbox_auto_on", "inbox_auto_off":
+			if deps.SetInboxAuto != nil {
+				if err := deps.SetInboxAuto(ctx, act.Kind == "inbox_auto_on"); err != nil {
+					return err
+				}
 			}
 		}
 		if e.commandBot != nil && act.MessageID != "" && deps.InboxStatus != nil {
 			if v, ok := deps.InboxStatus(ctx); ok {
-				_ = e.commandBot.PatchCard(ctx, act.MessageID, cards.InboxStatusCard(
-					v.Paused, v.Pending, v.Snoozed, v.DebounceSec, v.Coalesced, v.Samples, v.AdoptionPct,
-				))
+				_ = e.commandBot.PatchCard(ctx, act.MessageID, cards.InboxStatusCardEx(cards.InboxStatusMeta{
+					Paused:            v.Paused,
+					Pending:           v.Pending,
+					Snoozed:           v.Snoozed,
+					DebounceSec:       v.DebounceSec,
+					Coalesced:         v.Coalesced,
+					Samples:           v.Samples,
+					AdoptionPct:       v.AdoptionPct,
+					GroupAtMe:         v.GroupAtMe,
+					GroupSkipAtAll:    v.GroupSkipAtAll,
+					GroupFocusMode:    v.GroupFocusMode,
+					FocusChatsCount:   v.FocusChatsCount,
+					AutoReply:         v.AutoReply,
+					AutoReplyNotice:   v.AutoReplyNotice,
+					AlwaysReviewCount: v.AlwaysReviewCount,
+				}))
 			}
 		}
 		return nil

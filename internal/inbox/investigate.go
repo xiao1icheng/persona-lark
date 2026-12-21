@@ -24,6 +24,11 @@ const investigatePromptPrefix = `请以硬只读轻量角色 @fast 执行本次�
 
 // investigateWithPersona invokes the local Persona Hub @fast role strictly read-only to gather factual context.
 func investigateWithPersona(ctx context.Context, history []lark.PrivateMessage) (string, error) {
+	return investigateWithPersonaForOwner(ctx, history, "")
+}
+
+// investigateWithPersonaForOwner invokes @fast read-only while preserving accurate multi-person group speaker labels.
+func investigateWithPersonaForOwner(ctx context.Context, history []lark.PrivateMessage, ownerID string) (string, error) {
 	if len(history) == 0 {
 		return "", errors.New("缺少私聊上下文")
 	}
@@ -45,10 +50,17 @@ func investigateWithPersona(ctx context.Context, history []lark.PrivateMessage) 
 		return "", err
 	}
 
+	isGroup := last.Type == "group"
 	type turn struct{ Speaker, Text string }
 	var turns []turn
 	for i, m := range history {
-		if i >= 8 || m.Chat != last.Chat || m.Deleted || m.Sender.Agent {
+		if i >= 12 || len(turns) >= 8 || m.Chat != last.Chat || m.Deleted {
+			break
+		}
+		if m.Sender.Agent {
+			if isGroup && i > 0 {
+				continue
+			}
 			break
 		}
 		if i > 0 && (!within(last, m, 30*time.Minute) || !within(history[i-1], m, 30*time.Minute)) {
@@ -57,10 +69,7 @@ func investigateWithPersona(ctx context.Context, history []lark.PrivateMessage) 
 		if sensitive.MatchString(m.Content) || credential.MatchString(m.Content) {
 			break
 		}
-		role := "对方"
-		if m.Sender.ID != last.Sender.ID {
-			role = "我"
-		}
+		role := speakerLabel(m, last, ownerID, isGroup)
 		txt := cleanText(m.Content)
 		if m.Kind != "text" && m.Kind != "post" {
 			txt = "[附件]"
@@ -70,7 +79,11 @@ func investigateWithPersona(ctx context.Context, history []lark.PrivateMessage) 
 	for i, j := 0, len(turns)-1; i < j; i, j = i+1, j-1 {
 		turns[i], turns[j] = turns[j], turns[i]
 	}
-	payload, _ := json.Marshal(map[string]any{"私聊对话": turns})
+	body := map[string]any{"对话": turns}
+	if isGroup && strings.TrimSpace(last.ChatName) != "" {
+		body["群名"] = cleanText(last.ChatName)
+	}
+	payload, _ := json.Marshal(body)
 	prompt := investigatePromptPrefix + string(payload)
 
 	runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)

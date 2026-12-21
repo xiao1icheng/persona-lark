@@ -50,7 +50,7 @@ esac`
 	}
 	t.Cleanup(func() { m.lock.Close() })
 	m.generate = func(context.Context, []lark.PrivateMessage) proposal {
-		return proposal{"我核实一下。", "测试依据"}
+		return proposal{Reply: "我核实一下。", Evidence: "测试依据"}
 	}
 	if err = m.scan(t.Context(), time.Now().Add(time.Minute)); err != nil {
 		t.Fatal(err)

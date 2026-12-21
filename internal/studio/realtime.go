@@ -221,7 +221,7 @@ func (s *Server) handleInboxPrefs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Action     string `json:"action"` // group_at_me | mute_sender | unmute_sender | mute_chat | unmute_chat | peer_tone
+		Action     string `json:"action"` // group_at_me | group_skip_at_all | group_focus_mode | focus_chat | unfocus_chat | auto_reply | auto_reply_notice | always_review_sender | remove_always_review_sender | mute_sender | unmute_sender | mute_chat | unmute_chat | peer_tone
 		Enabled    bool   `json:"enabled"`
 		SenderID   string `json:"sender_id"`
 		ChatID     string `json:"chat_id"`
@@ -245,6 +245,46 @@ func (s *Server) handleInboxPrefs(w http.ResponseWriter, r *http.Request) {
 		} else {
 			msg = "已关闭群聊 @我 拟稿确认"
 		}
+	case "group_skip_at_all":
+		err = s.Inbox.SetGroupSkipAtAll(req.Enabled)
+		if req.Enabled {
+			msg = "已开启过滤 @所有人 广播消息"
+		} else {
+			msg = "已关闭过滤 @所有人（群广播也会生成草稿）"
+		}
+	case "group_focus_mode":
+		err = s.Inbox.SetGroupFocusMode(req.Enabled)
+		if req.Enabled {
+			msg = "已切为仅核心群实时弹卡（其余群走定时/手动 /triage 汇总）"
+		} else {
+			msg = "已切为全部未静音群实时弹卡"
+		}
+	case "focus_chat":
+		err = s.Inbox.AddFocusChat(req.ChatID, req.Name)
+		msg = "已加入核心群白名单"
+	case "unfocus_chat":
+		err = s.Inbox.RemoveFocusChat(req.ChatID)
+		msg = "已移出核心群白名单"
+	case "auto_reply":
+		err = s.Inbox.SetAutoReply(req.Enabled)
+		if req.Enabled {
+			msg = "已开启私聊智能直回（红线兜底，群聊与必审联系人始终人工审核）"
+		} else {
+			msg = "已关闭私聊智能直回，恢复全人工确认"
+		}
+	case "auto_reply_notice":
+		err = s.Inbox.SetAutoReplyNotice(req.Enabled)
+		if req.Enabled {
+			msg = "已开启自动直回极简飞书留痕回执"
+		} else {
+			msg = "已关闭飞书留痕回执（仅 Studio 记录）"
+		}
+	case "always_review_sender":
+		err = s.Inbox.AddAlwaysReviewSender(req.SenderID, req.Name)
+		msg = "已加入必审联系人（绝不自动直回）"
+	case "remove_always_review_sender":
+		err = s.Inbox.RemoveAlwaysReviewSender(req.SenderID)
+		msg = "已移出必审联系人"
 	case "mute_sender":
 		err = s.Inbox.MuteSender(req.SenderID, req.Name)
 		msg = "已静音该联系人，后续不再生成草稿"
@@ -269,6 +309,23 @@ func (s *Server) handleInboxPrefs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": msg})
+}
+
+func (s *Server) handleInboxChats(w http.ResponseWriter, r *http.Request) {
+	if s.Inbox == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "disabled": true, "chats": []any{}})
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET required"})
+		return
+	}
+	chats, err := s.Inbox.ListKnownGroups(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": redact.Text(err.Error()), "chats": []any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "chats": chats})
 }
 
 func (s *Server) liveFingerprint() (ovSig, inboxSig, logSig string) {

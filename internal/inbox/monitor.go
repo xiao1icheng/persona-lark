@@ -26,6 +26,8 @@ type Draft struct {
 	Key, Chat, Source, Hash, Name, Preview, Reply, Card, Status, Evidence string
 	SenderID                                                              string    `json:",omitempty"`
 	ChatType                                                              string    `json:",omitempty"` // p2p | group
+	ChatName                                                              string    `json:",omitempty"`
+	AutoReason                                                            string    `json:",omitempty"`
 	Attachments                                                           []string  `json:",omitempty"`
 	Created                                                               time.Time
 	SnoozeUntil                                                           time.Time `json:",omitempty"`
@@ -33,14 +35,21 @@ type Draft struct {
 	TierOffset                                                            int       `json:",omitempty"`
 }
 type state struct {
-	Owner, Profile string
-	Start, Cursor  time.Time
-	Drafts         map[string]Draft
-	GetHandled     map[string]time.Time `json:",omitempty"`
-	Paused         bool                 `json:",omitempty"`
-	GroupAtMe      bool                 `json:",omitempty"`
-	MutedSenders   map[string]string    `json:",omitempty"`
-	MutedChats     map[string]string    `json:",omitempty"`
+	Owner, Profile      string
+	Start, Cursor       time.Time
+	Drafts              map[string]Draft
+	GetHandled          map[string]time.Time `json:",omitempty"`
+	Paused              bool                 `json:",omitempty"`
+	GroupAtMe           bool                 `json:",omitempty"`
+	GroupSkipAtAll      *bool                `json:",omitempty"` // nil defaults to true
+	GroupFocusMode      bool                 `json:",omitempty"` // true = only FocusChats get real-time cards
+	FocusChats          map[string]string    `json:",omitempty"` // chat_id -> group name
+	AutoReply           bool                 `json:",omitempty"` // smart auto-reply for low-risk P2P DMs
+	AutoReplyNotice     *bool                `json:",omitempty"` // nil defaults to true
+	AlwaysReviewSenders map[string]string    `json:",omitempty"` // open_id (or name) -> display name
+	AutoReplyLog        map[string]time.Time `json:",omitempty"` // chat_id -> last auto-reply timestamp
+	MutedSenders        map[string]string    `json:",omitempty"`
+	MutedChats          map[string]string    `json:",omitempty"`
 }
 type deferredChat struct {
 	msgID     string
@@ -134,26 +143,59 @@ func Open(ctx context.Context, home, profile string) (*Monitor, error) {
 	style := openStyleStore(resolveStylePath(home))
 	todos := openTodoStore(filepath.Join(home, "todos.json"))
 	m := &Monitor{
-		path:        filepath.Join(home, "inbox.json"),
-		cli:         lark.NewCLIClient("", profile),
-		deferred:    map[string]deferredChat{},
-		style:       style,
-		todos:       todos,
-		investigate: investigateWithPersona,
-		generate: func(ctx context.Context, history []lark.PrivateMessage) proposal {
-			peerID := ""
-			if len(history) > 0 {
-				peerID = history[0].Sender.ID
+		path:     filepath.Join(home, "inbox.json"),
+		cli:      lark.NewCLIClient("", profile),
+		deferred: map[string]deferredChat{},
+		style:    style,
+		todos:    todos,
+	}
+	m.investigate = func(ctx context.Context, history []lark.PrivateMessage) (string, error) {
+		return investigateWithPersonaForOwner(ctx, history, m.data.Owner)
+	}
+	m.generate = func(ctx context.Context, history []lark.PrivateMessage) proposal {
+		peerID, senderName, chatType, chatID := "", "", "p2p", ""
+		if len(history) > 0 {
+			peerID = history[0].Sender.ID
+			senderName = history[0].Sender.Name
+			if history[0].Type != "" {
+				chatType = history[0].Type
 			}
-			return generateWithStyle(ctx, history, style.PromptContextForPeer(peerID))
-		},
-		redraft: func(ctx context.Context, history []lark.PrivateMessage, opts RedraftOpts) proposal {
-			peerID := ""
-			if len(history) > 0 {
-				peerID = history[0].Sender.ID
+			chatID = history[0].Chat
+		}
+		allowAuto := false
+		m.mu.Lock()
+		ownerID := m.data.Owner
+		if m.data.AutoReply && chatType == "p2p" {
+			recentAuto := 0
+			if t, ok := m.data.AutoReplyLog[chatID]; ok && time.Since(t) < 10*time.Minute {
+				recentAuto = 1
 			}
-			return generateWithOpts(ctx, history, style.PromptContextForPeer(peerID), opts)
-		},
+			var attachments []string
+			if len(history) > 0 {
+				_, refs := lark.ParseMediaRefs(history[0].Kind, history[0].Content)
+				if len(refs) > 0 {
+					attachments = []string{"media"}
+				}
+			}
+			if ok, _ := precheckAutoEligible(chatType, peerID, senderName, attachments, history, m.data.AlwaysReviewSenders, recentAuto); ok {
+				allowAuto = true
+			}
+		}
+		m.mu.Unlock()
+		return generateWithOpts(ctx, history, style.PromptContextForPeer(peerID), RedraftOpts{
+			OwnerID:   ownerID,
+			AllowAuto: allowAuto,
+		})
+	}
+	m.redraft = func(ctx context.Context, history []lark.PrivateMessage, opts RedraftOpts) proposal {
+		peerID := ""
+		if len(history) > 0 {
+			peerID = history[0].Sender.ID
+		}
+		if opts.OwnerID == "" {
+			opts.OwnerID = m.data.Owner
+		}
+		return generateWithOpts(ctx, history, style.PromptContextForPeer(peerID), opts)
 	}
 	owner, err := m.cli.User(ctx)
 	if err != nil {
@@ -189,8 +231,20 @@ func Open(ctx context.Context, home, profile string) (*Monitor, error) {
 	if m.data.MutedChats == nil {
 		m.data.MutedChats = map[string]string{}
 	}
+	if m.data.FocusChats == nil {
+		m.data.FocusChats = map[string]string{}
+	}
+	if m.data.AlwaysReviewSenders == nil {
+		m.data.AlwaysReviewSenders = map[string]string{}
+	}
+	if m.data.AutoReplyLog == nil {
+		m.data.AutoReplyLog = map[string]time.Time{}
+	}
 	if os.Getenv("STUDIO_INBOX_GROUP_AT_ME") == "1" {
 		m.data.GroupAtMe = true
+	}
+	if os.Getenv("STUDIO_INBOX_AUTO_REPLY") == "1" {
+		m.data.AutoReply = true
 	}
 	if os.Getenv("STUDIO_INBOX_SIMPLE") == "1" {
 		m.simpleSince = time.Now()
@@ -298,10 +352,25 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 	}
 	m.mu.Lock()
 	groupAtMe := m.data.GroupAtMe
+	skipAtAll := m.groupSkipAtAllLocked()
+	groupFocusMode := m.data.GroupFocusMode
 	m.mu.Unlock()
 	if groupAtMe {
 		if gmsgs, gerr := m.cli.SearchGroupAtMe(ctx, start, now); gerr == nil {
-			msgs = append(msgs, gmsgs...)
+			for _, gm := range gmsgs {
+				if skipAtAll && gm.IsAtAll(m.data.Owner) {
+					continue
+				}
+				if groupFocusMode {
+					m.mu.Lock()
+					allowed := m.isGroupAllowedRealtimeLocked(gm.Chat)
+					m.mu.Unlock()
+					if !allowed {
+						continue
+					}
+				}
+				msgs = append(msgs, gm)
+			}
 		} else {
 			log.Print("群聊 @我 检索跳过（可能缺少群消息搜索权限或网络抖动）")
 		}
@@ -321,6 +390,10 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 			d.Status = "已过期，未发送"
 			m.data.Drafts[k] = d
 		}
+		if d.Status == "pending" && d.ChatType == "group" && d.Chat != "" {
+			// Owner replies in groups do not carry --is-at-me, so recheck pending group chats to clear cards promptly.
+			chats[d.Chat] = true
+		}
 		if now.Sub(d.Created) > 25*time.Hour && (d.Status != "snoozed" || d.SnoozeUntil.IsZero() || !now.Before(d.SnoozeUntil)) {
 			delete(m.data.Drafts, k)
 		}
@@ -328,6 +401,12 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 	for _, msg := range msgs {
 		isAllowedType := msg.Type == "p2p" || (groupAtMe && msg.Type == "group")
 		if !isAllowedType || msg.Deleted || msg.Sender.Type != "user" || !strings.HasPrefix(msg.Sender.ID, "ou_") || !strings.HasPrefix(msg.ID, "om_") || !strings.HasPrefix(msg.Chat, "oc_") {
+			continue
+		}
+		if msg.Type == "group" && skipAtAll && msg.IsAtAll(m.data.Owner) {
+			continue
+		}
+		if msg.Type == "group" && groupFocusMode && !m.isGroupAllowedRealtimeLocked(msg.Chat) {
 			continue
 		}
 		if m.isMutedLocked(msg.Chat, msg.Sender.ID) {
@@ -380,6 +459,11 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 			delete(m.data.GetHandled, id)
 		}
 	}
+	for cid, t := range m.data.AutoReplyLog {
+		if now.Sub(t) > 24*time.Hour {
+			delete(m.data.AutoReplyLog, cid)
+		}
+	}
 	m.data.Cursor = now
 	return m.save()
 }
@@ -389,7 +473,24 @@ func (m *Monitor) prepare(ctx context.Context, chat string, msgs []lark.PrivateM
 }
 
 func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.PrivateMessage, now time.Time) error {
-	history, err := m.cli.Recent(ctx, chat)
+	chatTypeHint := "p2p"
+	for i := range msgs {
+		if msgs[i].Chat == chat && msgs[i].Type == "group" {
+			chatTypeHint = "group"
+			break
+		}
+	}
+	if chatTypeHint != "group" {
+		m.mu.Lock()
+		for _, d := range m.data.Drafts {
+			if d.Chat == chat && d.ChatType == "group" && d.Status == "pending" {
+				chatTypeHint = "group"
+				break
+			}
+		}
+		m.mu.Unlock()
+	}
+	history, err := m.cli.RecentFor(ctx, chat, chatTypeHint)
 	if err != nil {
 		return err
 	}
@@ -421,11 +522,44 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 		}
 		return saveErr
 	}
+	// In a group chat, the owner may have replied and another colleague spoke afterward.
+	// Mark any older pending draft resolved if an owner reply sits newer than that draft's source.
+	if chatTypeHint == "group" {
+		type ownerPair struct {
+			draft Draft
+			reply lark.PrivateMessage
+		}
+		var resolved []ownerPair
+		m.mu.Lock()
+		changed := false
+		for id, d := range m.data.Drafts {
+			if d.Chat == chat && d.Status == "pending" {
+				if ownMsg, ok := ownerRepliedSince(d, history, m.data.Owner); ok {
+					d.Status = "你已回复，未代发"
+					m.data.Drafts[id] = d
+					changed = true
+					resolved = append(resolved, ownerPair{d, ownMsg})
+					if d.Card != "" {
+						_ = m.cli.PatchCard(ctx, d.Card, cards.PrivateReply(d.Name, "", d.Reply, d.Key, d.Status))
+					}
+				}
+			}
+		}
+		if changed {
+			_ = m.save()
+		}
+		m.mu.Unlock()
+		for _, p := range resolved {
+			m.style.RecordOwnerReply(p.draft, p.reply)
+		}
+	}
 	m.mu.Lock()
 	groupAtMe := m.data.GroupAtMe
-	muted := m.isMutedLocked(chat, last.Sender.ID)
+	skipAtAll := m.groupSkipAtAllLocked()
+	groupFocusMode := m.data.GroupFocusMode
+	mutedChat := m.isMutedLocked(chat, "")
 	m.mu.Unlock()
-	if muted {
+	if mutedChat {
 		m.mu.Lock()
 		delete(m.deferred, chat)
 		m.mu.Unlock()
@@ -433,6 +567,7 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 	}
 	matchIdx := -1
 	var matchedMsg *lark.PrivateMessage
+	m.mu.Lock()
 	for idx, cand := range history {
 		if cand.Sender.ID == m.data.Owner {
 			break // owner already replied newer than any older @me in this chat
@@ -443,7 +578,22 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 			if idx > 0 && v.Type != "group" {
 				continue // P2P always requires latest message; group @me allows newer chatter by others
 			}
+			if v.Type == "group" && skipAtAll && v.IsAtAll(m.data.Owner) {
+				continue
+			}
+			if v.Type == "group" && groupFocusMode && !m.isGroupAllowedRealtimeLocked(v.Chat) {
+				continue
+			}
 			if allowedType && v.Sender.Type == "user" && strings.HasPrefix(v.ID, "om_") && v.ID == cand.ID && v.Chat == chat && v.Sender.ID == cand.Sender.ID && strings.HasPrefix(v.Sender.ID, "ou_") && !v.Deleted {
+				if m.isMutedLocked(chat, cand.Sender.ID) {
+					continue
+				}
+				// For group chats, skip already-drafted @me messages so another colleague's @me in the same scan is not dropped.
+				if v.Type == "group" {
+					if _, already := m.data.Drafts[cand.ID]; already {
+						continue
+					}
+				}
 				matchIdx = idx
 				matchedMsg = v
 				break
@@ -453,6 +603,7 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 			break
 		}
 	}
+	m.mu.Unlock()
 	if matchIdx > 0 {
 		history = history[matchIdx:]
 		last = history[0]
@@ -466,6 +617,11 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 	chatType := matchedMsg.Type
 	if chatType == "" {
 		chatType = "p2p"
+	}
+	chatName := strings.TrimSpace(matchedMsg.ChatName)
+	history[0].Type = chatType
+	if chatName != "" {
+		history[0].ChatName = chatName
 	}
 	m.mu.Lock()
 	_, exists := m.data.Drafts[last.ID]
@@ -525,10 +681,13 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 			simple = ""
 		}
 	}
-	for i, msg := range history {
-		if msg.Sender.ID != last.Sender.ID && msg.Sender.ID != m.data.Owner {
-			history = history[:i]
-			break
+	// Preserve multi-person context for group chats; keep strict 2-party truncation for P2P.
+	if chatType != "group" {
+		for i, msg := range history {
+			if msg.Sender.ID != last.Sender.ID && msg.Sender.ID != m.data.Owner {
+				history = history[:i]
+				break
+			}
 		}
 	}
 	// Enrich multimodal attachments & merge_forward messages (read-only, redacted).
@@ -564,7 +723,7 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 	}
 	var draft proposal
 	if simple != "" {
-		draft = proposal{simple, "独立寒暄或致谢。"}
+		draft = proposal{Reply: simple, Evidence: "独立寒暄或致谢。", AutoSafe: true, AutoWhy: "独立寒暄或致谢", ModelTier: "courtesy"}
 	} else {
 		draft = m.generate(ctx, history)
 	}
@@ -581,7 +740,11 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 	}
 	displayName := name
 	if chatType == "group" {
-		displayName = "[群聊@我] " + name
+		if chatName != "" {
+			displayName = fmt.Sprintf("[群·%s] %s", clipRunes(chatName, 18), name)
+		} else {
+			displayName = "[群聊@我] " + name
+		}
 	}
 	preview := burstPreview(history)
 	d := Draft{
@@ -589,6 +752,7 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 		Name:        displayName,
 		SenderID:    last.Sender.ID,
 		ChatType:    chatType,
+		ChatName:    chatName,
 		Attachments: attachments,
 		Chat:        chat,
 		Source:      last.ID,
@@ -605,7 +769,7 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 		cardStatus = d.Status
 	}
 	if simple == "" && hasModelDrafter() {
-		current, e := m.cli.Recent(ctx, chat)
+		current, e := m.cli.RecentFor(ctx, chat, chatType)
 		if e != nil {
 			return e
 		}
@@ -625,9 +789,51 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 		d.Evidence = "自动回复 · 仅独立寒暄或致谢。"
 		return m.sendLocked(ctx, &d, "已自动回复")
 	}
+	// Smart auto-reply for low-risk P2P DMs (strictly enforced by deterministic hard red-lines).
+	if m.data.AutoReply && chatType == "p2p" && draft.Reply != "" {
+		recentAuto := 0
+		if lastAt, ok := m.data.AutoReplyLog[chat]; ok && time.Since(lastAt) < 10*time.Minute {
+			recentAuto = 1
+		}
+		if autoOK, blockWhy := canAutoSend(d, draft, history, m.data.AlwaysReviewSenders, recentAuto); autoOK {
+			why := strings.TrimSpace(draft.AutoWhy)
+			if why == "" {
+				why = "低风险常规私聊"
+			}
+			d.AutoReason = why
+			d.Evidence = strings.TrimSpace(d.Evidence + "\n· 智能直回：" + why)
+			for id, prev := range m.data.Drafts {
+				if prev.Chat == chat && prev.Status == "pending" {
+					prev.Status = "新消息已到，草稿失效"
+					m.data.Drafts[id] = prev
+					if prev.Card != "" {
+						_ = m.cli.PatchCard(ctx, prev.Card, cards.PrivateReply(prev.Name, "", prev.Reply, prev.Key, prev.Status))
+					}
+				}
+			}
+			if m.data.AutoReplyLog == nil {
+				m.data.AutoReplyLog = map[string]time.Time{}
+			}
+			m.data.AutoReplyLog[chat] = time.Now()
+			if err := m.sendLocked(ctx, &d, "已自动直回"); err != nil {
+				return err
+			}
+			if d.Status == "已自动直回" && m.autoReplyNoticeLocked() {
+				oneLinePrev := clipRunes(strings.ReplaceAll(strings.TrimSpace(d.Preview), "\n", " "), 80)
+				notice := fmt.Sprintf("🤖 已自动直回【%s】（%s）\n对方：%s\n回复：%s\n如需补充或撤回请直接看原聊天；发 /inbox 可随时关停。", d.Name, why, oneLinePrev, clipRunes(d.Reply, 160))
+				_, _ = m.cli.PrivateNotice(ctx, m.data.Owner, "autonotice-"+d.Key, notice)
+			}
+			return nil
+		} else if blockWhy != "" {
+			d.Evidence = strings.TrimSpace(d.Evidence + "\n· 转人工审核：" + blockWhy)
+		}
+	}
 	var supersededIDs []string
 	for id, prev := range m.data.Drafts {
 		if prev.Chat == chat && prev.Status == "pending" {
+			if chatType == "group" && prev.SenderID != "" && prev.SenderID != last.Sender.ID {
+				continue // in groups, do not wipe another colleague's pending @me draft
+			}
 			prev.Status = "新消息已到，草稿失效"
 			m.data.Drafts[id] = prev
 			supersededIDs = append(supersededIDs, prev.Source)
@@ -679,17 +885,62 @@ func (m *Monitor) card(ctx context.Context, ev map[string]any) {
 		return
 	}
 	switch action.Action {
-	case "inbox_pause", "inbox_resume":
-		_ = m.SetPaused(action.Action == "inbox_pause")
+	case "inbox_pause", "inbox_resume", "inbox_group_on", "inbox_group_off", "inbox_auto_on", "inbox_auto_off":
+		switch action.Action {
+		case "inbox_pause", "inbox_resume":
+			_ = m.SetPaused(action.Action == "inbox_pause")
+		case "inbox_group_on", "inbox_group_off":
+			_ = m.SetGroupAtMe(action.Action == "inbox_group_on")
+		case "inbox_auto_on", "inbox_auto_off":
+			_ = m.SetAutoReply(action.Action == "inbox_auto_on")
+		}
 		s := m.StatusSummary()
-		_ = m.cli.PatchCard(ctx, id, cards.InboxStatusCard(
-			s.Paused, s.Pending, s.Snoozed, s.Learning.DebounceSec, s.Learning.CoalescedSaved, s.Learning.ExamplesCount, s.Learning.AdoptionRatePct,
-		))
+		_ = m.cli.PatchCard(ctx, id, cards.InboxStatusCardEx(cards.InboxStatusMeta{
+			Paused:            s.Paused,
+			Pending:           s.Pending,
+			Snoozed:           s.Snoozed,
+			DebounceSec:       s.Learning.DebounceSec,
+			Coalesced:         s.Learning.CoalescedSaved,
+			Samples:           s.Learning.ExamplesCount,
+			AdoptionPct:       s.Learning.AdoptionRatePct,
+			GroupAtMe:         s.GroupAtMe,
+			GroupSkipAtAll:    s.GroupSkipAtAll,
+			GroupFocusMode:    s.GroupFocusMode,
+			FocusChatsCount:   s.FocusChatsCount,
+			AutoReply:         s.AutoReply,
+			AutoReplyNotice:   s.AutoReplyNotice,
+			AlwaysReviewCount: s.AlwaysReviewCount,
+		}))
 	case "complete_todo":
 		if action.TodoID != "" {
 			_ = m.CompleteTodo(ctx, action.TodoID, action.Source)
 		}
 	}
+}
+
+func (m *Monitor) groupSkipAtAllLocked() bool {
+	if m.data.GroupSkipAtAll == nil {
+		return true
+	}
+	return *m.data.GroupSkipAtAll
+}
+
+func (m *Monitor) autoReplyNoticeLocked() bool {
+	if m.data.AutoReplyNotice == nil {
+		return true
+	}
+	return *m.data.AutoReplyNotice
+}
+
+func (m *Monitor) isGroupAllowedRealtimeLocked(chatID string) bool {
+	if !m.data.GroupFocusMode {
+		return true
+	}
+	if chatID == "" || len(m.data.FocusChats) == 0 {
+		return false
+	}
+	_, ok := m.data.FocusChats[chatID]
+	return ok
 }
 
 func (m *Monitor) isMutedLocked(chatID, senderID string) bool {
@@ -710,6 +961,10 @@ func (m *Monitor) Snapshot() any {
 	m.mu.Lock()
 	paused := m.data.Paused
 	groupAtMe := m.data.GroupAtMe
+	groupSkipAtAll := m.groupSkipAtAllLocked()
+	groupFocusMode := m.data.GroupFocusMode
+	autoReply := m.data.AutoReply
+	autoReplyNotice := m.autoReplyNoticeLocked()
 	mutedSenders := make(map[string]string, len(m.data.MutedSenders))
 	for k, v := range m.data.MutedSenders {
 		mutedSenders[k] = v
@@ -717,6 +972,14 @@ func (m *Monitor) Snapshot() any {
 	mutedChats := make(map[string]string, len(m.data.MutedChats))
 	for k, v := range m.data.MutedChats {
 		mutedChats[k] = v
+	}
+	focusChats := make(map[string]string, len(m.data.FocusChats))
+	for k, v := range m.data.FocusChats {
+		focusChats[k] = v
+	}
+	alwaysReview := make(map[string]string, len(m.data.AlwaysReviewSenders))
+	for k, v := range m.data.AlwaysReviewSenders {
+		alwaysReview[k] = v
 	}
 	var list []Draft
 	for _, d := range m.data.Drafts {
@@ -727,16 +990,22 @@ func (m *Monitor) Snapshot() any {
 	m.mu.Unlock()
 	slices.SortFunc(list, func(a, b Draft) int { return b.Created.Compare(a.Created) })
 	return map[string]any{
-		"drafts":        list,
-		"warning":       warning,
-		"cursor":        cursor,
-		"paused":        paused,
-		"group_at_me":   groupAtMe,
-		"muted_senders": mutedSenders,
-		"muted_chats":   mutedChats,
-		"peer_tones":    m.style.PeerTonesMap(),
-		"todos":         m.todos.ListOpen(),
-		"learning":      m.style.Summary(int(debounceWindow() / time.Second)),
+		"drafts":                list,
+		"warning":               warning,
+		"cursor":                cursor,
+		"paused":                paused,
+		"group_at_me":           groupAtMe,
+		"group_skip_at_all":     groupSkipAtAll,
+		"group_focus_mode":      groupFocusMode,
+		"focus_chats":           focusChats,
+		"auto_reply":            autoReply,
+		"auto_reply_notice":     autoReplyNotice,
+		"always_review_senders": alwaysReview,
+		"muted_senders":         mutedSenders,
+		"muted_chats":           mutedChats,
+		"peer_tones":            m.style.PeerTonesMap(),
+		"todos":                 m.todos.ListOpen(),
+		"learning":              m.style.Summary(int(debounceWindow() / time.Second)),
 	}
 }
 

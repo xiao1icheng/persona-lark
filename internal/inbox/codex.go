@@ -31,10 +31,22 @@ const draftRules = `你只为一名同事拟一条 Lark 私聊回复，直接输
 按时间顺序读双方消息，优先回应对方最后一轮真实用意，结合紧接着的上文解决简称、指代、更正和连续提问。换话题就放下旧话题。跟随对方语言，语气自然平等有礼，不要客服套话。普通接话一句即可，玩笑自然回应。对方在反馈进度就致谢，正在复核不代表完成。对方明确暂停就确认暂停。已有材料不再索要，没编号不追问编号。多件事放在一条里逐项回答。
 只有聊天明确提及的情况和提供的核实材料可以作为依据。分清对方自述、我方说过的事实与独立验证，不能声称自己查过、读过附件、处理过或执行过操作。不能编造个人状况、日期、计划或金额。不把用户要求写成我的承诺。不要代我确认放行、批准、授权、答应排期或要求对方执行变更。线上写入、配置、权限、资金操作必须另行审核。不要透露凭证、隐私或无关的内部资料。缺证据时只说能确认的部分，必要时只问具体缺项。如提供本地历史回复风格参考，只借鉴简洁度与语气习惯，严禁复用其中的旧事实，且不得覆盖上述安全规则。不能安全拟稿时只输出 SKIP。`
 
+const groupDraftAddon = `本条为 Lark 群聊中 @我 的消息，系统会自动直接引用回复原消息。请直接输出回复正文，不要加 @人名 前缀，结合群内前文准确理解上下文，绝对不要把其他群成员的话当成“我”说的话。`
+
+const autoGradeDirective = `
+【自动直回分级把控】
+本条私聊已通过初步低风险预检，请你在拟稿同时独立判断是否适合直接回复同事（拿不准一律选 REVIEW）：
+- 第一行严格输出 [AUTO: <10字内原因>]，换行后再输出正文：仅当本条属于明确低风险日常对话（寒暄致谢、简单收到/已知晓、礼貌索要缺失单号或信息、或有明确只读核实材料支撑的纯事实回答），完全不涉及排期承诺、拍板审批、金额财务、权限变更、生产操作、私人实时行程或复杂人际拿捏，直接发给同事毫无风险时使用。
+- 第一行严格输出 [REVIEW: <10字内原因>]，换行后再输出正文：凡有任何不确定、需要负责人亲自确认/拍板/拿捏语气、或对方在追问复杂业务细节时必须选 REVIEW。
+示例：
+[AUTO: 常规收到回复]
+好的收到，我稍后看一下。`
+
 var (
 	privateData = regexp.MustCompile("(?i)https?://[^\\s]+|[a-z0-9._%+-]+@[a-z0-9.-]+|[a-zA-Z0-9._-]+@[^\\s]+|(?:[0-9][ -]?){11,}|(?:[0-9]{1,3}\\.){3}[0-9]{1,3}|[a-z0-9_-]{32,}|(?:img|file)_v[0-9]+_[^\\s)]+")
 	credential  = regexp.MustCompile("(?i)密码|密钥|口令|验证码|令牌|私钥|token|password|passwd|api.?key|secret|bearer |BEGIN .*PRIVATE KEY|otp\\b")
 	thinkBlock  = regexp.MustCompile(`(?s)<think>.*?</think>`)
+	autoTagRe   = regexp.MustCompile(`^\[(AUTO|REVIEW)(?::|：)\s*([^\]]+)\]\s*$`)
 )
 
 type draftStatus int
@@ -46,9 +58,34 @@ const (
 )
 
 type tierResult struct {
-	reply  string
-	label  string
-	status draftStatus
+	reply    string
+	label    string
+	status   draftStatus
+	autoSafe bool
+	autoWhy  string
+}
+
+func speakerLabel(m, last lark.PrivateMessage, ownerID string, isGroup bool) string {
+	if !isGroup {
+		if m.Sender.ID != last.Sender.ID {
+			return "我"
+		}
+		return "对方"
+	}
+	if ownerID != "" && m.Sender.ID == ownerID {
+		return "我"
+	}
+	name := strings.TrimSpace(m.Sender.Name)
+	if name == "" {
+		if m.Sender.ID == last.Sender.ID {
+			return "对方(@我)"
+		}
+		return "群成员"
+	}
+	if m.Sender.ID == last.Sender.ID {
+		return name + "(@我)"
+	}
+	return name
 }
 
 // drafterChain parses STUDIO_INBOX_DRAFTER:
@@ -109,27 +146,56 @@ func validateDraftReply(raw string) (string, draftStatus) {
 	if reply == "SKIP" || strings.HasPrefix(reply, "SKIP\n") || strings.HasPrefix(reply, "SKIP ") {
 		return "", draftSkip
 	}
-	if len(reply) > 4000 || strings.Contains(reply, "老大") || strings.Contains(reply, "SKIP") || strings.Contains(reply, "[已隐藏]") || credential.MatchString(reply) || cleanText(reply) != reply {
+	if len(reply) > 4000 || strings.Contains(reply, "老大") || strings.Contains(reply, "SKIP") || strings.Contains(reply, "[已隐藏]") || strings.Contains(reply, "[AUTO") || strings.Contains(reply, "[REVIEW") || credential.MatchString(reply) || cleanText(reply) != reply {
 		return "", draftRetryNext
 	}
 	return reply, draftOK
 }
 
+// parseDraftOutput parses optional first-line [AUTO: reason] / [REVIEW: reason] tags when allowAuto is true.
+// Always fails closed: missing or malformed tags never grant autoSafe=true.
+func parseDraftOutput(raw string, allowAuto bool) (reply string, autoSafe bool, autoWhy string, st draftStatus) {
+	trimmed := strings.TrimSpace(raw)
+	if !allowAuto {
+		r, s := validateDraftReply(trimmed)
+		return r, false, "", s
+	}
+	first, rest, hasNewline := strings.Cut(trimmed, "\n")
+	if m := autoTagRe.FindStringSubmatch(strings.TrimSpace(first)); len(m) == 3 && hasNewline {
+		r, s := validateDraftReply(rest)
+		if s != draftOK {
+			return "", false, "", s
+		}
+		why := clipRunes(strings.TrimSpace(redact.Text(m[2])), 40)
+		return r, m[1] == "AUTO", why, draftOK
+	}
+	r, s := validateDraftReply(trimmed)
+	return r, false, "", s
+}
+
 func (a analyst) chainDraft(ctx context.Context, h []lark.PrivateMessage, chain []string) proposal {
-	blocked := proposal{"", "未生成可发送的草稿，请手动处理"}
+	blocked := proposal{Reply: "", Evidence: "未生成可发送的草稿，请手动处理"}
 	if len(h) == 0 || len(chain) == 0 {
 		return blocked
 	}
 	last := h[0]
 	if credential.MatchString(last.Content) || sensitive.MatchString(last.Content) || len(last.Content) > 12000 || last.Kind != "text" && last.Kind != "post" {
-		return proposal{"", "敏感信息、附件或过长内容未交给模型，请手动处理"}
+		return proposal{Reply: "", Evidence: "敏感信息、附件或过长内容未交给模型，请手动处理"}
 	}
+	isGroup := last.Type == "group"
 	type turn struct{ Speaker, Text string }
 	var turns []turn
+	var kept []lark.PrivateMessage
 	omitted := 0
 	size := 0
 	for i, m := range h {
-		if i >= 12 || m.Chat != last.Chat || m.Deleted || m.Sender.Agent || m.Kind != "text" && m.Kind != "post" && m.Kind != "file" && m.Kind != "image" || i > 0 && (!within(last, m, 30*time.Minute) || !within(h[i-1], m, 30*time.Minute)) || sensitive.MatchString(m.Content) || credential.MatchString(m.Content) {
+		if i >= 12 || m.Chat != last.Chat || m.Deleted || m.Kind != "text" && m.Kind != "post" && m.Kind != "file" && m.Kind != "image" || i > 0 && (!within(last, m, 30*time.Minute) || !within(h[i-1], m, 30*time.Minute)) || sensitive.MatchString(m.Content) || credential.MatchString(m.Content) {
+			break
+		}
+		if m.Sender.Agent {
+			if isGroup && i > 0 {
+				continue
+			}
 			break
 		}
 		s := cleanText(m.Content)
@@ -141,11 +207,9 @@ func (a analyst) chainDraft(ctx context.Context, h []lark.PrivateMessage, chain 
 		if size > 18000 {
 			break
 		}
-		role := "对方"
-		if m.Sender.ID != last.Sender.ID {
-			role = "我"
-		}
+		role := speakerLabel(m, last, a.opts.OwnerID, isGroup)
 		turns = append(turns, turn{role, s})
+		kept = append(kept, m)
 	}
 	if len(turns) == 0 {
 		return blocked
@@ -155,10 +219,10 @@ func (a analyst) chainDraft(ctx context.Context, h []lark.PrivateMessage, chain 
 	}
 
 	// Optional pluggable local read-only evidence hook. Models cannot supply query arguments.
-	ext := a.runEvidenceHook(ctx, h[:len(turns)])
+	ext := a.runEvidenceHook(ctx, kept)
 	if ext.Direct && ext.Reply != "" && ext.Evidence != "" {
 		if reply, st := validateDraftReply(ext.Reply); st == draftOK {
-			return proposal{reply, ext.Evidence}
+			return proposal{Reply: reply, Evidence: ext.Evidence, ModelTier: "hook"}
 		}
 	}
 	proof, facts := "", ""
@@ -174,11 +238,22 @@ func (a analyst) chainDraft(ctx context.Context, h []lark.PrivateMessage, chain 
 		}
 	}
 	payload := map[string]any{"对话": turns, "核实材料": cleanText(proof), "本地规则参考稿（只提取相关事实）": facts}
+	if isGroup && strings.TrimSpace(last.ChatName) != "" {
+		payload["群名"] = cleanText(last.ChatName)
+	}
 	if !a.style.Empty() {
 		payload["本地历史回复风格参考（仅模仿简洁度与口吻，严禁复述旧业务事实）"] = a.style
 	}
 	payloadBytes, _ := json.Marshal(payload)
-	prompt := draftRules + "\n" + string(payloadBytes)
+	rules := draftRules
+	if isGroup {
+		rules = rules + "\n" + groupDraftAddon
+	}
+	allowAuto := a.opts.AllowAuto && !isGroup
+	if allowAuto {
+		rules = rules + "\n" + autoGradeDirective
+	}
+	prompt := rules + "\n" + string(payloadBytes)
 
 	var skippedTiers []string
 	for _, tier := range chain {
@@ -188,11 +263,11 @@ func (a analyst) chainDraft(ctx context.Context, h []lark.PrivateMessage, chain 
 		var res tierResult
 		switch tier {
 		case "codex":
-			res = a.runCodexTier(ctx, prompt)
+			res = a.runCodexTier(ctx, prompt, allowAuto)
 		case "gemini":
-			res = a.runGeminiTier(ctx, prompt)
+			res = a.runGeminiTier(ctx, prompt, allowAuto)
 		case "glm":
-			res = a.runGLMTier(ctx, prompt)
+			res = a.runGLMTier(ctx, prompt, allowAuto)
 		case "qwen":
 			res = a.runQwenTier(ctx, string(payloadBytes))
 		default:
@@ -211,7 +286,11 @@ func (a analyst) chainDraft(ctx context.Context, h []lark.PrivateMessage, chain 
 					label += fmt.Sprintf("（由 %s 降级）", strings.Join(skippedTiers, "→"))
 				}
 			}
-			note := fmt.Sprintf("%s · 同一私聊 %d 条 · 仅拟稿", label, len(turns))
+			scopeLabel := "同一私聊"
+			if isGroup {
+				scopeLabel = "同一群聊"
+			}
+			note := fmt.Sprintf("%s · %s %d 条 · 仅拟稿", label, scopeLabel, len(turns))
 			if omitted > 0 {
 				note += fmt.Sprintf(" · 含 %d 条附件占位，未读取原件", omitted)
 			}
@@ -223,7 +302,13 @@ func (a analyst) chainDraft(ctx context.Context, h []lark.PrivateMessage, chain 
 			if productionChange.MatchString(last.Content) {
 				note += "\n线上操作须另行审核，确认只发送文字。"
 			}
-			return proposal{res.reply, note}
+			return proposal{
+				Reply:     res.reply,
+				Evidence:  note,
+				AutoSafe:  res.autoSafe && allowAuto && tier != "qwen",
+				AutoWhy:   res.autoWhy,
+				ModelTier: tier,
+			}
 		}
 		skippedTiers = append(skippedTiers, tier)
 	}
@@ -245,7 +330,7 @@ func safeSubprocessEnv(home, tmpDir string, extra ...string) []string {
 	return append(env, extra...)
 }
 
-func (a analyst) runCodexTier(ctx context.Context, prompt string) tierResult {
+func (a analyst) runCodexTier(ctx context.Context, prompt string, allowAuto bool) tierResult {
 	studioHome := strings.TrimSpace(os.Getenv("PERSONA_LARK_STUDIO_HOME"))
 	if studioHome == "" && a.home != "" {
 		studioHome = filepath.Join(a.home, ".persona-lark-studio")
@@ -256,13 +341,13 @@ func (a analyst) runCodexTier(ctx context.Context, prompt string) tierResult {
 	pool := codexpool.OpenWithUserHome(studioHome, a.home, config.CodexPoolConfig{AutoDiscover: true})
 	candidates := pool.SelectOrdered(time.Now().UTC(), false)
 	if len(candidates) == 0 {
-		return a.runCodexOnce(ctx, prompt, "", "")
+		return a.runCodexOnce(ctx, prompt, "", "", allowAuto)
 	}
 	for idx, acc := range candidates {
 		if ctx.Err() != nil {
 			break
 		}
-		res, diagText := a.runCodexOnceWithDiag(ctx, prompt, acc.Home, acc.Label)
+		res, diagText := a.runCodexOnceWithDiag(ctx, prompt, acc.Home, acc.Label, allowAuto)
 		if res.status == draftOK || res.status == draftSkip {
 			_ = pool.RecordSuccess(acc.ID, time.Now().UTC())
 			if idx > 0 && res.status == draftOK && acc.Label != "" {
@@ -275,12 +360,12 @@ func (a analyst) runCodexTier(ctx context.Context, prompt string) tierResult {
 	return tierResult{status: draftRetryNext}
 }
 
-func (a analyst) runCodexOnce(ctx context.Context, prompt, codexHome, _ string) tierResult {
-	res, _ := a.runCodexOnceWithDiag(ctx, prompt, codexHome, "")
+func (a analyst) runCodexOnce(ctx context.Context, prompt, codexHome, _ string, allowAuto bool) tierResult {
+	res, _ := a.runCodexOnceWithDiag(ctx, prompt, codexHome, "", allowAuto)
 	return res
 }
 
-func (a analyst) runCodexOnceWithDiag(ctx context.Context, prompt, codexHome, _ string) (tierResult, string) {
+func (a analyst) runCodexOnceWithDiag(ctx context.Context, prompt, codexHome, _ string, allowAuto bool) (tierResult, string) {
 	dir, err := os.MkdirTemp("", "persona-draft-codex-")
 	if err != nil {
 		return tierResult{status: draftRetryNext}, err.Error()
@@ -321,11 +406,11 @@ func (a analyst) runCodexOnceWithDiag(ctx context.Context, prompt, codexHome, _ 
 		}
 		return tierResult{status: draftRetryNext}, diag
 	}
-	reply, st := validateDraftReply(string(out))
-	return tierResult{reply: reply, label: codexLabel, status: st}, diag
+	reply, autoSafe, autoWhy, st := parseDraftOutput(string(out), allowAuto)
+	return tierResult{reply: reply, label: codexLabel, status: st, autoSafe: autoSafe, autoWhy: autoWhy}, diag
 }
 
-func (a analyst) runGeminiTier(ctx context.Context, prompt string) tierResult {
+func (a analyst) runGeminiTier(ctx context.Context, prompt string, allowAuto bool) tierResult {
 	bin, err := exec.LookPath("agy")
 	if err != nil {
 		cand := filepath.Join(a.home, ".local", "bin", "agy")
@@ -354,7 +439,10 @@ func (a analyst) runGeminiTier(ctx context.Context, prompt string) tierResult {
 	defer stop()
 
 	// Reinforce colleague-reply rule to override any global user_rules greeting habit.
-	geminiPrompt := prompt + "\n\n再次强调：这是发给同事的私聊正文，直接输出正文，严禁调用任何工具，严禁出现“老大”二字。"
+	geminiPrompt := prompt + "\n\n再次强调：这是发给同事的回复正文，直接输出正文，严禁调用任何工具，严禁出现“老大”二字。"
+	if allowAuto {
+		geminiPrompt = prompt + "\n\n再次强调：这是发给同事的私聊回复，首行按要求写 [AUTO: 原因] 或 [REVIEW: 原因]，换行后直接输出正文，严禁调用任何工具，严禁出现“老大”二字。"
+	}
 	inLine, err := json.Marshal(map[string]any{
 		"event":   "user",
 		"message": map[string]any{"content": geminiPrompt},
@@ -430,11 +518,11 @@ func (a analyst) runGeminiTier(ctx context.Context, prompt string) tierResult {
 	if !initModelOK || usedTool || !resultOK {
 		return tierResult{status: draftRetryNext}
 	}
-	reply, st := validateDraftReply(finalResp)
-	return tierResult{reply: reply, label: fmt.Sprintf("Gemini (%s · %s)", model, effort), status: st}
+	reply, autoSafe, autoWhy, st := parseDraftOutput(finalResp, allowAuto)
+	return tierResult{reply: reply, label: fmt.Sprintf("Gemini (%s · %s)", model, effort), status: st, autoSafe: autoSafe, autoWhy: autoWhy}
 }
 
-func (a analyst) runGLMTier(ctx context.Context, prompt string) tierResult {
+func (a analyst) runGLMTier(ctx context.Context, prompt string, allowAuto bool) tierResult {
 	bin, err := exec.LookPath("claude")
 	if err != nil {
 		return tierResult{status: draftRetryNext}
@@ -492,8 +580,8 @@ func (a analyst) runGLMTier(ctx context.Context, prompt string) tierResult {
 	if glmModel == "" {
 		return tierResult{status: draftRetryNext}
 	}
-	reply, st := validateDraftReply(parsed.Result)
-	return tierResult{reply: reply, label: "GLM (" + glmModel + ")", status: st}
+	reply, autoSafe, autoWhy, st := parseDraftOutput(parsed.Result, allowAuto)
+	return tierResult{reply: reply, label: "GLM (" + glmModel + ")", status: st, autoSafe: autoSafe, autoWhy: autoWhy}
 }
 
 func (a analyst) runQwenTier(ctx context.Context, payloadJSON string) tierResult {

@@ -24,13 +24,20 @@ type TieredPersonaAPI interface {
 
 // InboxSnapshotView carries private-inbox status for Lark /inbox cards without coupling bridge to inbox.
 type InboxSnapshotView struct {
-	Paused      bool
-	Pending     int
-	Snoozed     int
-	DebounceSec int
-	Coalesced   int
-	Samples     int
-	AdoptionPct float64
+	Paused            bool
+	Pending           int
+	Snoozed           int
+	DebounceSec       int
+	Coalesced         int
+	Samples           int
+	AdoptionPct       float64
+	GroupAtMe         bool
+	GroupSkipAtAll    bool
+	GroupFocusMode    bool
+	FocusChatsCount   int
+	AutoReply         bool
+	AutoReplyNotice   bool
+	AlwaysReviewCount int
 }
 
 // ShortcutDeps wires optional todo, private-inbox, and on-demand triage actions into Bridge quick commands.
@@ -39,6 +46,8 @@ type ShortcutDeps struct {
 	CompleteTodo  func(ctx context.Context, id, source string) error
 	InboxStatus   func(ctx context.Context) (InboxSnapshotView, bool)
 	SetInboxPause func(ctx context.Context, paused bool) error
+	SetInboxGroup func(ctx context.Context, enabled bool) error
+	SetInboxAuto  func(ctx context.Context, enabled bool) error
 	TriggerTriage func(ctx context.Context) error
 }
 
@@ -156,18 +165,53 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 		}
 		return true
 
-	case lower == "/inbox" || lower == "/inbox status" || lower == "/inbox pause" || lower == "/inbox resume":
+	case lower == "/inbox" || lower == "/inbox status" || lower == "/inbox pause" || lower == "/inbox resume" ||
+		lower == "/inbox group on" || lower == "/inbox group off" || lower == "/inbox auto on" || lower == "/inbox auto off":
 		if e.commandBot != nil {
-			if lower == "/inbox pause" && deps.SetInboxPause != nil {
-				_ = deps.SetInboxPause(ctx, true)
-			} else if lower == "/inbox resume" && deps.SetInboxPause != nil {
-				_ = deps.SetInboxPause(ctx, false)
+			switch lower {
+			case "/inbox pause":
+				if deps.SetInboxPause != nil {
+					_ = deps.SetInboxPause(ctx, true)
+				}
+			case "/inbox resume":
+				if deps.SetInboxPause != nil {
+					_ = deps.SetInboxPause(ctx, false)
+				}
+			case "/inbox group on":
+				if deps.SetInboxGroup != nil {
+					_ = deps.SetInboxGroup(ctx, true)
+				}
+			case "/inbox group off":
+				if deps.SetInboxGroup != nil {
+					_ = deps.SetInboxGroup(ctx, false)
+				}
+			case "/inbox auto on":
+				if deps.SetInboxAuto != nil {
+					_ = deps.SetInboxAuto(ctx, true)
+				}
+			case "/inbox auto off":
+				if deps.SetInboxAuto != nil {
+					_ = deps.SetInboxAuto(ctx, false)
+				}
 			}
 			if deps.InboxStatus != nil {
 				if v, ok := deps.InboxStatus(ctx); ok {
-					_, _ = e.commandBot.SendCard(ctx, msg.ChatID, cards.InboxStatusCard(
-						v.Paused, v.Pending, v.Snoozed, v.DebounceSec, v.Coalesced, v.Samples, v.AdoptionPct,
-					))
+					_, _ = e.commandBot.SendCard(ctx, msg.ChatID, cards.InboxStatusCardEx(cards.InboxStatusMeta{
+						Paused:            v.Paused,
+						Pending:           v.Pending,
+						Snoozed:           v.Snoozed,
+						DebounceSec:       v.DebounceSec,
+						Coalesced:         v.Coalesced,
+						Samples:           v.Samples,
+						AdoptionPct:       v.AdoptionPct,
+						GroupAtMe:         v.GroupAtMe,
+						GroupSkipAtAll:    v.GroupSkipAtAll,
+						GroupFocusMode:    v.GroupFocusMode,
+						FocusChatsCount:   v.FocusChatsCount,
+						AutoReply:         v.AutoReply,
+						AutoReplyNotice:   v.AutoReplyNotice,
+						AlwaysReviewCount: v.AlwaysReviewCount,
+					}))
 					return true
 				}
 			}
@@ -175,7 +219,7 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 		}
 		return true
 
-	case lower == "/triage" || lower == "未读分拣":
+	case lower == "/triage" || lower == "未读分拣" || lower == "群消息汇总":
 		if deps.TriggerTriage == nil {
 			if e.commandBot != nil {
 				_, _ = e.commandBot.SendText(ctx, msg.ChatID, "未配置未读分拣触发器。")

@@ -1723,7 +1723,8 @@ async function loadInbox(force) {
     const lr = data.learning || {};
     const learnParts = [];
     if (data.paused) learnParts.push('监控已暂停');
-    if (data.group_at_me) learnParts.push('群聊@我已开');
+    if (data.group_at_me) learnParts.push(data.group_focus_mode ? '群@我(仅核心群)' : '群@我(全群)');
+    if (data.auto_reply) learnParts.push('私聊智能直回已开');
     if (lr.debounce_sec > 0) learnParts.push('防抖 ' + lr.debounce_sec + 's');
     if (lr.coalesced_saved > 0) learnParts.push('合并省调用 ' + lr.coalesced_saved + ' 次');
     if (lr.examples_count > 0) learnParts.push('风格样本 ' + lr.examples_count + ' 条');
@@ -1737,7 +1738,7 @@ async function loadInbox(force) {
     ctrlBar.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 6px';
     const pauseBtn = document.createElement('button');
     pauseBtn.className = 'btn';
-    pauseBtn.textContent = data.paused ? '恢复私聊监控' : '暂停私聊监控';
+    pauseBtn.textContent = data.paused ? '恢复消息监控' : '暂停消息监控';
     pauseBtn.onclick = async () => {
       pauseBtn.disabled = true;
       try { toast((await api('/api/inbox', { method: 'POST', body: { choice: data.paused ? 'resume' : 'pause' } })).status); }
@@ -1747,15 +1748,161 @@ async function loadInbox(force) {
     const grpBtn = document.createElement('button');
     grpBtn.className = data.group_at_me ? 'btn btn-accent' : 'btn';
     grpBtn.id = 'btn-inbox-group-at';
-    grpBtn.textContent = data.group_at_me ? '群聊 @我拟稿：已开启' : '开启群聊 @我拟稿';
+    grpBtn.textContent = data.group_at_me ? '群聊 @我：已开启' : '开启群聊 @我';
     grpBtn.onclick = async () => {
       grpBtn.disabled = true;
       try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'group_at_me', enabled: !data.group_at_me } })).status); }
       catch (e) { toast(e.message); }
       await loadInbox(true);
     };
-    ctrlBar.append(pauseBtn, grpBtn);
-    nodes.push(ctrlBar);
+    const skipAllBtn = document.createElement('button');
+    skipAllBtn.className = data.group_skip_at_all !== false ? 'btn btn-accent' : 'btn';
+    skipAllBtn.textContent = data.group_skip_at_all !== false ? '过滤 @所有人：开' : '过滤 @所有人：关';
+    skipAllBtn.onclick = async () => {
+      skipAllBtn.disabled = true;
+      try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'group_skip_at_all', enabled: !(data.group_skip_at_all !== false) } })).status); }
+      catch (e) { toast(e.message); }
+      await loadInbox(true);
+    };
+    const focusModeBtn = document.createElement('button');
+    focusModeBtn.className = data.group_focus_mode ? 'btn btn-accent' : 'btn';
+    focusModeBtn.textContent = data.group_focus_mode ? '群范围：仅核心群实时' : '群范围：全部未静音群';
+    focusModeBtn.onclick = async () => {
+      focusModeBtn.disabled = true;
+      try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'group_focus_mode', enabled: !data.group_focus_mode } })).status); }
+      catch (e) { toast(e.message); }
+      await loadInbox(true);
+    };
+    const autoBtn = document.createElement('button');
+    autoBtn.className = data.auto_reply ? 'btn btn-accent' : 'btn';
+    autoBtn.id = 'btn-inbox-auto-reply';
+    autoBtn.textContent = data.auto_reply ? '私聊智能直回：已开启' : '开启私聊智能直回';
+    autoBtn.onclick = async () => {
+      autoBtn.disabled = true;
+      try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'auto_reply', enabled: !data.auto_reply } })).status); }
+      catch (e) { toast(e.message); }
+      await loadInbox(true);
+    };
+    const noticeBtn = document.createElement('button');
+    noticeBtn.className = data.auto_reply_notice !== false ? 'btn btn-accent' : 'btn';
+    noticeBtn.textContent = data.auto_reply_notice !== false ? '直回飞书回执：开' : '直回飞书回执：关';
+    noticeBtn.onclick = async () => {
+      noticeBtn.disabled = true;
+      try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'auto_reply_notice', enabled: !(data.auto_reply_notice !== false) } })).status); }
+      catch (e) { toast(e.message); }
+      await loadInbox(true);
+    };
+    const manageGrpBtn = document.createElement('button');
+    manageGrpBtn.className = 'btn';
+    manageGrpBtn.textContent = '管理核心群/静音群';
+    const grpPicker = document.createElement('div');
+    grpPicker.style.cssText = 'display:none;border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:6px 0;background:var(--surface-2);max-height:240px;overflow:auto';
+    manageGrpBtn.onclick = async () => {
+      if (grpPicker.style.display !== 'none') { grpPicker.style.display = 'none'; return; }
+      grpPicker.style.display = 'block';
+      grpPicker.textContent = '正在加载你的 Lark 群列表…';
+      try {
+        const res = await api('/api/inbox/chats');
+        const list = res.chats || [];
+        if (!list.length) { grpPicker.textContent = res.error || '暂无群聊记录。'; return; }
+        const focusMap = data.focus_chats || {};
+        const mutedMap = data.muted_chats || {};
+        const rows = [];
+        for (const g of list) {
+          const r = document.createElement('div');
+          r.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid var(--line);font-size:12.5px';
+          const nm = document.createElement('span');
+          nm.textContent = g.name || g.chat_id;
+          const btns = document.createElement('div');
+          btns.style.cssText = 'display:flex;gap:6px;flex-shrink:0';
+          const isFocus = !!focusMap[g.chat_id];
+          const fb = document.createElement('button');
+          fb.className = isFocus ? 'btn btn-accent' : 'btn';
+          fb.style.cssText = 'padding:2px 8px;font-size:11.5px';
+          fb.textContent = isFocus ? '★ 核心群' : '设核心群';
+          fb.onclick = async () => {
+            try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: isFocus ? 'unfocus_chat' : 'focus_chat', chat_id: g.chat_id, name: g.name } })).status); }
+            catch (e) { toast(e.message); }
+            await loadInbox(true);
+          };
+          const isMuted = !!mutedMap[g.chat_id];
+          const mb = document.createElement('button');
+          mb.className = 'btn';
+          mb.style.cssText = 'padding:2px 8px;font-size:11.5px';
+          mb.textContent = isMuted ? '取消静音' : '静音';
+          mb.onclick = async () => {
+            try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: isMuted ? 'unmute_chat' : 'mute_chat', chat_id: g.chat_id, name: g.name } })).status); }
+            catch (e) { toast(e.message); }
+            await loadInbox(true);
+          };
+          btns.append(fb, mb);
+          r.append(nm, btns);
+          rows.push(r);
+        }
+        grpPicker.replaceChildren(...rows);
+      } catch (e) { grpPicker.textContent = e.message; }
+    };
+    ctrlBar.append(pauseBtn, grpBtn, skipAllBtn, focusModeBtn, autoBtn, noticeBtn, manageGrpBtn);
+    nodes.push(ctrlBar, grpPicker);
+
+    const focusChats = Object.entries(data.focus_chats || {});
+    if (focusChats.length > 0) {
+      const fbox = document.createElement('div');
+      fbox.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:6px 0;font-size:12px;color:var(--ink-2)';
+      const lbl = document.createElement('span');
+      lbl.textContent = '核心群白名单（点移除）：';
+      fbox.append(lbl);
+      for (const [cid, cname] of focusChats) {
+        const chip = document.createElement('button');
+        chip.className = 'btn btn-accent';
+        chip.style.cssText = 'padding:3px 9px;font-size:11.5px';
+        chip.textContent = '★ ' + cname + ' ✕';
+        chip.onclick = async () => {
+          try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'unfocus_chat', chat_id: cid } })).status); }
+          catch (e) { toast(e.message); }
+          await loadInbox(true);
+        };
+        fbox.append(chip);
+      }
+      nodes.push(fbox);
+    }
+
+    const alwaysReviewMap = data.always_review_senders || {};
+    const alwaysReviewEntries = Object.entries(alwaysReviewMap);
+    const arBox = document.createElement('div');
+    arBox.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:6px 0;font-size:12px;color:var(--ink-2)';
+    const arLbl = document.createElement('span');
+    arLbl.textContent = '必审联系人（绝不自动直回）：';
+    arBox.append(arLbl);
+    for (const [sid, sname] of alwaysReviewEntries) {
+      const chip = document.createElement('button');
+      chip.className = 'btn';
+      chip.style.cssText = 'padding:3px 9px;font-size:11.5px';
+      chip.textContent = '🛡 ' + sname + ' ✕';
+      chip.onclick = async () => {
+        try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'remove_always_review_sender', sender_id: sid } })).status); }
+        catch (e) { toast(e.message); }
+        await loadInbox(true);
+      };
+      arBox.append(chip);
+    }
+    const arInput = document.createElement('input');
+    arInput.dataset.draftEdit = 'always_review';
+    arInput.placeholder = '添加必审姓名或 open_id';
+    arInput.style.cssText = 'width:160px;padding:3px 8px;font-size:12px';
+    const arAddBtn = document.createElement('button');
+    arAddBtn.className = 'btn';
+    arAddBtn.style.cssText = 'padding:3px 9px;font-size:11.5px';
+    arAddBtn.textContent = '+ 必审';
+    arAddBtn.onclick = async () => {
+      const val = (arInput.value || '').trim();
+      if (!val) return;
+      try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'always_review_sender', sender_id: val, name: val } })).status); }
+      catch (e) { toast(e.message); }
+      await loadInbox(true);
+    };
+    arBox.append(arInput, arAddBtn);
+    nodes.push(arBox);
 
     const mutedSenders = Object.entries(data.muted_senders || {});
     const mutedChats = Object.entries(data.muted_chats || {});
@@ -1792,6 +1939,7 @@ async function loadInbox(force) {
       nodes.push(mbox);
     }
     const peerTones = data.peer_tones || {};
+    const focusMapNow = data.focus_chats || {};
 
     const todos = data.todos || [];
     if (todos.length > 0) {
@@ -1821,7 +1969,7 @@ async function loadInbox(force) {
       nodes.push(tbox);
     }
 
-    for (const d of [...pending, ...snoozed, ...drafts.filter(x => x.Status !== 'pending' && x.Status !== 'investigating' && x.Status !== 'redrafting' && x.Status !== 'snoozed').slice(0, 3)]) {
+    for (const d of [...pending, ...snoozed, ...drafts.filter(x => x.Status !== 'pending' && x.Status !== 'investigating' && x.Status !== 'redrafting' && x.Status !== 'snoozed').slice(0, 5)]) {
       const box = document.createElement('div');
       box.style.cssText = 'border-top:1px solid var(--line);margin-top:14px;padding-top:10px;white-space:pre-wrap;overflow-wrap:anywhere';
       const headMeta = [d.Name + ' · ' + new Date(d.Created).toLocaleString()];
@@ -1831,51 +1979,83 @@ async function loadInbox(force) {
         line.textContent = text;
         box.append(line);
       }
-      if (d.SenderID) {
+      if (d.SenderID || d.Chat) {
         const toneRow = document.createElement('div');
         toneRow.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0 6px;font-size:12px;color:var(--ink-2)';
-        const tLbl = document.createElement('span');
-        tLbl.textContent = '专属语气：';
-        const sel = document.createElement('select');
-        sel.style.cssText = 'width:auto;padding:4px 8px;font-size:12px';
-        const curPreset = (peerTones[d.SenderID] && peerTones[d.SenderID].preset) || '';
-        for (const [val, txt] of [['','默认全局'],['concise','简短直给'],['formal','正式敬语'],['english','英文简洁'],['warm','温和协作']]) {
-          const opt = document.createElement('option');
-          opt.value = val;
-          opt.textContent = txt;
-          if (val === curPreset) opt.selected = true;
-          sel.append(opt);
+        if (d.SenderID) {
+          const tLbl = document.createElement('span');
+          tLbl.textContent = '专属语气：';
+          const sel = document.createElement('select');
+          sel.style.cssText = 'width:auto;padding:4px 8px;font-size:12px';
+          const curPreset = (peerTones[d.SenderID] && peerTones[d.SenderID].preset) || '';
+          for (const [val, txt] of [['','默认全局'],['concise','简短直给'],['formal','正式敬语'],['english','英文简洁'],['warm','温和协作']]) {
+            const opt = document.createElement('option');
+            opt.value = val;
+            opt.textContent = txt;
+            if (val === curPreset) opt.selected = true;
+            sel.append(opt);
+          }
+          sel.onchange = async () => {
+            try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'peer_tone', sender_id: d.SenderID, name: d.Name, preset: sel.value } })).status); }
+            catch (e) { toast(e.message); }
+            await loadInbox(true);
+          };
+          const isAR = !!alwaysReviewMap[d.SenderID];
+          const arBtn = document.createElement('button');
+          arBtn.className = isAR ? 'btn btn-accent' : 'btn';
+          arBtn.style.cssText = 'padding:3px 9px;font-size:11.5px';
+          arBtn.textContent = isAR ? '🛡 已必审' : '必审此人';
+          arBtn.onclick = async () => {
+            try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: isAR ? 'remove_always_review_sender' : 'always_review_sender', sender_id: d.SenderID, name: d.Name } })).status); }
+            catch (e) { toast(e.message); }
+            await loadInbox(true);
+          };
+          const muteBtn = document.createElement('button');
+          muteBtn.className = 'btn';
+          muteBtn.style.cssText = 'padding:3px 9px;font-size:11.5px';
+          muteBtn.textContent = '静音此人';
+          muteBtn.onclick = async () => {
+            try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'mute_sender', sender_id: d.SenderID, name: d.Name } })).status); }
+            catch (e) { toast(e.message); }
+            await loadInbox(true);
+          };
+          toneRow.append(tLbl, sel, arBtn, muteBtn);
         }
-        sel.onchange = async () => {
-          try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'peer_tone', sender_id: d.SenderID, name: d.Name, preset: sel.value } })).status); }
-          catch (e) { toast(e.message); }
-          await loadInbox(true);
-        };
-        const muteBtn = document.createElement('button');
-        muteBtn.className = 'btn';
-        muteBtn.style.cssText = 'padding:3px 9px;font-size:11.5px';
-        muteBtn.textContent = '静音此人';
-        muteBtn.onclick = async () => {
-          try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'mute_sender', sender_id: d.SenderID, name: d.Name } })).status); }
-          catch (e) { toast(e.message); }
-          await loadInbox(true);
-        };
-        toneRow.append(tLbl, sel, muteBtn);
+        if (d.ChatType === 'group' && d.Chat) {
+          const grpLabel = d.ChatName || d.Name;
+          const isFocus = !!focusMapNow[d.Chat];
+          const focusBtn = document.createElement('button');
+          focusBtn.className = isFocus ? 'btn btn-accent' : 'btn';
+          focusBtn.style.cssText = 'padding:3px 9px;font-size:11.5px';
+          focusBtn.textContent = isFocus ? '★ 核心群' : '设为核心群';
+          focusBtn.onclick = async () => {
+            try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: isFocus ? 'unfocus_chat' : 'focus_chat', chat_id: d.Chat, name: grpLabel } })).status); }
+            catch (e) { toast(e.message); }
+            await loadInbox(true);
+          };
+          const muteChatBtn = document.createElement('button');
+          muteChatBtn.className = 'btn';
+          muteChatBtn.style.cssText = 'padding:3px 9px;font-size:11.5px';
+          muteChatBtn.textContent = '静音此群';
+          muteChatBtn.onclick = async () => {
+            try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'mute_chat', chat_id: d.Chat, name: grpLabel } })).status); }
+            catch (e) { toast(e.message); }
+            await loadInbox(true);
+          };
+          toneRow.append(focusBtn, muteChatBtn);
+        } else if (!d.SenderID && d.Chat) {
+          const muteChatBtn = document.createElement('button');
+          muteChatBtn.className = 'btn';
+          muteChatBtn.style.cssText = 'padding:3px 9px;font-size:11.5px';
+          muteChatBtn.textContent = '静音此会话';
+          muteChatBtn.onclick = async () => {
+            try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'mute_chat', chat_id: d.Chat, name: d.Name } })).status); }
+            catch (e) { toast(e.message); }
+            await loadInbox(true);
+          };
+          toneRow.append(muteChatBtn);
+        }
         box.append(toneRow);
-      } else if (d.Chat) {
-        const muteRow = document.createElement('div');
-        muteRow.style.cssText = 'margin:4px 0 6px';
-        const muteChatBtn = document.createElement('button');
-        muteChatBtn.className = 'btn';
-        muteChatBtn.style.cssText = 'padding:3px 9px;font-size:11.5px';
-        muteChatBtn.textContent = '静音此会话';
-        muteChatBtn.onclick = async () => {
-          try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'mute_chat', chat_id: d.Chat, name: d.Name } })).status); }
-          catch (e) { toast(e.message); }
-          await loadInbox(true);
-        };
-        muteRow.append(muteChatBtn);
-        box.append(muteRow);
       }
       if (d.Status !== 'pending') {
         const stEl = document.createElement('p');

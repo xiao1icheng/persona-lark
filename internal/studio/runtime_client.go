@@ -69,13 +69,20 @@ func RemoveRuntimeInfo(studioHome string) {
 
 // LocalInboxView mirrors Bridge's InboxSnapshotView without creating a package cycle.
 type LocalInboxView struct {
-	Paused      bool
-	Pending     int
-	Snoozed     int
-	DebounceSec int
-	Coalesced   int
-	Samples     int
-	AdoptionPct float64
+	Paused            bool
+	Pending           int
+	Snoozed           int
+	DebounceSec       int
+	Coalesced         int
+	Samples           int
+	AdoptionPct       float64
+	GroupAtMe         bool
+	GroupSkipAtAll    bool
+	GroupFocusMode    bool
+	FocusChatsCount   int
+	AutoReply         bool
+	AutoReplyNotice   bool
+	AlwaysReviewCount int
 }
 
 // LocalRuntimeClient talks strictly to the local loopback Studio server using studio-runtime.json.
@@ -157,9 +164,16 @@ func (c *LocalRuntimeClient) do(ctx context.Context, method, path string, body a
 // InboxStatus fetches live private-inbox telemetry from the companion Studio process.
 func (c *LocalRuntimeClient) InboxStatus(ctx context.Context) (LocalInboxView, bool) {
 	var resp struct {
-		Disabled bool `json:"disabled"`
-		Paused   bool `json:"paused"`
-		Drafts   []struct {
+		Disabled            bool              `json:"disabled"`
+		Paused              bool              `json:"paused"`
+		GroupAtMe           bool              `json:"group_at_me"`
+		GroupSkipAtAll      bool              `json:"group_skip_at_all"`
+		GroupFocusMode      bool              `json:"group_focus_mode"`
+		FocusChats          map[string]string `json:"focus_chats"`
+		AutoReply           bool              `json:"auto_reply"`
+		AutoReplyNotice     bool              `json:"auto_reply_notice"`
+		AlwaysReviewSenders map[string]string `json:"always_review_senders"`
+		Drafts              []struct {
 			Status string `json:"status"`
 		} `json:"drafts"`
 		Learning struct {
@@ -182,13 +196,20 @@ func (c *LocalRuntimeClient) InboxStatus(ctx context.Context) (LocalInboxView, b
 		}
 	}
 	return LocalInboxView{
-		Paused:      resp.Paused,
-		Pending:     pending,
-		Snoozed:     snoozed,
-		DebounceSec: resp.Learning.DebounceSec,
-		Coalesced:   resp.Learning.CoalescedSaved,
-		Samples:     resp.Learning.ExamplesCount,
-		AdoptionPct: resp.Learning.AdoptionRatePct,
+		Paused:            resp.Paused,
+		Pending:           pending,
+		Snoozed:           snoozed,
+		DebounceSec:       resp.Learning.DebounceSec,
+		Coalesced:         resp.Learning.CoalescedSaved,
+		Samples:           resp.Learning.ExamplesCount,
+		AdoptionPct:       resp.Learning.AdoptionRatePct,
+		GroupAtMe:         resp.GroupAtMe,
+		GroupSkipAtAll:    resp.GroupSkipAtAll,
+		GroupFocusMode:    resp.GroupFocusMode,
+		FocusChatsCount:   len(resp.FocusChats),
+		AutoReply:         resp.AutoReply,
+		AutoReplyNotice:   resp.AutoReplyNotice,
+		AlwaysReviewCount: len(resp.AlwaysReviewSenders),
 	}, true
 }
 
@@ -197,6 +218,26 @@ func (c *LocalRuntimeClient) SetInboxPause(ctx context.Context, paused bool) err
 	choice := "resume"
 	if paused {
 		choice = "pause"
+	}
+	_, err := c.do(ctx, http.MethodPost, "/api/inbox", map[string]string{"choice": choice}, nil)
+	return err
+}
+
+// SetInboxGroup toggles group @me drafting via the companion Studio process.
+func (c *LocalRuntimeClient) SetInboxGroup(ctx context.Context, enabled bool) error {
+	choice := "group_at_me_off"
+	if enabled {
+		choice = "group_at_me_on"
+	}
+	_, err := c.do(ctx, http.MethodPost, "/api/inbox", map[string]string{"choice": choice}, nil)
+	return err
+}
+
+// SetInboxAuto toggles smart P2P auto-reply via the companion Studio process.
+func (c *LocalRuntimeClient) SetInboxAuto(ctx context.Context, enabled bool) error {
+	choice := "auto_reply_off"
+	if enabled {
+		choice = "auto_reply_on"
 	}
 	_, err := c.do(ctx, http.MethodPost, "/api/inbox", map[string]string{"choice": choice}, nil)
 	return err

@@ -23,11 +23,18 @@ const (
 
 // InboxStatusSummary describes live private-inbox status for Lark /inbox cards and Studio UI.
 type InboxStatusSummary struct {
-	Paused      bool         `json:"paused"`
-	Pending     int          `json:"pending"`
-	Snoozed     int          `json:"snoozed"`
-	Learning    StyleSummary `json:"learning"`
-	OpenTodos   int          `json:"open_todos"`
+	Paused            bool         `json:"paused"`
+	Pending           int          `json:"pending"`
+	Snoozed           int          `json:"snoozed"`
+	Learning          StyleSummary `json:"learning"`
+	OpenTodos         int          `json:"open_todos"`
+	GroupAtMe         bool         `json:"group_at_me"`
+	GroupSkipAtAll    bool         `json:"group_skip_at_all"`
+	GroupFocusMode    bool         `json:"group_focus_mode"`
+	FocusChatsCount   int          `json:"focus_chats_count"`
+	AutoReply         bool         `json:"auto_reply"`
+	AutoReplyNotice   bool         `json:"auto_reply_notice"`
+	AlwaysReviewCount int          `json:"always_review_count"`
 }
 
 // SetPaused pauses or resumes scanning new private messages.
@@ -44,6 +51,158 @@ func (m *Monitor) SetGroupAtMe(enabled bool) error {
 	defer m.mu.Unlock()
 	m.data.GroupAtMe = enabled
 	return m.save()
+}
+
+// SetGroupSkipAtAll controls whether @all / @everyone broadcasts (without direct @me) are skipped.
+func (m *Monitor) SetGroupSkipAtAll(enabled bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v := enabled
+	m.data.GroupSkipAtAll = &v
+	return m.save()
+}
+
+// SetGroupFocusMode switches between all unmuted groups (false) and focus-whitelist groups only (true).
+func (m *Monitor) SetGroupFocusMode(enabled bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.data.GroupFocusMode = enabled
+	return m.save()
+}
+
+// AddFocusChat marks a group chat_id as a high-priority focus group for real-time @me drafts.
+func (m *Monitor) AddFocusChat(chatID, name string) error {
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" {
+		return errors.New("缺少群会话 ID")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.data.FocusChats == nil {
+		m.data.FocusChats = map[string]string{}
+	}
+	label := strings.TrimSpace(name)
+	if label == "" {
+		label = chatID
+	}
+	m.data.FocusChats[chatID] = label
+	return m.save()
+}
+
+// RemoveFocusChat removes a group chat_id from the focus-group whitelist.
+func (m *Monitor) RemoveFocusChat(chatID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.data.FocusChats, strings.TrimSpace(chatID))
+	return m.save()
+}
+
+// SetAutoReply enables or disables smart auto-reply for low-risk P2P DMs (guarded by hard red-lines).
+func (m *Monitor) SetAutoReply(enabled bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.data.AutoReply = enabled
+	return m.save()
+}
+
+// SetAutoReplyNotice controls whether a minimal plain-text audit receipt is sent to Lark after auto-reply.
+func (m *Monitor) SetAutoReplyNotice(enabled bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v := enabled
+	m.data.AutoReplyNotice = &v
+	return m.save()
+}
+
+// AddAlwaysReviewSender adds a VIP/boss contact (by open_id or name) that must ALWAYS go through manual review.
+func (m *Monitor) AddAlwaysReviewSender(senderID, name string) error {
+	key := strings.TrimSpace(senderID)
+	label := strings.TrimSpace(name)
+	if key == "" {
+		key = label
+	}
+	if key == "" {
+		return errors.New("缺少必审联系人 ID 或姓名")
+	}
+	if label == "" {
+		label = key
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.data.AlwaysReviewSenders == nil {
+		m.data.AlwaysReviewSenders = map[string]string{}
+	}
+	m.data.AlwaysReviewSenders[key] = label
+	return m.save()
+}
+
+// RemoveAlwaysReviewSender removes an entry from the always-review contact list.
+func (m *Monitor) RemoveAlwaysReviewSender(senderID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.data.AlwaysReviewSenders, strings.TrimSpace(senderID))
+	return m.save()
+}
+
+// ListKnownGroups lists the owner's Lark group chats merged with any already-tracked focus/muted/draft groups.
+func (m *Monitor) ListKnownGroups(ctx context.Context) ([]lark.ChatItem, error) {
+	seen := map[string]lark.ChatItem{}
+	var order []string
+	add := func(it lark.ChatItem) {
+		id := strings.TrimSpace(it.ChatID)
+		if id == "" {
+			return
+		}
+		if cur, ok := seen[id]; ok {
+			if cur.Name == "" || cur.Name == id {
+				if it.Name != "" {
+					cur.Name = it.Name
+					seen[id] = cur
+				}
+			}
+			return
+		}
+		if strings.TrimSpace(it.Name) == "" {
+			it.Name = id
+		}
+		seen[id] = it
+		order = append(order, id)
+	}
+	var fetchErr error
+	if m.cli != nil {
+		if groups, err := m.cli.ListUserGroups(ctx, 80); err == nil {
+			for _, g := range groups {
+				add(g)
+			}
+		} else {
+			fetchErr = err
+		}
+	}
+	m.mu.Lock()
+	for cid, cname := range m.data.FocusChats {
+		add(lark.ChatItem{ChatID: cid, Name: cname})
+	}
+	for cid, cname := range m.data.MutedChats {
+		add(lark.ChatItem{ChatID: cid, Name: cname})
+	}
+	for _, d := range m.data.Drafts {
+		if d.ChatType == "group" && d.Chat != "" {
+			lbl := strings.TrimSpace(d.ChatName)
+			if lbl == "" {
+				lbl = d.Chat
+			}
+			add(lark.ChatItem{ChatID: d.Chat, Name: lbl})
+		}
+	}
+	m.mu.Unlock()
+	out := make([]lark.ChatItem, 0, len(order))
+	for _, id := range order {
+		out = append(out, seen[id])
+	}
+	if len(out) == 0 && fetchErr != nil {
+		return nil, fetchErr
+	}
+	return out, nil
 }
 
 // MuteSender adds a sender open_id to the local mute list so future messages skip drafting.
@@ -116,6 +275,13 @@ func (m *Monitor) IsPaused() bool {
 func (m *Monitor) StatusSummary() InboxStatusSummary {
 	m.mu.Lock()
 	paused := m.data.Paused
+	groupAtMe := m.data.GroupAtMe
+	groupSkipAtAll := m.groupSkipAtAllLocked()
+	groupFocusMode := m.data.GroupFocusMode
+	focusCnt := len(m.data.FocusChats)
+	autoReply := m.data.AutoReply
+	autoNotice := m.autoReplyNoticeLocked()
+	alwaysRevCnt := len(m.data.AlwaysReviewSenders)
 	pending, snoozed := 0, 0
 	for _, d := range m.data.Drafts {
 		switch d.Status {
@@ -131,11 +297,18 @@ func (m *Monitor) StatusSummary() InboxStatusSummary {
 		openTodos = len(m.todos.ListOpen())
 	}
 	return InboxStatusSummary{
-		Paused:    paused,
-		Pending:   pending,
-		Snoozed:   snoozed,
-		Learning:  m.style.Summary(int(debounceWindow() / time.Second)),
-		OpenTodos: openTodos,
+		Paused:            paused,
+		Pending:           pending,
+		Snoozed:           snoozed,
+		Learning:          m.style.Summary(int(debounceWindow() / time.Second)),
+		OpenTodos:         openTodos,
+		GroupAtMe:         groupAtMe,
+		GroupSkipAtAll:    groupSkipAtAll,
+		GroupFocusMode:    groupFocusMode,
+		FocusChatsCount:   focusCnt,
+		AutoReply:         autoReply,
+		AutoReplyNotice:   autoNotice,
+		AlwaysReviewCount: alwaysRevCnt,
 	}
 }
 
@@ -202,6 +375,16 @@ func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedT
 			return "", err
 		}
 		return "已关闭群聊 @我 拟稿确认", nil
+	case "auto_reply_on":
+		if err := m.SetAutoReply(true); err != nil {
+			return "", err
+		}
+		return "已开启私聊智能直回（红线兜底）", nil
+	case "auto_reply_off":
+		if err := m.SetAutoReply(false); err != nil {
+			return "", err
+		}
+		return "已关闭私聊智能直回，恢复全人工审核", nil
 	case "redraft_short", "redraft_alt":
 		return m.handleRedraft(ctx, key, choice, card)
 	case "investigate":
@@ -233,6 +416,18 @@ func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedT
 				m.data.MutedChats[d.Chat] = strings.TrimPrefix(d.Name, "[群聊@我] ")
 			}
 			d.Status = "已忽略并静音此联系人"
+		case "mute_chat":
+			if d.Chat != "" {
+				if m.data.MutedChats == nil {
+					m.data.MutedChats = map[string]string{}
+				}
+				label := strings.TrimSpace(d.ChatName)
+				if label == "" {
+					label = strings.TrimPrefix(d.Name, "[群聊@我] ")
+				}
+				m.data.MutedChats[d.Chat] = label
+			}
+			d.Status = "已忽略并静音此群"
 		case "snooze_30m":
 			until := time.Now().Add(snoozeDuration)
 			d.Status = "snoozed"
@@ -253,7 +448,7 @@ func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedT
 			if err := m.check(ctx); err != nil {
 				return "", err
 			}
-			recent, err := m.cli.Recent(ctx, d.Chat)
+			recent, err := m.cli.RecentFor(ctx, d.Chat, d.ChatType)
 			if err != nil {
 				return "", err
 			}
@@ -278,7 +473,7 @@ func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedT
 			if err := m.check(ctx); err != nil {
 				return "", err
 			}
-			recent, err := m.cli.Recent(ctx, d.Chat)
+			recent, err := m.cli.RecentFor(ctx, d.Chat, d.ChatType)
 			if err != nil {
 				return "", err
 			}
@@ -320,21 +515,62 @@ func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedT
 }
 
 func draftStillFresh(d Draft, recent []lark.PrivateMessage, owner string) bool {
+	_, ok := sliceFreshHistory(d, recent, owner)
+	return ok
+}
+
+// sliceFreshHistory checks draft freshness and returns the history slice anchored at d.Source (history[0] == source).
+// For group chats, unrelated messages by other members newer than d.Source are allowed, while an owner reply invalidates it.
+func sliceFreshHistory(d Draft, recent []lark.PrivateMessage, owner string) ([]lark.PrivateMessage, bool) {
 	if len(recent) == 0 {
-		return false
+		return nil, false
 	}
 	if d.ChatType != "group" {
-		return !recent[0].Deleted && fingerprint(recent[0]) == d.Hash
+		if recent[0].Deleted || fingerprint(recent[0]) != d.Hash {
+			return nil, false
+		}
+		return recent, true
+	}
+	for idx, msg := range recent {
+		if msg.ID == d.Source {
+			if msg.Deleted || fingerprint(msg) != d.Hash {
+				return nil, false
+			}
+			sliced := make([]lark.PrivateMessage, len(recent)-idx)
+			copy(sliced, recent[idx:])
+			sliced[0].Type = "group"
+			if d.ChatName != "" {
+				sliced[0].ChatName = d.ChatName
+			}
+			return sliced, true
+		}
+		if msg.Sender.ID == owner {
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+// ownerRepliedSince reports whether the owner sent a message in recent that is newer than d.Source.
+func ownerRepliedSince(d Draft, recent []lark.PrivateMessage, owner string) (lark.PrivateMessage, bool) {
+	if len(recent) == 0 || owner == "" {
+		return lark.PrivateMessage{}, false
+	}
+	if d.ChatType != "group" {
+		if recent[0].Sender.ID == owner {
+			return recent[0], true
+		}
+		return lark.PrivateMessage{}, false
 	}
 	for _, msg := range recent {
 		if msg.ID == d.Source {
-			return !msg.Deleted && fingerprint(msg) == d.Hash
+			return lark.PrivateMessage{}, false
 		}
 		if msg.Sender.ID == owner {
-			return false
+			return msg, true
 		}
 	}
-	return false
+	return lark.PrivateMessage{}, false
 }
 
 func (m *Monitor) handleRedraft(ctx context.Context, key, choice, card string) (string, error) {
@@ -368,12 +604,13 @@ func (m *Monitor) handleRedraft(ctx context.Context, key, choice, card string) (
 		restorePending()
 		return "", err
 	}
-	history, err := m.cli.Recent(ctx, d.Chat)
+	recent, err := m.cli.RecentFor(ctx, d.Chat, d.ChatType)
 	if err != nil {
 		restorePending()
 		return "", err
 	}
-	if len(history) == 0 || history[0].Deleted || fingerprint(history[0]) != d.Hash {
+	history, fresh := sliceFreshHistory(d, recent, m.data.Owner)
+	if !fresh {
 		m.mu.Lock()
 		if cur, ok := m.data.Drafts[targetID]; ok {
 			cur.Status = "消息已变化或过期，未重拟"
@@ -387,7 +624,7 @@ func (m *Monitor) handleRedraft(ctx context.Context, key, choice, card string) (
 		return "消息已变化或过期，未重拟", nil
 	}
 
-	opts := RedraftOpts{TierOffset: d.TierOffset}
+	opts := RedraftOpts{TierOffset: d.TierOffset, OwnerID: m.data.Owner}
 	tag := "已精简重拟"
 	if choice == "redraft_short" {
 		opts.ExtraHint = conciseRedraftHint
@@ -482,12 +719,12 @@ func (m *Monitor) runInvestigate(ctx context.Context, targetID string) {
 		}
 	}
 
-	history, err := m.cli.Recent(runCtx, d.Chat)
-	if err != nil || len(history) == 0 {
+	recent, err := m.cli.RecentFor(runCtx, d.Chat, d.ChatType)
+	if err != nil || len(recent) == 0 {
 		restoreWithNote("@fast 查证前无法核对原聊，已保留原草稿。")
 		return
 	}
-	if history[0].Sender.ID == m.data.Owner {
+	if ownMsg, replied := ownerRepliedSince(d, recent, m.data.Owner); replied {
 		m.mu.Lock()
 		if cur, exists := m.data.Drafts[targetID]; exists {
 			cur.Status = "你已回复，未代发"
@@ -497,13 +734,14 @@ func (m *Monitor) runInvestigate(ctx context.Context, targetID string) {
 				_ = m.cli.PatchCard(runCtx, cur.Card, cards.PrivateReply(cur.Name, "", cur.Reply, cur.Key, cur.Status))
 			}
 			m.mu.Unlock()
-			m.style.RecordOwnerReply(cur, history[0])
+			m.style.RecordOwnerReply(cur, ownMsg)
 			return
 		}
 		m.mu.Unlock()
 		return
 	}
-	if history[0].Deleted || fingerprint(history[0]) != d.Hash {
+	history, fresh := sliceFreshHistory(d, recent, m.data.Owner)
+	if !fresh {
 		m.mu.Lock()
 		if cur, exists := m.data.Drafts[targetID]; exists {
 			cur.Status = "消息已变化或过期，未发送"
@@ -528,7 +766,7 @@ func (m *Monitor) runInvestigate(ctx context.Context, targetID string) {
 	}
 
 	proofLine := "@fast 只读查证：" + strings.TrimSpace(findings)
-	prop := m.redraft(runCtx, history, RedraftOpts{ExtraProof: proofLine})
+	prop := m.redraft(runCtx, history, RedraftOpts{ExtraProof: proofLine, OwnerID: m.data.Owner})
 
 	m.mu.Lock()
 	cur, exists := m.data.Drafts[targetID]
@@ -582,6 +820,9 @@ func (m *Monitor) handleCreateTodo(ctx context.Context, key, card string) (strin
 	}
 	summary := clipRunes(d.Name+"："+firstLine, 80)
 	desc := fmt.Sprintf("来自 %s 的私聊：\n%s", d.Name, clipRunes(d.Preview, 300))
+	if d.ChatType == "group" {
+		desc = fmt.Sprintf("来自 %s 的群聊 @我：\n%s", d.Name, clipRunes(d.Preview, 300))
+	}
 
 	var taskRef, badge string
 	if task, err := m.cli.CreateTask(ctx, summary, desc, "", m.data.Owner, "todo-"+d.Source); err == nil {
@@ -630,11 +871,11 @@ func (m *Monitor) wakeSnoozed(ctx context.Context, now time.Time) {
 	m.mu.Unlock()
 
 	for _, d := range due {
-		history, err := m.cli.Recent(ctx, d.Chat)
-		if err != nil || len(history) == 0 {
+		recent, err := m.cli.RecentFor(ctx, d.Chat, d.ChatType)
+		if err != nil || len(recent) == 0 {
 			continue
 		}
-		if history[0].Sender.ID == m.data.Owner {
+		if ownMsg, replied := ownerRepliedSince(d, recent, m.data.Owner); replied {
 			m.mu.Lock()
 			if cur, ok := m.data.Drafts[d.Source]; ok && cur.Status == "snoozed" {
 				cur.Status = "你已回复，未代发"
@@ -643,10 +884,10 @@ func (m *Monitor) wakeSnoozed(ctx context.Context, now time.Time) {
 				_ = m.save()
 			}
 			m.mu.Unlock()
-			m.style.RecordOwnerReply(d, history[0])
+			m.style.RecordOwnerReply(d, ownMsg)
 			continue
 		}
-		if history[0].Deleted || fingerprint(history[0]) != d.Hash {
+		if !draftStillFresh(d, recent, m.data.Owner) {
 			m.mu.Lock()
 			if cur, ok := m.data.Drafts[d.Source]; ok && cur.Status == "snoozed" {
 				cur.Status = "新消息已到，草稿失效"

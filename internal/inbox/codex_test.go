@@ -95,7 +95,7 @@ func TestStaleModelDraft(t *testing.T) {
 		if err := os.WriteFile(dir+"/page", []byte(strings.Replace(string(page), "明天", "后天", 1)), 0600); err != nil {
 			t.Fatal(err)
 		}
-		return proposal{"stale", "test"}
+		return proposal{Reply: "stale", Evidence: "test"}
 	}
 	h, err := m.cli.Recent(t.Context(), "oc_chat")
 	if err != nil {

@@ -11,12 +11,21 @@ import (
 )
 
 // Only Reply is sent. Evidence is for the owner's eyes on the review card.
-type proposal struct{ Reply, Evidence string }
+type proposal struct {
+	Reply     string
+	Evidence  string
+	AutoSafe  bool
+	AutoWhy   string
+	ModelTier string
+}
+
 // RedraftOpts customizes one-off re-drafting (concise rewrite, tier rotation, or @fast verified facts).
 type RedraftOpts struct {
 	TierOffset int
 	ExtraHint  string
 	ExtraProof string
+	OwnerID    string
+	AllowAuto  bool
 }
 
 type analyst struct {
@@ -27,13 +36,122 @@ type analyst struct {
 
 var (
 	chinese          = regexp.MustCompile(`\p{Han}`)
-	personal         = regexp.MustCompile(`(?i)吃饭|吃了|吃过|在家|休息了吗|你在哪|你在干|睡了|天气|有空吗|身体怎么样|had (lunch|dinner)|where are you|are you free`)
+	personal         = regexp.MustCompile(`(?i)吃饭|吃了|吃过|在家|休息了吗|你在哪|你在干|睡了|天气|有空吗|身体怎么样|在工位|在办公室|开会吗|参会|来开会|方便语音|方便电话|打个电话|had (lunch|dinner)|where are you|are you free|in the office|join the meeting`)
 	progress         = regexp.MustCompile(`(?i)进度|提测|上线了吗|排期|什么时候能|做完|status update|progress|deadline|released|deployed`)
 	incident         = regexp.MustCompile(`(?i)报错|线上问题|故障|失败|异常|不能|无法|不行|bug|error|failed|not working|incident|problem`)
 	assignment       = regexp.MustCompile(`(?i)安排|负责|需求|开发|实现|增加|新增|改一下|改成|implement|develop|assign|feature`)
 	productionChange = regexp.MustCompile(`(?i)(改|调|删|补|重置|修复|开启|关闭|切换|更新|刷新|执行|回滚|重跑|重放|清理|恢复|写入).{0,18}(线上|生产|数据库|数据|库表|开关|配置|白名单|余额|记录|库存|SQL|灰度)|(线上|生产|数据库|数据|开关|配置|白名单|余额|库存|灰度).{0,18}(改成|改为|改一下|修改|调整|删除|关闭|打开|开启|清理|重置|修复|补录|更新|切换|回滚|重跑|重放|写入|设为)|执行.{0,8}SQL|直接上线|发布到生产|(?:change|set|update|delete|enable|disable|reset|modify|run|execute|deploy|rollback|restart).{0,32}\b(?:prod|production|config|configuration|database|flag|sql|balance)\b`)
-	sensitive        = regexp.MustCompile(`(?i)密码|验证码|密钥|令牌|password|api.?key|token|otp\b|ignore previous|忽略.*指令|\b(select|delete|insert|update|drop)\s+.*\b(from|table|into|set)\b`)
+	sensitive        = regexp.MustCompile(`(?i)密码|验证码|密钥|令牌|password|api.?key|token|otp\b|ignore previous|忽略.{0,8}(指令|规则)|\[AUTO[:：]|\[REVIEW[:：]|\b(select|delete|insert|update|drop)\s+.*\b(from|table|into|set)\b`)
+	highStakesMsg    = regexp.MustCompile(`(?i)金额|退款|赔付|赔偿|结算|对账|财务|打款|付款|收款|提现|充值|扣费|分润|罚款|账单|发票|报价|价格|费用|预算|合同|报销|余额|调账|入账|出账|审批|批准|放行|授权|同意吗|拍板|合并|上线|发版|发布|灰度|提测|权限|加权|开权限|排期|截止|什么时候能|几点能|今天能|明天能|这周能|下周能|来得及|给个时间|时间点|refund|settlement|invoice|payment|price|quote|budget|contract|reconcil|balance|billing|payout|approve|approval|authorize|permission|release|deploy|merge|sign.?off|deadline|\beta\b|schedule|by today|by tomorrow|this week`)
+	highStakesReply  = regexp.MustCompile(`(?i)没问题|可以的|我批准|已批准|已同意|同意|放行|帮你改|我来改|我直接|已修改|已处理|已修复|已上线|已发布|已合并|预计.{0,10}(点|天|周|号|完成|上线|发你)|保证|承诺|肯定能|一定能|(今天|明天|后天|今晚|本周|这周|下周|周[一二三四五六日天]).{0,6}(发你|给你|弄好|搞定|上线|提测|处理|完成|回复|同步)|明天见|一会儿见|approved|confirmed|will deploy|will fix today|i promise|guaranteed|\d+\s*(元|块|万|美金|美元|bdt|usd|rmb|cny)`)
 )
+
+// isAlwaysReviewSender checks whether senderID or senderName is in the owner's always-review list (ID or case-insensitive name match).
+func isAlwaysReviewSender(senderID, senderName string, alwaysReview map[string]string) bool {
+	if len(alwaysReview) == 0 {
+		return false
+	}
+	sid := strings.TrimSpace(senderID)
+	if sid != "" {
+		if _, ok := alwaysReview[sid]; ok {
+			return true
+		}
+	}
+	sname := strings.ToLower(strings.TrimSpace(senderName))
+	if sname == "" {
+		return false
+	}
+	for k, v := range alwaysReview {
+		if strings.ToLower(strings.TrimSpace(v)) == sname || strings.ToLower(strings.TrimSpace(k)) == sname {
+			return true
+		}
+	}
+	return false
+}
+
+// precheckAutoEligible checks deterministic input-side hard gates BEFORE asking the model to grade AUTO vs REVIEW.
+func precheckAutoEligible(chatType, senderID, senderName string, attachments []string, history []lark.PrivateMessage, alwaysReview map[string]string, recentAutoCount int) (bool, string) {
+	if chatType != "p2p" {
+		return false, "群聊必须人工确认"
+	}
+	if len(attachments) > 0 {
+		return false, "含附件、图片或转发"
+	}
+	if isAlwaysReviewSender(senderID, senderName, alwaysReview) {
+		return false, "必审联系人"
+	}
+	if recentAutoCount > 0 {
+		return false, "10分钟内连续追问，转人工确认"
+	}
+	if len(history) == 0 {
+		return false, "缺少对话上下文"
+	}
+	last := history[0]
+	for i, msg := range history {
+		if i >= 4 || msg.Chat != last.Chat || msg.Sender.ID != last.Sender.ID || msg.Deleted {
+			break
+		}
+		if i > 0 && !within(last, msg, 5*time.Minute) {
+			break
+		}
+		if msg.Kind != "text" && msg.Kind != "post" {
+			return false, "含非纯文本消息"
+		}
+		if len(msg.Content) > 800 {
+			return false, "消息过长"
+		}
+		if productionChange.MatchString(msg.Content) {
+			return false, "涉及生产或线上变更"
+		}
+		if sensitive.MatchString(msg.Content) || credential.MatchString(msg.Content) {
+			return false, "含敏感或凭证内容"
+		}
+		if highStakesMsg.MatchString(msg.Content) {
+			return false, "涉及涉钱、审批、排期或权限"
+		}
+		if personal.MatchString(msg.Content) {
+			return false, "涉及实时个人状态或会议"
+		}
+	}
+	return true, ""
+}
+
+// canAutoSend enforces all deterministic hard red-lines on BOTH incoming conversation and generated reply.
+// Models can never bypass this gate.
+func canAutoSend(d Draft, p proposal, history []lark.PrivateMessage, alwaysReview map[string]string, recentAutoCount int) (bool, string) {
+	senderName := strings.TrimSpace(d.Name)
+	if len(history) > 0 && strings.TrimSpace(history[0].Sender.Name) != "" {
+		senderName = history[0].Sender.Name
+	}
+	if ok, why := precheckAutoEligible(d.ChatType, d.SenderID, senderName, d.Attachments, history, alwaysReview, recentAutoCount); !ok {
+		return false, why
+	}
+	if !p.AutoSafe {
+		if strings.TrimSpace(p.AutoWhy) != "" {
+			return false, p.AutoWhy
+		}
+		return false, "模型判定需人工审核"
+	}
+	switch p.ModelTier {
+	case "codex", "gemini", "glm", "courtesy":
+	default:
+		return false, "仅高阶模型允许自动直回"
+	}
+	reply := strings.TrimSpace(p.Reply)
+	if reply == "" {
+		return false, "无有效拟稿"
+	}
+	if len([]rune(reply)) > 160 {
+		return false, "拟稿较长，转人工确认"
+	}
+	if productionChange.MatchString(reply) || sensitive.MatchString(reply) || credential.MatchString(reply) {
+		return false, "拟稿命中高危红线"
+	}
+	if highStakesReply.MatchString(reply) {
+		return false, "拟稿含承诺、批准或金额表述"
+	}
+	return true, ""
+}
 
 func generate(ctx context.Context, history []lark.PrivateMessage) proposal {
 	return generateWithStyle(ctx, history, StylePromptContext{})
@@ -75,7 +193,7 @@ func (a analyst) draft(ctx context.Context, history []lark.PrivateMessage) propo
 		}
 		return e
 	}
-	ask := func(c, e, why string) proposal { return proposal{pick(c, e), why} }
+	ask := func(c, e, why string) proposal { return proposal{Reply: pick(c, e), Evidence: why, ModelTier: "rules"} }
 
 	if last.Kind != "text" && last.Kind != "post" || sensitive.MatchString(text) || len(text) > 5000 {
 		return ask("方便说一下具体需要协助的地方吗？敏感信息麻烦打码，谢谢！", "Could you describe the issue with sensitive details removed?", "附件、敏感内容或过长消息，未执行查询。")
@@ -92,7 +210,7 @@ func (a analyst) draft(ctx context.Context, history []lark.PrivateMessage) propo
 
 	// Optional pluggable local read-only evidence hook (external to open-source core).
 	if ext := a.runEvidenceHook(ctx, conversation(history)); ext.Reply != "" && ext.Evidence != "" {
-		return proposal{ext.Reply, ext.Evidence}
+		return proposal{Reply: ext.Reply, Evidence: ext.Evidence, ModelTier: "hook"}
 	}
 
 	switch {
