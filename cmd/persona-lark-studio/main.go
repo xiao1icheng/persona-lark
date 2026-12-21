@@ -214,8 +214,15 @@ func runBridge(args []string) {
 		msgStream := &lark.EventStream{Bin: resolvedLark, Profile: cfg.CommandBot.Profile, EventKey: "im.message.receive_v1"}
 		go func() {
 			_ = msgStream.Run(streamCtx, func(ev map[string]any) {
-				if im, ok := parseInboundMessage(ev); ok {
-					_, _ = eng.HandleMessage(streamCtx, im)
+				im, ok := parseInboundMessage(ev)
+				if !ok {
+					fmt.Fprintf(os.Stderr, "[bridge] skipped unrecognized inbound event keys=%d\n", len(ev))
+					return
+				}
+				if tid, err := eng.HandleMessage(streamCtx, im); err != nil {
+					fmt.Fprintf(os.Stderr, "[bridge] inbound message %s rejected: %v\n", im.MessageID, err)
+				} else if tid != "" {
+					fmt.Fprintf(os.Stderr, "[bridge] dispatched task %s for message %s (type=%s reply_to=%s)\n", tid, im.MessageID, im.MsgType, im.ReplyToMessageID)
 				}
 			})
 		}()
@@ -223,7 +230,9 @@ func runBridge(args []string) {
 		go func() {
 			_ = cardStream.Run(streamCtx, func(ev map[string]any) {
 				if act, ok := parseCardAction(ev); ok {
-					_ = eng.HandleCardAction(streamCtx, act)
+					if err := eng.HandleCardAction(streamCtx, act); err != nil {
+						fmt.Fprintf(os.Stderr, "[bridge] card action %s rejected: %v\n", act.Kind, err)
+					}
 				}
 			})
 		}()
@@ -587,6 +596,56 @@ func runLeakCheck(args []string) {
 }
 
 func parseInboundMessage(ev map[string]any) (bridge.InboundMessage, bool) {
+	str := func(m map[string]any, k string) string {
+		if m == nil {
+			return ""
+		}
+		s, _ := m[k].(string)
+		return s
+	}
+
+	// 1. Support lark-cli event consume flat NDJSON format first:
+	// {"type":"im.message.receive_v1","message_id":"om_...","chat_id":"oc_...","chat_type":"p2p","message_type":"text","content":"...","sender_id":"ou_...","reply_to":"om_..."}
+	if str(ev, "type") == "im.message.receive_v1" || (str(ev, "message_id") != "" && str(ev, "sender_id") != "") {
+		if strings.EqualFold(str(ev, "sender_type"), "bot") || strings.EqualFold(str(ev, "sender_type"), "app") {
+			return bridge.InboundMessage{}, false
+		}
+		msgType := str(ev, "message_type")
+		if msgType == "" {
+			msgType = str(ev, "msg_type")
+		}
+		text, mediaRefs := lark.ParseMediaRefs(msgType, str(ev, "content"))
+		var mentions []string
+		if rawMentions, ok := ev["mentions"].([]any); ok {
+			for _, rm := range rawMentions {
+				if m, ok := rm.(map[string]any); ok {
+					if oid, ok := m["id"].(string); ok && oid != "" {
+						mentions = append(mentions, oid)
+					} else if idObj, ok := m["id"].(map[string]any); ok {
+						if oid := str(idObj, "open_id"); oid != "" {
+							mentions = append(mentions, oid)
+						}
+					}
+				}
+			}
+		}
+		return bridge.InboundMessage{
+			EventID:          str(ev, "event_id"),
+			MessageID:        str(ev, "message_id"),
+			RootMessageID:    str(ev, "root_id"),
+			ReplyToMessageID: str(ev, "reply_to"),
+			ChatID:           str(ev, "chat_id"),
+			ChatType:         str(ev, "chat_type"),
+			MsgType:          msgType,
+			SenderOpenID:     str(ev, "sender_id"),
+			SenderUnionID:    str(ev, "sender_union_id"),
+			Text:             strings.TrimSpace(text),
+			Media:            mediaRefs,
+			MentionBotIDs:    mentions,
+		}, true
+	}
+
+	// 2. Fallback: raw nested Lark Open Platform webhook envelope.
 	header, _ := ev["header"].(map[string]any)
 	event, _ := ev["event"].(map[string]any)
 	if event == nil {
@@ -598,26 +657,30 @@ func parseInboundMessage(ev map[string]any) (bridge.InboundMessage, bool) {
 		return bridge.InboundMessage{}, false
 	}
 	senderIDs, _ := sender["sender_id"].(map[string]any)
-	openID, _ := senderIDs["open_id"].(string)
-	unionID, _ := senderIDs["union_id"].(string)
-	eventID, _ := header["event_id"].(string)
-	mid, _ := msg["message_id"].(string)
-	rootID, _ := msg["root_id"].(string)
-	chatID, _ := msg["chat_id"].(string)
-	chatType, _ := msg["chat_type"].(string)
-	msgType, _ := msg["message_type"].(string)
+	openID := str(senderIDs, "open_id")
+	unionID := str(senderIDs, "union_id")
+	eventID := str(header, "event_id")
+	mid := str(msg, "message_id")
+	rootID := str(msg, "root_id")
+	replyTo := str(msg, "parent_id")
+	if replyTo == "" {
+		replyTo = str(msg, "reply_to")
+	}
+	chatID := str(msg, "chat_id")
+	chatType := str(msg, "chat_type")
+	msgType := str(msg, "message_type")
 	if msgType == "" {
-		msgType, _ = msg["msg_type"].(string)
+		msgType = str(msg, "msg_type")
 	}
 
-	rawContent, _ := msg["content"].(string)
+	rawContent := str(msg, "content")
 	text, mediaRefs := lark.ParseMediaRefs(msgType, rawContent)
 	var mentions []string
 	if rawMentions, ok := msg["mentions"].([]any); ok {
 		for _, rm := range rawMentions {
 			if m, ok := rm.(map[string]any); ok {
 				if idObj, ok := m["id"].(map[string]any); ok {
-					if oid, _ := idObj["open_id"].(string); oid != "" {
+					if oid := str(idObj, "open_id"); oid != "" {
 						mentions = append(mentions, oid)
 					}
 				}
@@ -625,17 +688,18 @@ func parseInboundMessage(ev map[string]any) (bridge.InboundMessage, bool) {
 		}
 	}
 	return bridge.InboundMessage{
-		EventID:       eventID,
-		MessageID:     mid,
-		RootMessageID: rootID,
-		ChatID:        chatID,
-		ChatType:      chatType,
-		MsgType:       msgType,
-		SenderOpenID:  openID,
-		SenderUnionID: unionID,
-		Text:          strings.TrimSpace(text),
-		Media:         mediaRefs,
-		MentionBotIDs: mentions,
+		EventID:          eventID,
+		MessageID:        mid,
+		RootMessageID:    rootID,
+		ReplyToMessageID: replyTo,
+		ChatID:           chatID,
+		ChatType:         chatType,
+		MsgType:          msgType,
+		SenderOpenID:     openID,
+		SenderUnionID:    unionID,
+		Text:             strings.TrimSpace(text),
+		Media:            mediaRefs,
+		MentionBotIDs:    mentions,
 	}, true
 }
 

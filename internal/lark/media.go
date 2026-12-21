@@ -35,7 +35,17 @@ func ParseMediaRefs(msgType, rawContent string) (string, []MediaRef) {
 	mt := strings.ToLower(strings.TrimSpace(msgType))
 	raw := strings.TrimSpace(rawContent)
 	if mt == "merge_forward" {
-		return "[合并转发消息]", []MediaRef{{Kind: "merge_forward"}}
+		refs := []MediaRef{{Kind: "merge_forward"}}
+		for _, m := range inlineImageKeyRe.FindAllString(raw, 6) {
+			refs = append(refs, MediaRef{Kind: "image", Key: m})
+		}
+		for _, m := range inlineFileKeyRe.FindAllString(raw, 6) {
+			refs = append(refs, MediaRef{Kind: "file", Key: m})
+		}
+		if strings.Contains(raw, "<forwarded_messages>") {
+			return raw, refs
+		}
+		return "[合并转发消息]", refs
 	}
 
 	var refs []MediaRef
@@ -335,24 +345,90 @@ func copyFileAtomic0600(src, dst string, maxBytes int64) error {
 // ExpandMessage fetches a message (including merge_forward sub-messages) via `lark-cli im +messages-mget`
 // and formats a redacted plain-text summary bounded to 4000 runes.
 func (c *CLIClient) ExpandMessage(ctx context.Context, asIdentity, messageID string) (string, error) {
+	txt, _, err := c.ExpandMessageWithResources(ctx, asIdentity, messageID, "")
+	return txt, err
+}
+
+// ExpandMessageWithResources fetches a message via `lark-cli im +messages-mget` (optionally downloading
+// embedded images/files into destDir with 15 MiB cap and 0600 permissions) and returns redacted text + local paths.
+func (c *CLIClient) ExpandMessageWithResources(ctx context.Context, asIdentity, messageID, destDir string) (string, []string, error) {
 	if !strings.HasPrefix(messageID, "om_") {
-		return "", errors.New("无效的 message_id")
+		return "", nil, errors.New("无效的 message_id")
 	}
 	identity := strings.TrimSpace(asIdentity)
 	if identity != "user" && identity != "bot" {
 		identity = "bot"
 	}
-	res, err := c.runJSON(ctx, "",
+	args := []string{
 		"im", "+messages-mget",
 		"--as", identity,
 		"--message-ids", messageID,
 		"--no-reactions",
 		"--json",
-	)
-	if err != nil {
-		return "", err
 	}
-	return FormatExpandedMget(res), nil
+	var stageDir string
+	if destDir != "" {
+		var err error
+		stageDir, err = os.MkdirTemp("/tmp", "pls-mget-*")
+		if err != nil {
+			return "", nil, err
+		}
+		defer os.RemoveAll(stageDir)
+		_ = os.Chmod(stageDir, 0o700)
+		args = append(args, "--download-resources")
+	}
+	res, err := c.runJSONInDir(ctx, stageDir, "", args...)
+	if err != nil {
+		return "", nil, err
+	}
+	txt := FormatExpandedMget(res)
+	var savedFiles []string
+	if destDir != "" {
+		savedFiles = copyMgetResources(res, destDir)
+	}
+	return txt, savedFiles, nil
+}
+
+func copyMgetResources(res map[string]any, destDir string) []string {
+	data, _ := res["data"].(map[string]any)
+	if data == nil {
+		return nil
+	}
+	msgs, _ := data["messages"].([]any)
+	var saved []string
+	for _, raw := range msgs {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		resources, _ := m["resources"].([]any)
+		for _, rr := range resources {
+			rm, ok := rr.(map[string]any)
+			if !ok {
+				continue
+			}
+			srcPath, _ := rm["local_path"].(string)
+			if srcPath == "" {
+				continue
+			}
+			fi, err := os.Stat(srcPath)
+			if err != nil || fi.IsDir() || fi.Size() > maxMediaBytes {
+				continue
+			}
+			if err := os.MkdirAll(destDir, 0o700); err != nil {
+				continue
+			}
+			base := sanitizeFileName(filepath.Base(srcPath))
+			if base == "" {
+				continue
+			}
+			dst := filepath.Join(destDir, base)
+			if err := copyFileAtomic0600(srcPath, dst, maxMediaBytes); err == nil {
+				saved = append(saved, dst)
+			}
+		}
+	}
+	return saved
 }
 
 // FormatExpandedMget extracts a readable, redacted summary from `lark-cli im +messages-mget --json` output.

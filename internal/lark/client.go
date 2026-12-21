@@ -64,6 +64,10 @@ func NewCLIClient(bin, profile string) *CLIClient {
 }
 
 func (c *CLIClient) runJSON(ctx context.Context, stdinBody string, args ...string) (map[string]any, error) {
+	return c.runJSONInDir(ctx, "", stdinBody, args...)
+}
+
+func (c *CLIClient) runJSONInDir(ctx context.Context, workDir, stdinBody string, args ...string) (map[string]any, error) {
 	runCtx, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
 
@@ -74,6 +78,9 @@ func (c *CLIClient) runJSON(ctx context.Context, stdinBody string, args ...strin
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(runCtx, c.Bin, fullArgs...)
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
 	if stdinBody != "" {
 		cmd.Stdin = strings.NewReader(stdinBody)
 	}
@@ -226,10 +233,11 @@ func (c *CLIClient) PatchCard(ctx context.Context, messageID string, card map[st
 	return err
 }
 
-// ListChatMessages lists recent messages in a chat for unread triage.
+// ListChatMessages lists recent messages in a chat (oc_...) or P2P user (ou_...) for triage / catch-up.
 func (c *CLIClient) ListChatMessages(ctx context.Context, chatID string, since time.Time) ([]map[string]any, error) {
 	start := since.Format(time.RFC3339)
-	res, err := c.runJSON(ctx, "", "im", "+chat-messages-list", "--as", "bot", "--chat-id", chatID, "--start", start, "--order", "asc", "--no-reactions", "--page-size", "50")
+	target := strings.TrimSpace(chatID)
+	res, err := c.runJSON(ctx, "", "im", "+chat-messages-list", "--as", "bot", targetFlag(target), target, "--start", start, "--order", "asc", "--no-reactions", "--page-size", "50")
 	if err != nil {
 		return nil, err
 	}

@@ -53,6 +53,16 @@ func (m *v16MediaMessenger) ExpandMessage(_ context.Context, _, _ string) (strin
 	m.expandCalls++
 	return m.expandedText, nil
 }
+func (m *v16MediaMessenger) ExpandMessageWithResources(_ context.Context, _, _, _ string) (string, []string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.expandCalls++
+	var files []string
+	if m.downloadedPath != "" {
+		files = []string{m.downloadedPath}
+	}
+	return m.expandedText, files, nil
+}
 
 type v16PersonaStub struct {
 	mu         sync.Mutex
@@ -301,5 +311,52 @@ func TestOwnerAuthSupportsTenantWideUnionID(t *testing.T) {
 	}
 	if eng.isAuthorizedOwner("ou_app_specific_xyz", "on_stranger_999") {
 		t.Fatal("expected mismatched union_id to be rejected")
+	}
+	// Comma-separated open_id + union_id whitelist
+	cfg.OwnerOpenID = "ou_cmd_bot_owner,on_tenant_owner_123"
+	if !eng.isAuthorizedOwner("ou_cmd_bot_owner", "") {
+		t.Fatal("expected app-scoped open_id in comma whitelist to be authorized")
+	}
+}
+
+func TestReplyToQuotedMergeForwardIncludesTextAndEmbeddedImage(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default(tmp)
+	cfg.OwnerOpenID = "ou_owner"
+	st, err := store.Open(filepath.Join(tmp, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := &v16PersonaStub{}
+	bot := &v16MediaMessenger{
+		downloadedPath: filepath.Join(tmp, "tmp", "media", "om_mf_parent", "screen.jpg"),
+		expandedText:   "<forwarded_messages>\n维修单打印分区显示优化\n</forwarded_messages>",
+	}
+	eng := NewEngine(cfg, st, fp, bot, nil)
+	tid, err := eng.HandleMessage(t.Context(), InboundMessage{
+		EventID:          "ev_reply_mf",
+		MessageID:        "om_reply_cmd",
+		ReplyToMessageID: "om_mf_parent",
+		ChatID:           "oc_dm",
+		ChatType:         "p2p",
+		MsgType:          "text",
+		SenderOpenID:     "ou_owner",
+		Text:             "云效建单然后处理这个",
+	})
+	if err != nil || tid == "" {
+		t.Fatalf("reply_to dispatch failed: tid=%q err=%v", tid, err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if rec, ok := st.GetTask(tid); ok && rec.Status == "done" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	fp.mu.Lock()
+	gotPrompt := fp.lastPrompt
+	fp.mu.Unlock()
+	if !strings.Contains(gotPrompt, "维修单打印分区显示优化") || !strings.Contains(gotPrompt, "screen.jpg") {
+		t.Fatalf("expected quoted merge_forward text + downloaded image in prompt, got: %q", gotPrompt)
 	}
 }

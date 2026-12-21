@@ -27,8 +27,17 @@ func (e *Engine) StartCatchupLoop(ctx context.Context) {
 		return
 	}
 	// Anchor initial catch-up watermark at bridge startup so historical chats are never replayed.
-	if e.store.GetKV(catchupSinceKey) == "" {
+	hadWatermark := e.store.GetKV(catchupSinceKey) != ""
+	if !hadWatermark {
 		_ = e.store.SetKV(catchupSinceKey, time.Now().UTC().Format(time.RFC3339))
+	}
+	if hadWatermark {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
+			_, _ = e.RunCatchupOnce(ctx)
+		}
 	}
 	interval := time.Duration(e.cfg.CatchupIntervalS) * time.Second
 	if interval < 15*time.Second {
@@ -54,7 +63,16 @@ func (e *Engine) RunCatchupOnce(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	chatID := strings.TrimSpace(e.cfg.OwnerChatID)
-	if chatID == "" || strings.TrimSpace(e.cfg.OwnerOpenID) == "" {
+	if strings.HasPrefix(chatID, "on_") {
+		// +chat-messages-list accepts --chat-id (oc_) or --user-id (ou_), not union_id (on_).
+		for _, part := range strings.Split(e.cfg.OwnerOpenID, ",") {
+			if p := strings.TrimSpace(part); strings.HasPrefix(p, "ou_") {
+				chatID = p
+				break
+			}
+		}
+	}
+	if chatID == "" || strings.HasPrefix(chatID, "on_") || strings.TrimSpace(e.cfg.OwnerOpenID) == "" {
 		return 0, nil
 	}
 	lister, ok := e.commandBot.(HistoryLister)
@@ -77,13 +95,31 @@ func (e *Engine) RunCatchupOnce(ctx context.Context) (int, error) {
 		return 0, err
 	}
 
-	dispatched := 0
-	newest := since
+	// Collect any message IDs already quoted by a newer reply_to in this same batch so we don't
+	// fire a redundant standalone task for a forwarded message that the owner immediately commented on.
+	quotedInBatch := map[string]bool{}
+	parsed := make([]struct {
+		im      InboundMessage
+		msgTime time.Time
+	}, 0, len(msgs))
 	for _, raw := range msgs {
 		im, msgTime, ok := parseHistoryMessage(raw, chatID)
 		if !ok {
 			continue
 		}
+		if im.ReplyToMessageID != "" {
+			quotedInBatch[im.ReplyToMessageID] = true
+		}
+		parsed = append(parsed, struct {
+			im      InboundMessage
+			msgTime time.Time
+		}{im: im, msgTime: msgTime})
+	}
+
+	dispatched := 0
+	newest := since
+	for _, item := range parsed {
+		im, msgTime := item.im, item.msgTime
 		if !msgTime.IsZero() && msgTime.After(newest) {
 			newest = msgTime
 		}
@@ -91,6 +127,10 @@ func (e *Engine) RunCatchupOnce(ctx context.Context) (int, error) {
 			continue
 		}
 		if !e.isAuthorizedOwner(im.SenderOpenID, im.SenderUnionID) {
+			continue
+		}
+		if quotedInBatch[im.MessageID] {
+			_, _ = e.store.MarkEventOnce("mid:" + im.MessageID)
 			continue
 		}
 		taskID, hErr := e.HandleMessage(ctx, im)
@@ -143,17 +183,21 @@ func parseHistoryMessage(raw map[string]any, defaultChatID string) (InboundMessa
 	}
 	chatID := firstNonEmptyStr(raw["chat_id"], defaultChatID)
 	rootID := firstNonEmptyStr(raw["root_id"], raw["root_message_id"])
+	replyTo := firstNonEmptyStr(raw["reply_to"], raw["parent_id"])
+	msgType := firstNonEmptyStr(raw["msg_type"], raw["message_type"])
 	ts := parseHistoryTime(raw["create_time"])
 
 	return InboundMessage{
-		EventID:       "catchup:" + msgID,
-		MessageID:     msgID,
-		RootMessageID: rootID,
-		ChatID:        chatID,
-		ChatType:      "p2p",
-		SenderOpenID:  senderID,
-		SenderUnionID: senderUnionID,
-		Text:          text,
+		EventID:          "catchup:" + msgID,
+		MessageID:        msgID,
+		RootMessageID:    rootID,
+		ReplyToMessageID: replyTo,
+		ChatID:           chatID,
+		ChatType:         "p2p",
+		MsgType:          msgType,
+		SenderOpenID:     senderID,
+		SenderUnionID:    senderUnionID,
+		Text:             text,
 	}, ts, true
 }
 

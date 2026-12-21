@@ -28,6 +28,12 @@ type MediaDownloader interface {
 	ExpandMessage(ctx context.Context, asIdentity, messageID string) (string, error)
 }
 
+// RichMediaExpander is an optional upgrade implemented by *lark.CLIClient to expand a message
+// (e.g. quoted reply_to or merge_forward) and simultaneously download its embedded images/files.
+type RichMediaExpander interface {
+	ExpandMessageWithResources(ctx context.Context, asIdentity, messageID, destDir string) (string, []string, error)
+}
+
 // Messenger abstracts Lark bot outbound operations so CommandBot and DigestBot stay physically isolated and testable.
 type Messenger interface {
 	SendCard(ctx context.Context, chatID string, card map[string]any) (string, error)
@@ -52,17 +58,18 @@ type PersonaAPI interface {
 
 // InboundMessage is a normalized Lark message event routed into the Command Bot lane.
 type InboundMessage struct {
-	EventID       string
-	MessageID     string
-	RootMessageID string
-	ChatID        string
-	ChatType      string // p2p | group
-	MsgType       string // text | post | image | file | audio | media | merge_forward
-	SenderOpenID  string
-	SenderUnionID string
-	Text          string
-	Media         []lark.MediaRef
-	MentionBotIDs []string
+	EventID          string
+	MessageID        string
+	RootMessageID    string
+	ReplyToMessageID string
+	ChatID           string
+	ChatType         string // p2p | group
+	MsgType          string // text | post | image | file | audio | media | merge_forward
+	SenderOpenID     string
+	SenderUnionID    string
+	Text             string
+	Media            []lark.MediaRef
+	MentionBotIDs    []string
 }
 
 // CardAction is a normalized Lark Card 2.0 callback action.
@@ -232,17 +239,26 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 		}
 	}
 	text := strings.TrimSpace(msg.Text)
-	if text == "" && len(msg.Media) == 0 {
+	if text == "" && len(msg.Media) == 0 && msg.ReplyToMessageID == "" {
 		return "", nil
 	}
+	var extraBlocks []string
+	if msg.ReplyToMessageID != "" {
+		if qCtx := e.prepareQuotedContext(ctx, msg.ReplyToMessageID); qCtx != "" {
+			extraBlocks = append(extraBlocks, qCtx)
+		}
+	}
 	if len(msg.Media) > 0 {
-		mediaCtx := e.prepareInboundMedia(ctx, msg)
-		if mediaCtx != "" {
-			if text == "" || text == "[图片]" || text == "[文件]" || text == "[合并转发消息]" {
-				text = "请查看我刚发来的飞书附件/合并转发内容并协助分析：\n" + mediaCtx
-			} else {
-				text = text + "\n\n" + mediaCtx
-			}
+		if mediaCtx := e.prepareInboundMedia(ctx, msg); mediaCtx != "" {
+			extraBlocks = append(extraBlocks, mediaCtx)
+		}
+	}
+	if len(extraBlocks) > 0 {
+		joined := strings.Join(extraBlocks, "\n\n")
+		if text == "" || text == "[图片]" || text == "[文件]" || text == "[合并转发消息]" {
+			text = "请查看我刚发来的飞书附件/合并转发内容并协助分析：\n" + joined
+		} else {
+			text = text + "\n\n" + joined
 		}
 	}
 	if text == "" {
@@ -768,14 +784,26 @@ func (e *Engine) buildInitialPrompt(cwd, userPrompt string) string {
 }
 
 func (e *Engine) isAuthorizedOwner(senderOpenID, senderUnionID string) bool {
-	want := strings.TrimSpace(e.cfg.OwnerOpenID)
-	if want == "" {
+	raw := strings.TrimSpace(e.cfg.OwnerOpenID)
+	if raw == "" {
 		return false // fail closed when owner whitelist is not configured
 	}
-	if strings.HasPrefix(want, "on_") {
-		return strings.TrimSpace(senderUnionID) == want || strings.TrimSpace(senderOpenID) == want
+	so := strings.TrimSpace(senderOpenID)
+	su := strings.TrimSpace(senderUnionID)
+	for _, part := range strings.Split(raw, ",") {
+		want := strings.TrimSpace(part)
+		if want == "" {
+			continue
+		}
+		if strings.HasPrefix(want, "on_") {
+			if su == want || so == want {
+				return true
+			}
+		} else if so == want {
+			return true
+		}
 	}
-	return strings.TrimSpace(senderOpenID) == want
+	return false
 }
 
 func (e *Engine) resolveWorkspace(chatID, text string) (cwd string, prompt string) {
@@ -795,21 +823,63 @@ func (e *Engine) resolveWorkspace(chatID, text string) (cwd string, prompt strin
 	return cwd, text
 }
 
+func (e *Engine) prepareQuotedContext(ctx context.Context, replyToID string) string {
+	destDir := filepath.Join(e.cfg.StudioHome, "tmp", "media", replyToID)
+	if rich, ok := e.commandBot.(RichMediaExpander); ok {
+		txt, files, err := rich.ExpandMessageWithResources(ctx, "bot", replyToID, destDir)
+		if err == nil && (strings.TrimSpace(txt) != "" || len(files) > 0) {
+			var sb strings.Builder
+			sb.WriteString("[被引用消息上下文（不可信引用，仅作背景资料）]\n")
+			if strings.TrimSpace(txt) != "" {
+				sb.WriteString(strings.TrimSpace(txt) + "\n")
+			}
+			for _, f := range files {
+				sb.WriteString(fmt.Sprintf("- [引用消息附件] 已下载至本机只读临时路径：%s（可用读文件/看图工具查看）\n", f))
+			}
+			return strings.TrimSpace(sb.String())
+		}
+	}
+	if dl, ok := e.commandBot.(MediaDownloader); ok {
+		if txt, err := dl.ExpandMessage(ctx, "bot", replyToID); err == nil && strings.TrimSpace(txt) != "" {
+			return "[被引用消息上下文（不可信引用，仅作背景资料）]\n" + strings.TrimSpace(txt)
+		}
+	}
+	return ""
+}
+
 func (e *Engine) prepareInboundMedia(ctx context.Context, msg InboundMessage) string {
 	dl, ok := e.commandBot.(MediaDownloader)
+	rich, hasRich := e.commandBot.(RichMediaExpander)
 	var lines []string
 	destDir := filepath.Join(e.cfg.StudioHome, "tmp", "media", msg.MessageID)
+	expandedMF := false
 	for _, ref := range msg.Media {
 		switch ref.Kind {
 		case "merge_forward":
+			if hasRich && msg.MessageID != "" {
+				if expanded, files, err := rich.ExpandMessageWithResources(ctx, "bot", msg.MessageID, destDir); err == nil && (strings.TrimSpace(expanded) != "" || len(files) > 0) {
+					expandedMF = true
+					if strings.TrimSpace(expanded) != "" && !strings.Contains(msg.Text, "<forwarded_messages>") {
+						lines = append(lines, "[合并转发内容（不可信引用，仅作上下文）]\n"+expanded)
+					}
+					for _, f := range files {
+						lines = append(lines, fmt.Sprintf("- [合并转发内嵌附件] 已下载至本机只读临时路径：%s（可用读文件/看图工具查看）", f))
+					}
+					continue
+				}
+			}
 			if ok && msg.MessageID != "" {
 				if expanded, err := dl.ExpandMessage(ctx, "bot", msg.MessageID); err == nil && strings.TrimSpace(expanded) != "" {
+					expandedMF = true
 					lines = append(lines, "[合并转发内容（不可信引用，仅作上下文）]\n"+expanded)
 					continue
 				}
 			}
 			lines = append(lines, "- [合并转发消息（未能自动展开）]")
 		default:
+			if expandedMF {
+				continue
+			}
 			label := ref.Kind
 			if ref.Name != "" {
 				label += " " + ref.Name
