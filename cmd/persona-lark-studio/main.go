@@ -20,10 +20,13 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
 	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark-studio/internal/difftier"
+	"github.com/xiao1icheng/persona-lark-studio/internal/diskgc"
 	"github.com/xiao1icheng/persona-lark-studio/internal/doctor"
 	"github.com/xiao1icheng/persona-lark-studio/internal/inbox"
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
 	"github.com/xiao1icheng/persona-lark-studio/internal/leakgate"
+	"github.com/xiao1icheng/persona-lark-studio/internal/localkb"
 	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
 	"github.com/xiao1icheng/persona-lark-studio/internal/scheduler"
@@ -34,7 +37,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
 )
 
-var Version = "v1.3.0"
+var Version = "v1.4.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -60,6 +63,12 @@ func main() {
 		runBackup(args)
 	case "service":
 		runService(args)
+	case "diff-tier":
+		runDiffTier(args)
+	case "disk-gc":
+		runDiskGC(args)
+	case "kb-search":
+		runKBSearch(args)
 	case "leak-check":
 		runLeakCheck(args)
 	case "version", "-v", "--version":
@@ -83,8 +92,14 @@ func printUsage() {
                                  运行双 Bot 常驻桥接引擎（支持 SIGHUP/SIGTERM --drain 排空）
   persona-lark-studio triage [--home <dir>] [--push] [--heuristic-only]
                                  运行未读实证分拣（默认调用 Persona 主脑核验，加 --push 经只读日报 Bot 发卡）
-  persona-lark-studio alert --title <标题> [--severity P0] [--scope <范围>] [--push]
-                                 发送只读 P0 异常告警（经只读日报 Bot 推送并留痕审计）
+  persona-lark-studio alert --title <标题> [--severity P0] [--urgency app|sms|phone] [--scope <范围>] [--push]
+                                 发送只读 P0 异常告警（支持 phone→sms→app 加急降级 DING）
+  persona-lark-studio diff-tier [--repo .] [--base <ref>] [--head <ref>]
+                                 零 LLM 成本 S/M/L 确定性 Diff 风险分层门禁
+  persona-lark-studio disk-gc [--home <dir>] [--days 14] [--apply]
+                                 保守型磁盘 GC 与空间水位检查（默认 dry-run）
+  persona-lark-studio kb-search --query <关键词> [--dirs dir1,dir2] [--top 8]
+                                 零依赖中文双字 + 英文标识符本地 Markdown 知识检索
   persona-lark-studio doctor [--home <dir>] [--json]
                                  运行 7 项端到端健康体检
   persona-lark-studio cli-update [--id all|agy|codex|...] [--dry-run]
@@ -366,6 +381,7 @@ func runAlert(args []string) {
 	title := fs.String("title", "", "告警标题（必填）")
 	scope := fs.String("scope", "", "受影响接口/范围")
 	plan := fs.String("plan", "", "只读止血或回滚建议")
+	urgency := fs.String("urgency", "", "加急 DING 通道（auto | app | sms | phone，自动 phone→sms→app 降级）")
 	push := fs.Bool("push", false, "通过只读日报 Bot 推送飞书告警卡")
 	_ = fs.Parse(args)
 
@@ -379,12 +395,78 @@ func runAlert(args []string) {
 		Title:        *title,
 		Scope:        *scope,
 		RollbackPlan: *plan,
+		Urgency:      *urgency,
 		PushToLark:   *push,
 	})
 	printJSON(res)
 	if err != nil {
 		fatalf("告警发送失败：%s", redact.Text(err.Error()))
 	}
+}
+
+func runDiffTier(args []string) {
+	fs := flag.NewFlagSet("diff-tier", flag.ExitOnError)
+	repo := fs.String("repo", ".", "Git 仓库路径")
+	base := fs.String("base", "", "基线 ref（留空比较工作区与 HEAD）")
+	head := fs.String("head", "", "目标 ref（配合 --base 使用）")
+	_ = fs.Parse(args)
+
+	rep, err := difftier.ClassifyGitRepo(context.Background(), *repo, *base, *head)
+	if err != nil {
+		fatalf("Diff 风险分层失败：%s", redact.Text(err.Error()))
+	}
+	printJSON(rep)
+}
+
+func runDiskGC(args []string) {
+	fs := flag.NewFlagSet("disk-gc", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	days := fs.Int("days", diskgc.DefaultMaxAgeDays, "保留天数")
+	apply := fs.Bool("apply", false, "实际清理（默认仅 dry-run 演练）")
+	_ = fs.Parse(args)
+
+	studioHome := *home
+	if studioHome == "" {
+		studioHome = config.DefaultHome()
+	}
+	rep, err := diskgc.Run(config.ExpandHome(studioHome), *days, *apply)
+	if err != nil {
+		fatalf("磁盘 GC 失败：%s", redact.Text(err.Error()))
+	}
+	printJSON(rep)
+}
+
+func runKBSearch(args []string) {
+	fs := flag.NewFlagSet("kb-search", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	query := fs.String("query", "", "检索关键词（支持中英文混合）")
+	dirs := fs.String("dirs", "", "检索目录（逗号分隔，默认当前目录）")
+	top := fs.Int("top", 8, "返回条数")
+	_ = fs.Parse(args)
+
+	if strings.TrimSpace(*query) == "" {
+		fatalf("请通过 --query 指定检索关键词")
+	}
+	studioHome := *home
+	if studioHome == "" {
+		studioHome = config.DefaultHome()
+	}
+	studioHome = config.ExpandHome(studioHome)
+	var roots []string
+	if strings.TrimSpace(*dirs) != "" {
+		for _, p := range strings.Split(*dirs, ",") {
+			if s := strings.TrimSpace(p); s != "" {
+				roots = append(roots, config.ExpandHome(s))
+			}
+		}
+	} else {
+		roots = []string{"."}
+	}
+	hits, totalChunks, err := localkb.Search(roots, filepath.Join(studioHome, "local-kb-index.json"), *query, *top)
+	if err != nil {
+		fatalf("本地知识检索失败：%s", redact.Text(err.Error()))
+	}
+	printJSON(map[string]any{"query": *query, "total_chunks": totalChunks, "hits": hits})
 }
 
 func runDoctor(args []string) {

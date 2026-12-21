@@ -76,7 +76,7 @@ func ProgressCard(title, status, current, body, taskID string, elapsed time.Dura
 	}
 	elems := []map[string]any{md(strings.Join(lines, "\n"))}
 	if strings.TrimSpace(body) != "" {
-		elems = append(elems, md(clip(redact.Text(body), 2400)))
+		elems = append(elems, md(ClipCardMarkdown(redact.Text(body), MaxCardBytes-4000)))
 	}
 	if taskID != "" && (status == "queued" || status == "running" || status == "waiting") {
 		elems = append(elems, button("停止任务", map[string]any{"kind": "stop", "task_id": taskID}, "danger"))

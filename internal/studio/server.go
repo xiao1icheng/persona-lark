@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,11 +25,14 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/backup"
 	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark-studio/internal/difftier"
+	"github.com/xiao1icheng/persona-lark-studio/internal/diskgc"
 	"github.com/xiao1icheng/persona-lark-studio/internal/doctor"
 	"github.com/xiao1icheng/persona-lark-studio/internal/envcheck"
 	"github.com/xiao1icheng/persona-lark-studio/internal/inbox"
 	"github.com/xiao1icheng/persona-lark-studio/internal/kb"
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
+	"github.com/xiao1icheng/persona-lark-studio/internal/localkb"
 	"github.com/xiao1icheng/persona-lark-studio/internal/models"
 	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
@@ -90,6 +95,9 @@ func (s *Server) Handler() http.Handler {
 	// Protected API routes
 	mux.HandleFunc("/api/inbox", s.authed(s.handleInbox))
 	mux.HandleFunc("/api/todos", s.authed(s.handleTodos))
+	mux.HandleFunc("/api/diff-tier", s.authed(s.handleDiffTier))
+	mux.HandleFunc("/api/disk-gc", s.authed(s.handleDiskGC))
+	mux.HandleFunc("/api/kb/search", s.authed(s.handleLocalKBSearch))
 	mux.HandleFunc("/api/overview", s.authed(s.handleOverview))
 	mux.HandleFunc("/api/env", s.authed(s.handleEnv))
 	mux.HandleFunc("/api/clis", s.authed(s.handleCLIs))
@@ -1119,4 +1127,133 @@ func (s *Server) handleTodos(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "unsupported todo action", 400)
 	}
+}
+
+func (s *Server) handleDiffTier(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	var req struct {
+		Repo string `json:"repo"`
+		Base string `json:"base"`
+		Head string `json:"head"`
+	}
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req) != nil {
+		http.Error(w, "invalid request", 400)
+		return
+	}
+	if strings.TrimSpace(req.Repo) == "" {
+		s.mu.Lock()
+		defCWD := strings.TrimSpace(s.cfg.DefaultCWD)
+		s.mu.Unlock()
+		if defCWD != "" {
+			req.Repo = defCWD
+		} else {
+			req.Repo = "."
+		}
+	}
+	rep, err := difftier.ClassifyGitRepo(r.Context(), config.ExpandHome(req.Repo), req.Base, req.Head)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, rep)
+}
+
+func (s *Server) handleDiskGC(w http.ResponseWriter, r *http.Request) {
+	apply := false
+	days := diskgc.DefaultMaxAgeDays
+	if r.Method == http.MethodPost {
+		var req struct {
+			Apply bool `json:"apply"`
+			Days  int  `json:"days"`
+		}
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req)
+		apply = req.Apply
+		if req.Days > 0 {
+			days = req.Days
+		}
+	} else if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.Lock()
+	studioHome := s.cfg.StudioHome
+	s.mu.Unlock()
+	rep, err := diskgc.Run(studioHome, days, apply)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleLocalKBSearch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"query": "", "hits": []any{}, "total_chunks": 0})
+		return
+	}
+	limit := 10
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			if n > 50 {
+				n = 50
+			}
+			limit = n
+		}
+	}
+	s.mu.Lock()
+	studioHome := s.cfg.StudioHome
+	seen := map[string]bool{}
+	var roots []string
+	addRoot := func(p string) {
+		p = config.ExpandHome(p)
+		if p == "" {
+			return
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		if seen[p] {
+			return
+		}
+		if _, err := os.Stat(p); err == nil {
+			seen[p] = true
+			roots = append(roots, p)
+		}
+	}
+	for _, wsPath := range s.cfg.Workspaces {
+		addRoot(wsPath)
+	}
+	for _, ks := range s.cfg.Knowledge {
+		if ks.Enabled && ks.Type == "local_md" {
+			if strings.TrimSpace(ks.Token) != "" {
+				addRoot(ks.Token)
+			} else if strings.TrimSpace(ks.URL) != "" {
+				addRoot(ks.URL)
+			}
+		}
+	}
+	s.mu.Unlock()
+	if home, err := os.UserHomeDir(); err == nil {
+		assistDir := filepath.Join(home, ".persona", "assistant")
+		projKey := strings.ReplaceAll(strings.ReplaceAll(filepath.ToSlash(assistDir), "/", "-"), "_", "-")
+		addRoot(filepath.Join(home, ".claude", "projects", projKey, "memory"))
+	}
+	sort.Strings(roots)
+	hits, totalChunks, err := localkb.Search(roots, filepath.Join(studioHome, "local-kb-index.json"), q, limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if hits == nil {
+		hits = []localkb.SearchHit{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"query": q, "total_chunks": totalChunks, "hits": hits})
 }

@@ -65,6 +65,10 @@ func RenderMacPlist(binPath, studioHome string) string {
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
   <key>ExitTimeOut</key>
   <integer>130</integer>
   <key>StandardOutPath</key>
@@ -90,6 +94,7 @@ ExecStart=%s bridge --home %s
 Environment=PERSONA_LARK_STUDIO_HOME=%s
 Restart=on-failure
 RestartSec=5
+Nice=10
 KillSignal=SIGTERM
 TimeoutStopSec=130
 

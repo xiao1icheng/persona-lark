@@ -268,6 +268,7 @@ func (a analyst) runCodexTier(ctx context.Context, prompt string) tierResult {
 	cmd.Dir = dir
 	cmd.Env = safeSubprocessEnv(a.home, dir, "RUST_LOG=error")
 	cmd.Stdin = strings.NewReader(prompt)
+	configureBackgroundCmd(cmd)
 	var diagnostic bytes.Buffer
 	cmd.Stderr = &diagnostic
 	out, err := cmd.Output()
@@ -331,6 +332,7 @@ func (a analyst) runGeminiTier(ctx context.Context, prompt string) tierResult {
 	cmd.Dir = dir
 	cmd.Env = safeSubprocessEnv(a.home, dir)
 	cmd.Stdin = bytes.NewReader(append(inLine, '\n'))
+	configureBackgroundCmd(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return tierResult{status: draftRetryNext}
@@ -421,6 +423,7 @@ func (a analyst) runGLMTier(ctx context.Context, prompt string) tierResult {
 	cmd.Dir = dir
 	cmd.Env = safeSubprocessEnv(a.home, dir)
 	cmd.Stdin = strings.NewReader(prompt)
+	configureBackgroundCmd(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return tierResult{status: draftRetryNext}
@@ -483,6 +486,7 @@ func (a analyst) runQwenTier(ctx context.Context, payloadJSON string) tierResult
 		"-c", "4096",
 	)
 	cmd.Stdin = strings.NewReader(b.String())
+	configureBackgroundCmd(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return tierResult{status: draftRetryNext}

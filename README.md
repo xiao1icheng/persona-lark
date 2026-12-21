@@ -44,8 +44,9 @@ go build -o dist/persona-lark-studio ./cmd/persona-lark-studio
 
 ## 平台路线图
 
-- **v1.3（当前）**：macOS（Apple Silicon / Intel）与 Linux（amd64 / arm64）原生完整支持；升级 **Card 2.0 卡片内联改稿直发**（`form_value` + 高权重改定稿回流学习）、**一键精简/换档原地重拟**、**30 分钟稍后提醒**、**一键转 `@fast` 只读查证回填**、**一键建飞书/本机双轨待办**，以及手机 Lark 快捷指令（`/fast`、`/pm`、`/design`、`/dev`、`/review`、`/todo`、`/inbox`、`/triage`、`/help`）。
-- **v1.4（规划）**：群聊 `@我` 智能跟进（灰度开关）与 Windows 10/11 WSL2 自动引导模式。
+- **v1.4（当前内测）**：新增 **P0/P1 真加急 DING 降级链（`phone → sms → app`）**、**Card 2.0 28 KB 安全限额与 `DeltaCoalescer` 流式合并**、**零 LLM 成本 S/M/L 确定性 Diff 风险分层（`diff-tier`）**、**保守型磁盘 GC 与空间水位巡检（`disk-gc` + 每日 04:30 自动巡检）**、**零依赖中文双字 + 英文标识符本地 Markdown 知识检索（`kb-search`）**，以及后台服务 `nice(+10)` / 独立进程组防卡顿与网页隐藏暂停轮询。
+- **v1.3**：macOS（Apple Silicon / Intel）与 Linux（amd64 / arm64）原生完整支持；Card 2.0 卡片内联改稿直发、一键精简/换档重拟、30 分钟稍后提醒、一键转 `@fast` 只读查证回填、一键建飞书/本机双轨待办与手机 Lark 快捷指令。
+- **v1.5（规划）**：群聊 `@我` 智能跟进（灰度开关）与 Windows 10/11 WSL2 自动引导模式。
 
 ## 个人私聊智能卡片与本地风格自学习（v1.1 → v1.3）
 

@@ -12,6 +12,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
 	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark-studio/internal/diskgc"
 	"github.com/xiao1icheng/persona-lark-studio/internal/store"
 )
 
@@ -22,6 +23,7 @@ type JobHandlers struct {
 	RunWeeklyDigest  func(ctx context.Context) error
 	RunBackup        func(ctx context.Context) error
 	RunCLIUpdate     func(ctx context.Context) error
+	RunDiskGC        func(ctx context.Context) error
 }
 
 // JobStatus exposes schedule state to the Studio dashboard.
@@ -84,6 +86,15 @@ func DefaultHandlers(cfg *config.Config, st *store.Store, digestBot bridge.Messe
 				}
 			}
 			_ = st.AddAudit("sched_cliupd", fmt.Sprintf("每日 6-CLI 巡检完成：更新 %d，忙时跳过 %d", updated, deferred))
+			return nil
+		},
+		RunDiskGC: func(_ context.Context) error {
+			rep, err := diskgc.Run(cfg.StudioHome, diskgc.DefaultMaxAgeDays, true)
+			if err != nil {
+				return err
+			}
+			_ = st.AddAudit("sched_diskgc", fmt.Sprintf("每日保守磁盘 GC 完成：清理 %d 个临时文件（回收 %d B），剩余空间 %.1f GiB（%s）",
+				rep.DeletedCount, rep.ReclaimedByte, rep.Watermark.FreeGiB, rep.Watermark.Level))
 			return nil
 		},
 	}
@@ -179,6 +190,7 @@ func (s *Scheduler) Tick(ctx context.Context) {
 	}
 	tryRun("pg_backup", s.cfg.Backup.Schedule, s.cfg.Backup.Enabled, s.handlers.RunBackup)
 	tryRun("cli_update", "04:00", true, s.handlers.RunCLIUpdate)
+	tryRun("disk_gc", "04:30", true, s.handlers.RunDiskGC)
 }
 
 // ListStatus reports configured jobs and their last run dates.
@@ -189,5 +201,6 @@ func (s *Scheduler) ListStatus() []JobStatus {
 		{ID: "weekly_digest", Name: "每周工作周报", Schedule: "每周 " + s.cfg.Triage.WeeklyDay + " " + s.cfg.Triage.EveningTime, Enabled: s.cfg.Triage.Enabled, LastRunOn: s.store.GetKV("sched:last:weekly_digest")},
 		{ID: "pg_backup", Name: "PostgreSQL 逻辑快照", Schedule: "每日 " + s.cfg.Backup.Schedule, Enabled: s.cfg.Backup.Enabled, LastRunOn: s.store.GetKV("sched:last:pg_backup")},
 		{ID: "cli_update", Name: "6-CLI 忙时跳过更新", Schedule: "每日 04:00", Enabled: true, LastRunOn: s.store.GetKV("sched:last:cli_update")},
+		{ID: "disk_gc", Name: "保守磁盘 GC 与空间水位巡检", Schedule: "每日 04:30", Enabled: true, LastRunOn: s.store.GetKV("sched:last:disk_gc")},
 	}
 }
