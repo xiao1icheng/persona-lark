@@ -33,6 +33,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/envcheck"
 	"github.com/xiao1icheng/persona-lark-studio/internal/inbox"
 	"github.com/xiao1icheng/persona-lark-studio/internal/kb"
+	"github.com/xiao1icheng/persona-lark-studio/internal/kbsync"
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
 	"github.com/xiao1icheng/persona-lark-studio/internal/localkb"
 	"github.com/xiao1icheng/persona-lark-studio/internal/models"
@@ -43,6 +44,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/service"
 	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
 	"github.com/xiao1icheng/persona-lark-studio/internal/store"
+	"github.com/xiao1icheng/persona-lark-studio/internal/teamcollab"
 	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
 )
 
@@ -53,6 +55,8 @@ var webFS embed.FS
 type Server struct {
 	Inbox        *inbox.Monitor
 	mu           sync.Mutex
+	kbSyncMu     sync.Mutex
+	teamInitMu   sync.Mutex
 	version      string
 	cfg          *config.Config
 	vault        *secrets.Vault
@@ -113,6 +117,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/archive", s.authed(s.handleArchive))
 	mux.HandleFunc("/api/disk-gc", s.authed(s.handleDiskGC))
 	mux.HandleFunc("/api/kb/search", s.authed(s.handleLocalKBSearch))
+	mux.HandleFunc("/api/lark/profiles", s.authed(s.handleLarkProfiles))
+	mux.HandleFunc("/api/kb/status", s.authed(s.handleKBStatus))
+	mux.HandleFunc("/api/kb/profile", s.authed(s.handleKBProfileSave))
+	mux.HandleFunc("/api/kb/sync", s.authed(s.handleKBSync))
+	mux.HandleFunc("/api/kb/query", s.authed(s.handleKBQuery))
+	mux.HandleFunc("/api/team/status", s.authed(s.handleTeamStatus))
+	mux.HandleFunc("/api/team/save", s.authed(s.handleTeamSave))
+	mux.HandleFunc("/api/team/init-base", s.authed(s.handleTeamInitBase))
+	mux.HandleFunc("/api/team/feed", s.authed(s.handleTeamFeed))
+	mux.HandleFunc("/api/team/conflicts", s.authed(s.handleTeamConflicts))
+	mux.HandleFunc("/api/team/claim-work", s.authed(s.handleTeamClaimWork))
+	mux.HandleFunc("/api/team/post-pitfall", s.authed(s.handleTeamPostPitfall))
+	mux.HandleFunc("/api/team/post-release", s.authed(s.handleTeamPostRelease))
 	mux.HandleFunc("/api/overview", s.authed(s.handleOverview))
 	mux.HandleFunc("/api/env", s.authed(s.handleEnv))
 	mux.HandleFunc("/api/clis", s.authed(s.handleCLIs))
@@ -325,6 +342,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"execution":            cfg.EffectiveExecution(),
 		"standalone_providers": standalone.ProbeProviders(),
 		"knowledge_count":  len(cfg.Knowledge),
+		"kb_sync":          kbsync.Status(&cfg),
+		"team_collab":      teamcollab.Status(&cfg),
 		"backup_count":     len(snaps),
 		"vault":            vaultMeta,
 		"vault_backend":    s.vault.BackendName(),
@@ -520,9 +539,10 @@ func (s *Server) handleKBDiscover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	bin := s.cfg.LarkBin
+	cfg := *s.cfg
 	s.mu.Unlock()
-	client := lark.NewCLIClient(bin, "")
+	prof := kbsync.ResolveProfile(r.Context(), &cfg, "")
+	client := lark.NewCLIClient(cfg.LarkBin, prof)
 	spaces, err := client.ListWikiSpaces(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "自动枚举失败（请先登录 lark-cli）：" + redact.Text(err.Error()), "spaces": []lark.WikiSpaceItem{}})

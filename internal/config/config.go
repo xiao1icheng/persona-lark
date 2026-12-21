@@ -7,8 +7,15 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
+)
+
+var (
+	reTeamChatID    = regexp.MustCompile(`^oc_[A-Za-z0-9]{8,}$`)
+	reTeamBaseToken = regexp.MustCompile(`^[A-Za-z0-9]{10,48}$`)
+	reTeamTableID   = regexp.MustCompile(`^tbl[A-Za-z0-9]{6,}$`)
 )
 
 // BotConfig represents one Lark/Feishu bot identity (no plaintext secrets stored here).
@@ -32,6 +39,35 @@ type KnowledgeSource struct {
 	Enabled    bool     `json:"enabled"`
 	Order      int      `json:"order"`
 	Notes      string   `json:"notes,omitempty"`
+}
+
+// KnowledgeSyncConfig controls cloud Lark Wiki/Docx/Drive incremental sync and local role-enforced search.
+type KnowledgeSyncConfig struct {
+	Enabled   *bool  `json:"enabled,omitempty"`    // default true
+	Profile   string `json:"profile,omitempty"`    // explicit user-logged-in lark-cli profile
+	StaleDays int    `json:"stale_days,omitempty"` // default 90
+}
+
+// TeamCollabTables holds the 3 Lark Base table IDs compatible with Lark Hub Studio v1.3.1.
+type TeamCollabTables struct {
+	ActiveWork string `json:"active_work,omitempty"`
+	Pitfalls   string `json:"pitfalls,omitempty"`
+	Releases   string `json:"releases,omitempty"`
+}
+
+// TeamCollabConfig governs read-only A2A feed group and shared Lark Base blackboard collaboration.
+type TeamCollabConfig struct {
+	Enabled        bool             `json:"enabled"`
+	Profile        string           `json:"profile,omitempty"`          // explicit user-logged-in lark-cli profile
+	MemberName     string           `json:"member_name,omitempty"`
+	HubLabel       string           `json:"hub_label,omitempty"`
+	FeedChatID     string           `json:"feed_chat_id,omitempty"`     // read-only broadcast group oc_...; MUST NOT overlap command chats
+	BaseAppToken   string           `json:"base_app_token,omitempty"`
+	BaseURL        string           `json:"base_url,omitempty"`
+	Tables         TeamCollabTables `json:"tables,omitempty"`
+	Identity       string           `json:"identity,omitempty"`         // "user" (default) | "bot"
+	StaleLockHours int              `json:"stale_lock_hours,omitempty"` // default 48
+	UpdatedAt      string           `json:"updated_at,omitempty"`
 }
 
 // RoleModel maps a logical agent role to a provider + model pair.
@@ -203,6 +239,8 @@ type Config struct {
 
 	Models        ModelRoutingConfig   `json:"models"`
 	Knowledge     []KnowledgeSource    `json:"knowledge"`
+	KnowledgeSync *KnowledgeSyncConfig `json:"knowledge_sync,omitempty"`
+	TeamCollab    *TeamCollabConfig    `json:"team_collab,omitempty"`
 	Triage        TriageConfig         `json:"triage"`
 	Digest        *DigestConfig        `json:"digest,omitempty"`
 	CodexPool     *CodexPoolConfig     `json:"codex_pool,omitempty"`
@@ -391,7 +429,119 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
+	if err := c.ValidateTeamCollab(); err != nil {
+		return err
+	}
+	if c.KnowledgeSync != nil {
+		if p := strings.TrimSpace(c.KnowledgeSync.Profile); strings.HasPrefix(p, "-") {
+			return errors.New("invalid knowledge_sync.profile")
+		}
+	}
 	return nil
+}
+
+// EffectiveKnowledgeSync resolves cloud KB sync settings with safe defaults.
+func (c *Config) EffectiveKnowledgeSync() KnowledgeSyncConfig {
+	en := true
+	def := KnowledgeSyncConfig{
+		Enabled:   &en,
+		StaleDays: 90,
+	}
+	if c == nil || c.KnowledgeSync == nil {
+		return def
+	}
+	ks := *c.KnowledgeSync
+	if ks.Enabled == nil {
+		ks.Enabled = def.Enabled
+	}
+	if ks.StaleDays <= 0 {
+		ks.StaleDays = def.StaleDays
+	} else if ks.StaleDays > 3650 {
+		ks.StaleDays = 3650
+	}
+	ks.Profile = strings.TrimSpace(ks.Profile)
+	return ks
+}
+
+// EffectiveTeamCollab resolves team collaboration settings with safe defaults.
+func (c *Config) EffectiveTeamCollab() TeamCollabConfig {
+	def := TeamCollabConfig{
+		Enabled:        false,
+		Identity:       "user",
+		StaleLockHours: 48,
+	}
+	if c == nil || c.TeamCollab == nil {
+		return def
+	}
+	tc := *c.TeamCollab
+	tc.Profile = strings.TrimSpace(tc.Profile)
+	tc.MemberName = strings.TrimSpace(tc.MemberName)
+	tc.HubLabel = strings.TrimSpace(tc.HubLabel)
+	tc.FeedChatID = strings.TrimSpace(tc.FeedChatID)
+	tc.BaseAppToken = strings.TrimSpace(tc.BaseAppToken)
+	tc.BaseURL = strings.TrimSpace(tc.BaseURL)
+	tc.Tables.ActiveWork = strings.TrimSpace(tc.Tables.ActiveWork)
+	tc.Tables.Pitfalls = strings.TrimSpace(tc.Tables.Pitfalls)
+	tc.Tables.Releases = strings.TrimSpace(tc.Tables.Releases)
+	id := strings.ToLower(strings.TrimSpace(tc.Identity))
+	if id != "user" && id != "bot" {
+		id = "user"
+	}
+	tc.Identity = id
+	if tc.StaleLockHours <= 0 {
+		tc.StaleLockHours = def.StaleLockHours
+	} else if tc.StaleLockHours > 720 {
+		tc.StaleLockHours = 720
+	}
+	return tc
+}
+
+// ValidateTeamCollab enforces strict isolation between the read-only team feed group and command chats.
+func (c *Config) ValidateTeamCollab() error {
+	if c == nil || c.TeamCollab == nil {
+		return nil
+	}
+	tc := c.TeamCollab
+	if p := strings.TrimSpace(tc.Profile); strings.HasPrefix(p, "-") {
+		return errors.New("invalid_team_profile")
+	}
+	if feed := strings.TrimSpace(tc.FeedChatID); feed != "" {
+		if !reTeamChatID.MatchString(feed) {
+			return errors.New("invalid_feed_chat_id")
+		}
+		if strings.TrimSpace(c.OwnerChatID) == feed {
+			return errors.New("feed_chat_id_conflicts_with_command_chat_ids")
+		}
+		for _, gid := range c.AllowedGroupIDs {
+			if strings.TrimSpace(gid) == feed {
+				return errors.New("feed_chat_id_conflicts_with_command_chat_ids")
+			}
+		}
+	}
+	if tok := strings.TrimSpace(tc.BaseAppToken); tok != "" {
+		if !reTeamBaseToken.MatchString(tok) {
+			return errors.New("invalid_base_app_token")
+		}
+	}
+	for name, tid := range map[string]string{
+		"active_work": strings.TrimSpace(tc.Tables.ActiveWork),
+		"pitfalls":    strings.TrimSpace(tc.Tables.Pitfalls),
+		"releases":    strings.TrimSpace(tc.Tables.Releases),
+	} {
+		if tid != "" && !reTeamTableID.MatchString(tid) {
+			return fmt.Errorf("invalid_table_id:%s", name)
+		}
+	}
+	return nil
+}
+
+// IsTeamFeedChat reports whether chatID matches the configured read-only team broadcast feed group.
+func (c *Config) IsTeamFeedChat(chatID string) bool {
+	if c == nil || c.TeamCollab == nil {
+		return false
+	}
+	feed := strings.TrimSpace(c.TeamCollab.FeedChatID)
+	return feed != "" && strings.TrimSpace(chatID) == feed
 }
 
 // DefaultDigest returns default 4-in-1 digest and 90-minute catch-up window settings.

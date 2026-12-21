@@ -2,8 +2,8 @@
   "manifest_version": 1,
   "id": "lark-studio",
   "name": "Lark Studio 中枢",
-  "version": "1.6.0",
-  "description": "在 Persona App 与 Web 侧边栏直接查看 Lark 双 Bot 桥接状态、私聊/群@我待确认草稿、Outbox 投递队列、本地 BM25 知识切片与已授权云文档知识库，并向主脑暴露只读知识检索 MCP 工具。",
+  "version": "1.10.0",
+  "description": "在 Persona App 与 Web 侧边栏直接查看 Lark 双 Bot 桥接状态、A2A 团队协同黑板、私聊/群@我待确认草稿、Outbox 投递队列、云端/本地知识库，并向主脑暴露只读知识检索与团队防撞车 MCP 工具。",
   "engines": {
     "extension_protocol": 1,
     "plugin_protocol": 1
@@ -72,6 +72,63 @@
             }
           },
           "required": ["query"]
+        }
+      },
+      {
+        "id": "larkstudio_kb_query",
+        "description": "跨云端团队知识库缓存（kb-cache）与本地 Markdown 索引执行按角色授权过滤的只读检索，返回原文链接、更新日期、过期提醒与不可信数据边界提示。",
+        "access": "read",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "description": "中英文检索关键词"
+            },
+            "scope": {
+              "type": "string",
+              "description": "检索范围（all | team | local，默认 all）"
+            },
+            "role": {
+              "type": "string",
+              "description": "调用方角色（main | worker | digest | observer，默认 main，实时按 config.json 校验）"
+            },
+            "top_k": {
+              "type": "integer",
+              "description": "最多返回条数（1–15，默认 6）"
+            }
+          },
+          "required": ["query"]
+        }
+      },
+      {
+        "id": "larkstudio_team_feed",
+        "description": "只读查询 A2A 团队协同黑板缓存（在改分支锁 active_work / 踩坑速记 pitfalls / 发版通告 releases）或执行改仓前防撞车冲突检查（mode=feed|conflicts|status）。",
+        "access": "read",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "description": "查询模式：feed（最近动态）| conflicts（防撞车冲突）| status（配置与缓存状态），默认 feed"
+            },
+            "repo": {
+              "type": "string",
+              "description": "mode=conflicts 时筛选目标仓库名"
+            },
+            "branch": {
+              "type": "string",
+              "description": "mode=conflicts 时比对目标分支名"
+            },
+            "module": {
+              "type": "string",
+              "description": "mode=conflicts 时比对模块名"
+            },
+            "hours": {
+              "type": "integer",
+              "description": "mode=feed 时回溯小时数（默认 24，最大 720）"
+            }
+          }
         }
       }
     ]

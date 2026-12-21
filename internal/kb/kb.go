@@ -54,12 +54,22 @@ func Normalize(sources []config.KnowledgeSource) []config.KnowledgeSource {
 	return out
 }
 
-// AddFromURL parses a pasted Lark/Feishu URL and creates a normalized KnowledgeSource.
+// AddFromURL parses a pasted Lark/Feishu URL or Wiki space ID and creates a normalized KnowledgeSource.
 func AddFromURL(rawURL, customTitle string, roles []string) (config.KnowledgeSource, error) {
-	if strings.TrimSpace(rawURL) == "" {
-		return config.KnowledgeSource{}, errors.New("链接不能为空")
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return config.KnowledgeSource{}, errors.New("链接或 Wiki 空间 ID 不能为空")
 	}
-	parsed := lark.ParseLink(rawURL)
+	var parsed lark.InspectedLink
+	if isNumericSpaceID(trimmed) || trimmed == "my_library" {
+		parsed = lark.InspectedLink{
+			Type:  "wiki_space",
+			Token: trimmed,
+			Title: "Wiki 空间 " + trimmed,
+		}
+	} else {
+		parsed = lark.ParseLink(trimmed)
+	}
 	title := strings.TrimSpace(customTitle)
 	if title == "" {
 		title = parsed.Title
@@ -79,6 +89,18 @@ func AddFromURL(rawURL, customTitle string, roles []string) (config.KnowledgeSou
 		Roles:   filterRoles(roles),
 		Enabled: true,
 	}, nil
+}
+
+func isNumericSpaceID(s string) bool {
+	if len(s) < 10 || len(s) > 25 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // ToggleRole flips a role authorization tag on the specified knowledge source.
@@ -133,13 +155,13 @@ func FilterForRole(sources []config.KnowledgeSource, role string) []config.Knowl
 
 func normalizeType(t string) string {
 	switch strings.ToLower(strings.TrimSpace(t)) {
-	case "wiki_space", "wiki":
+	case "wiki_space", "wiki", "lark_wiki":
 		return "wiki_space"
-	case "docx", "doc":
+	case "docx", "doc", "lark_doc":
 		return "docx"
-	case "drive_folder", "folder":
+	case "drive_folder", "folder", "lark_folder":
 		return "drive_folder"
-	case "base", "bitable":
+	case "base", "bitable", "lark_base":
 		return "base"
 	case "sheets", "sheet":
 		return "sheets"

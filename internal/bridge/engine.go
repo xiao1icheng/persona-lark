@@ -245,6 +245,10 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 			return "", nil
 		}
 	}
+	if e.cfg.IsTeamFeedChat(msg.ChatID) {
+		_ = e.store.AddAudit("team_feed_gate", "拦截通气群入站消息（只读播报板严禁触发本机执行）")
+		return "", nil
+	}
 	if !e.isAuthorizedOwner(msg.SenderOpenID, msg.SenderUnionID) {
 		_ = e.store.AddAudit("auth_deny", "拦截未授权发送者的消息")
 		return "", errors.New("unauthorized sender")
@@ -468,6 +472,10 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 		if !fresh {
 			return nil
 		}
+	}
+	if e.cfg.IsTeamFeedChat(act.ChatID) {
+		_ = e.store.AddAudit("team_feed_gate", "拦截通气群卡片回调（只读播报板严禁触发本机执行）")
+		return nil
 	}
 	if !e.isAuthorizedOwner(act.SenderOpenID, act.SenderUnionID) {
 		_ = e.store.AddAudit("auth_deny", "拦截未授权卡片按钮点击")

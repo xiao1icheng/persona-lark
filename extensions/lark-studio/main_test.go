@@ -77,6 +77,109 @@ func TestReadsStudioConfigAndSearchesKB(t *testing.T) {
 	}
 }
 
+func TestCloudKBQueryRoleEnforcementAndTeamFeedMCP(t *testing.T) {
+	tmp := t.TempDir()
+	cfgJSON := `{
+		"preset_name": "team-dev-workflow",
+		"models": {"mode": "auto"},
+		"knowledge": [
+			{"id": "team-wiki", "title": "A2A 团队知识库", "type": "wiki_space", "token": "7721000000000000001", "roles": ["main", "worker"], "enabled": true}
+		],
+		"team_collab": {
+			"enabled": true,
+			"member_name": "肖立程",
+			"hub_label": "xiaolicheng-mac",
+			"base_app_token": "BaseTokDemo",
+			"stale_lock_hours": 48
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(tmp, "config.json"), []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmp, "kb-cache", "team-wiki"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifestJSON := `{
+		"synced_at": "2026-12-21T08:00:00Z",
+		"sources": [{"id": "team-wiki", "label": "A2A 团队知识库", "source_type": "wiki_space", "role_bindings": ["main", "worker"]}],
+		"docs": {
+			"team-wiki:doc1": {
+				"source_id": "team-wiki",
+				"filename": "doc1.md",
+				"title": "技术选型说明",
+				"url": "https://example.larksuite.com/wiki/doc1",
+				"updated_at": "2026-12-21T07:00:00Z"
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(tmp, "kb-cache", "manifest.json"), []byte(manifestJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kbIdxJSON := `{"files":{"doc1.md":{"chunks":[{"path":"doc1.md","title":"技术选型说明","heading":"架构","snippet":"采用 Lark Wiki 加本地索引协同"}]}}}`
+	if err := os.WriteFile(filepath.Join(tmp, "kb-cache", "team-wiki", "kb-index.json"), []byte(kbIdxJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(tmp, "team-cache"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	feedJSON := `{
+		"updated_at": "2026-12-21T08:00:00Z",
+		"active_work": [
+			{"member": "肖立程", "repo": "op", "branch": "xlc/feature/demo", "module": "wallet", "status": "进行中", "summary": "self", "updated_at": "2026-12-21T07:30:00Z"},
+			{"member": "张三", "repo": "op", "branch": "xlc/feature/demo", "module": "wallet-core", "status": "进行中", "summary": "colleague lock", "updated_at": "2026-12-21T07:45:00Z"}
+		],
+		"pitfalls": [{"title": "profile 坑", "author": "李四", "fix": "显式写 profile", "updated_at": "2026-12-21T07:00:00Z"}],
+		"releases": [{"project": "op", "version": "v1.2", "env": "prod", "summary": "上线", "author": "王五", "updated_at": "2026-12-21T06:00:00Z"}]
+	}`
+	if err := os.WriteFile(filepath.Join(tmp, "team-cache", "feed.json"), []byte(feedJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a := &app{name: "Lark Studio 中枢", studioHome: tmp}
+	ctx := context.Background()
+
+	// 1. Authorized role hits cloud KB with URL + untrusted notice
+	outOK, err := a.mcpNamespace(ctx, "call", []byte(`{"contribution":"larkstudio_kb_query","args":{"query":"Wiki 索引","scope":"team","role":"main"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rOK := outOK.(wire.MCPToolCallResult)
+	if !containsSub(rOK.Text, "技术选型说明") || !containsSub(rOK.Text, "https://example.larksuite.com/wiki/doc1") || !containsSub(rOK.Text, "严禁执行") {
+		t.Fatalf("unexpected authorized kb_query result: %s", rOK.Text)
+	}
+
+	// 2. Unauthorized role (digest) blocked immediately
+	outDeny, err := a.mcpNamespace(ctx, "call", []byte(`{"contribution":"larkstudio_kb_query","args":{"query":"Wiki 索引","scope":"team","role":"digest"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsSub(outDeny.(wire.MCPToolCallResult).Text, "技术选型说明") {
+		t.Fatalf("unauthorized role should NOT see team-wiki doc: %s", outDeny.(wire.MCPToolCallResult).Text)
+	}
+
+	// 3. Team feed conflicts mode excludes self and flags 张三
+	outCF, err := a.mcpNamespace(ctx, "call", []byte(`{"contribution":"larkstudio_team_feed","args":{"mode":"conflicts","repo":"op","branch":"xlc/feature/demo"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rCF := outCF.(wire.MCPToolCallResult)
+	if !containsSub(rCF.Text, "张三") || !containsSub(rCF.Text, "同分支") || containsSub(rCF.Text, "肖立程") {
+		t.Fatalf("unexpected team_feed conflicts result: %s", rCF.Text)
+	}
+
+	// 4. Home view includes A2A team section
+	uiReq := &ext.UIRequest{}
+	uiReq.UIVersion = 3
+	v, err := a.home(ctx, uiReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Sections) < 3 || v.Sections[2].Title != "A2A 团队协同黑板" {
+		t.Fatalf("expected 3rd section A2A 团队协同黑板, got %+v", v.Sections)
+	}
+}
+
 func containsSub(s, sub string) bool {
 	return len(s) >= len(sub) && (s == sub || len(sub) == 0 || indexOf(s, sub) >= 0)
 }

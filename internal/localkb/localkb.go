@@ -100,6 +100,40 @@ func Search(roots []string, cachePath, query string, topK int) ([]SearchHit, int
 		return nil, 0, nil
 	}
 
+	idx, err := syncIndexInternal(roots, cachePath)
+	if err != nil {
+		return nil, 0, err
+	}
+	return rankIndex(idx, qToks, topK)
+}
+
+// SyncIndex incrementally indexes Markdown files under roots into cachePath and returns (fileCount, chunkCount).
+func SyncIndex(roots []string, cachePath string) (int, int, error) {
+	idx, err := syncIndexInternal(roots, cachePath)
+	if err != nil {
+		return 0, 0, err
+	}
+	chunks := 0
+	for _, fe := range idx.Files {
+		chunks += len(fe.Chunks)
+	}
+	return len(idx.Files), chunks, nil
+}
+
+// SearchCached queries an already-built cachePath without re-walking source directories.
+func SearchCached(cachePath, query string, topK int) ([]SearchHit, int, error) {
+	if topK <= 0 || topK > 30 {
+		topK = 8
+	}
+	qToks := uniqueTokens(Tokenize(query))
+	if len(qToks) == 0 {
+		return nil, 0, nil
+	}
+	idx := loadIndex(cachePath)
+	return rankIndex(idx, qToks, topK)
+}
+
+func syncIndexInternal(roots []string, cachePath string) (indexFile, error) {
 	idx := loadIndex(cachePath)
 	discovered := collectMarkdownFiles(roots)
 	dirty := false
@@ -132,10 +166,17 @@ func Search(roots []string, cachePath, query string, topK int) ([]SearchHit, int
 		}
 		dirty = true
 	}
-	if dirty && strings.TrimSpace(cachePath) != "" {
-		_ = saveIndex(cachePath, idx)
+	if strings.TrimSpace(cachePath) != "" {
+		if dirty {
+			_ = saveIndex(cachePath, idx)
+		} else if _, err := os.Stat(cachePath); os.IsNotExist(err) {
+			_ = saveIndex(cachePath, idx)
+		}
 	}
+	return idx, nil
+}
 
+func rankIndex(idx indexFile, qToks []string, topK int) ([]SearchHit, int, error) {
 	var allChunks []Chunk
 	for _, fe := range idx.Files {
 		allChunks = append(allChunks, fe.Chunks...)

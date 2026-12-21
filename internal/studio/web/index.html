@@ -134,7 +134,7 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
     <button class="nav-item active" data-pane="dash"><span>总览仪表盘</span><span class="badge" id="nav-svc">-/-</span></button>
     <button class="nav-item" data-pane="wizard"><span>6 步部署向导</span><span class="badge">6步</span></button>
     <button class="nav-item" data-pane="models"><span>模型路由矩阵</span><span class="badge">9</span></button>
-    <button class="nav-item" data-pane="kb"><span>Lark 知识库编排</span><span class="badge" id="nav-kb">0</span></button>
+    <button class="nav-item" data-pane="kb"><span>知识库与团队协同</span><span class="badge" id="nav-kb">0</span></button>
     <button class="nav-item" data-pane="clis"><span>6-CLI 版本与更新</span><span class="badge" id="nav-cli">-/-</span></button>
     <button class="nav-item" data-pane="ops"><span>配额容灾与备份</span><span class="badge" id="nav-bk">0</span></button>
     <button class="nav-item" data-pane="settings"><span>设置与外部模板</span><span class="badge">安全</span></button>
@@ -293,39 +293,102 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
       </div>
     </section>
 
-    <!-- KB -->
+    <!-- KB & Team Collab -->
     <section id="pane-kb" class="pane">
       <div class="topbar">
         <div>
-          <h1>Lark 云文档 & 本地知识库 · 自由编排与检索</h1>
-          <p>支持飞书 Wiki/文档发现 + 零依赖中文双字/英文标识符本地 Markdown 即时检索</p>
+          <h1>Lark 云文档知识库 & A2A 团队通气协同</h1>
+          <p>增量同步飞书 Wiki / Docx / 文件夹到本地脱敏索引 + 共享 Lark Base 黑板防撞车（通气群严格只读隔离）</p>
         </div>
         <div class="actions">
-          <button class="btn" id="btn-kb-discover">复用 lark-cli 自动发现 Wiki</button>
+          <button class="btn" id="btn-kb-discover">自动发现 Wiki</button>
+          <button class="btn btn-accent" id="btn-kb-sync">立即增量同步云端知识库</button>
         </div>
       </div>
+
       <div class="card">
-        <h3>本地 Markdown 知识即时检索（零依赖 CJK 双字 + ASCII BM25）</h3>
+        <h3>云端知识库同步配置 <span class="pill pill-accent" id="kb-sync-meta">未同步</span></h3>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <span style="font-size:12.5px;color:var(--ink-2)">用户态 lark-cli Profile</span>
+          <select id="kb-profile-sel" style="flex:1;min-width:220px"><option value="">自动探测已登录 user 的 profile</option></select>
+          <span style="font-size:12.5px;color:var(--ink-2)">文档过期提醒(天)</span>
+          <input type="number" id="kb-stale-days" value="90" min="7" max="365" style="width:82px">
+          <button class="btn btn-dark" id="btn-kb-prof-save">保存同步配置</button>
+        </div>
+        <div id="kb-sync-detail" class="kpi-sub" style="margin-top:8px">Wiki / Docx / Base 需要具备 user 登录态的 lark-cli profile（纯 Bot profile 无法读取个人/团队云文档）。</div>
+      </div>
+
+      <div class="card">
+        <h3>跨源知识检索（按角色授权过滤 · 零依赖中英文 BM25）</h3>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <input type="text" id="kb-search-in" placeholder="输入中英文关键词（如：防抖、Wallet、架构）回车检索…" style="flex:2;min-width:260px">
+          <input type="text" id="kb-search-in" placeholder="输入中英文关键词（如：FTS5、协同、架构）回车检索…" style="flex:2;min-width:220px">
+          <select id="kb-scope-sel" style="width:130px">
+            <option value="all">范围：全部</option>
+            <option value="team">仅云端团队库</option>
+            <option value="local">仅本地目录</option>
+          </select>
+          <select id="kb-role-sel" style="width:130px">
+            <option value="main">角色：main</option>
+            <option value="worker">角色：worker</option>
+            <option value="digest">角色：digest</option>
+            <option value="observer">角色：observer</option>
+          </select>
           <button class="btn btn-accent" id="btn-kb-search">立即检索</button>
         </div>
-        <div id="kb-search-out" style="margin-top:10px;font-size:13px;color:var(--ink-2)">索引范围：已配置工作区 + 本地 local_md 知识源 + 助理长期记忆目录。</div>
+        <div id="kb-search-out" style="margin-top:10px;font-size:13px;color:var(--ink-2)">支持同时检索已同步的飞书团队 Wiki/Docx 缓存与本地 Markdown 知识索引，并实时强制校验角色权限与文档新鲜度。</div>
       </div>
+
       <div class="card">
-        <h3>粘贴 Lark / 飞书链接新增知识源</h3>
+        <h3>粘贴 Lark 链接或 Wiki Space ID 新增知识源</h3>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <input type="text" id="kb-url-in" placeholder="粘贴 Wiki / Docx / Drive Folder / Base 链接…" style="flex:2;min-width:260px">
+          <input type="text" id="kb-url-in" placeholder="粘贴 Wiki / Docx / Drive Folder / Base 链接，或直接输入纯数字 Wiki Space ID…" style="flex:2;min-width:260px">
           <input type="text" id="kb-title-in" placeholder="自定义名称（留空自动识别）" style="flex:1;min-width:160px">
           <button class="btn btn-dark" id="btn-kb-add">识别并添加</button>
         </div>
       </div>
+
       <div class="card">
         <h3>已编排知识源（点击角色标签实时切换授权）</h3>
         <table>
           <thead><tr><th>顺序</th><th>名称与来源</th><th>类型</th><th>角色读取授权</th><th>操作</th></tr></thead>
           <tbody id="kb-tbody"></tbody>
         </table>
+      </div>
+
+      <div class="card">
+        <h3>A2A 团队通气协同（只读播报板 + 共享 Lark Base 黑板） <span class="pill pill-warn" id="tc-status-pill">未配置</span></h3>
+        <div style="padding:10px 12px;border-radius:10px;background:var(--warn-soft);color:var(--warn);font-size:12.5px;margin-bottom:12px">
+          安全红线：通气群（feed_chat_id）严格为<strong>只读异步通气板</strong>，严禁填进群聊指挥白名单或私聊接收 ID；桥接引擎会无条件拦截来自通气群的一切入站消息，绝不触发本机执行。
+        </div>
+        <div class="grid-2" style="margin-bottom:8px">
+          <div>
+            <div class="form-row"><label>启用团队协同</label><label><input type="checkbox" id="tc-enabled"> 启用共享 Base 黑板与防撞车查询</label></div>
+            <div class="form-row"><label>我的昵称</label><input type="text" id="tc-member" placeholder="如：你的姓名（用于冲突检测排除本人）"></div>
+            <div class="form-row"><label>Hub 标签</label><input type="text" id="tc-hub" placeholder="如：alice-mac"></div>
+            <div class="form-row"><label>用户态 Profile</label><select id="tc-profile"><option value="">自动探测已登录 user 的 profile</option></select></div>
+            <div class="form-row"><label>只读通气群 ID</label><input type="text" id="tc-feed-chat" placeholder="oc_xxxx（仅用于只读通气播报）"></div>
+          </div>
+          <div>
+            <div class="form-row"><label>共享 Base Token</label><input type="text" id="tc-base-token" placeholder="base_app_token"></div>
+            <div class="form-row"><label>Base 链接（可选）</label><input type="text" id="tc-base-url" placeholder="https://.../base/..."></div>
+            <div class="form-row"><label>active_work 表 ID</label><input type="text" id="tc-tbl-work" placeholder="tbl..."></div>
+            <div class="form-row"><label>pitfalls 表 ID</label><input type="text" id="tc-tbl-pitfalls" placeholder="tbl..."></div>
+            <div class="form-row"><label>releases 表 ID</label><input type="text" id="tc-tbl-releases" placeholder="tbl..."></div>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px">
+          <span style="font-size:12.5px;color:var(--ink-2)">在改锁过期(小时)</span>
+          <input type="number" id="tc-stale-hours" value="48" min="1" max="720" style="width:82px">
+          <button class="btn btn-dark" id="btn-tc-save">保存通气配置</button>
+          <button class="btn" id="btn-tc-init">一键新建共享 Base</button>
+          <button class="btn btn-accent" id="btn-tc-feed">刷新最近 24h 团队动态</button>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding-top:10px;border-top:1px solid var(--line)">
+          <input type="text" id="tc-cf-repo" placeholder="防撞车检查：输入仓库名（如 op）" style="flex:1;min-width:160px">
+          <input type="text" id="tc-cf-branch" placeholder="分支名（可选）" style="flex:1;min-width:160px">
+          <button class="btn" id="btn-tc-conflicts">实时防撞车检查</button>
+        </div>
+        <div id="tc-feed-out" style="margin-top:12px;font-size:13px;color:var(--ink-2)">配置并保存共享 Base 后，点击「刷新最近 24h 团队动态」验证黑板可读。</div>
       </div>
     </section>
 
@@ -809,10 +872,10 @@ async function renderWizard(step) {
       </div>`;
   } else if (step === 4) {
     body.innerHTML = `
-      <h3>Step 4 · Lark 云文档知识库与工作区编排</h3>
-      <p>点击下方按钮跳转到「Lark 知识库编排」页面自动发现 Wiki 或粘贴链接，配置完毕可继续下一步。</p>
+      <h3>Step 4 · Lark 云文档知识库与 A2A 团队通气协同</h3>
+      <p>点击下方按钮进入「知识库与团队协同」页面，绑定团队 Wiki 知识库（增量脱敏同步）与共享 Lark Base 黑板 / 只读通气群（防撞车协作）。</p>
       <div style="display:flex;gap:10px;margin:14px 0">
-        <button class="btn btn-accent" onclick="document.querySelector('[data-pane=kb]').click()">打开知识库编排页</button>
+        <button class="btn btn-accent" onclick="document.querySelector('[data-pane=kb]').click()">打开知识库与团队协同页</button>
         <button class="btn" onclick="document.querySelector('[data-pane=settings]').click()">配置工作区与外部模板</button>
       </div>
       <div style="margin-top:14px;display:flex;justify-content:space-between"><button class="btn" onclick="renderWizard(3)">← 上一步</button><button class="btn btn-dark" onclick="renderWizard(5)">下一步：核心部署 →</button></div>`;
@@ -824,12 +887,12 @@ async function renderWizard(step) {
         <button class="btn btn-accent" onclick="installSvc()">一键注册并启动后台服务</button>
         <button class="btn" onclick="api('/api/service/drain',{method:'POST'}).then(r=>toast(r.message)).catch(e=>toast(e.message))">触发平滑排空 (--drain)</button>
       </div>
-      <div style="margin-top:14px;display:flex;justify-content:space-between"><button class="btn" onclick="renderWizard(4)">← 上一步</button><button class="btn btn-dark" onclick="renderWizard(6)">下一步：7 项端到端体检 →</button></div>`;
+      <div style="margin-top:14px;display:flex;justify-content:space-between"><button class="btn" onclick="renderWizard(4)">← 上一步</button><button class="btn btn-dark" onclick="renderWizard(6)">下一步：8 项端到端体检 →</button></div>`;
   } else if (step === 6) {
     const doc = await api('/api/doctor');
     const rep = doc.report;
     body.innerHTML = `
-      <h3>Step 6 · 7 项端到端体检与 Card 2.0 验收发卡（通过 ${rep.passed} / ${rep.total}）</h3>
+      <h3>Step 6 · 8 项端到端体检与 Card 2.0 验收发卡（通过 ${rep.passed} / ${rep.total}）</h3>
       <table><thead><tr><th>检查项</th><th>结果</th><th>详情</th></tr></thead><tbody>
       ${rep.items.map(it => `<tr><td><strong>${esc(it.name)}</strong></td><td><span class="pill ${it.status==='ok'?'pill-ok':(it.status==='warn'?'pill-warn':'pill-err')}">${esc(it.status)}</span></td><td>${esc(it.detail)}</td></tr>`).join('')}
       </tbody></table>
@@ -931,12 +994,114 @@ document.getElementById('btn-save-models').onclick = async () => {
   } catch (e) { toast(e.message); }
 };
 
-// KB
+// KB & Team Collab
+function populateProfileSelect(selId, profiles, selectedVal, recommended) {
+  const sel = document.getElementById(selId);
+  if (!sel) return;
+  const opts = ['<option value="">自动探测已登录 user 的 profile' + (recommended ? '（推荐：' + esc(recommended) + '）' : '') + '</option>'];
+  const seen = new Set(['']);
+  for (const p of (profiles || [])) {
+    if (!p.name || seen.has(p.name)) continue;
+    seen.add(p.name);
+    const badge = p.has_user_login ? `✓ user: ${p.user || '已登录'}` : '仅 Bot（无 user 态）';
+    opts.push(`<option value="${esc(p.name)}">${esc(p.name)} — ${esc(badge)}</option>`);
+  }
+  if (selectedVal && !seen.has(selectedVal)) {
+    opts.push(`<option value="${esc(selectedVal)}">${esc(selectedVal)}（已配置）</option>`);
+  }
+  sel.innerHTML = opts.join('');
+  sel.value = selectedVal || '';
+}
+
 async function loadKB() {
-  const d = await api('/api/kb');
+  const [d, kbSt, tcSt, profs] = await Promise.all([
+    api('/api/kb'),
+    api('/api/kb/status'),
+    api('/api/team/status'),
+    api('/api/lark/profiles').catch(() => ({ profiles: [], recommended_user_profile: '' })),
+  ]);
   STATE.kb = d.items || [];
   renderKBTable();
+
+  const st = kbSt.status || {};
+  const ks = kbSt.knowledge_sync || {};
+  populateProfileSelect('kb-profile-sel', profs.profiles, ks.profile || '', profs.recommended_user_profile || '');
+  document.getElementById('kb-stale-days').value = ks.stale_days || 90;
+  const metaEl = document.getElementById('kb-sync-meta');
+  if (st.cached_doc_count > 0 || st.synced_at) {
+    metaEl.textContent = `已缓存 ${st.cached_doc_count || 0} 篇 · ${st.synced_at ? st.synced_at.slice(0,19).replace('T',' ') : '未同步'}`;
+    metaEl.className = 'pill pill-ok';
+  } else {
+    metaEl.textContent = '待首次同步';
+    metaEl.className = 'pill pill-warn';
+  }
+
+  const tc = tcSt.config || {};
+  const tstat = tcSt.status || {};
+  populateProfileSelect('tc-profile', profs.profiles, tc.profile || '', profs.recommended_user_profile || '');
+  document.getElementById('tc-enabled').checked = !!tc.enabled;
+  document.getElementById('tc-member').value = tc.member_name || '';
+  document.getElementById('tc-hub').value = tc.hub_label || '';
+  document.getElementById('tc-feed-chat').value = tc.feed_chat_id || '';
+  document.getElementById('tc-base-token').value = tc.base_app_token || '';
+  document.getElementById('tc-base-url').value = tc.base_url || '';
+  document.getElementById('tc-tbl-work').value = tc.tables?.active_work || '';
+  document.getElementById('tc-tbl-pitfalls').value = tc.tables?.pitfalls || '';
+  document.getElementById('tc-tbl-releases').value = tc.tables?.releases || '';
+  document.getElementById('tc-stale-hours').value = tc.stale_lock_hours || 48;
+
+  const pill = document.getElementById('tc-status-pill');
+  if (!tstat.ok) {
+    pill.textContent = '校验异常：' + (tstat.errors || []).join('; ');
+    pill.className = 'pill pill-err';
+  } else if (tstat.enabled && tstat.configured) {
+    pill.textContent = '已启用' + (tstat.cache_updated_at ? ' · 缓存 ' + tstat.cache_updated_at.slice(0,19).replace('T',' ') : ' · 隔离通过');
+    pill.className = 'pill pill-ok';
+  } else if (tstat.configured) {
+    pill.textContent = '已配置（未启用）';
+    pill.className = 'pill pill-warn';
+  } else {
+    pill.textContent = '未配置';
+    pill.className = 'pill pill-warn';
+  }
 }
+
+document.getElementById('btn-kb-prof-save').onclick = async () => {
+  try {
+    await api('/api/kb/profile', {
+      method: 'POST',
+      body: {
+        enabled: true,
+        profile: document.getElementById('kb-profile-sel').value.trim(),
+        stale_days: Number(document.getElementById('kb-stale-days').value) || 90,
+      }
+    });
+    toast('云端知识库同步配置已保存');
+    loadKB();
+  } catch (e) { toast(e.message); }
+};
+
+document.getElementById('btn-kb-sync').onclick = async () => {
+  const btn = document.getElementById('btn-kb-sync');
+  const detail = document.getElementById('kb-sync-detail');
+  btn.disabled = true;
+  detail.textContent = '正在增量同步已启用的飞书云端知识库并重建本地 BM25 索引…';
+  try {
+    const r = await api('/api/kb/sync', {
+      method: 'POST',
+      body: { profile: document.getElementById('kb-profile-sel').value.trim() }
+    });
+    detail.textContent = `同步完成（ok=${r.ok}）：拉取 ${r.fetched || 0} 篇、跳过未变更 ${r.unchanged || 0} 篇、脱敏 ${r.redactions || 0} 处（${r.elapsed_ms || 0}ms）。`;
+    toast(r.ok ? '云端知识库同步完成' : ('同步存在异常：' + (r.error || '请查看详情')));
+    loadKB();
+    loadOverview();
+  } catch (e) {
+    detail.textContent = '同步失败：' + e.message;
+    toast(e.message);
+  } finally {
+    btn.disabled = false;
+  }
+};
 
 function renderKBTable() {
   const roles = ['main', 'worker', 'digest', 'observer'];
@@ -971,7 +1136,7 @@ window.deleteKB = async function(idx) {
 document.getElementById('btn-kb-add').onclick = async () => {
   const url = document.getElementById('kb-url-in').value.trim();
   const title = document.getElementById('kb-title-in').value.trim();
-  if (!url) return toast('请先粘贴链接');
+  if (!url) return toast('请先粘贴链接或输入 Wiki Space ID');
   try {
     const parsed = await api('/api/kb/parse-link', { method: 'POST', body: { url, title } });
     STATE.kb.push(parsed.source);
@@ -1002,32 +1167,133 @@ document.getElementById('btn-kb-discover').onclick = async () => {
   } catch (e) { toast(e.message); }
 };
 
-async function runLocalKBSearch() {
+async function runKBQuery() {
   const q = document.getElementById('kb-search-in').value.trim();
+  const scope = document.getElementById('kb-scope-sel').value || 'all';
+  const role = document.getElementById('kb-role-sel').value || 'main';
   const out = document.getElementById('kb-search-out');
-  if (!q) { out.textContent = '请输入关键词进行本地 Markdown 知识检索。'; return; }
+  if (!q) { out.textContent = '请输入关键词进行知识库检索。'; return; }
   out.textContent = '检索中…';
   try {
-    const r = await api('/api/kb/search?q=' + encodeURIComponent(q) + '&limit=8');
+    const r = await api('/api/kb/query', { method: 'POST', body: { query: q, scope, role, top_k: 8 } });
     const hits = r.hits || [];
     if (!hits.length) {
-      out.textContent = `未找到「${q}」的相关条目（已索引 ${r.total_chunks || 0} 个切片）。`;
+      out.textContent = `未找到「${q}」的相关条目（scope=${scope}, role=${role}）。如尚未同步云端知识库，请先点击右上角「立即增量同步云端知识库」。`;
       return;
     }
-    out.innerHTML = `<div style="margin-bottom:6px;font-weight:600">命中 ${hits.length} 条（共索引 ${r.total_chunks} 个切片）：</div>` + hits.map(h => `
+    const notice = r.untrusted_data_notice ? `<div style="margin-bottom:8px;font-size:12px;color:var(--ink-3)">${esc(r.untrusted_data_notice)}</div>` : '';
+    out.innerHTML = `<div style="margin-bottom:6px;font-weight:600">命中 ${hits.length} 条（scope=${esc(scope)} · role=${esc(role)} · ${r.elapsed_ms || 0}ms）：</div>` + notice + hits.map(h => {
+      const linkHTML = h.url ? ` <a href="${esc(h.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">打开原文 ↗</a>` : '';
+      const staleHTML = h.stale_warning ? ` <span class="pill pill-warn">可能过期${h.age_days != null ? ' (' + h.age_days + '天)' : ''}</span>` : '';
+      return `
       <div style="padding:10px 12px;border:1px solid var(--line);border-radius:10px;margin-bottom:8px;background:var(--surface-2)">
-        <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
-          <strong>${esc(h.title)}${h.heading && h.heading !== h.title ? ' · ' + esc(h.heading) : ''}</strong>
-          <span class="pill pill-accent mono">score ${esc(h.score)}</span>
+        <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap">
+          <div><span class="pill pill-accent">${esc(h.scope)}</span> <strong>${esc(h.title)}${h.heading && h.heading !== h.title ? ' · ' + esc(h.heading) : ''}</strong>${staleHTML}${linkHTML}</div>
+          <span class="pill mono">score ${esc(h.score)}</span>
         </div>
-        <div style="margin-top:4px;color:var(--ink-2)">${esc(h.snippet)}</div>
-        <div class="mono" style="margin-top:4px;font-size:11px;color:var(--ink-3)">${esc(h.path)}</div>
-      </div>
-    `).join('');
+        <div style="margin-top:4px;color:var(--ink-2)">${esc(h.excerpt)}</div>
+        <div class="mono" style="margin-top:4px;font-size:11px;color:var(--ink-3)">来源：${esc(h.source_label)}${h.updated_at ? ' · 更新：' + esc(h.updated_at.slice(0,19).replace('T',' ')) : ''}</div>
+      </div>`;
+    }).join('');
   } catch (e) { out.textContent = '检索失败：' + e.message; }
 }
-document.getElementById('btn-kb-search').onclick = runLocalKBSearch;
-document.getElementById('kb-search-in').addEventListener('keydown', ev => { if (ev.key === 'Enter') runLocalKBSearch(); });
+document.getElementById('btn-kb-search').onclick = runKBQuery;
+document.getElementById('kb-search-in').addEventListener('keydown', ev => { if (ev.key === 'Enter') runKBQuery(); });
+
+document.getElementById('btn-tc-save').onclick = async () => {
+  try {
+    await api('/api/team/save', {
+      method: 'POST',
+      body: {
+        enabled: !!document.getElementById('tc-enabled').checked,
+        member_name: document.getElementById('tc-member').value.trim(),
+        hub_label: document.getElementById('tc-hub').value.trim(),
+        profile: document.getElementById('tc-profile').value.trim(),
+        feed_chat_id: document.getElementById('tc-feed-chat').value.trim(),
+        base_app_token: document.getElementById('tc-base-token').value.trim(),
+        base_url: document.getElementById('tc-base-url').value.trim(),
+        tables: {
+          active_work: document.getElementById('tc-tbl-work').value.trim(),
+          pitfalls: document.getElementById('tc-tbl-pitfalls').value.trim(),
+          releases: document.getElementById('tc-tbl-releases').value.trim(),
+        },
+        identity: 'user',
+        stale_lock_hours: Number(document.getElementById('tc-stale-hours').value) || 48,
+      }
+    });
+    toast('A2A 团队通气协同配置已保存（通气群隔离校验通过）');
+    loadKB();
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+
+document.getElementById('btn-tc-init').onclick = async () => {
+  if (!confirm('确认在当前已登录 user 的飞书空间新建一张团队共享 Base（含 active_work / pitfalls / releases 三张标准表）？')) return;
+  try {
+    const r = await api('/api/team/init-base', {
+      method: 'POST',
+      body: { profile: document.getElementById('tc-profile').value.trim(), write_config: true }
+    });
+    toast('共享 Base 创建成功：' + (r.base_app_token || ''));
+    loadKB();
+  } catch (e) { toast(e.message); }
+};
+
+document.getElementById('btn-tc-feed').onclick = async () => {
+  const out = document.getElementById('tc-feed-out');
+  out.textContent = '正在实时刷新共享 Base 黑板（最近 24h）…';
+  try {
+    const r = await api('/api/team/feed', {
+      method: 'POST',
+      body: { hours: 24, refresh: true, profile: document.getElementById('tc-profile').value.trim() }
+    });
+    if (!r.configured || !r.enabled) {
+      out.textContent = '团队协同尚未启用，请先填写并保存共享 Base 配置。';
+      return;
+    }
+    if (!r.ok) {
+      out.textContent = '刷新失败：' + (r.error || (r.errors || []).join('; '));
+      return;
+    }
+    const works = r.active_work || [];
+    const pits = r.pitfalls || [];
+    const rels = r.releases || [];
+    out.innerHTML = `
+      <div style="margin-bottom:6px;font-weight:600">黑板刷新成功（更新于 ${esc((r.updated_at||'').slice(0,19).replace('T',' '))}）：在改锁 ${works.length} · 踩坑 ${pits.length} · 发版 ${rels.length}</div>
+      <div style="font-size:12px;color:var(--ink-3);margin-bottom:8px">${esc(r.untrusted_data_notice || '')}</div>
+      ${works.length ? '<div style="margin-bottom:8px"><strong>在改分支锁</strong>' + works.map(w => `<div style="padding:4px 0">[${esc(w.status)}] <strong>${esc(w.member)}</strong> · <span class="mono">${esc(w.repo)}@${esc(w.branch)}</span> — ${esc(w.summary)}</div>`).join('') + '</div>' : ''}
+      ${pits.length ? '<div style="margin-bottom:8px"><strong>踩坑速记</strong>' + pits.map(p => `<div style="padding:4px 0"><strong>${esc(p.title)}</strong>（${esc(p.author)}）：${esc(p.fix || p.symptom)}</div>`).join('') + '</div>' : ''}
+      ${rels.length ? '<div><strong>发版通告</strong>' + rels.map(x => `<div style="padding:4px 0"><strong>${esc(x.project)} ${esc(x.version)}</strong> [${esc(x.env)}]（${esc(x.author)}）：${esc(x.summary)}</div>`).join('') + '</div>' : ''}
+      ${(!works.length && !pits.length && !rels.length) ? '<div style="color:var(--ink-3)">最近 24 小时暂无团队动态记录。</div>' : ''}`;
+    loadKB();
+  } catch (e) { out.textContent = '刷新失败：' + e.message; }
+};
+
+document.getElementById('btn-tc-conflicts').onclick = async () => {
+  const repo = document.getElementById('tc-cf-repo').value.trim();
+  const branch = document.getElementById('tc-cf-branch').value.trim();
+  const out = document.getElementById('tc-feed-out');
+  if (!repo) return toast('请先输入要检查的仓库名');
+  out.textContent = '正在实时检查黑板防撞车冲突…';
+  try {
+    const r = await api('/api/team/conflicts', {
+      method: 'POST',
+      body: { repo, branch, refresh: true, profile: document.getElementById('tc-profile').value.trim() }
+    });
+    const list = r.conflicts || [];
+    if (!r.ok) {
+      out.textContent = '防撞车检查失败：' + (r.error || '未知错误');
+      return;
+    }
+    if (!list.length) {
+      out.innerHTML = `<span class="pill pill-ok">无撞车冲突</span> 仓库 <span class="mono">${esc(repo)}</span>${branch ? ' 分支 <span class="mono">' + esc(branch) + '</span>' : ''} 当前无其他同事在改锁。<div style="font-size:12px;color:var(--ink-3);margin-top:4px">${esc(r.untrusted_data_notice || '')}</div>`;
+      return;
+    }
+    out.innerHTML = `<div style="margin-bottom:6px"><span class="pill pill-err">检测到 ${list.length} 条潜在撞车锁</span></div>` + list.map(c =>
+      `<div style="padding:6px 8px;border-radius:8px;background:var(--err-soft);margin-bottom:6px"><strong>${esc(c.member)}</strong> · <span class="mono">${esc(c.repo)}@${esc(c.branch)}</span> [${esc(c.status)}]${c.same_branch ? ' <span class="pill pill-err">同分支</span>' : ''}${c.same_module ? ' <span class="pill pill-warn">同模块</span>' : ''} — ${esc(c.summary)}</div>`
+    ).join('') + `<div style="font-size:12px;color:var(--ink-3)">${esc(r.untrusted_data_notice || '')}</div>`;
+  } catch (e) { out.textContent = '防撞车检查失败：' + e.message; }
+};
 
 // CLIs
 async function loadCLIs() {

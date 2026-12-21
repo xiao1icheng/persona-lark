@@ -8,10 +8,12 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
 	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark-studio/internal/kbsync"
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
 	"github.com/xiao1icheng/persona-lark-studio/internal/models"
 	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
 	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
+	"github.com/xiao1icheng/persona-lark-studio/internal/teamcollab"
 )
 
 // CheckItem is one of the 7 end-to-end health checks in Wizard Step 6.
@@ -107,15 +109,20 @@ func Run(ctx context.Context, cfg *config.Config, vault *secrets.Vault) Report {
 		Detail: fmt.Sprintf("已检测到 %d / %d 项 CLI", installed, len(cliStatuses)),
 	})
 
-	// 6. Knowledge orchestration
+	// 6. Knowledge orchestration & cloud sync cache
 	enabledKB := 0
 	for _, k := range cfg.Knowledge {
 		if k.Enabled {
 			enabledKB++
 		}
 	}
+	kbStat := kbsync.Status(cfg)
 	kbSt := "ok"
-	kbDetail := fmt.Sprintf("已启用 %d 个知识源并完成角色授权", enabledKB)
+	kbDetail := fmt.Sprintf("已启用 %d 个知识源（已缓存 %d 篇文档", enabledKB, kbStat.CachedDocCount)
+	if kbStat.SyncedAt != "" {
+		kbDetail += "，最近同步 " + kbStat.SyncedAt
+	}
+	kbDetail += "）"
 	if enabledKB == 0 {
 		kbSt = "warn"
 		kbDetail = "暂未启用知识源，可在知识库编排页添加 Lark Wiki/Docx"
@@ -130,6 +137,26 @@ func Run(ctx context.Context, cfg *config.Config, vault *secrets.Vault) Report {
 		bkDetail = "定时逻辑备份未开启，建议开启以防本地误操作"
 	}
 	items = append(items, CheckItem{ID: "backup", Name: "定时逻辑备份与灾备", Status: bkSt, Detail: bkDetail})
+
+	// 8. A2A team collaboration & read-only feed group isolation
+	tcStat := teamcollab.Status(cfg)
+	tcSt := "ok"
+	tcDetail := "未启用团队协同（可选：可在知识库与团队协同页接入共享 Base 与只读通气群）"
+	if !tcStat.OK {
+		tcSt = "fail"
+		tcDetail = "隔离/配置校验失败：" + strings.Join(tcStat.Errors, "；")
+	} else if tcStat.Configured {
+		state := "已启用"
+		if !tcStat.Enabled {
+			state = "已配置（未启用）"
+		}
+		cacheNote := "待首次刷新"
+		if tcStat.CacheUpdatedAt != "" {
+			cacheNote = "黑板缓存 " + tcStat.CacheUpdatedAt
+		}
+		tcDetail = fmt.Sprintf("%s · 成员 %s（%s）· 通气群只读隔离已通过 · %s", state, tcStat.MemberName, tcStat.HubLabel, cacheNote)
+	}
+	items = append(items, CheckItem{ID: "team_collab", Name: "A2A 团队通气与黑板隔离", Status: tcSt, Detail: tcDetail})
 
 	passed := 0
 	allGreen := true

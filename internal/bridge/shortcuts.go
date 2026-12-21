@@ -4,13 +4,16 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark-studio/internal/kbsync"
 	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
+	"github.com/xiao1icheng/persona-lark-studio/internal/teamcollab"
 )
 
 // TieredPersonaAPI is an optional extension implemented by *persona.Client for role-targeted launches.
@@ -186,8 +189,209 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 			_ = deps.TriggerTriage(context.Background())
 		}()
 		return true
+
+	case lower == "/kb" || strings.HasPrefix(lower, "/kb "):
+		_, arg, _ := strings.Cut(strings.TrimSpace(text), " ")
+		e.handleKBCommand(ctx, msg, strings.TrimSpace(arg))
+		return true
+
+	case lower == "/team" || strings.HasPrefix(lower, "/team ") || lower == "/feed" || strings.HasPrefix(lower, "/feed "):
+		_, arg, _ := strings.Cut(strings.TrimSpace(text), " ")
+		e.handleTeamFeedCommand(ctx, msg, strings.TrimSpace(arg))
+		return true
+
+	case lower == "/conflicts" || strings.HasPrefix(lower, "/conflicts ") || lower == "/conflict" || strings.HasPrefix(lower, "/conflict "):
+		_, arg, _ := strings.Cut(strings.TrimSpace(text), " ")
+		e.handleTeamConflictsCommand(ctx, msg, strings.TrimSpace(arg))
+		return true
 	}
 	return false
+}
+
+func (e *Engine) liveConfig() *config.Config {
+	if e.cfg != nil && strings.TrimSpace(e.cfg.StudioHome) != "" {
+		cfgPath := filepath.Join(e.cfg.StudioHome, "config.json")
+		if _, err := os.Stat(cfgPath); err == nil {
+			if latest, lErr := config.Load(e.cfg.StudioHome); lErr == nil && latest != nil {
+				return latest
+			}
+		}
+	}
+	return e.cfg
+}
+
+func (e *Engine) handleKBCommand(ctx context.Context, msg InboundMessage, arg string) {
+	if e.commandBot == nil {
+		return
+	}
+	if arg == "" {
+		_, _ = e.commandBot.SendText(ctx, msg.ChatID, "用法：/kb <关键词>（可选前缀 team / local，如 `/kb team 发版规范`）")
+		return
+	}
+	scope := "all"
+	query := arg
+	if head, rest, ok := strings.Cut(arg, " "); ok {
+		h := strings.ToLower(strings.TrimSpace(head))
+		if (h == "team" || h == "local" || h == "all") && strings.TrimSpace(rest) != "" {
+			scope = h
+			query = strings.TrimSpace(rest)
+		}
+	}
+	res := kbsync.Query(e.liveConfig(), kbsync.QueryOptions{
+		Query: query,
+		Scope: scope,
+		Role:  "main",
+		TopK:  5,
+	})
+	if !res.OK {
+		_, _ = e.commandBot.SendText(ctx, msg.ChatID, "知识库检索失败："+res.Error)
+		return
+	}
+	if len(res.Hits) == 0 {
+		_, _ = e.commandBot.SendText(ctx, msg.ChatID, fmt.Sprintf("未命中「%s」（scope=%s）。请确认已同步云端知识库或调整关键词。", query, scope))
+		return
+	}
+	lines := []string{fmt.Sprintf("知识库检索「%s」命中 %d 条（scope=%s）：", query, len(res.Hits), scope)}
+	for i, h := range res.Hits {
+		staleTag := ""
+		if h.StaleWarning {
+			staleTag = " [过期提醒]"
+		}
+		meta := h.SourceLabel
+		if h.UpdatedAt != "" {
+			meta += " · " + h.UpdatedAt
+		}
+		lines = append(lines, fmt.Sprintf("%d. [%s] %s%s (%s)", i+1, h.Scope, h.Title, staleTag, meta))
+		if h.URL != "" {
+			lines = append(lines, "   "+h.URL)
+		}
+		snip := strings.ReplaceAll(strings.TrimSpace(h.Excerpt), "\n", " ")
+		if rs := []rune(snip); len(rs) > 160 {
+			snip = string(rs[:160]) + "…"
+		}
+		if snip != "" {
+			lines = append(lines, "   "+snip)
+		}
+	}
+	lines = append(lines, "", "提示："+res.UntrustedDataNotice)
+	_, _ = e.commandBot.SendText(ctx, msg.ChatID, strings.Join(lines, "\n"))
+}
+
+func (e *Engine) handleTeamFeedCommand(ctx context.Context, msg InboundMessage, arg string) {
+	if e.commandBot == nil {
+		return
+	}
+	refresh := strings.Contains(strings.ToLower(arg), "refresh") || strings.Contains(arg, "刷新")
+	res := teamcollab.FetchFeed(ctx, e.liveConfig(), teamcollab.FeedOptions{
+		Hours:   24,
+		Refresh: refresh,
+	})
+	if !res.Configured || !res.Enabled {
+		_, _ = e.commandBot.SendText(ctx, msg.ChatID, "团队协同黑板尚未启用，请先在 Studio「知识库与团队协同」页配置共享 Base 与通气群。")
+		return
+	}
+	if !res.OK {
+		errMsg := res.Error
+		if errMsg == "" && len(res.Errors) > 0 {
+			errMsg = strings.Join(res.Errors, "; ")
+		}
+		_, _ = e.commandBot.SendText(ctx, msg.ChatID, "读取团队协同黑板失败："+errMsg)
+		return
+	}
+	if res.CacheEmpty {
+		_, _ = e.commandBot.SendText(ctx, msg.ChatID, "本地尚无黑板缓存，发 `/team refresh` 立即拉取最新团队动态。")
+		return
+	}
+	srcTag := "实时"
+	if res.FromCache {
+		srcTag = "缓存"
+		if res.Stale {
+			srcTag = "旧缓存，可发 /team refresh 更新"
+		}
+	}
+	lines := []string{fmt.Sprintf("A2A 团队协同黑板（最近 24h · %s · 更新于 %s）：", srcTag, res.UpdatedAt)}
+	lines = append(lines, fmt.Sprintf("- 在改分支锁：%d 条", len(res.ActiveWork)))
+	for i, w := range res.ActiveWork {
+		if i >= 5 {
+			break
+		}
+		lines = append(lines, fmt.Sprintf("  · [%s] %s · %s@%s（%s）", w.Status, w.Member, w.Repo, w.Branch, w.Summary))
+	}
+	lines = append(lines, fmt.Sprintf("- 踩坑速记：%d 条", len(res.Pitfalls)))
+	for i, p := range res.Pitfalls {
+		if i >= 5 {
+			break
+		}
+		lines = append(lines, fmt.Sprintf("  · %s（%s）：%s", p.Title, p.Author, p.Fix))
+	}
+	lines = append(lines, fmt.Sprintf("- 发版通告：%d 条", len(res.Releases)))
+	for i, r := range res.Releases {
+		if i >= 5 {
+			break
+		}
+		lines = append(lines, fmt.Sprintf("  · %s %s [%s]（%s）：%s", r.Project, r.Version, r.Env, r.Author, r.Summary))
+	}
+	lines = append(lines, "", "提示："+res.UntrustedDataNotice)
+	_, _ = e.commandBot.SendText(ctx, msg.ChatID, strings.Join(lines, "\n"))
+}
+
+func (e *Engine) handleTeamConflictsCommand(ctx context.Context, msg InboundMessage, arg string) {
+	if e.commandBot == nil {
+		return
+	}
+	fields := strings.Fields(arg)
+	if len(fields) == 0 {
+		_, _ = e.commandBot.SendText(ctx, msg.ChatID, "用法：/conflicts <仓库名> [分支名]（例：`/conflicts op xlc/feature/demo`）")
+		return
+	}
+	repo := fields[0]
+	branch := ""
+	if len(fields) >= 2 {
+		branch = fields[1]
+	}
+	res := teamcollab.CheckConflict(ctx, e.liveConfig(), teamcollab.ConflictOptions{
+		Repo:    repo,
+		Branch:  branch,
+		Refresh: true,
+	})
+	if !res.Configured {
+		_, _ = e.commandBot.SendText(ctx, msg.ChatID, "团队协同黑板尚未启用，无法执行防撞车检查。")
+		return
+	}
+	if !res.OK {
+		_, _ = e.commandBot.SendText(ctx, msg.ChatID, "防撞车检查失败："+res.Error)
+		return
+	}
+	if len(res.Conflicts) == 0 {
+		_, _ = e.commandBot.SendText(ctx, msg.ChatID, fmt.Sprintf("防撞车检查通过：仓库 `%s`%s 当前无其他同事的在改分支锁。\n\n提示：%s",
+			repo, func() string {
+				if branch != "" {
+					return " 分支 `" + branch + "`"
+				}
+				return ""
+			}(), res.UntrustedDataNotice))
+		return
+	}
+	lines := []string{fmt.Sprintf("⚠️ 检测到 %d 条潜在撞车锁（仓库 `%s`）：", len(res.Conflicts), repo)}
+	for i, c := range res.Conflicts {
+		if i >= 8 {
+			break
+		}
+		flags := []string{}
+		if c.SameBranch {
+			flags = append(flags, "同分支")
+		}
+		if c.SameModule {
+			flags = append(flags, "同模块")
+		}
+		flagStr := ""
+		if len(flags) > 0 {
+			flagStr = " [" + strings.Join(flags, "/") + "]"
+		}
+		lines = append(lines, fmt.Sprintf("%d. %s%s · %s@%s（%s）— %s", i+1, c.Member, flagStr, c.Repo, c.Branch, c.Status, c.Summary))
+	}
+	lines = append(lines, "", "提示："+res.UntrustedDataNotice)
+	_, _ = e.commandBot.SendText(ctx, msg.ChatID, strings.Join(lines, "\n"))
 }
 
 func (e *Engine) startPersonaForRole(ctx context.Context, fullPrompt, clientMsgID, roleHandle string) (string, string, error) {

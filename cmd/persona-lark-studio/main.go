@@ -27,6 +27,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/diskgc"
 	"github.com/xiao1icheng/persona-lark-studio/internal/doctor"
 	"github.com/xiao1icheng/persona-lark-studio/internal/inbox"
+	"github.com/xiao1icheng/persona-lark-studio/internal/kbsync"
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
 	"github.com/xiao1icheng/persona-lark-studio/internal/leakgate"
 	"github.com/xiao1icheng/persona-lark-studio/internal/localkb"
@@ -40,6 +41,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
 	"github.com/xiao1icheng/persona-lark-studio/internal/store"
 	"github.com/xiao1icheng/persona-lark-studio/internal/studio"
+	"github.com/xiao1icheng/persona-lark-studio/internal/teamcollab"
 	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
 )
 
@@ -87,6 +89,14 @@ func main() {
 		runDiskGC(args)
 	case "kb-search":
 		runKBSearch(args)
+	case "kb-sync":
+		runKBSync(args)
+	case "kb-status":
+		runKBStatus(args)
+	case "kb-query":
+		runKBQuery(args)
+	case "team-collab":
+		runTeamCollab(args)
 	case "leak-check":
 		runLeakCheck(args)
 	case "version", "-v", "--version":
@@ -130,8 +140,16 @@ func printUsage() {
                                  保守型磁盘 GC 与空间水位检查（默认 dry-run）
   persona-lark-studio kb-search --query <关键词> [--dirs dir1,dir2] [--top 8]
                                  零依赖中文双字 + 英文标识符本地 Markdown 知识检索
+  persona-lark-studio kb-sync [--home <dir>] [--source-id <id>] [--profile <p>] [--dry-run]
+                                 增量同步已配置的 Lark 云文档知识库（Wiki/Docx/文件夹）并脱敏建本地索引
+  persona-lark-studio kb-status [--home <dir>]
+                                 查看云端知识库同步配置与缓存文档数
+  persona-lark-studio kb-query --query <关键词> [--scope all|team|local] [--role main] [--top-k 6]
+                                 跨云端团队知识库与本地索引按角色授权检索（附带原文链接与过期提醒）
+  persona-lark-studio team-collab <status|init-base|feed|check-conflict|claim-work|post-pitfall|post-release> [flags]
+                                 A2A 团队协同黑板（在改分支锁/踩坑速记/发版通告）与防撞车查询
   persona-lark-studio doctor [--home <dir>] [--json]
-                                 运行 7 项端到端健康体检
+                                 运行 8 项端到端健康体检（含通气群只读隔离检查）
   persona-lark-studio cli-update [--id all|agy|codex|...] [--dry-run]
                                  执行 6-CLI 统一跟随更新（忙时跳过 deferred_busy）
   persona-lark-studio backup [--home <dir>]
@@ -894,6 +912,228 @@ func runKBSearch(args []string) {
 		fatalf("本地知识检索失败：%s", redact.Text(err.Error()))
 	}
 	printJSON(map[string]any{"query": *query, "total_chunks": totalChunks, "hits": hits})
+}
+
+func runKBSync(args []string) {
+	fs := flag.NewFlagSet("kb-sync", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	sourceID := fs.String("source-id", "", "仅同步指定知识源 ID（留空同步全部已启用源）")
+	profile := fs.String("profile", "", "显式指定具备 user 登录态的 lark-cli profile")
+	dryRun := fs.Bool("dry-run", false, "仅预检配置与目录，不实际下载")
+	_ = fs.Parse(args)
+
+	cfg, _, st := loadCore(*home)
+	res := kbsync.Sync(context.Background(), cfg, kbsync.SyncOptions{
+		OnlySourceID: strings.TrimSpace(*sourceID),
+		Profile:      strings.TrimSpace(*profile),
+		DryRun:       *dryRun,
+	})
+	if !*dryRun {
+		_ = st.AddAudit("kb_sync", fmt.Sprintf("CLI 云端知识库同步（ok=%v, fetched=%d, unchanged=%d, redactions=%d）", res.OK, res.Fetched, res.Unchanged, res.Redactions))
+	}
+	printJSON(res)
+	if !res.OK {
+		os.Exit(1)
+	}
+}
+
+func runKBStatus(args []string) {
+	fs := flag.NewFlagSet("kb-status", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	_ = fs.Parse(args)
+
+	cfg, _, _ := loadCore(*home)
+	printJSON(kbsync.Status(cfg))
+}
+
+func runKBQuery(args []string) {
+	fs := flag.NewFlagSet("kb-query", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	query := fs.String("query", "", "检索关键词（必填）")
+	scope := fs.String("scope", "all", "检索范围（all | team | local）")
+	role := fs.String("role", "main", "角色权限过滤（main | worker | digest | observer）")
+	topK := fs.Int("top-k", 6, "返回条数（1–15）")
+	staleDays := fs.Int("stale-days", 0, "过期提醒天数（0 使用配置默认值 90）")
+	_ = fs.Parse(args)
+
+	if strings.TrimSpace(*query) == "" {
+		fatalf("请通过 --query 指定检索关键词")
+	}
+	cfg, _, _ := loadCore(*home)
+	res := kbsync.Query(cfg, kbsync.QueryOptions{
+		Query:     *query,
+		Scope:     *scope,
+		Role:      *role,
+		TopK:      *topK,
+		StaleDays: *staleDays,
+	})
+	printJSON(res)
+	if !res.OK {
+		os.Exit(1)
+	}
+}
+
+func runTeamCollab(args []string) {
+	if len(args) < 1 {
+		fatalf("用法：persona-lark-studio team-collab <status|init-base|feed|check-conflict|claim-work|post-pitfall|post-release> [flags]")
+	}
+	action := args[0]
+	subArgs := args[1:]
+	switch action {
+	case "status":
+		fs := flag.NewFlagSet("team-collab status", flag.ExitOnError)
+		home := fs.String("home", "", "Studio 数据目录")
+		_ = fs.Parse(subArgs)
+		cfg, _, _ := loadCore(*home)
+		res := teamcollab.Status(cfg)
+		printJSON(res)
+		if !res.OK {
+			os.Exit(1)
+		}
+
+	case "init-base":
+		fs := flag.NewFlagSet("team-collab init-base", flag.ExitOnError)
+		home := fs.String("home", "", "Studio 数据目录")
+		name := fs.String("name", "Hub 团队协同黑板", "共享 Base 名称")
+		profile := fs.String("profile", "", "具备 user 登录态的 lark-cli profile")
+		writeCfg := fs.Bool("write-config", true, "创建成功后写入本地 config.json")
+		force := fs.Bool("force", false, "已有 Base 时强制重建并覆盖")
+		_ = fs.Parse(subArgs)
+		cfg, _, _ := loadCore(*home)
+		res := teamcollab.InitBase(context.Background(), cfg, teamcollab.InitBaseOptions{
+			Name:        *name,
+			Profile:     *profile,
+			WriteConfig: *writeCfg,
+			Force:       *force,
+		})
+		printJSON(res)
+		if !res.OK {
+			os.Exit(1)
+		}
+
+	case "feed":
+		fs := flag.NewFlagSet("team-collab feed", flag.ExitOnError)
+		home := fs.String("home", "", "Studio 数据目录")
+		hours := fs.Int("hours", 24, "时间窗口（小时）")
+		refresh := fs.Bool("refresh", false, "从飞书共享 Base 实时刷新缓存")
+		profile := fs.String("profile", "", "具备 user 登录态的 lark-cli profile")
+		_ = fs.Parse(subArgs)
+		cfg, _, _ := loadCore(*home)
+		res := teamcollab.FetchFeed(context.Background(), cfg, teamcollab.FeedOptions{
+			Hours:   *hours,
+			Refresh: *refresh,
+			Profile: *profile,
+		})
+		printJSON(res)
+		if !res.OK {
+			os.Exit(1)
+		}
+
+	case "check-conflict":
+		fs := flag.NewFlagSet("team-collab check-conflict", flag.ExitOnError)
+		home := fs.String("home", "", "Studio 数据目录")
+		repo := fs.String("repo", "", "仓库名")
+		branch := fs.String("branch", "", "分支名")
+		module := fs.String("module", "", "模块名")
+		refresh := fs.Bool("refresh", false, "先实时刷新共享 Base")
+		profile := fs.String("profile", "", "具备 user 登录态的 lark-cli profile")
+		_ = fs.Parse(subArgs)
+		cfg, _, _ := loadCore(*home)
+		res := teamcollab.CheckConflict(context.Background(), cfg, teamcollab.ConflictOptions{
+			Repo:    *repo,
+			Branch:  *branch,
+			Module:  *module,
+			Refresh: *refresh,
+			Profile: *profile,
+		})
+		printJSON(res)
+		if !res.OK {
+			os.Exit(1)
+		}
+
+	case "claim-work":
+		fs := flag.NewFlagSet("team-collab claim-work", flag.ExitOnError)
+		home := fs.String("home", "", "Studio 数据目录")
+		repo := fs.String("repo", "", "仓库名（必填）")
+		branch := fs.String("branch", "", "分支名（必填）")
+		module := fs.String("module", "", "模块名")
+		status := fs.String("status", "进行中", "状态（进行中 | 待审 | 阻塞 | 已完成 | 已取消）")
+		summary := fs.String("summary", "", "一句话脱敏摘要")
+		notify := fs.Bool("notify-feed", false, "同步发送只读通气播报")
+		profile := fs.String("profile", "", "具备 user 登录态的 lark-cli profile")
+		_ = fs.Parse(subArgs)
+		cfg, _, _ := loadCore(*home)
+		res := teamcollab.ClaimWork(context.Background(), cfg, teamcollab.ClaimWorkInput{
+			Repo:       *repo,
+			Branch:     *branch,
+			Module:     *module,
+			Status:     *status,
+			Summary:    *summary,
+			NotifyFeed: *notify,
+			Profile:    *profile,
+		})
+		printJSON(res)
+		if !res.OK {
+			os.Exit(1)
+		}
+
+	case "post-pitfall":
+		fs := flag.NewFlagSet("team-collab post-pitfall", flag.ExitOnError)
+		home := fs.String("home", "", "Studio 数据目录")
+		title := fs.String("title", "", "问题标题（必填）")
+		tags := fs.String("tags", "", "标签（逗号分隔）")
+		symptom := fs.String("symptom", "", "现象摘要")
+		rootCause := fs.String("root-cause", "", "根因说明")
+		fix := fs.String("fix", "", "解决做法（脱敏）")
+		evidenceURL := fs.String("evidence-url", "", "公开参考链接（可选）")
+		notify := fs.Bool("notify-feed", false, "同步发送只读通气播报")
+		profile := fs.String("profile", "", "具备 user 登录态的 lark-cli profile")
+		_ = fs.Parse(subArgs)
+		cfg, _, _ := loadCore(*home)
+		res := teamcollab.PostPitfall(context.Background(), cfg, teamcollab.PitfallInput{
+			Title:       *title,
+			Tags:        *tags,
+			Symptom:     *symptom,
+			RootCause:   *rootCause,
+			Fix:         *fix,
+			EvidenceURL: *evidenceURL,
+			NotifyFeed:  *notify,
+			Profile:     *profile,
+		})
+		printJSON(res)
+		if !res.OK {
+			os.Exit(1)
+		}
+
+	case "post-release":
+		fs := flag.NewFlagSet("team-collab post-release", flag.ExitOnError)
+		home := fs.String("home", "", "Studio 数据目录")
+		project := fs.String("project", "", "项目名（必填）")
+		version := fs.String("version", "", "版本号（必填）")
+		env := fs.String("env", "prod", "环境（prod | staging | dev | open-source）")
+		summary := fs.String("summary", "", "变更摘要（脱敏）")
+		releaseURL := fs.String("url", "", "发布说明链接（可选）")
+		notify := fs.Bool("notify-feed", false, "同步发送只读通气播报")
+		profile := fs.String("profile", "", "具备 user 登录态的 lark-cli profile")
+		_ = fs.Parse(subArgs)
+		cfg, _, _ := loadCore(*home)
+		res := teamcollab.PostRelease(context.Background(), cfg, teamcollab.ReleaseInput{
+			Project:    *project,
+			Version:    *version,
+			Env:        *env,
+			Summary:    *summary,
+			URL:        *releaseURL,
+			NotifyFeed: *notify,
+			Profile:    *profile,
+		})
+		printJSON(res)
+		if !res.OK {
+			os.Exit(1)
+		}
+
+	default:
+		fatalf("未知 team-collab 动作：%s", action)
+	}
 }
 
 func runDoctor(args []string) {

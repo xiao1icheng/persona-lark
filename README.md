@@ -17,7 +17,10 @@
 - **Codex 多账号池 + 60 分钟防抖熔断（v1.7）**：自动发现多套 Codex 账号配置并按错误类型分级冷却轮转；主模型配额触线自动降级并在 60 分钟驻留期内避免抖动回切。
 - **群消息增量归档 & 零依赖本地 BM25 知识库（v1.4 → v1.7）**：持续归档关注群消息与修订历史，自动投影至本地 Markdown 知识库供毫秒级中英文 BM25 检索；并支持零 Persona 依赖的 S/M/L 门禁异构只读代码二审（`second-review`）。
 - **全平台原生安全与零泄露硬门禁（v1.9）**：macOS Keychain / **Windows DPAPI** / Linux AES-256-GCM 三级密钥保护；Windows 原生 Win32 JobObject 无黑窗进程树强杀、无黑窗 `schtasks` 后台服务与零依赖 WinForms 中文 GUI 安装向导；`127.0.0.1` 随机 Session Token 守卫 + 构建期近 200 文件零泄露硬门禁（`leak-check`）。
-- **Persona 官方侧边栏扩展**：配套 `extensions/lark-studio`，直接嵌入 Persona App / Web 侧边栏并向主脑提供只读本地知识检索 MCP 工具。
+- **A2A 团队通气协同与云端知识库同步（兼容 Lark Hub Studio v1.3.1）**：
+  - 支持增量同步飞书团队 Wiki 空间 / Docx / Drive 文件夹与本地 Markdown 目录，自动脱敏密钥/Token/JWT/本机路径并按源构建零依赖 BM25 索引，检索时实时按 `config.json` 校验角色授权并附带原文链接与过期提醒（`kb-sync` / `kb-query` / `/kb`）。
+  - 完整兼容 Lark Hub Studio v1.3.1 共享 Lark Base 三张标准表（`active_work` / `pitfalls` / `releases`）与 SHA-256 去重键、`feed_chat_id` 只读硬隔离（严禁入指挥群白名单，桥接引擎无条件丢弃通气群入站消息），支持改仓前防撞车检查（`team-collab check-conflict` / `/conflicts`）、踩坑速记与发版通告。
+- **Persona 官方侧边栏扩展**：配套 `extensions/lark-studio`，直接嵌入 Persona App / Web 侧边栏并向主脑提供只读云端/本地知识检索（`larkstudio_kb_query`）与团队黑板防撞车（`larkstudio_team_feed`）MCP 工具。
 
 ## 使用前提（分享给他人前必看）
 
@@ -47,6 +50,14 @@ go build -o dist/persona-lark-studio ./cmd/persona-lark-studio
 
 # 免 Persona 独立轻量模式直接执行一次任务
 ./dist/persona-lark-studio standalone-run --prompt "检查当前仓库测试状态" --cwd . --readonly=true
+
+# 同步团队云端知识库并按角色授权检索
+./dist/persona-lark-studio kb-sync
+./dist/persona-lark-studio kb-query --query "发版规范" --scope all --role main
+
+# 刷新团队协同黑板并做改仓前防撞车检查
+./dist/persona-lark-studio team-collab feed --refresh
+./dist/persona-lark-studio team-collab check-conflict --repo op --branch main
 
 # 执行构建期零泄露打包门禁
 ./dist/persona-lark-studio leak-check
