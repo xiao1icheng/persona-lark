@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -358,5 +359,268 @@ func TestReplyToQuotedMergeForwardIncludesTextAndEmbeddedImage(t *testing.T) {
 	fp.mu.Unlock()
 	if !strings.Contains(gotPrompt, "维修单打印分区显示优化") || !strings.Contains(gotPrompt, "screen.jpg") {
 		t.Fatalf("expected quoted merge_forward text + downloaded image in prompt, got: %q", gotPrompt)
+	}
+	rec, _ := st.GetTask(tid)
+	if strings.Contains(rec.Title, "被引用消息上下文") || rec.Title != "云效建单然后处理这个" {
+		t.Fatalf("expected clean card title without quoted context tag, got: %q", rec.Title)
+	}
+}
+
+type richInteractionPersona struct {
+	mu           sync.Mutex
+	status       string
+	resolved     map[string]map[string]any
+	interactions []persona.Interaction
+	items        []persona.Item
+	lastPrompt   string
+}
+
+func (p *richInteractionPersona) StartConversation(_ context.Context, prompt, _ string) (string, string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lastPrompt = prompt
+	p.status = "done" // simulate non-blocking ask_user(wait=false) where turn ends before user clicks
+	p.items = []persona.Item{
+		{ID: "u1", Seq: 1, Role: "user", Kind: "text", Text: prompt},
+		{ID: "a1", Seq: 2, Role: "assistant", Kind: "text", Text: "已发确认卡请你拍板"},
+	}
+	return "m1", "sess_ix", nil
+}
+func (p *richInteractionPersona) SendMessage(_ context.Context, _, _, _, _ string) error { return nil }
+func (p *richInteractionPersona) GetItems(_ context.Context, _, _ string, afterSeq int) (*persona.ItemsResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []persona.Item
+	maxSeq := 0
+	for _, it := range p.items {
+		if it.Seq > maxSeq {
+			maxSeq = it.Seq
+		}
+		if it.Seq > afterSeq {
+			out = append(out, it)
+		}
+	}
+	return &persona.ItemsResponse{ToSeq: maxSeq, Items: out}, nil
+}
+func (p *richInteractionPersona) GetLatestTurnItems(_ context.Context, _, _ string) (*persona.ItemsResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return &persona.ItemsResponse{ToSeq: len(p.items), Items: append([]persona.Item(nil), p.items...)}, nil
+}
+func (p *richInteractionPersona) ListSessions(_ context.Context, _ int) ([]persona.SessionSummary, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return []persona.SessionSummary{{
+		MachineID:      "m1",
+		SessionID:      "sess_ix",
+		Status:         p.status,
+		CurrentSummary: "在核对历史单据",
+	}}, nil
+}
+func (p *richInteractionPersona) ListInteractions(_ context.Context) ([]persona.Interaction, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]persona.Interaction(nil), p.interactions...), nil
+}
+func (p *richInteractionPersona) ResolveInteraction(_ context.Context, ixID string, payload map[string]any) error {
+	p.mu.Lock()
+	if p.resolved == nil {
+		p.resolved = map[string]map[string]any{}
+	}
+	p.resolved[ixID] = payload
+	// Clear pending interaction and simulate Persona waking up 80ms later for the post-decision turn.
+	var remain []persona.Interaction
+	for _, ix := range p.interactions {
+		if ix.ID != ixID {
+			remain = append(remain, ix)
+		}
+	}
+	p.interactions = remain
+	p.mu.Unlock()
+
+	if ixID == "ix_live_1" {
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			p.mu.Lock()
+			p.status = "working"
+			p.mu.Unlock()
+			time.Sleep(80 * time.Millisecond)
+			p.mu.Lock()
+			p.items = append(p.items,
+				persona.Item{ID: "u2", Seq: 3, Role: "user", Kind: "text", Text: `<persona-context kind="message-source" title="">{}</persona-context>用户在卡片上回答了`},
+				persona.Item{ID: "a2", Seq: 4, Role: "assistant", Kind: "text", Text: "收到！已按你的选择收尾，未重复开工。"},
+			)
+			p.status = "done"
+			p.mu.Unlock()
+		}()
+	}
+	return nil
+}
+func (p *richInteractionPersona) ListTaskPlans(_ context.Context, _ string) ([]persona.TaskPlan, error) {
+	return nil, nil
+}
+func (p *richInteractionPersona) StartTaskPlan(_ context.Context, _ string) error   { return nil }
+func (p *richInteractionPersona) DismissTaskPlan(_ context.Context, _ string) error { return nil }
+
+type v16RecordingMessenger struct {
+	mu           sync.Mutex
+	repliedCards []map[string]any
+	patchedCards map[string][]map[string]any
+	replyCounter int
+}
+
+func (m *v16RecordingMessenger) SendCard(_ context.Context, _ string, _ map[string]any) (string, error) {
+	return "om_s", nil
+}
+func (m *v16RecordingMessenger) ReplyCard(_ context.Context, _ string, card map[string]any, _ bool) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.replyCounter++
+	m.repliedCards = append(m.repliedCards, card)
+	if m.replyCounter == 1 {
+		return "om_prog_card", nil
+	}
+	return "om_approval_card", nil
+}
+func (m *v16RecordingMessenger) SendText(_ context.Context, _, _ string) (string, error) {
+	return "om_t", nil
+}
+func (m *v16RecordingMessenger) PatchCard(_ context.Context, messageID string, card map[string]any) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.patchedCards == nil {
+		m.patchedCards = map[string][]map[string]any{}
+	}
+	m.patchedCards[messageID] = append(m.patchedCards[messageID], card)
+	return nil
+}
+
+func TestAskUserRichCardPostDecisionTurnAndDetachedFallback(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default(tmp)
+	cfg.OwnerOpenID = "ou_owner"
+	cfg.DefaultCWD = filepath.Join(tmp, "does-not-exist-dir")
+	cfg.PollIntervalS = 0.03
+	st, err := store.Open(filepath.Join(tmp, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	questionText := "已有同伴在跑，接下来怎么处理？"
+	fp := &richInteractionPersona{
+		interactions: []persona.Interaction{{
+			ID:        "ix_live_1",
+			SessionID: "sess_ix",
+			Kind:      "question",
+			Questions: []map[string]any{{
+				"header":   "任务防撞车",
+				"question": questionText,
+				"body":     "已核实另一路正在分支上推进，建议等待避免冲突。",
+				"options": []any{
+					map[string]any{"label": "暂不重复开工（推荐）", "description": "等现有任务跑完"},
+					map[string]any{"label": "接管重做", "description": "新开工作树推进"},
+				},
+			}},
+		}},
+	}
+	bot := &v16RecordingMessenger{}
+	eng := NewEngine(cfg, st, fp, bot, nil)
+
+	tid, err := eng.HandleMessage(t.Context(), InboundMessage{
+		MessageID: "om_u1", ChatID: "oc_dm", ChatType: "p2p", SenderOpenID: "ou_owner", Text: "建单并处理这个",
+	})
+	if err != nil || tid == "" {
+		t.Fatalf("dispatch failed: %v", err)
+	}
+
+	// Wait for ApprovalCard to be sent
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		bot.mu.Lock()
+		n := len(bot.repliedCards)
+		bot.mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	bot.mu.Lock()
+	if len(bot.repliedCards) < 2 {
+		bot.mu.Unlock()
+		t.Fatalf("expected approval card to be sent, got %d replied cards", len(bot.repliedCards))
+	}
+	approvalJSON, _ := json.Marshal(bot.repliedCards[1])
+	bot.mu.Unlock()
+	if !strings.Contains(string(approvalJSON), "任务防撞车") ||
+		!strings.Contains(string(approvalJSON), "已核实另一路正在分支上推进") ||
+		!strings.Contains(string(approvalJSON), "等现有任务跑完") {
+		t.Fatalf("expected rich header, body, and option description in ApprovalCard, got: %s", string(approvalJSON))
+	}
+
+	// Verify non-existent CWD was omitted from prompt
+	fp.mu.Lock()
+	gotPrompt := fp.lastPrompt
+	fp.mu.Unlock()
+	if strings.Contains(gotPrompt, "does-not-exist-dir") {
+		t.Fatalf("expected non-existent CWD omitted from prompt, got: %q", gotPrompt)
+	}
+
+	// Simulate user tapping button on Lark Card 2.0
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID:      "ev_click_1",
+		SenderOpenID: "ou_owner",
+		MessageID:    "om_approval_card",
+		ChatID:       "oc_dm",
+		Kind:         "answer",
+		QuestionID:   "ix_live_1",
+		Label:        "暂不重复开工（推荐）",
+	}); err != nil {
+		t.Fatalf("HandleCardAction failed: %v", err)
+	}
+
+	// Wait for post-decision turn to complete
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if rec, ok := st.GetTask(tid); ok && rec.Status == "done" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	rec, _ := st.GetTask(tid)
+	if rec.Status != "done" || !strings.Contains(rec.LastSummary, "已按你的选择收尾") {
+		t.Fatalf("expected bridge to wait for post-decision turn instead of exiting early, got status=%q summary=%q", rec.Status, rec.LastSummary)
+	}
+	// Verify exact question key sent to ResolveInteraction
+	fp.mu.Lock()
+	answers, _ := fp.resolved["ix_live_1"]["answers"].(map[string]string)
+	fp.mu.Unlock()
+	if answers[questionText] != "暂不重复开工（推荐）" {
+		t.Fatalf("expected exact question key in ResolveInteraction answers, got: %#v", answers)
+	}
+	// Verify ApprovalCard was patched with green confirmation
+	bot.mu.Lock()
+	patchedApproval := bot.patchedCards["om_approval_card"]
+	bot.mu.Unlock()
+	if len(patchedApproval) == 0 {
+		t.Fatalf("expected ApprovalCard to be patched with confirmed state after click")
+	}
+
+	// Detached fallback test (simulating click after bridge restart when pendingQ is empty)
+	fp.mu.Lock()
+	fp.interactions = []persona.Interaction{{
+		ID: "ix_detached", SessionID: "sess_old", Kind: "question",
+		Questions: []map[string]any{{"question": "是否继续？"}},
+	}}
+	fp.mu.Unlock()
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ev_click_detached", SenderOpenID: "ou_owner", MessageID: "om_old_card",
+		Kind: "answer", QuestionID: "ix_detached", Label: "继续",
+	}); err != nil {
+		t.Fatalf("detached HandleCardAction failed: %v", err)
+	}
+	fp.mu.Lock()
+	detAns, _ := fp.resolved["ix_detached"]["answers"].(map[string]string)
+	fp.mu.Unlock()
+	if detAns["是否继续？"] != "继续" {
+		t.Fatalf("expected detached click to resolve Persona interaction directly, got: %#v", detAns)
 	}
 }

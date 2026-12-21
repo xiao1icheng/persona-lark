@@ -42,6 +42,10 @@ type SessionSummary struct {
 	Machine             string `json:"machine"`
 	Title               string `json:"title"`
 	Status              string `json:"status"`
+	State               string `json:"state"`
+	Activity            string `json:"activity"`
+	CurrentSummary      string `json:"current_summary"`
+	ActivitySummary     string `json:"activity_summary"`
 	Assistant           bool   `json:"assistant"`
 	PendingInteractions int    `json:"pending_interactions"`
 	UpdatedAt           string `json:"updated_at"`
@@ -59,6 +63,16 @@ func (s SessionSummary) ResolvedMachine() string {
 		return s.MachineID
 	}
 	return s.Machine
+}
+
+// ResolvedActivity returns the most descriptive human-readable activity summary reported by Persona Hub.
+func (s SessionSummary) ResolvedActivity() string {
+	for _, cand := range []string{s.CurrentSummary, s.Activity, s.ActivitySummary} {
+		if t := strings.TrimSpace(cand); t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 // Item represents one message or tool event in /sessions/{mid}/{sid}/items.
@@ -394,7 +408,7 @@ func ExtractLatestTurnText(resp *ItemsResponse, clientMsgID, sentText string) st
 			}
 		}
 	}
-	if start < 0 && strings.TrimSpace(sentText) != "" {
+	if start < 0 {
 		want := strings.TrimSpace(sentText)
 		for i := len(resp.Items) - 1; i >= 0; i-- {
 			it := resp.Items[i]
@@ -402,7 +416,13 @@ func ExtractLatestTurnText(resp *ItemsResponse, clientMsgID, sentText string) st
 				continue
 			}
 			utxt := strings.TrimSpace(it.Text)
-			if utxt != "" && (utxt == want || strings.HasSuffix(utxt, want) || strings.Contains(utxt, want)) {
+			// Match either the sent prompt, an explicit wildcard (both clientMsgID & sentText empty),
+			// or a Persona interaction-answer relay notice so post-decision turns are always recovered.
+			if want == "" && clientMsgID == "" {
+				start = i
+			} else if utxt != "" && ((want != "" && (utxt == want || strings.HasSuffix(utxt, want) || strings.Contains(utxt, want))) ||
+				strings.Contains(utxt, `<persona-context kind="message-source"`) ||
+				strings.Contains(utxt, "用户在卡片上回答了")) {
 				start = i
 			}
 			break // only check the latest user node so we never leak a previous turn

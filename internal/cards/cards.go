@@ -86,7 +86,7 @@ func ProgressCard(title, status, current, body, taskID string, elapsed time.Dura
 
 // ApprovalCard builds a Card 2.0 asking the owner to confirm an action, question, or plan.
 func ApprovalCard(cardTitle, template, questionID, prompt string, options []string) map[string]any {
-	elems := []map[string]any{md(clip(redact.Text(prompt), 1200))}
+	elems := []map[string]any{md(clip(redact.Text(prompt), 4000))}
 	for idx, opt := range options {
 		bt := "default"
 		if idx == 0 {
@@ -100,6 +100,15 @@ func ApprovalCard(cardTitle, template, questionID, prompt string, options []stri
 	}
 	elems = append(elems, md("<font color='grey'>点按钮即可拍板，也可直接在本话题回复文字。</font>"))
 	return baseCard(cardTitle, template, elems)
+}
+
+// AnsweredCard replaces an interactive ApprovalCard after the owner clicks a button or resolves it externally.
+func AnsweredCard(cardTitle, choice string) map[string]any {
+	if strings.TrimSpace(cardTitle) == "" {
+		cardTitle = "已收到拍板结果"
+	}
+	body := fmt.Sprintf("✅ **已确认**：%s\n\n<font color='grey'>已同步提交给 Persona 继续执行。</font>", clip(redact.Text(choice), 400))
+	return baseCard(cardTitle, "green", []map[string]any{md(body)})
 }
 
 // TriageCard renders the signature "37 -> 2" morning/scheduled decision digest via Digest Bot.
