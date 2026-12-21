@@ -286,3 +286,20 @@ func TestMobileSessionCommandsCWDNewHistoryAndOutboxRetryDiscard(t *testing.T) {
 		t.Fatalf("expected outbox empty after discard")
 	}
 }
+
+func TestOwnerAuthSupportsTenantWideUnionID(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default(tmp)
+	cfg.OwnerOpenID = "on_tenant_owner_123"
+	st, err := store.Open(filepath.Join(tmp, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := NewEngine(cfg, st, &v16PersonaStub{}, &v16MediaMessenger{}, nil)
+	if !eng.isAuthorizedOwner("ou_app_specific_xyz", "on_tenant_owner_123") {
+		t.Fatal("expected matching union_id to be authorized")
+	}
+	if eng.isAuthorizedOwner("ou_app_specific_xyz", "on_stranger_999") {
+		t.Fatal("expected mismatched union_id to be rejected")
+	}
+}

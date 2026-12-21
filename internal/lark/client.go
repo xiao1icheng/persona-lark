@@ -136,13 +136,29 @@ func targetFlag(targetID string) string {
 	return "--chat-id"
 }
 
-// SendCard sends a Card 2.0 interactive message to chatID (oc_...) or user open_id (ou_...) and returns message_id.
+// SendCard sends a Card 2.0 interactive message to chatID (oc_...), user open_id (ou_...), or tenant-wide union_id (on_...) and returns message_id.
 func (c *CLIClient) SendCard(ctx context.Context, chatID string, card map[string]any) (string, error) {
 	b, err := json.Marshal(card)
 	if err != nil {
 		return "", err
 	}
-	res, err := c.runJSON(ctx, string(b), "im", "+messages-send", "--as", "bot", targetFlag(chatID), chatID, "--msg-type", "interactive", "--content", "-")
+	target := strings.TrimSpace(chatID)
+	if strings.HasPrefix(target, "on_") {
+		body, err := json.Marshal(map[string]string{
+			"receive_id": target,
+			"msg_type":   "interactive",
+			"content":    string(b),
+		})
+		if err != nil {
+			return "", err
+		}
+		res, err := c.runJSON(ctx, "", "api", "POST", "/open-apis/im/v1/messages", "--as", "bot", "--params", `{"receive_id_type":"union_id"}`, "--data", string(body))
+		if err != nil {
+			return "", err
+		}
+		return extractMessageID(res), nil
+	}
+	res, err := c.runJSON(ctx, string(b), "im", "+messages-send", "--as", "bot", targetFlag(target), target, "--msg-type", "interactive", "--content", "-")
 	if err != nil {
 		return "", err
 	}
@@ -167,9 +183,29 @@ func (c *CLIClient) ReplyCard(ctx context.Context, messageID string, card map[st
 	return extractMessageID(res), nil
 }
 
-// SendText sends a plain text message to a chat (oc_...) or user open_id (ou_...).
+// SendText sends a plain text message to a chat (oc_...), user open_id (ou_...), or tenant-wide union_id (on_...).
 func (c *CLIClient) SendText(ctx context.Context, chatID, text string) (string, error) {
-	res, err := c.runJSON(ctx, "", "im", "+messages-send", "--as", "bot", targetFlag(chatID), chatID, "--text", text)
+	target := strings.TrimSpace(chatID)
+	if strings.HasPrefix(target, "on_") {
+		contentBytes, err := json.Marshal(map[string]string{"text": text})
+		if err != nil {
+			return "", err
+		}
+		body, err := json.Marshal(map[string]string{
+			"receive_id": target,
+			"msg_type":   "text",
+			"content":    string(contentBytes),
+		})
+		if err != nil {
+			return "", err
+		}
+		res, err := c.runJSON(ctx, "", "api", "POST", "/open-apis/im/v1/messages", "--as", "bot", "--params", `{"receive_id_type":"union_id"}`, "--data", string(body))
+		if err != nil {
+			return "", err
+		}
+		return extractMessageID(res), nil
+	}
+	res, err := c.runJSON(ctx, "", "im", "+messages-send", "--as", "bot", targetFlag(target), target, "--text", text)
 	if err != nil {
 		return "", err
 	}

@@ -59,6 +59,7 @@ type InboundMessage struct {
 	ChatType      string // p2p | group
 	MsgType       string // text | post | image | file | audio | media | merge_forward
 	SenderOpenID  string
+	SenderUnionID string
 	Text          string
 	Media         []lark.MediaRef
 	MentionBotIDs []string
@@ -66,9 +67,10 @@ type InboundMessage struct {
 
 // CardAction is a normalized Lark Card 2.0 callback action.
 type CardAction struct {
-	EventID      string
-	SenderOpenID string
-	MessageID    string
+	EventID       string
+	SenderOpenID  string
+	SenderUnionID string
+	MessageID     string
 	ChatID       string
 	Kind         string // stop | answer | triage_approve | triage_dismiss | complete_todo | inbox_pause | inbox_resume
 	TaskID       string
@@ -194,7 +196,7 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 			return "", nil
 		}
 	}
-	if !e.isAuthorizedOwner(msg.SenderOpenID) {
+	if !e.isAuthorizedOwner(msg.SenderOpenID, msg.SenderUnionID) {
 		_ = e.store.AddAudit("auth_deny", "拦截未授权发送者的消息")
 		return "", errors.New("unauthorized sender")
 	}
@@ -348,7 +350,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			return nil
 		}
 	}
-	if !e.isAuthorizedOwner(act.SenderOpenID) {
+	if !e.isAuthorizedOwner(act.SenderOpenID, act.SenderUnionID) {
 		_ = e.store.AddAudit("auth_deny", "拦截未授权卡片按钮点击")
 		return errors.New("unauthorized card actor")
 	}
@@ -765,10 +767,13 @@ func (e *Engine) buildInitialPrompt(cwd, userPrompt string) string {
 	return sb.String()
 }
 
-func (e *Engine) isAuthorizedOwner(senderOpenID string) bool {
+func (e *Engine) isAuthorizedOwner(senderOpenID, senderUnionID string) bool {
 	want := strings.TrimSpace(e.cfg.OwnerOpenID)
 	if want == "" {
 		return false // fail closed when owner whitelist is not configured
+	}
+	if strings.HasPrefix(want, "on_") {
+		return strings.TrimSpace(senderUnionID) == want || strings.TrimSpace(senderOpenID) == want
 	}
 	return strings.TrimSpace(senderOpenID) == want
 }

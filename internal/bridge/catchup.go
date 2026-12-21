@@ -90,7 +90,7 @@ func (e *Engine) RunCatchupOnce(ctx context.Context) (int, error) {
 		if !msgTime.IsZero() && msgTime.Before(querySince) {
 			continue
 		}
-		if !e.isAuthorizedOwner(im.SenderOpenID) {
+		if !e.isAuthorizedOwner(im.SenderOpenID, im.SenderUnionID) {
 			continue
 		}
 		taskID, hErr := e.HandleMessage(ctx, im)
@@ -122,12 +122,16 @@ func parseHistoryMessage(raw map[string]any, defaultChatID string) (InboundMessa
 	}
 	senderType := strings.ToLower(strings.TrimSpace(firstNonEmptyStr(raw["sender_type"])))
 	senderID := strings.TrimSpace(firstNonEmptyStr(raw["sender_id"]))
+	senderUnionID := strings.TrimSpace(firstNonEmptyStr(raw["union_id"], raw["sender_union_id"]))
 	if sender, ok := raw["sender"].(map[string]any); ok {
 		if senderType == "" {
 			senderType = strings.ToLower(strings.TrimSpace(firstNonEmptyStr(sender["sender_type"])))
 		}
 		if senderID == "" {
 			senderID = strings.TrimSpace(firstNonEmptyStr(sender["id"], sender["open_id"]))
+		}
+		if senderUnionID == "" {
+			senderUnionID = strings.TrimSpace(firstNonEmptyStr(sender["union_id"]))
 		}
 	}
 	if senderType == "app" || senderType == "bot" || senderID == "" {
@@ -148,6 +152,7 @@ func parseHistoryMessage(raw map[string]any, defaultChatID string) (InboundMessa
 		ChatID:        chatID,
 		ChatType:      "p2p",
 		SenderOpenID:  senderID,
+		SenderUnionID: senderUnionID,
 		Text:          text,
 	}, ts, true
 }

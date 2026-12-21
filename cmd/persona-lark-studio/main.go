@@ -599,6 +599,7 @@ func parseInboundMessage(ev map[string]any) (bridge.InboundMessage, bool) {
 	}
 	senderIDs, _ := sender["sender_id"].(map[string]any)
 	openID, _ := senderIDs["open_id"].(string)
+	unionID, _ := senderIDs["union_id"].(string)
 	eventID, _ := header["event_id"].(string)
 	mid, _ := msg["message_id"].(string)
 	rootID, _ := msg["root_id"].(string)
@@ -631,6 +632,7 @@ func parseInboundMessage(ev map[string]any) (bridge.InboundMessage, bool) {
 		ChatType:      chatType,
 		MsgType:       msgType,
 		SenderOpenID:  openID,
+		SenderUnionID: unionID,
 		Text:          strings.TrimSpace(text),
 		Media:         mediaRefs,
 		MentionBotIDs: mentions,
@@ -656,9 +658,10 @@ func parseCardAction(ev map[string]any) (bridge.CardAction, bool) {
 			}
 			if kind != "" {
 				return bridge.CardAction{
-					EventID:      str(ev, "event_id"),
-					SenderOpenID: str(ev, "operator_id"),
-					MessageID:    str(ev, "message_id"),
+					EventID:       str(ev, "event_id"),
+					SenderOpenID:  str(ev, "operator_id"),
+					SenderUnionID: str(ev, "operator_union_id"),
+					MessageID:     str(ev, "message_id"),
 					ChatID:       str(ev, "chat_id"),
 					Kind:         kind,
 					TaskID:       str(val, "task_id"),
@@ -692,9 +695,10 @@ func parseCardAction(ev map[string]any) (bridge.CardAction, bool) {
 		kind = str(val, "action")
 	}
 	return bridge.CardAction{
-		EventID:      str(header, "event_id"),
-		SenderOpenID: str(operator, "open_id"),
-		MessageID:    str(ctxObj, "open_message_id"),
+		EventID:       str(header, "event_id"),
+		SenderOpenID:  str(operator, "open_id"),
+		SenderUnionID: str(operator, "union_id"),
+		MessageID:     str(ctxObj, "open_message_id"),
 		ChatID:       str(ctxObj, "open_chat_id"),
 		Kind:         kind,
 		TaskID:       str(val, "task_id"),
