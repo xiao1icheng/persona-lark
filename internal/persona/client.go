@@ -370,6 +370,19 @@ func (c *Client) SendMessage(ctx context.Context, machineID, sessionID, text, cl
 	return err
 }
 
+// InterruptSession interrupts an in-flight Persona turn so clicking Stop actually halts execution.
+func (c *Client) InterruptSession(ctx context.Context, machineID, sessionID string) error {
+	if strings.TrimSpace(machineID) == "" || strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	path := fmt.Sprintf("/api/v1/sessions/%s/%s/interrupt", url.PathEscape(machineID), url.PathEscape(sessionID))
+	code, err := c.doJSON(ctx, http.MethodPost, path, map[string]any{}, nil)
+	if err != nil && (code == http.StatusNotFound || code == http.StatusConflict) {
+		return nil // already idle or closed
+	}
+	return err
+}
+
 // GetItems fetches incremental items after seq.
 func (c *Client) GetItems(ctx context.Context, machineID, sessionID string, afterSeq int) (*ItemsResponse, error) {
 	path := fmt.Sprintf("/api/v1/sessions/%s/%s/items?after_seq=%d", url.PathEscape(machineID), url.PathEscape(sessionID), afterSeq)

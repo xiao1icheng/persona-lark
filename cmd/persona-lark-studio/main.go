@@ -264,6 +264,7 @@ func runBridge(args []string) {
 			go mon.Run(streamCtx)
 		}
 	}
+	studioIPC := studio.NewLocalRuntimeClient(cfg.StudioHome)
 	eng.SetShortcuts(bridge.ShortcutDeps{
 		ListTodos: func(ctx context.Context) ([]cards.TodoCardItem, string) {
 			if bridgeInbox != nil {
@@ -273,6 +274,9 @@ func runBridge(args []string) {
 					out = append(out, cards.TodoCardItem{ID: it.ID, Summary: it.Summary, Source: it.Source, Due: it.Due})
 				}
 				return out, note
+			}
+			if items, note, ok := studioIPC.ListTodos(ctx); ok {
+				return items, note
 			}
 			larkItems, err := todoCLI.ListMyTasks(ctx, 20)
 			if err != nil {
@@ -291,28 +295,42 @@ func runBridge(args []string) {
 			if bridgeInbox != nil {
 				return bridgeInbox.CompleteTodo(ctx, id, source)
 			}
+			if handled, err := studioIPC.CompleteTodo(ctx, id, source); handled {
+				return err
+			}
 			return todoCLI.CompleteTask(ctx, id)
 		},
 		InboxStatus: func(ctx context.Context) (bridge.InboxSnapshotView, bool) {
-			if bridgeInbox == nil {
-				return bridge.InboxSnapshotView{}, false
+			if bridgeInbox != nil {
+				s := bridgeInbox.StatusSummary()
+				return bridge.InboxSnapshotView{
+					Paused:      s.Paused,
+					Pending:     s.Pending,
+					Snoozed:     s.Snoozed,
+					DebounceSec: s.Learning.DebounceSec,
+					Coalesced:   s.Learning.CoalescedSaved,
+					Samples:     s.Learning.ExamplesCount,
+					AdoptionPct: s.Learning.AdoptionRatePct,
+				}, true
 			}
-			s := bridgeInbox.StatusSummary()
-			return bridge.InboxSnapshotView{
-				Paused:      s.Paused,
-				Pending:     s.Pending,
-				Snoozed:     s.Snoozed,
-				DebounceSec: s.Learning.DebounceSec,
-				Coalesced:   s.Learning.CoalescedSaved,
-				Samples:     s.Learning.ExamplesCount,
-				AdoptionPct: s.Learning.AdoptionRatePct,
-			}, true
+			if v, ok := studioIPC.InboxStatus(ctx); ok {
+				return bridge.InboxSnapshotView{
+					Paused:      v.Paused,
+					Pending:     v.Pending,
+					Snoozed:     v.Snoozed,
+					DebounceSec: v.DebounceSec,
+					Coalesced:   v.Coalesced,
+					Samples:     v.Samples,
+					AdoptionPct: v.AdoptionPct,
+				}, true
+			}
+			return bridge.InboxSnapshotView{}, false
 		},
 		SetInboxPause: func(ctx context.Context, paused bool) error {
-			if bridgeInbox == nil {
-				return nil
+			if bridgeInbox != nil {
+				return bridgeInbox.SetPaused(paused)
 			}
-			return bridgeInbox.SetPaused(paused)
+			return studioIPC.SetInboxPause(ctx, paused)
 		},
 		TriggerTriage: morningJob,
 	})

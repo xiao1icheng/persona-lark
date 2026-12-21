@@ -67,3 +67,38 @@ func TestDeltaCoalescerBatchingAndErrorPreservation(t *testing.T) {
 		t.Fatalf("buffer not preserved after error: %v %v", flushed, err)
 	}
 }
+
+func TestSanitizeLarkMarkdownHeadingsAndLocalLinks(t *testing.T) {
+	in := strings.Join([]string{
+		"总结已完成。",
+		"### 一、交付文件",
+		"- 报告：[report.pdf](/Users/demo/output/report.pdf)（`/Users/demo/output/report.pdf`）",
+		"- 模板：[template.xml](file:///Users/demo/repo/template.xml)",
+		"- 外链：[官网](https://example.com/docs)",
+		"```bash",
+		"# code comment stays intact",
+		"```",
+	}, "\n")
+	got := SanitizeLarkMarkdown(in)
+	if strings.Contains(got, "### 一、交付文件") {
+		t.Fatalf("expected ATX heading converted to bold, got:\n%s", got)
+	}
+	if !strings.Contains(got, "\n\n**一、交付文件**\n") {
+		t.Fatalf("expected blank-line separated bold heading, got:\n%s", got)
+	}
+	if strings.Contains(got, "](/Users/demo/") || strings.Contains(got, "](file:///Users/demo/") {
+		t.Fatalf("expected dead local file links converted, got:\n%s", got)
+	}
+	if strings.Count(got, "/Users/demo/output/report.pdf") != 1 {
+		t.Fatalf("expected duplicate raw path avoided, got:\n%s", got)
+	}
+	if !strings.Contains(got, "`template.xml` (`/Users/demo/repo/template.xml`)") {
+		t.Fatalf("expected standalone local link preserved as code path, got:\n%s", got)
+	}
+	if !strings.Contains(got, "[官网](https://example.com/docs)") {
+		t.Fatalf("expected https link kept clickable, got:\n%s", got)
+	}
+	if !strings.Contains(got, "# code comment stays intact") {
+		t.Fatalf("expected fenced code comments untouched, got:\n%s", got)
+	}
+}

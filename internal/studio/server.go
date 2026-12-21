@@ -155,8 +155,10 @@ func (s *Server) ListenAndServe(ctx context.Context, port int) (string, error) {
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	_ = WriteRuntimeInfo(s.cfg.StudioHome, "http://"+actualAddr, s.sessionToken)
 	go func() {
 		<-ctx.Done()
+		RemoveRuntimeInfo(s.cfg.StudioHome)
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)

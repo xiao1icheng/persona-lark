@@ -91,6 +91,13 @@ func (e *Engine) ProcessOutboxOnce(ctx context.Context) int {
 
 // deliverFinalCard sends or patches a terminal task card, falling back to durable outbox persistence on transient failure.
 func (e *Engine) deliverFinalCard(ctx context.Context, rec store.TaskRecord, body string) {
+	e.deliverFinalCardWithNotify(ctx, rec, body, false)
+}
+
+// deliverFinalCardWithNotify updates the top progress card and, when notifyBottom is true
+// (e.g. after intermediate approval cards pushed the progress card off-screen), also posts a fresh
+// completion reply card at the bottom of the thread so mobile Lark notifies the owner immediately.
+func (e *Engine) deliverFinalCardWithNotify(ctx context.Context, rec store.TaskRecord, body string, notifyBottom bool) {
 	if e.commandBot == nil {
 		return
 	}
@@ -109,6 +116,21 @@ func (e *Engine) deliverFinalCard(ctx context.Context, rec store.TaskRecord, bod
 				LastError:      redact.Text(err.Error()),
 			})
 			_ = e.store.AddAudit("outbox_queued", fmt.Sprintf("终态刷卡暂失败，已入持久化重试队列（%s）", rec.TaskID))
+		}
+		if notifyBottom && rec.RootMessageID != "" {
+			if _, err := e.commandBot.ReplyCard(ctx, rec.RootMessageID, card, true); err != nil {
+				_, _, _ = e.store.EnqueueOutbox(store.OutboxItem{
+					ID:             "obx_" + shortHex(6),
+					IdempotencyKey: idemKey + ":bottom",
+					Lane:           "command",
+					Op:             "reply_card",
+					TargetID:       rec.RootMessageID,
+					InThread:       true,
+					Card:           card,
+					NextRetryAt:    time.Now().UTC().Add(retryBackoff(0)),
+					LastError:      redact.Text(err.Error()),
+				})
+			}
 		}
 		return
 	}

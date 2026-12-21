@@ -2,12 +2,67 @@ package cards
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
 	"github.com/xiao1icheng/persona-lark-studio/internal/store"
 )
+
+var (
+	reMDHeading   = regexp.MustCompile(`^#{1,6}\s+(.+?)\s*#*\s*$`)
+	reLocalMDLink = regexp.MustCompile(`\[([^\]]+)\]\(((?:file://)?/(?:Users|home|tmp|var|opt|etc|private)/[^)\s]+)\)`)
+	reMultiBlank  = regexp.MustCompile(`\n{3,}`)
+)
+
+// SanitizeLarkMarkdown converts CommonMark patterns that render poorly in Lark Card 2.0
+// (such as ATX ### headings collapsing inline and unclickable local filesystem links) into clean mobile-friendly Markdown.
+func SanitizeLarkMarkdown(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return s
+	}
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines)+4)
+	inCodeFence := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inCodeFence = !inCodeFence
+			out = append(out, line)
+			continue
+		}
+		if inCodeFence {
+			out = append(out, line)
+			continue
+		}
+		if m := reMDHeading.FindStringSubmatch(trimmed); len(m) == 2 {
+			heading := strings.TrimSpace(m[1])
+			if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
+				out = append(out, "")
+			}
+			out = append(out, "**"+heading+"**")
+			continue
+		}
+		cleaned := reLocalMDLink.ReplaceAllStringFunc(line, func(match string) string {
+			sub := reLocalMDLink.FindStringSubmatch(match)
+			if len(sub) != 3 {
+				return match
+			}
+			label := strings.TrimSpace(sub[1])
+			rawPath := strings.TrimPrefix(sub[2], "file://")
+			// If the raw path already appears elsewhere on the same line, keep just `label` to avoid duplicating the path.
+			withoutMatch := strings.Replace(line, match, "", 1)
+			if strings.Contains(withoutMatch, rawPath) {
+				return "`" + label + "`"
+			}
+			return "`" + label + "` (`" + rawPath + "`)"
+		})
+		out = append(out, cleaned)
+	}
+	joined := strings.Join(out, "\n")
+	return strings.TrimSpace(reMultiBlank.ReplaceAllString(joined, "\n\n"))
+}
 
 func baseCard(title, template string, elements []map[string]any) map[string]any {
 	return map[string]any{
@@ -76,7 +131,7 @@ func ProgressCard(title, status, current, body, taskID string, elapsed time.Dura
 	}
 	elems := []map[string]any{md(strings.Join(lines, "\n"))}
 	if strings.TrimSpace(body) != "" {
-		elems = append(elems, md(ClipCardMarkdown(redact.Text(body), MaxCardBytes-4000)))
+		elems = append(elems, md(ClipCardMarkdown(SanitizeLarkMarkdown(redact.Text(body)), MaxCardBytes-4000)))
 	}
 	if taskID != "" && (status == "queued" || status == "running" || status == "waiting") {
 		elems = append(elems, button("停止任务", map[string]any{"kind": "stop", "task_id": taskID}, "danger"))
@@ -86,7 +141,7 @@ func ProgressCard(title, status, current, body, taskID string, elapsed time.Dura
 
 // ApprovalCard builds a Card 2.0 asking the owner to confirm an action, question, or plan.
 func ApprovalCard(cardTitle, template, questionID, prompt string, options []string) map[string]any {
-	elems := []map[string]any{md(clip(redact.Text(prompt), 4000))}
+	elems := []map[string]any{md(clip(SanitizeLarkMarkdown(redact.Text(prompt)), 4000))}
 	for idx, opt := range options {
 		bt := "default"
 		if idx == 0 {

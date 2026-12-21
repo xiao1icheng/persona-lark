@@ -57,6 +57,12 @@ type PersonaAPI interface {
 	DismissTaskPlan(ctx context.Context, planID string) error
 }
 
+// SessionInterrupter is an optional PersonaAPI capability implemented by *persona.Client
+// to interrupt an active Persona turn when the owner clicks Stop in Lark.
+type SessionInterrupter interface {
+	InterruptSession(ctx context.Context, machineID, sessionID string) error
+}
+
 // InboundMessage is a normalized Lark message event routed into the Command Bot lane.
 type InboundMessage struct {
 	EventID          string
@@ -251,8 +257,21 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 	if text == "" && len(msg.Media) == 0 && msg.ReplyToMessageID == "" {
 		return "", nil
 	}
+
+	rootID := msg.RootMessageID
+	if rootID == "" {
+		rootID = msg.MessageID
+	}
+	existingTask, hasExistingTask := e.store.FindTaskByRootMessage(rootID)
+	skipThreadRootQuote := msg.ReplyToMessageID != "" &&
+		msg.RootMessageID != "" &&
+		msg.ReplyToMessageID == msg.RootMessageID &&
+		hasExistingTask &&
+		existingTask.PersonaSessionID != "" &&
+		e.store.GetKV("reset:"+msg.ChatID) != "1"
+
 	var extraBlocks []string
-	if msg.ReplyToMessageID != "" {
+	if msg.ReplyToMessageID != "" && !skipThreadRootQuote {
 		if qCtx := e.prepareQuotedContext(ctx, msg.ReplyToMessageID); qCtx != "" {
 			extraBlocks = append(extraBlocks, qCtx)
 		}
@@ -275,13 +294,9 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 	}
 
 	// If the owner typed a reply in a thread with a pending question, resolve it directly.
-	rootID := msg.RootMessageID
-	if rootID == "" {
-		rootID = msg.MessageID
-	}
-	if existing, ok := e.store.FindTaskByRootMessage(rootID); ok {
-		if e.tryAnswerPendingByTask(existing.TaskID, text) {
-			return existing.TaskID, nil
+	if hasExistingTask {
+		if e.tryAnswerPendingByTask(existingTask.TaskID, text) {
+			return existingTask.TaskID, nil
 		}
 	}
 
@@ -394,8 +409,21 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			cancel()
 		}
 		if rec, ok := e.store.GetTask(act.TaskID); ok {
+			interrupted := false
+			// Only interrupt Persona when THIS task is actively running/waiting, never when still queued behind an earlier task sharing the same session.
+			if (rec.Status == "running" || rec.Status == "waiting") && rec.PersonaMachineID != "" && rec.PersonaSessionID != "" {
+				if si, ok := e.persona.(SessionInterrupter); ok {
+					if err := si.InterruptSession(ctx, rec.PersonaMachineID, rec.PersonaSessionID); err == nil {
+						interrupted = true
+					}
+				}
+			}
 			rec.Status = "stopped"
-			rec.LastSummary = "已由负责人在飞书手动停止"
+			if interrupted {
+				rec.LastSummary = "已由负责人在飞书手动停止（已向 Persona 发送中断信号）"
+			} else {
+				rec.LastSummary = "已由负责人在飞书手动停止"
+			}
 			_ = e.store.UpsertTask(rec)
 			e.deliverFinalCard(ctx, rec, rec.LastSummary)
 		}
@@ -523,6 +551,11 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 	sl := e.sessionLock(lockKey)
 	sl.Lock()
 	defer sl.Unlock()
+
+	// If the owner clicked Stop while this task was queued behind an earlier task in the same thread, exit without touching Persona.
+	if latest, ok := e.store.GetTask(rec.TaskID); ok && latest.Status == "stopped" {
+		return
+	}
 
 	turnTimeout := time.Duration(e.cfg.TurnTimeoutS) * time.Second
 	if turnTimeout <= 0 {
@@ -696,8 +729,8 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 				}
 				rec.LastSummary = redact.Text(lastText)
 			}
+			e.deliverFinalCardWithNotify(ctx, rec, rec.LastSummary, hadInteraction)
 			_ = e.store.UpsertTask(rec)
-			e.deliverFinalCard(ctx, rec, rec.LastSummary)
 			_ = e.store.AddAudit("task_done", fmt.Sprintf("完成任务 %s (%s)", rec.TaskID, rec.Title))
 			return
 		}

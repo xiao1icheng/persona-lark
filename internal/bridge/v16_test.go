@@ -599,9 +599,14 @@ func TestAskUserRichCardPostDecisionTurnAndDetachedFallback(t *testing.T) {
 	// Verify ApprovalCard was patched with green confirmation
 	bot.mu.Lock()
 	patchedApproval := bot.patchedCards["om_approval_card"]
+	repliedCount := len(bot.repliedCards)
 	bot.mu.Unlock()
 	if len(patchedApproval) == 0 {
 		t.Fatalf("expected ApprovalCard to be patched with confirmed state after click")
+	}
+	// Verify bottom completion card was posted because this thread had intermediate approval cards
+	if repliedCount < 3 {
+		t.Fatalf("expected bottom completion ReplyCard after interaction (progress + approval + bottom done), got %d replies", repliedCount)
 	}
 
 	// Detached fallback test (simulating click after bridge restart when pendingQ is empty)
@@ -622,5 +627,117 @@ func TestAskUserRichCardPostDecisionTurnAndDetachedFallback(t *testing.T) {
 	fp.mu.Unlock()
 	if detAns["是否继续？"] != "继续" {
 		t.Fatalf("expected detached click to resolve Persona interaction directly, got: %#v", detAns)
+	}
+}
+
+type interruptiblePersona struct {
+	v16PersonaStub
+	mu           sync.Mutex
+	interrupted  []string
+	holdGate     chan struct{}
+	sendMessages []string
+}
+
+func (p *interruptiblePersona) StartConversation(_ context.Context, prompt, _ string) (string, string, error) {
+	p.mu.Lock()
+	p.lastPrompt = prompt
+	p.mu.Unlock()
+	return "m1", "sess_stop", nil
+}
+func (p *interruptiblePersona) SendMessage(_ context.Context, _, _, text, _ string) error {
+	p.mu.Lock()
+	p.sendMessages = append(p.sendMessages, text)
+	p.mu.Unlock()
+	return nil
+}
+func (p *interruptiblePersona) ListSessions(_ context.Context, _ int) ([]persona.SessionSummary, error) {
+	select {
+	case <-p.holdGate:
+		return []persona.SessionSummary{{MachineID: "m1", SessionID: "sess_stop", Status: "done"}}, nil
+	default:
+		return []persona.SessionSummary{{MachineID: "m1", SessionID: "sess_stop", Status: "working"}}, nil
+	}
+}
+func (p *interruptiblePersona) InterruptSession(_ context.Context, mid, sid string) error {
+	p.mu.Lock()
+	p.interrupted = append(p.interrupted, mid+"/"+sid)
+	p.mu.Unlock()
+	return nil
+}
+
+func TestStopInterruptsPersonaAndThreadReplySkipsRedundantRootQuote(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default(tmp)
+	cfg.OwnerOpenID = "ou_owner"
+	cfg.PollIntervalS = 0.03
+	st, err := store.Open(filepath.Join(tmp, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := &interruptiblePersona{holdGate: make(chan struct{})}
+	bot := &v16MediaMessenger{expandedText: "SHOULD_NOT_REEXPAND_THREAD_ROOT"}
+	eng := NewEngine(cfg, st, fp, bot, nil)
+
+	// 1. Start a long-running task
+	tid1, err := eng.HandleMessage(t.Context(), InboundMessage{
+		MessageID: "om_root_1", ChatID: "oc_dm", ChatType: "p2p", SenderOpenID: "ou_owner", Text: "跑一个长任务",
+	})
+	if err != nil || tid1 == "" {
+		t.Fatalf("start task1 failed: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if r, ok := st.GetTask(tid1); ok && r.Status == "running" && r.PersonaSessionID == "sess_stop" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// 2. Reply inside the SAME thread (reply_to == root_id): must NOT re-expand root_id AND must stay queued cleanly
+	tid2, err := eng.HandleMessage(t.Context(), InboundMessage{
+		MessageID: "om_follow_2", RootMessageID: "om_root_1", ReplyToMessageID: "om_root_1",
+		ChatID: "oc_dm", ChatType: "p2p", SenderOpenID: "ou_owner", Text: "追问一句",
+	})
+	if err != nil || tid2 == "" {
+		t.Fatalf("follow-up task2 failed: %v", err)
+	}
+	bot.mu.Lock()
+	expandCalls := bot.expandCalls
+	bot.mu.Unlock()
+	if expandCalls != 0 {
+		t.Fatalf("expected thread-root continuation to skip redundant ExpandMessage, got %d calls", expandCalls)
+	}
+
+	// 3. Stop queued tid2 FIRST: must NOT interrupt running tid1's Persona session!
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ev_stop_q", SenderOpenID: "ou_owner", Kind: "stop", TaskID: tid2,
+	}); err != nil {
+		t.Fatalf("stop queued task2 failed: %v", err)
+	}
+	fp.mu.Lock()
+	intAfterQueuedStop := len(fp.interrupted)
+	fp.mu.Unlock()
+	if intAfterQueuedStop != 0 {
+		t.Fatalf("stopping queued task must not interrupt active session ahead of it, got %d interrupts", intAfterQueuedStop)
+	}
+
+	// 4. Stop actively running tid1: MUST call InterruptSession on Persona Hub!
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ev_stop_run", SenderOpenID: "ou_owner", Kind: "stop", TaskID: tid1,
+	}); err != nil {
+		t.Fatalf("stop running task1 failed: %v", err)
+	}
+	close(fp.holdGate)
+	time.Sleep(100 * time.Millisecond)
+
+	fp.mu.Lock()
+	gotInt := append([]string(nil), fp.interrupted...)
+	gotSends := append([]string(nil), fp.sendMessages...)
+	fp.mu.Unlock()
+	if len(gotInt) != 1 || gotInt[0] != "m1/sess_stop" {
+		t.Fatalf("expected InterruptSession(m1, sess_stop), got: %v", gotInt)
+	}
+	if len(gotSends) != 0 {
+		t.Fatalf("expected stopped queued task2 never to call SendMessage after tid1 unlocked, got: %v", gotSends)
 	}
 }
