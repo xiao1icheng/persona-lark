@@ -1020,7 +1020,7 @@ footer { padding: 36px 0 52px; text-align: center; color: var(--ink-3); font-siz
     </nav>
     <div class="nav-right">
       <button id="btn-site-theme" class="btn btn-sm" type="button" aria-label="切换深浅色主题">炭黑深色</button>
-      <a id="nav-gh" href="https://github.com/xiao1icheng/persona-lark-studio" target="_blank" rel="noopener" class="btn btn-sm">GitHub</a>
+      <a id="nav-gh" href="https://github.com/xiao1icheng/persona-lark-studio-releases/releases" target="_blank" rel="noopener" class="btn btn-sm">Releases</a>
       <a href="#download" class="btn btn-accent btn-sm">下载 v1.9.0</a>
     </div>
   </div>
@@ -1200,7 +1200,7 @@ footer { padding: 36px 0 52px; text-align: center; color: var(--ink-3); font-siz
         <button class="stab" data-tab="sim" role="tab">私聊防抖 &amp; 卡片改稿</button>
         <button class="stab" data-tab="ops" role="tab">四合一早晚报 &amp; BM25 &amp; 二审</button>
         <button class="stab" data-tab="roles" role="tab">早间 37→2 &amp; 10 角色团队</button>
-        <button class="stab" data-tab="plugin" role="tab">开源内核 + 外置只读钩子</button>
+        <button class="stab" data-tab="plugin" role="tab">独立内核 + 外置只读钩子</button>
       </div>
       <div class="mono" style="font-size:12px;color:var(--obs-dim)" id="stage-hint">点击下方按钮直接体验 v1.9.0 防脑裂、写闸门与 SHA-256 哈希链验伪</div>
     </div>
@@ -1445,7 +1445,7 @@ footer { padding: 36px 0 52px; text-align: center; color: var(--ink-3); font-siz
           <button class="ptab" data-plat="win-arm64">Windows ARM64 (.zip · 3.5 MB)</button>
           <button class="ptab" data-plat="linux-amd64">Linux amd64 (3.8 MB)</button>
           <button class="ptab" data-plat="linux-arm64">Linux arm64 (3.4 MB)</button>
-          <button class="ptab" data-plat="ext">Persona 侧边栏扩展</button>
+          <button class="ptab" data-plat="checksums">SHA-256 校验清单</button>
         </div>
       </div>
     </div>
@@ -1457,8 +1457,8 @@ footer { padding: 36px 0 52px; text-align: center; color: var(--ink-3); font-siz
           <div style="font-size:12.5px;color:var(--obs-muted);margin-top:3px" id="dl-sub">macOS 13+ · 拖拽至 Applications 启动，原地覆盖升级保留全部配置、草稿与审计 WAL</div>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap">
-          <a id="dl-primary" href="https://github.com/xiao1icheng/persona-lark-studio/releases/download/v1.9.0/PersonaLarkStudio-v1.9.0-macos-arm64.dmg" target="_blank" rel="noopener" class="btn btn-accent">下载 macOS .dmg (v1.9.0)</a>
-          <a id="dl-release" href="https://github.com/xiao1icheng/persona-lark-studio/releases/tag/v1.9.0" target="_blank" rel="noopener" class="btn btn-ghost-dark">全部 Release 资产</a>
+          <a id="dl-primary" href="https://github.com/xiao1icheng/persona-lark-studio-releases/releases/download/v1.9.0/PersonaLarkStudio-v1.9.0-macos-arm64.dmg" target="_blank" rel="noopener" class="btn btn-accent">下载 macOS .dmg (v1.9.0)</a>
+          <a id="dl-release" href="https://github.com/xiao1icheng/persona-lark-studio-releases/releases/tag/v1.9.0" target="_blank" rel="noopener" class="btn btn-ghost-dark">全部 Release 安装包</a>
         </div>
       </div>
 
@@ -1482,7 +1482,7 @@ footer { padding: 36px 0 52px; text-align: center; color: var(--ink-3); font-siz
   <div class="sec-head">
     <div class="sec-eyebrow">SUPPORT THE AUTHOR</div>
     <h2>如果这套工具每天帮你省下时间</h2>
-    <p>开源免费、零广告、零遥测追踪。欢迎请作者喝杯咖啡，也欢迎来 GitHub 提 Issue 一起打磨。</p>
+    <p>免费下载使用、零广告、零遥测追踪。欢迎请作者喝杯咖啡，也欢迎在 Issues 提建议一起打磨。</p>
   </div>
   <div class="support-card">
     <div class="qr-frame">
@@ -1490,12 +1490,12 @@ footer { padding: 36px 0 52px; text-align: center; color: var(--ink-3); font-siz
       <div class="qr-cap">支付宝扫一扫支持作者</div>
     </div>
     <div>
-      <span class="pill pill-ok">开源免费 · 零追踪 · 纯本地运行</span>
+      <span class="pill pill-ok">免费使用 · 零追踪 · 纯本地运行</span>
       <h3 style="margin:14px 0 8px;font-size:21px;letter-spacing:-0.025em">持续打磨克制、可靠的本地 AI 工程中枢</h3>
-      <p style="color:var(--ink-2);margin:0 0 18px;font-size:14.5px">坚持「原地升级、卸载保留数据、个人数据绝不出本机、发包零泄露门禁」四条工程底线。每一行代码可审计、每一条外发可验伪。</p>
+      <p style="color:var(--ink-2);margin:0 0 18px;font-size:14.5px">坚持「原地升级、卸载保留数据、个人数据绝不出本机、发包零泄露门禁」四条工程底线。每次发包均过 197 文件零泄露门禁、每条外发可哈希链验伪。</p>
       <div style="display:flex;gap:10px;flex-wrap:wrap">
-        <a id="gh-repo-link" href="https://github.com/xiao1icheng/persona-lark-studio" target="_blank" rel="noopener" class="btn btn-dark btn-sm">Star GitHub 仓库</a>
-        <a id="gh-issues-link" href="https://github.com/xiao1icheng/persona-lark-studio/issues" target="_blank" rel="noopener" class="btn btn-sm">反馈建议 / Issue</a>
+        <a id="gh-repo-link" href="https://github.com/xiao1icheng/persona-lark-studio-releases/releases" target="_blank" rel="noopener" class="btn btn-dark btn-sm">历史版本下载</a>
+        <a id="gh-issues-link" href="https://github.com/xiao1icheng/persona-lark-studio-releases/issues" target="_blank" rel="noopener" class="btn btn-sm">反馈建议 / Issue</a>
       </div>
     </div>
   </div>
@@ -1511,19 +1511,19 @@ function esc(s) {
 }
 
 const VERSION = 'v1.9.0';
-const REPO_FALLBACK = 'https://github.com/xiao1icheng/persona-lark-studio';
+const REPO_FALLBACK = 'https://github.com/xiao1icheng/persona-lark-studio-releases';
 function resolveRepo() {
   const host = location.hostname || '';
   const m = host.match(/^([a-z0-9-]+)\.github\.io$/i);
-  const seg = (location.pathname || '').split('/').filter(Boolean)[0] || 'persona-lark-studio';
+  const seg = (location.pathname || '').split('/').filter(Boolean)[0] || 'persona-lark-studio-releases';
   return m ? `https://github.com/${m[1]}/${seg}` : REPO_FALLBACK;
 }
 const REPO = resolveRepo();
 const REL_DL = `${REPO}/releases/download/${VERSION}`;
 const REL_TAG = `${REPO}/releases/tag/${VERSION}`;
 
-document.getElementById('nav-gh').href = REPO;
-document.getElementById('gh-repo-link').href = REPO;
+document.getElementById('nav-gh').href = `${REPO}/releases`;
+document.getElementById('gh-repo-link').href = `${REPO}/releases`;
 document.getElementById('gh-issues-link').href = `${REPO}/issues`;
 document.getElementById('dl-release').href = REL_TAG;
 
@@ -2088,11 +2088,11 @@ function renderRolesPane() {
 // =========================================================================
 function renderPluginPane() {
   clearSimTimers();
-  document.getElementById('stage-hint').textContent = '通用开源内核与本机私有业务钩子物理隔离，一份代码安心公开分享、无缝自用';
+  document.getElementById('stage-hint').textContent = '标准化单二进制内核与本机私有业务钩子物理隔离，开箱即用、业务零耦合';
   document.getElementById('stage-body').innerHTML = `
     <div class="obs-grid-2">
       <div class="obs-card">
-        <span class="obs-tag obs-tag-ok">PUBLIC OPEN-SOURCE CORE · v1.9.0</span>
+        <span class="obs-tag obs-tag-ok">STANDALONE BINARY CORE · v1.9.0</span>
         <h4>纯 Go 通用内核（零业务硬编码）</h4>
         <p style="margin-bottom:12px">内置双 Bot 网关、Leader 租约 + 写闸门 + 哈希链 WAL、30MB 零 Persona 独立引擎、跨引擎续办、Codex 多号池、Windows DPAPI/JobObject 与 197 文件零泄露门禁。</p>
         <div class="mono" style="background:#080a0f;border:1px solid var(--obs-line);border-radius:10px;padding:12px;font-size:12px;color:#a5f3fc;overflow-x:auto">// stdin → 外置只读取证/早晚报钩子
@@ -2103,8 +2103,8 @@ function renderPluginPane() {
       </div>
       <div class="obs-card">
         <span class="obs-tag">LOCAL PRIVATE ONLY (0600 / 0700)</span>
-        <h4>本机私有层（永不进入 Git 仓库）</h4>
-        <p style="margin-bottom:12px">私有取证脚本、DPAPI/Keychain 密钥、风格记忆、群归档与不可篡改审计 WAL 全部留在用户主目录，构建打包由 <code>leak-check</code> 强守护。</p>
+        <h4>本机私有层（100% 留在你本机）</h4>
+        <p style="margin-bottom:12px">私有取证脚本、DPAPI/Keychain 密钥、风格记忆、群归档与不可篡改审计 WAL 全部留在用户主目录，绝不上传云端。</p>
         <div class="mono" style="background:#080a0f;border:1px solid var(--obs-line);border-radius:10px;padding:12px;font-size:12px;color:#d1fae5;line-height:1.8">~/.persona-lark-studio/
 ├── hooks/evidence &amp; digest  (0700 · 私有只读钩子)
 ├── journal/delivery-*.jsonl (0600 · SHA-256 审计 WAL)
@@ -2144,7 +2144,7 @@ const NODES = {
   triage: ['LAYER 02 · OBSERVER & DIGEST', '四合一早晚报 + 未读实证分拣 + P0 加急', '聚合任务、云效只读、私聊待办与系统健康，支持 90m 休眠补跑与 28KB 二级压缩；P0 告警支持 App/短信/电话加急。', '补跑窗口', '90m 防漏推', '加急通道', 'App / 短信 / 电话'],
   codexpool: ['LAYER 03 · HIGH AVAILABILITY', 'Codex 多账号池 & 60 分钟防抖熔断', '自动发现本机多套 Codex 账号并按 429/限额/认证分错冷却轮转；主配额见底自动熔断并锁定 60 分钟防抖驻留期。', '号池管理', '自动发现 + 分错冷却', '熔断驻留', '60 分钟防抖'],
   bm25: ['LAYER 03 · LOCAL SEARCH', '群聊增量归档 & 纯 Go 本地 BM25 检索', '后台持续归档关注群消息与修订历史并自动投影 Markdown，零外部向量库实现中英文毫秒级相关性检索。', '外部依赖', '零外部向量库', '数据流向', '100% 本地检索'],
-  evhook: ['LAYER 03 · PLUGGABLE HOOKS', '外置只读取证 & 早晚报钩子协议', '通过 ~/.persona-lark-studio/hooks/evidence 与 hooks/digest（JSON stdin/stdout）挂载私有只读逻辑，开源内核零业务耦合。', '解耦方式', 'JSON stdin/stdout', '业务隔离', '零私有代码入仓'],
+  evhook: ['LAYER 03 · PLUGGABLE HOOKS', '外置只读取证 & 早晚报钩子协议', '通过 ~/.persona-lark-studio/hooks/evidence 与 hooks/digest（JSON stdin/stdout）挂载本机只读逻辑，与主程序零耦合。', '解耦方式', 'JSON stdin/stdout', '业务隔离', '完全留在用户本机'],
   secrev: ['LAYER 03 · QUALITY GATE', 'S/M/L 零 Persona 独立异构代码二审', '按 Git Diff 体量与敏感路径自动定级 S/M/L，自动调用异构只读 CLI（支持 Codex 多号池容灾）给出结构化审校报告。', '依赖要求', '零 Persona 依赖', '沙盒权限', '严格只读审校'],
   vault: ['LAYER 04 · SECRETS', 'macOS Keychain / Windows DPAPI / AES-256-GCM', 'Bot Secret 与外部令牌永不明文写入 config.json；Windows 原生调用 crypt32.dll DPAPI 绑定用户登录态，接口仅回显脱敏尾号。', '加密后端', 'Keychain / DPAPI / AES', '回显策略', '永不返回明文'],
   acl: ['LAYER 04 · BOUNDARY', '127.0.0.1 #token 守卫与 Host 校验', '仅绑定本机回环地址，拒绝非回环 Host（防 DNS Rebinding）与跨站 Origin，打开控制台即自动擦除地址栏令牌。', '监听范围', '127.0.0.1 独占', '令牌保护', '打开即擦除 URL'],
@@ -2214,13 +2214,13 @@ const PLATS = {
     cmd: `tar -xzf PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz && cd PersonaLarkStudio-${VERSION}-linux-arm64 && ./install.sh`,
     sha: 'SHA-256: c8aaa5b2458a30bc6858081032287ed27d7aa667bbfe648b3e9e3f4aecbb6b0c'
   },
-  ext: {
-    title: 'Persona 官方侧边栏扩展 v1.9.0（extensions/lark-studio）',
-    sub: '嵌入 Persona App / Web 侧边栏，展示草稿/Outbox/知识切片并暴露 larkstudio_local_kb_search 只读 MCP 工具',
-    href: `${REPO}/tree/main/extensions/lark-studio`,
-    btn: '查看扩展源码',
-    cmd: 'persona-manager extension install ./extensions/lark-studio',
-    sha: '已通过 personad ext test 协议与 MCP 只读合规检验'
+  checksums: {
+    title: `SHA256SUMS · 全平台校验指纹清单 (${VERSION})`,
+    sub: '包含 macOS / Windows x64 & ARM64 / Linux amd64 & arm64 全部发行包的 SHA-256 指纹，下载后一行命令核验完整性',
+    href: `${REL_DL}/SHA256SUMS`,
+    btn: `下载 SHA256SUMS (${VERSION})`,
+    cmd: `curl -fsSL ${REL_DL}/SHA256SUMS && shasum -a 256 -c SHA256SUMS --ignore-missing`,
+    sha: '已通过 197 文件零泄露硬门禁 + 399 项 -race 竞态单测全绿检验'
   }
 };
 
