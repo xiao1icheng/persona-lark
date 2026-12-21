@@ -160,4 +160,18 @@ func TestStudioEndToEndWorkflowsAndNoPlaintextLeak(t *testing.T) {
 	if rst.Code != http.StatusOK || !strings.Contains(rst.Body.String(), `"simulated":false`) {
 		t.Fatalf("quota reset_live failed: %d %s", rst.Code, rst.Body.String())
 	}
+
+	// Disk GC dry-run endpoint works with auth
+	gc := doReq(h, "GET", "/api/disk-gc", "127.0.0.1:18770", "http://127.0.0.1:18770", tok, nil)
+	if gc.Code != http.StatusOK || !strings.Contains(gc.Body.String(), `"applied":false`) {
+		t.Fatalf("disk-gc endpoint failed: %d %s", gc.Code, gc.Body.String())
+	}
+}
+
+func TestClaudeProjectKeyEscapesDots(t *testing.T) {
+	got := claudeProjectKey("/home/demo/.persona/assistant")
+	want := "-home-demo--persona-assistant"
+	if got != want {
+		t.Fatalf("claudeProjectKey mismatch: got %q want %q", got, want)
+	}
 }

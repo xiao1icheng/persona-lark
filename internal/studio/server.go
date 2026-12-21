@@ -1243,8 +1243,8 @@ func (s *Server) handleLocalKBSearch(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	if home, err := os.UserHomeDir(); err == nil {
 		assistDir := filepath.Join(home, ".persona", "assistant")
-		projKey := strings.ReplaceAll(strings.ReplaceAll(filepath.ToSlash(assistDir), "/", "-"), "_", "-")
-		addRoot(filepath.Join(home, ".claude", "projects", projKey, "memory"))
+		addRoot(filepath.Join(home, ".claude", "projects", claudeProjectKey(assistDir), "memory"))
+		addRoot(filepath.Join(assistDir, "memory"))
 	}
 	sort.Strings(roots)
 	hits, totalChunks, err := localkb.Search(roots, filepath.Join(studioHome, "local-kb-index.json"), q, limit)
@@ -1256,4 +1256,8 @@ func (s *Server) handleLocalKBSearch(w http.ResponseWriter, r *http.Request) {
 		hits = []localkb.SearchHit{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"query": q, "total_chunks": totalChunks, "hits": hits})
+}
+
+func claudeProjectKey(dir string) string {
+	return strings.NewReplacer("/", "-", "_", "-", ".", "-").Replace(filepath.ToSlash(dir))
 }
