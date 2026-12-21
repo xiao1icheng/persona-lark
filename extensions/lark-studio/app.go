@@ -68,6 +68,40 @@ type studioState struct {
 		Summary  string `json:"summary"`
 		Executed bool   `json:"executed"`
 	} `json:"triage_items"`
+	Outbox map[string]struct {
+		ID    string `json:"id"`
+		State string `json:"state"`
+	} `json:"outbox"`
+}
+
+type studioInbox struct {
+	Paused    bool `json:"Paused"`
+	GroupAtMe bool `json:"GroupAtMe"`
+	Drafts    map[string]struct {
+		Status string `json:"Status"`
+	} `json:"Drafts"`
+}
+
+type localKBChunk struct {
+	Path    string `json:"path"`
+	Title   string `json:"title"`
+	Heading string `json:"heading"`
+	Snippet string `json:"snippet"`
+}
+
+type localKBIndex struct {
+	Files map[string]struct {
+		Chunks []localKBChunk `json:"chunks"`
+	} `json:"files"`
+}
+
+type studioMetrics struct {
+	PendingDrafts  int
+	OutboxPending  int
+	LocalKBChunks  int
+	GroupAtMe      bool
+	InboxPaused    bool
+	IndexedChunks  []localKBChunk
 }
 
 func (a *app) init(_ context.Context, in *ext.Init, _ *ext.Hub) (map[string]any, error) {
@@ -93,19 +127,47 @@ func (a *app) resolveHome() string {
 	return expandHome("~/.persona-lark-studio")
 }
 
-func (a *app) loadData() (studioConfig, studioState, bool) {
+func (a *app) loadData() (studioConfig, studioState, studioMetrics, bool) {
 	home := a.resolveHome()
 	var cfg studioConfig
 	var st studioState
+	var met studioMetrics
 	rawCfg, err := os.ReadFile(filepath.Join(home, "config.json"))
 	configured := err == nil && json.Unmarshal(rawCfg, &cfg) == nil
 	if cfg.Models.Mode == "" {
 		cfg.Models.Mode = "auto"
 	}
 	if rawSt, err := os.ReadFile(filepath.Join(home, "state.json")); err == nil {
-		_ = json.Unmarshal(rawSt, &st)
+		if json.Unmarshal(rawSt, &st) == nil {
+			for _, ob := range st.Outbox {
+				if ob.State == "pending" || ob.State == "dead" {
+					met.OutboxPending++
+				}
+			}
+		}
 	}
-	return cfg, st, configured
+	if rawInb, err := os.ReadFile(filepath.Join(home, "inbox.json")); err == nil {
+		var inb studioInbox
+		if json.Unmarshal(rawInb, &inb) == nil {
+			met.GroupAtMe = inb.GroupAtMe
+			met.InboxPaused = inb.Paused
+			for _, d := range inb.Drafts {
+				if d.Status == "pending" || d.Status == "redrafting" || d.Status == "investigating" {
+					met.PendingDrafts++
+				}
+			}
+		}
+	}
+	if rawIdx, err := os.ReadFile(filepath.Join(home, "local-kb-index.json")); err == nil {
+		var idx localKBIndex
+		if json.Unmarshal(rawIdx, &idx) == nil {
+			for _, f := range idx.Files {
+				met.IndexedChunks = append(met.IndexedChunks, f.Chunks...)
+			}
+			met.LocalKBChunks = len(met.IndexedChunks)
+		}
+	}
+	return cfg, st, met, configured
 }
 
 type page struct {
@@ -118,7 +180,7 @@ func (a *app) home(_ context.Context, r *ext.UIRequest) (*wire.View, error) {
 	if err := r.DecodeState(&s); err != nil {
 		return nil, err
 	}
-	cfg, st, configured := a.loadData()
+	cfg, st, met, configured := a.loadData()
 	if s.Open != "" {
 		return a.detail(r, s, cfg)
 	}
@@ -169,6 +231,8 @@ func (a *app) home(_ context.Context, r *ext.UIRequest) (*wire.View, error) {
 		botSummary = fmt.Sprintf("%s（写） / %s（只读） · 模板：%s", cmdLabel, digLabel, nonEmpty(cfg.PresetName, "default"))
 	}
 
+	botSummary = fmt.Sprintf("%s · 待拍板 %d · 累计任务 %d", botSummary, pendingDecisions, len(st.Tasks))
+
 	v := &wire.View{
 		Title: a.name,
 		State: ext.EncodeState(s),
@@ -179,9 +243,9 @@ func (a *app) home(_ context.Context, r *ext.UIRequest) (*wire.View, error) {
 						Type: wire.ComponentStatGrid,
 						Stats: []wire.Stat{
 							{Label: "路由策略", Value: cfg.Models.Mode},
-							{Label: "知识源", Value: fmt.Sprint(len(cfg.Knowledge))},
-							{Label: "待拍板", Value: fmt.Sprint(pendingDecisions)},
-							{Label: "累计任务", Value: fmt.Sprint(len(st.Tasks))},
+							{Label: "待确认草稿", Value: fmt.Sprint(met.PendingDrafts)},
+							{Label: "Outbox 队列", Value: fmt.Sprint(met.OutboxPending)},
+							{Label: "知识源/切片", Value: fmt.Sprintf("%d / %d", len(cfg.Knowledge), met.LocalKBChunks)},
 						},
 					},
 					{Type: wire.ComponentText, Text: botSummary},
@@ -233,7 +297,7 @@ func (a *app) homeAction(_ context.Context, r *ext.UIRequest) (*wire.ActionResul
 }
 
 func (a *app) today(_ context.Context, _ *ext.UIRequest) (*wire.View, error) {
-	cfg, st, _ := a.loadData()
+	cfg, st, met, _ := a.loadData()
 	pending := 0
 	for _, it := range st.TriageItems {
 		if it.Category == "decision" && !it.Executed {
@@ -245,9 +309,10 @@ func (a *app) today(_ context.Context, _ *ext.UIRequest) (*wire.View, error) {
 			Items: []wire.Component{{
 				Type: wire.ComponentStatGrid,
 				Stats: []wire.Stat{
+					{Label: "待确认草稿", Value: fmt.Sprint(met.PendingDrafts)},
+					{Label: "Outbox 待重发", Value: fmt.Sprint(met.OutboxPending)},
+					{Label: "待拍板/切片", Value: fmt.Sprintf("%d / %d", pending, met.LocalKBChunks)},
 					{Label: "模型路由", Value: cfg.Models.Mode},
-					{Label: "Lark 知识源", Value: fmt.Sprint(len(cfg.Knowledge))},
-					{Label: "待拍板", Value: fmt.Sprint(pending)},
 				},
 			}},
 		}},
@@ -282,7 +347,7 @@ func (a *app) mcpNamespace(_ context.Context, method string, raw json.RawMessage
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, &ext.Error{Code: "invalid", Message: "参数格式无效"}
 	}
-	cfg, st, configured := a.loadData()
+	cfg, st, met, configured := a.loadData()
 	switch string(p.Contribution) {
 	case "larkstudio_knowledge_list":
 		var args struct {
@@ -319,9 +384,56 @@ func (a *app) mcpNamespace(_ context.Context, method string, raw json.RawMessage
 				pending++
 			}
 		}
-		text := fmt.Sprintf("Persona Lark Studio 状态：configured=%v, routing_mode=%s, knowledge_sources=%d, pending_decisions=%d, total_tasks=%d",
-			configured, cfg.Models.Mode, len(cfg.Knowledge), pending, len(st.Tasks))
+		text := fmt.Sprintf("Persona Lark Studio v1.6.0 状态：configured=%v, routing_mode=%s, pending_drafts=%d, group_at_me=%v, outbox_pending=%d, knowledge_sources=%d, local_kb_chunks=%d, pending_decisions=%d, total_tasks=%d",
+			configured, cfg.Models.Mode, met.PendingDrafts, met.GroupAtMe, met.OutboxPending, len(cfg.Knowledge), met.LocalKBChunks, pending, len(st.Tasks))
 		return wire.MCPToolCallResult{Text: text}, nil
+
+	case "larkstudio_local_kb_search":
+		var args struct {
+			Query string `json:"query"`
+			Limit int    `json:"limit"`
+		}
+		if len(p.Args) > 0 {
+			_ = json.Unmarshal(p.Args, &args)
+		}
+		q := strings.ToLower(strings.TrimSpace(args.Query))
+		if q == "" {
+			return wire.MCPToolCallResult{Text: "请提供检索关键词 query。"}, nil
+		}
+		limit := args.Limit
+		if limit <= 0 {
+			limit = 5
+		}
+		if limit > 15 {
+			limit = 15
+		}
+		terms := strings.Fields(q)
+		var lines []string
+		for _, ch := range met.IndexedChunks {
+			hay := strings.ToLower(ch.Title + " " + ch.Heading + " " + ch.Snippet)
+			matched := true
+			for _, t := range terms {
+				if !strings.Contains(hay, t) {
+					matched = false
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			snip := strings.TrimSpace(ch.Snippet)
+			if r := []rune(snip); len(r) > 200 {
+				snip = string(r[:200]) + "…"
+			}
+			lines = append(lines, fmt.Sprintf("- **%s** (%s)\n  %s", nonEmpty(ch.Heading, ch.Title), ch.Path, snip))
+			if len(lines) >= limit {
+				break
+			}
+		}
+		if len(lines) == 0 {
+			return wire.MCPToolCallResult{Text: fmt.Sprintf("本地知识库中未命中「%s」（已索引 %d 个切片）。", args.Query, met.LocalKBChunks)}, nil
+		}
+		return wire.MCPToolCallResult{Text: fmt.Sprintf("本地知识库命中 %d 条（共 %d 个切片）：\n%s", len(lines), met.LocalKBChunks, strings.Join(lines, "\n"))}, nil
 
 	default:
 		return nil, &ext.Error{Code: wire.ErrorCodeNoContribution, Message: "未注册的工具：" + string(p.Contribution)}

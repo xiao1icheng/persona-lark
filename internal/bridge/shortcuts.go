@@ -3,9 +3,13 @@ package bridge
 import (
 	"context"
 	"fmt"
+	"os"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
+	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
 )
 
@@ -82,6 +86,46 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 	deps := e.getShortcuts()
 
 	switch {
+	case lower == "/new" || lower == "新会话":
+		_ = e.store.SetKV("reset:"+msg.ChatID, "1")
+		if e.commandBot != nil {
+			_, _ = e.commandBot.SendText(ctx, msg.ChatID, "已开启干净新会话：下一条消息将创建新的 Persona 会话，不再携带旧话题上下文。")
+		}
+		return true
+
+	case lower == "/cwd" || strings.HasPrefix(lower, "/cwd "):
+		_, arg, _ := strings.Cut(strings.TrimSpace(text), " ")
+		e.handleCWDCommand(ctx, msg, strings.TrimSpace(arg))
+		return true
+
+	case lower == "/history" || strings.HasPrefix(lower, "/history ") || lower == "历史":
+		limit := 6
+		if strings.HasPrefix(lower, "/history ") {
+			if n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(lower, "/history "))); err == nil && n > 0 {
+				if n > 10 {
+					n = 10
+				}
+				limit = n
+			}
+		}
+		if e.commandBot != nil {
+			raw := e.store.ListTasks(limit)
+			items := make([]cards.TaskHistoryItem, 0, len(raw))
+			for _, t := range raw {
+				items = append(items, cards.TaskHistoryItem{
+					TaskID:    t.TaskID,
+					Title:     t.Title,
+					Status:    t.Status,
+					CWD:       t.CWD,
+					UpdatedAt: t.UpdatedAt.Local().Format("01-02 15:04"),
+					Summary:   t.LastSummary,
+				})
+			}
+			activeCWD, _ := e.resolveWorkspace(msg.ChatID, "")
+			_, _ = e.commandBot.SendCard(ctx, msg.ChatID, cards.TaskHistoryCard(items, activeCWD))
+		}
+		return true
+
 	case lower == "/help" || lower == "帮助" || lower == "指令":
 		if e.commandBot != nil {
 			_, _ = e.commandBot.SendCard(ctx, msg.ChatID, cards.ShortcutHelpCard())
@@ -152,4 +196,47 @@ func (e *Engine) startPersonaForRole(ctx context.Context, fullPrompt, clientMsgI
 
 func roleUsageHint(cmd string) string {
 	return fmt.Sprintf("用法：%s <具体内容>\n例如：/fast 查一下最近一次构建状态，或发送 /help 查看全部快捷指令。", cmd)
+}
+
+func (e *Engine) handleCWDCommand(ctx context.Context, msg InboundMessage, arg string) {
+	if e.commandBot == nil {
+		return
+	}
+	if arg == "" {
+		activeCWD, _ := e.resolveWorkspace(msg.ChatID, "")
+		var lines []string
+		lines = append(lines, fmt.Sprintf("当前本聊天工作目录：`%s`", activeCWD))
+		if len(e.cfg.Workspaces) > 0 {
+			keys := make([]string, 0, len(e.cfg.Workspaces))
+			for k := range e.cfg.Workspaces {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			lines = append(lines, "已配置快捷别名：")
+			for _, k := range keys {
+				lines = append(lines, fmt.Sprintf("- `%s` → `%s`", k, e.cfg.Workspaces[k]))
+			}
+		}
+		lines = append(lines, "发送 `/cwd <别名或绝对路径>` 切换，或 `/cwd reset` 恢复默认目录。")
+		_, _ = e.commandBot.SendText(ctx, msg.ChatID, strings.Join(lines, "\n"))
+		return
+	}
+	if strings.EqualFold(arg, "reset") || arg == "默认" {
+		_ = e.store.DeleteKV("cwd:" + msg.ChatID)
+		_, _ = e.commandBot.SendText(ctx, msg.ChatID, fmt.Sprintf("已恢复默认工作目录：`%s`", e.cfg.DefaultCWD))
+		return
+	}
+	target := arg
+	if mapped, ok := e.cfg.Workspaces[strings.TrimPrefix(arg, "@")]; ok && mapped != "" {
+		target = mapped
+	} else {
+		target = config.ExpandHome(arg)
+		fi, err := os.Stat(target)
+		if err != nil || !fi.IsDir() {
+			_, _ = e.commandBot.SendText(ctx, msg.ChatID, fmt.Sprintf("目录不存在或不可访问：`%s`（也可先发 `/cwd` 查看已配置别名）", arg))
+			return
+		}
+	}
+	_ = e.store.SetKV("cwd:"+msg.ChatID, target)
+	_, _ = e.commandBot.SendText(ctx, msg.ChatID, fmt.Sprintf("已切换本聊天工作目录为：`%s`", target))
 }

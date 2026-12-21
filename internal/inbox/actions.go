@@ -38,6 +38,73 @@ func (m *Monitor) SetPaused(paused bool) error {
 	return m.save()
 }
 
+// SetGroupAtMe enables or disables scanning group messages where someone @mentions the owner.
+func (m *Monitor) SetGroupAtMe(enabled bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.data.GroupAtMe = enabled
+	return m.save()
+}
+
+// MuteSender adds a sender open_id to the local mute list so future messages skip drafting.
+func (m *Monitor) MuteSender(senderID, name string) error {
+	senderID = strings.TrimSpace(senderID)
+	if senderID == "" {
+		return errors.New("缺少联系人 ID")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.data.MutedSenders == nil {
+		m.data.MutedSenders = map[string]string{}
+	}
+	label := strings.TrimSpace(name)
+	if label == "" {
+		label = senderID
+	}
+	m.data.MutedSenders[senderID] = label
+	return m.save()
+}
+
+// UnmuteSender removes a sender open_id from the local mute list.
+func (m *Monitor) UnmuteSender(senderID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.data.MutedSenders, strings.TrimSpace(senderID))
+	return m.save()
+}
+
+// MuteChat adds a chat_id to the local mute list.
+func (m *Monitor) MuteChat(chatID, name string) error {
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" {
+		return errors.New("缺少会话 ID")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.data.MutedChats == nil {
+		m.data.MutedChats = map[string]string{}
+	}
+	label := strings.TrimSpace(name)
+	if label == "" {
+		label = chatID
+	}
+	m.data.MutedChats[chatID] = label
+	return m.save()
+}
+
+// UnmuteChat removes a chat_id from the local mute list.
+func (m *Monitor) UnmuteChat(chatID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.data.MutedChats, strings.TrimSpace(chatID))
+	return m.save()
+}
+
+// SetPeerTone configures a per-contact tone preset and optional custom hint.
+func (m *Monitor) SetPeerTone(senderID, name, preset, customHint string) error {
+	return m.style.SetPeerTone(senderID, name, preset, customHint)
+}
+
 // IsPaused returns whether private-inbox scanning is currently paused.
 func (m *Monitor) IsPaused() bool {
 	m.mu.Lock()
@@ -125,6 +192,16 @@ func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedT
 			return "", err
 		}
 		return "私聊监控已恢复", nil
+	case "group_at_me_on":
+		if err := m.SetGroupAtMe(true); err != nil {
+			return "", err
+		}
+		return "已开启群聊 @我 拟稿确认", nil
+	case "group_at_me_off":
+		if err := m.SetGroupAtMe(false); err != nil {
+			return "", err
+		}
+		return "已关闭群聊 @我 拟稿确认", nil
 	case "redraft_short", "redraft_alt":
 		return m.handleRedraft(ctx, key, choice, card)
 	case "investigate":
@@ -143,6 +220,19 @@ func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedT
 		switch choice {
 		case "skip":
 			d.Status = "已忽略"
+		case "mute_sender":
+			if d.SenderID != "" {
+				if m.data.MutedSenders == nil {
+					m.data.MutedSenders = map[string]string{}
+				}
+				m.data.MutedSenders[d.SenderID] = strings.TrimPrefix(d.Name, "[群聊@我] ")
+			} else if d.Chat != "" {
+				if m.data.MutedChats == nil {
+					m.data.MutedChats = map[string]string{}
+				}
+				m.data.MutedChats[d.Chat] = strings.TrimPrefix(d.Name, "[群聊@我] ")
+			}
+			d.Status = "已忽略并静音此联系人"
 		case "snooze_30m":
 			until := time.Now().Add(snoozeDuration)
 			d.Status = "snoozed"
@@ -167,7 +257,7 @@ func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedT
 			if err != nil {
 				return "", err
 			}
-			if time.Since(d.Created) > 24*time.Hour || recent[0].Deleted || fingerprint(recent[0]) != d.Hash {
+			if time.Since(d.Created) > 24*time.Hour || !draftStillFresh(d, recent, m.data.Owner) {
 				d.Status = "消息已变化或过期，未发送"
 			} else {
 				if err = m.sendLocked(ctx, &d, "已发送"); err != nil {
@@ -192,7 +282,7 @@ func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedT
 			if err != nil {
 				return "", err
 			}
-			if time.Since(d.Created) > 24*time.Hour || recent[0].Deleted || fingerprint(recent[0]) != d.Hash {
+			if time.Since(d.Created) > 24*time.Hour || !draftStillFresh(d, recent, m.data.Owner) {
 				d.Status = "消息已变化或过期，未发送"
 			} else {
 				d.Reply = finalText
@@ -227,6 +317,24 @@ func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedT
 		return d.Status, nil
 	}
 	return "", errors.New("草稿已处理或失效")
+}
+
+func draftStillFresh(d Draft, recent []lark.PrivateMessage, owner string) bool {
+	if len(recent) == 0 {
+		return false
+	}
+	if d.ChatType != "group" {
+		return !recent[0].Deleted && fingerprint(recent[0]) == d.Hash
+	}
+	for _, msg := range recent {
+		if msg.ID == d.Source {
+			return !msg.Deleted && fingerprint(msg) == d.Hash
+		}
+		if msg.Sender.ID == owner {
+			return false
+		}
+	}
+	return false
 }
 
 func (m *Monitor) handleRedraft(ctx context.Context, key, choice, card string) (string, error) {

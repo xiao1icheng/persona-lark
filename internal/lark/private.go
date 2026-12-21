@@ -52,7 +52,19 @@ func (c *CLIClient) privatePage(ctx context.Context, args ...string) ([]PrivateM
 }
 
 func (c *CLIClient) SearchPrivate(ctx context.Context, start, end time.Time) ([]PrivateMessage, error) {
-	args := []string{"im", "+messages-search", "--chat-type", "p2p", "--sender-type", "user", "--page-size", "50", "--start", start.Format(time.RFC3339), "--end", end.Format(time.RFC3339)}
+	return c.searchMessages(ctx, "p2p", false, start, end)
+}
+
+// SearchGroupAtMe searches group messages where someone @mentioned the current user.
+func (c *CLIClient) SearchGroupAtMe(ctx context.Context, start, end time.Time) ([]PrivateMessage, error) {
+	return c.searchMessages(ctx, "group", true, start, end)
+}
+
+func (c *CLIClient) searchMessages(ctx context.Context, chatType string, atMe bool, start, end time.Time) ([]PrivateMessage, error) {
+	args := []string{"im", "+messages-search", "--chat-type", chatType, "--sender-type", "user", "--page-size", "50", "--start", start.Format(time.RFC3339), "--end", end.Format(time.RFC3339)}
+	if atMe {
+		args = append(args, "--is-at-me")
+	}
 	var out []PrivateMessage
 	seen := map[string]bool{}
 	base := args
@@ -66,7 +78,7 @@ func (c *CLIClient) SearchPrivate(ctx context.Context, start, end time.Time) ([]
 			return out, nil
 		}
 		if seen[next] {
-			return nil, errors.New("私聊分页异常")
+			return nil, errors.New("消息分页异常")
 		}
 		seen[next] = true
 		args = append(base, "--page-token", next)

@@ -10,6 +10,7 @@ var (
 	reDSN      = regexp.MustCompile(`(postgres(?:ql)?://[^:\s/]+:)([^@\s/]+)(@)`)
 	reKVSecret = regexp.MustCompile(`(?i)((?:token|secret|password|passwd|api[_-]?key|app[_-]?secret|authorization)\s*[:=]\s*["']?)([^\s"',;}{]{6,})`)
 	reLarkID   = regexp.MustCompile(`\b(ou|cli|oc)_[a-fA-F0-9]{12,}\b`)
+	reToken    = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{20,})\b`)
 	rePEM      = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----.*?-----END [A-Z0-9 ]+ PRIVATE KEY-----`)
 )
 
@@ -25,6 +26,7 @@ func Text(input string, extraSecrets ...string) string {
 	out = reBearer.ReplaceAllString(out, "${1}***")
 	out = reDSN.ReplaceAllString(out, "${1}***${3}")
 	out = reKVSecret.ReplaceAllString(out, "${1}***")
+	out = reToken.ReplaceAllString(out, "[REDACTED_TOKEN]")
 	out = reLarkID.ReplaceAllStringFunc(out, func(s string) string {
 		if len(s) <= 8 {
 			return s[:3] + "***"

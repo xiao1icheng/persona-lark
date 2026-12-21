@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Persona Lark Studio v1.5.0 — 把你的多模型 AI 团队装进飞书 / Lark</title>
+<title>Persona Lark Studio v1.6.0 — 把你的多模型 AI 团队装进飞书 / Lark</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d1017'/%3E%3Cpath d='M8 23V9.5C8 8.4 8.9 7.5 10 7.5H17.5C21.1 7.5 24 10.4 24 14C24 17.6 21.1 20.5 17.5 20.5H13' stroke='%23fff' stroke-width='3' stroke-linecap='round' fill='none'/%3E%3Ccircle cx='22.5' cy='23.5' r='3' fill='%23e4521f'/%3E%3C/svg%3E">
-<meta name="description" content="7.9 MB 本地单二进制 AI 协作中枢：私聊防抖与 Card 2.0 原地改稿、四级只读拟稿链、断网 Outbox 持久化重发、休眠 P2P 补捞、群聊 @Bot 灰度、零依赖本地 BM25 知识检索与 160+ 文件零泄露门禁。">
+<meta name="description" content="8.0 MB 本地单二进制 AI 协作中枢：多模态截图与合并转发直通、私聊与群聊 @我防抖拟稿、按人语气与静音名单、断网 Outbox 重发、SSE 实时日志流、本地 BM25 检索与 160+ 文件零泄露门禁。">
 <script>
 (() => {
   try {
@@ -1055,28 +1055,28 @@ footer {
     <div class="nav-right">
       <button id="btn-site-theme" class="btn btn-sm" type="button" aria-label="切换深浅色主题">炭黑深色</button>
       <a id="nav-gh" href="https://github.com/xiao1icheng/persona-lark-studio" target="_blank" rel="noopener" class="btn btn-sm">GitHub</a>
-      <a href="#download" class="btn btn-accent btn-sm">下载 v1.5.0</a>
+      <a href="#download" class="btn btn-accent btn-sm">下载 v1.6.0</a>
     </div>
   </div>
 </header>
 
 <section class="wrap hero">
   <div class="release-pill">
-    <span class="release-tag">v1.5.0</span>
+    <span class="release-tag">v1.6.0</span>
     <span class="release-dot"></span>
-    <span>断网 Outbox 重发 · 28KB 流式合批 · 群聊 @Bot 灰度 · 本地 BM25 检索 · 炭黑深色控制台</span>
+    <span>截图/文件/合并转发直通 · 群聊 @我拟稿 · 按人语气与静音 · SSE 实时日志 · /cwd /new /history</span>
   </div>
   <h1>把你的多模型 AI 团队，<br>装进 <span class="hl">飞书 / Lark</span></h1>
-  <p class="hero-lead">仅 7.9 MB 的 Go 本地单二进制中枢。私聊连发 12s 防抖、四级只读拟稿、Card 2.0 原地改稿直发；如今更补齐断网重启不丢单的持久化 Outbox、休眠 45s P2P 补捞、群聊 `@Bot` 白名单、本地中英文 BM25 检索与 S/M/L 变更分级。</p>
+  <p class="hero-lead">仅 8.0 MB 的 Go 本地单二进制中枢。私聊与群聊 `@我` 强确认拟稿、按联系人分语气与静音名单、发截图/文件/合并转发自动下载展开；搭配断网 Outbox 持久化重发、SSE 实时日志流、手机 `/cwd /new /history` 会话控制与本地 BM25 知识检索。</p>
   <div class="hero-actions">
-    <a href="#download" class="btn btn-accent">下载 macOS / Linux（v1.5.0）</a>
+    <a href="#download" class="btn btn-accent">下载 macOS / Linux（v1.6.0）</a>
     <a href="#playground" class="btn">体验 5 大实时互动演练 ↓</a>
   </div>
   <div class="proof-strip">
-    <span><i></i>单二进制 7.9 MB · Nice=10 节能</span>
-    <span><i></i>Codex → Gemini → GLM → 本地 Qwen</span>
-    <span><i></i>断网 Outbox 持久化重发</span>
-    <span><i></i>160+ 文件零泄露硬门禁</span>
+    <span><i></i>单二进制 8.0 MB · Nice=10 节能</span>
+    <span><i></i>截图 / 文件 / 合并转发多模态</span>
+    <span><i></i>SSE 实时推送 &amp; Outbox 手动重发</span>
+    <span><i></i>162 文件零泄露硬门禁</span>
   </div>
 </section>
 
@@ -1084,8 +1084,8 @@ footer {
   <div class="stage-shell">
     <div class="stage-topbar">
       <div class="win-dots" aria-hidden="true"><span></span><span></span><span></span></div>
-      <div class="stage-addr">http://127.0.0.1:18770 · #token= Guarded · Charcoal / Light</div>
-      <div class="stage-live">LIVE INTERACTIVE DEMO · v1.5.0</div>
+      <div class="stage-addr">http://127.0.0.1:18770 · SSE Live Stream · Charcoal / Light</div>
+      <div class="stage-live">LIVE INTERACTIVE DEMO · v1.6.0</div>
     </div>
 
     <div class="stage-nav">
@@ -1105,9 +1105,9 @@ footer {
 
 <section id="features" class="wrap sec">
   <div class="sec-head">
-    <div class="sec-eyebrow">BUILT FOR DAILY REALITY · v1.5.0</div>
+    <div class="sec-eyebrow">BUILT FOR DAILY REALITY · v1.6.0</div>
     <h2>不是又一个聊天机器人，是替你兜底的本地工程中枢</h2>
-    <p>每一条能力都从真实痛点里长出来：不乱代发、不断网丢结果、不刷屏限流、不吃光配额，也不把私有逻辑写进仓库。</p>
+    <p>每一条能力都从真实痛点里长出来：看得懂截图和合并转发、分得清同事语气、不断网丢结果、不刷屏限流、不把私有逻辑写进仓库。</p>
   </div>
 
   <div class="bento">
@@ -1116,13 +1116,13 @@ footer {
         <div class="bento-icon" aria-hidden="true">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.93 4.93l2.83 2.83"/><path d="M16.24 16.24l2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><circle cx="12" cy="12" r="3"/></svg>
         </div>
-        <h3 style="margin-top:16px">一张 Card 2.0 闭环：改稿直发、重拟、@fast 查证与待办</h3>
-        <p>同事连发自动 12s 防抖合并；草稿差两字直接在卡片输入框微调并「修改并发送」，改定稿高权重回流本地 <code>0600</code> 风格记忆。同时支持一键精简/换档重拟、30 分钟提醒、转 <code>@fast</code> 只读查证回填、建飞书/本机双轨待办。</p>
+        <h3 style="margin-top:16px">私聊 &amp; 群聊 @我强确认：改稿直发、按人语气与静音</h3>
+        <p>同事连发自动 12s 防抖合并，群里别人 <code>@你</code> 也可一键纳入确认流（繁忙群插话不误判失效）；按联系人配置「简短 / 正式 / 英文 / 温和」专属语气或一键静音免打扰，卡片内微调两字直发并高权重回流本地 <code>0600</code> 记忆。</p>
       </div>
       <div class="bento-pills">
-        <span class="pill pill-accent">Card 2.0 改稿直发</span>
-        <span class="pill pill-ok">@fast 只读查证</span>
-        <span class="pill">0600 风格自学习</span>
+        <span class="pill pill-accent">群聊 @我拟稿</span>
+        <span class="pill pill-ok">按人分语气 &amp; 静音</span>
+        <span class="pill">Card 2.0 改稿直发</span>
       </div>
     </article>
 
@@ -1131,13 +1131,13 @@ footer {
         <div class="bento-icon" aria-hidden="true">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
         </div>
-        <h3 style="margin-top:16px">断网 Outbox 重发 + 28KB 流式合批 + 休眠 P2P 补捞</h3>
-        <p>任务终态卡片发送失败时自动落盘到 <code>state.json</code> 持久化 Outbox（幂等键 + 指数退避 + 死信隔离），断网恢复或重启后自动补发；执行过程按 300ms / 512 字合批刷新在 28 KB 内防限流；每 45s 带 60s 重叠窗补捞电脑休眠漏单，统一按 <code>mid:</code> 去重。</p>
+        <h3 style="margin-top:16px">多模态附件直通 + Outbox 手动重发 + SSE 实时流</h3>
+        <p>发截图、文件、富文本内嵌图或合并转发消息自动安全落盘（15 MB 上限 + <code>0600</code> 临时目录）或经 <code>+messages-mget</code> 脱敏展开传给模型；控制台接入 SSE 实时推送、在线脱敏日志查看器与 Outbox 死信一键「立即重发 / 丢弃」。</p>
       </div>
       <div class="bento-pills">
-        <span class="pill pill-accent">Durable Outbox</span>
-        <span class="pill pill-ok">28KB 流式防限流</span>
-        <span class="pill">休眠 45s 补捞</span>
+        <span class="pill pill-accent">截图 / 文件 / 合并转发</span>
+        <span class="pill pill-ok">SSE 实时推送 &amp; 日志流</span>
+        <span class="pill">Outbox 手动重发</span>
       </div>
     </article>
 
@@ -1157,10 +1157,10 @@ footer {
         <div class="bento-icon" aria-hidden="true">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
         </div>
-        <h3 style="margin-top:16px">群聊 @Bot 灰度 + 快捷指令</h3>
-        <p>默认仅响应本人私聊；控制台开启群聊灰度并填写群白名单后，可在指定群 <code>@机器人</code> 派活，手机同步支持 <code>/fast /pm /dev /todo /inbox /triage</code>。</p>
+        <h3 style="margin-top:16px">群聊 @Bot 灰度 + 手机会话指令</h3>
+        <p>默认仅响应本人私聊，按群白名单放开 <code>@机器人</code> 派活；手机支持 <code>/cwd</code> 切目录、<code>/new</code> 开新会话、<code>/history</code> 查历史，以及 <code>/fast /pm /dev /todo /inbox</code>。</p>
       </div>
-      <div class="bento-pills"><span class="pill">AllowGroupAt 灰度</span><span class="pill">白名单强校验</span></div>
+      <div class="bento-pills"><span class="pill">/cwd /new /history</span><span class="pill">群白名单强校验</span></div>
     </article>
 
     <article class="bento-card bento-span-2">
@@ -1276,36 +1276,36 @@ footer {
 <section id="download" class="wrap sec">
   <div class="ver-strip">
     <div class="ver-card">
-      <div class="vt">v1.1.0 — v1.2.0</div>
-      <h4>私聊强确认 &amp; 插件解耦</h4>
-      <p>12s 防抖、四级只读拟稿链、0600 本地风格自学习与外置 JSON 只读取证插件。</p>
-    </div>
-    <div class="ver-card">
-      <div class="vt">v1.3.0</div>
-      <h4>Card 2.0 改稿与快捷指令</h4>
-      <p>卡片原地改两字直发、转 @fast 只读查证、飞书/本机双轨待办与 /fast /pm /todo。</p>
+      <div class="vt">v1.1 — v1.3</div>
+      <h4>强确认改稿 &amp; 快捷指令</h4>
+      <p>12s 防抖、四级只读拟稿链、Card 2.0 原地改稿、外置只读取证与 /fast /pm /todo。</p>
     </div>
     <div class="ver-card">
       <div class="vt">v1.4.0 — v1.4.1</div>
       <h4>本地 BM25 与运维门禁</h4>
       <p>零依赖中英文 BM25 知识检索、S/M/L 变更分级、保守磁盘 GC、P0 DING 与 Nice=10 节能。</p>
     </div>
+    <div class="ver-card">
+      <div class="vt">v1.5.0</div>
+      <h4>可靠投递与双主题 UI</h4>
+      <p>断网 Outbox 重发、28KB 流式合批、休眠 45s 补捞、群聊 @Bot 灰度、nvm 探路与炭黑深色。</p>
+    </div>
     <div class="ver-card latest">
-      <div class="vt">v1.5.0 · LATEST</div>
-      <h4>可靠投递与新版控制台</h4>
-      <p>断网 Outbox 重发、28KB 流式合批、休眠 45s 补捞、群聊 @Bot 灰度、nvm 探路与炭黑深色 UI。</p>
+      <div class="vt">v1.6.0 · LATEST</div>
+      <h4>多模态与全链路实时控台</h4>
+      <p>截图/文件/合并转发直通、群聊 @我拟稿、按人语气与静音、SSE 实时日志、Outbox 重发与 /cwd /new /history。</p>
     </div>
   </div>
 
   <div class="dl-shell">
     <div class="dl-head">
-      <div class="sec-eyebrow" style="color:#ff8e66">INSTALL &amp; VERIFY · v1.5.0</div>
+      <div class="sec-eyebrow" style="color:#ff8e66">INSTALL &amp; VERIFY · v1.6.0</div>
       <h2>准备好让飞书真正替你兜底干活了吗？</h2>
-      <p>仅 7.9 MB 裁剪版单二进制，发包前强制通过 160+ 文件零泄露硬门禁；需自备飞书 / Lark 开放平台应用及本地 Persona Hub。</p>
+      <p>仅 8.0 MB 裁剪版单二进制，发包前强制通过 162 文件零泄露硬门禁；需自备飞书 / Lark 开放平台应用及本地 Persona Hub。</p>
       <div style="margin-top:22px">
         <div class="plat-tabs" id="plat-tabs">
-          <button class="ptab active" data-plat="macos">macOS Apple Silicon (.dmg · 3.7 MB)</button>
-          <button class="ptab" data-plat="linux-amd64">Linux amd64 (3.5 MB)</button>
+          <button class="ptab active" data-plat="macos">macOS Apple Silicon (.dmg · 3.8 MB)</button>
+          <button class="ptab" data-plat="linux-amd64">Linux amd64 (3.6 MB)</button>
           <button class="ptab" data-plat="linux-arm64">Linux arm64 (3.2 MB)</button>
           <button class="ptab" data-plat="ext">Persona 侧边栏扩展</button>
         </div>
@@ -1315,25 +1315,25 @@ footer {
     <div class="dl-body">
       <div class="dl-row">
         <div>
-          <div style="font-size:17px;font-weight:700;color:#fff" id="dl-title">PersonaLarkStudio-v1.5.0-macos-arm64.dmg</div>
+          <div style="font-size:17px;font-weight:700;color:#fff" id="dl-title">PersonaLarkStudio-v1.6.0-macos-arm64.dmg</div>
           <div style="font-size:12.5px;color:var(--obs-muted);margin-top:3px" id="dl-sub">macOS 13+ · 拖拽至 Applications 启动，原地覆盖升级保留全部配置、草稿与风格记忆</div>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap">
-          <a id="dl-primary" href="https://github.com/xiao1icheng/persona-lark-studio/releases/download/v1.5.0/PersonaLarkStudio-v1.5.0-macos-arm64.dmg" target="_blank" rel="noopener" class="btn btn-accent">下载 macOS .dmg (v1.5.0)</a>
-          <a id="dl-release" href="https://github.com/xiao1icheng/persona-lark-studio/releases/tag/v1.5.0" target="_blank" rel="noopener" class="btn btn-ghost-dark">全部 Release 资产</a>
+          <a id="dl-primary" href="https://github.com/xiao1icheng/persona-lark-studio/releases/download/v1.6.0/PersonaLarkStudio-v1.6.0-macos-arm64.dmg" target="_blank" rel="noopener" class="btn btn-accent">下载 macOS .dmg (v1.6.0)</a>
+          <a id="dl-release" href="https://github.com/xiao1icheng/persona-lark-studio/releases/tag/v1.6.0" target="_blank" rel="noopener" class="btn btn-ghost-dark">全部 Release 资产</a>
         </div>
       </div>
 
       <div class="cmd-box">
-        <code id="dl-cmd">shasum -a 256 PersonaLarkStudio-v1.5.0-macos-arm64.dmg</code>
+        <code id="dl-cmd">shasum -a 256 PersonaLarkStudio-v1.6.0-macos-arm64.dmg</code>
         <button class="btn btn-sm btn-ghost-dark" id="btn-copy" type="button">复制命令</button>
       </div>
-      <div class="mono" style="margin-top:10px;font-size:11.5px;color:var(--obs-dim);word-break:break-all" id="dl-sha">SHA-256: bec833a843fa6c5b7fe9ccfc250b11b2e444b41ff17272a8cfeeac0957dffe83</div>
+      <div class="mono" style="margin-top:10px;font-size:11.5px;color:var(--obs-dim);word-break:break-all" id="dl-sha">SHA-256: cfa7a52970b002f82d9f5962698e6436c8d0232756cdd95b5a9eb3066e524572</div>
 
       <div class="dl-notes">
-        <div><b>v1.5.0 · 断网重启不丢单</b>持久化 Outbox 重发队列 + 28KB 流式合批 + 休眠 45s P2P 补捞，统一 mid 去重。</div>
-        <div><b>v1.5.0 · 群聊灰度 &amp; 新版 UI</b>群聊 @Bot 默认关闭按白名单放行；控制台上线炭黑深色、BM25 检索、S/M/L 分级与磁盘 GC。</div>
-        <div><b>零泄露硬门禁</b>所有密钥、草稿、私有取证与风格样本停留本机，160+ 文件零泄露门禁放行才出包。</div>
+        <div><b>v1.6.0 · 多模态与群 @我拟稿</b>截图/文件/合并转发自动下载或展开；群聊 @我进强确认流，支持按联系人分语气与静音名单。</div>
+        <div><b>v1.6.0 · 实时推送与会话控制</b>控制台上线 SSE 实时推送、在线脱敏日志流与 Outbox 一键重发；手机支持 /cwd /new /history。</div>
+        <div><b>零泄露硬门禁</b>所有密钥、草稿、私有取证与风格样本停留本机，162 文件零泄露门禁与裸 Token 脱敏双重把关。</div>
       </div>
     </div>
   </div>
@@ -1363,7 +1363,7 @@ footer {
 </section>
 
 <footer>
-  <div class="wrap">Persona Lark Studio · v1.5.0 · Built for Persona SuperAgent &amp; Lark / Feishu · Zero-Leak Certified (160+ Files)</div>
+  <div class="wrap">Persona Lark Studio · v1.6.0 · Built for Persona SuperAgent &amp; Lark / Feishu · Zero-Leak Certified (162 Files)</div>
 </footer>
 
 <script>
@@ -1371,7 +1371,7 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-const VERSION = 'v1.5.0';
+const VERSION = 'v1.6.0';
 const REPO_FALLBACK = 'https://github.com/xiao1icheng/persona-lark-studio';
 function resolveRepo() {
   const host = location.hostname || '';
@@ -1506,7 +1506,7 @@ function renderSimPane() {
         <div class="lark-card">
           <div class="lark-card-head">
             <span>私聊回复确认 · Alex</span>
-            <span class="mono" style="font-size:11px;opacity:.85">v1.5.0</span>
+            <span class="mono" style="font-size:11px;opacity:.85">v1.6.0</span>
           </div>
           <div class="lark-card-body">
             <div>
@@ -1910,7 +1910,7 @@ function renderPluginPane() {
   document.getElementById('stage-body').innerHTML = `
     <div class="obs-grid-2">
       <div class="obs-card">
-        <span class="obs-tag obs-tag-ok">PUBLIC OPEN-SOURCE CORE · v1.5.0</span>
+        <span class="obs-tag obs-tag-ok">PUBLIC OPEN-SOURCE CORE · v1.6.0</span>
         <h4>通用内核（零业务硬编码）</h4>
         <p style="margin-bottom:12px">包含双 Bot 网关、12s 防抖、4 档拟稿链、持久化 Outbox、28KB 流式合批、群聊 @Bot 灰度、本地 BM25 与 160+ 文件零泄露门禁。</p>
         <div class="mono" style="background:#080a0f;border:1px solid var(--obs-line);border-radius:10px;padding:12px;font-size:12px;color:#a5f3fc;overflow-x:auto">// stdin → 外置取证插件
@@ -1990,19 +1990,19 @@ showNode('cmdbot');
 const PLATS = {
   macos: {
     title: `PersonaLarkStudio-${VERSION}-macos-arm64.dmg`,
-    sub: 'macOS 13+ (Apple Silicon · 3.7 MB 镜像 / 7.9 MB 单二进制) · 原地覆盖升级保留全部配置、草稿与风格记忆',
+    sub: 'macOS 13+ (Apple Silicon · 3.8 MB 镜像 / 8.0 MB 单二进制) · 原地覆盖升级保留全部配置、草稿与风格记忆',
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-macos-arm64.dmg`,
     btn: `下载 macOS .dmg (${VERSION})`,
     cmd: `shasum -a 256 PersonaLarkStudio-${VERSION}-macos-arm64.dmg`,
-    sha: 'SHA-256: bec833a843fa6c5b7fe9ccfc250b11b2e444b41ff17272a8cfeeac0957dffe83'
+    sha: 'SHA-256: cfa7a52970b002f82d9f5962698e6436c8d0232756cdd95b5a9eb3066e524572'
   },
   'linux-amd64': {
     title: `PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz`,
-    sub: 'Linux x86_64 静态裁剪二进制（3.5 MB）· 内含 install.sh 与 systemd --user 引导',
+    sub: 'Linux x86_64 静态裁剪二进制（3.6 MB）· 内含 install.sh 与 systemd --user 引导',
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz`,
     btn: `下载 Linux amd64 (${VERSION})`,
     cmd: `tar -xzf PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz && cd PersonaLarkStudio-${VERSION}-linux-amd64 && ./install.sh`,
-    sha: 'SHA-256: 841adc3b1f5d02f5e7b42f30bdc0e6634c8246e53079b5c434a961b82537b967'
+    sha: 'SHA-256: bf470091a6b9047b6b3cb54cd2b593bbf39597261e2d75335017ef438345edfe'
   },
   'linux-arm64': {
     title: `PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz`,
@@ -2010,15 +2010,15 @@ const PLATS = {
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz`,
     btn: `下载 Linux arm64 (${VERSION})`,
     cmd: `tar -xzf PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz && cd PersonaLarkStudio-${VERSION}-linux-arm64 && ./install.sh`,
-    sha: 'SHA-256: ad90ce84d1f99e2366f4fc2c53fc0d075899682229f042bb8f94c5b9caef3344'
+    sha: 'SHA-256: eed5b08de333f3b029f5aa8f94cd7696a168637a4106adffe786d076821af0d3'
   },
   ext: {
-    title: 'Persona 官方侧边栏扩展（extensions/lark-studio）',
-    sub: '直接嵌入 Persona App / Web 侧边栏，并向主脑提供只读知识库与状态 MCP 工具',
+    title: 'Persona 官方侧边栏扩展 v1.6.0（extensions/lark-studio）',
+    sub: '嵌入 Persona App / Web 侧边栏，展示草稿/Outbox/知识切片并暴露 larkstudio_local_kb_search 只读 MCP 工具',
     href: `${REPO}/tree/main/extensions/lark-studio`,
     btn: '查看扩展源码',
     cmd: 'persona-manager extension install ./extensions/lark-studio',
-    sha: '安装后可在 Persona 侧边栏实时查看 Studio 同步状态与知识库目录'
+    sha: '已通过 personad ext test 协议与 MCP 只读合规检验'
   }
 };
 

@@ -2,8 +2,8 @@
   "manifest_version": 1,
   "id": "lark-studio",
   "name": "Lark Studio 中枢",
-  "version": "1.1.0",
-  "description": "在 Persona App 与 Web 侧边栏直接查看 Lark 双 Bot 桥接状态、9 角色模型路由、已授权 Lark 云文档知识库与早间实证分拣拍板项，并向主脑暴露只读知识库 MCP 工具。",
+  "version": "1.6.0",
+  "description": "在 Persona App 与 Web 侧边栏直接查看 Lark 双 Bot 桥接状态、私聊/群@我待确认草稿、Outbox 投递队列、本地 BM25 知识切片与已授权云文档知识库，并向主脑暴露只读知识检索 MCP 工具。",
   "engines": {
     "extension_protocol": 1,
     "plugin_protocol": 1
@@ -48,11 +48,30 @@
       },
       {
         "id": "larkstudio_status",
-        "description": "查看 Persona Lark Studio 双 Bot 状态、模型路由模式、待拍板未读项数量与最近任务统计（纯只读，无敏感凭据）。",
+        "description": "查看 Persona Lark Studio 双 Bot 状态、模型路由模式、待确认草稿、Outbox 待重发数、待拍板未读项与本地知识切片统计（纯只读，无敏感凭据）。",
         "access": "read",
         "input_schema": {
           "type": "object",
           "properties": {}
+        }
+      },
+      {
+        "id": "larkstudio_local_kb_search",
+        "description": "在 Persona Lark Studio 的本地 Markdown 索引（local-kb-index.json）中按关键词只读检索知识片段与避坑记录。",
+        "access": "read",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "description": "中英文检索关键词"
+            },
+            "limit": {
+              "type": "integer",
+              "description": "最多返回条数（1–15，默认 5）"
+            }
+          },
+          "required": ["query"]
         }
       }
     ]

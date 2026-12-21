@@ -93,7 +93,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/", fileServer)
 
 	// Protected API routes
+	mux.HandleFunc("/api/events", s.authed(s.handleEvents))
+	mux.HandleFunc("/api/logs", s.authed(s.handleLogs))
+	mux.HandleFunc("/api/outbox/action", s.authed(s.handleOutboxAction))
 	mux.HandleFunc("/api/inbox", s.authed(s.handleInbox))
+	mux.HandleFunc("/api/inbox/prefs", s.authed(s.handleInboxPrefs))
 	mux.HandleFunc("/api/todos", s.authed(s.handleTodos))
 	mux.HandleFunc("/api/diff-tier", s.authed(s.handleDiffTier))
 	mux.HandleFunc("/api/disk-gc", s.authed(s.handleDiskGC))

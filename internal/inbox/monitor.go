@@ -25,6 +25,9 @@ import (
 
 type Draft struct {
 	Key, Chat, Source, Hash, Name, Preview, Reply, Card, Status, Evidence string
+	SenderID                                                              string    `json:",omitempty"`
+	ChatType                                                              string    `json:",omitempty"` // p2p | group
+	Attachments                                                           []string  `json:",omitempty"`
 	Created                                                               time.Time
 	SnoozeUntil                                                           time.Time `json:",omitempty"`
 	TaskCreated                                                           string    `json:",omitempty"`
@@ -36,6 +39,9 @@ type state struct {
 	Drafts         map[string]Draft
 	GetHandled     map[string]time.Time `json:",omitempty"`
 	Paused         bool                 `json:",omitempty"`
+	GroupAtMe      bool                 `json:",omitempty"`
+	MutedSenders   map[string]string    `json:",omitempty"`
+	MutedChats     map[string]string    `json:",omitempty"`
 }
 type deferredChat struct {
 	msgID     string
@@ -86,6 +92,13 @@ func (m *Monitor) hasDeferred() bool {
 func burstPreview(history []lark.PrivateMessage) string {
 	last := history[0]
 	if last.Kind != "text" && last.Kind != "post" {
+		txt, refs := lark.ParseMediaRefs(last.Kind, last.Content)
+		if txt != "" && txt != last.Content {
+			return redact.Text(txt)
+		}
+		if len(refs) > 0 && refs[0].Name != "" {
+			return "[" + refs[0].Kind + ": " + refs[0].Name + "]"
+		}
 		return "[" + last.Kind + "]"
 	}
 	var parts []string
@@ -129,10 +142,18 @@ func Open(ctx context.Context, home, profile string) (*Monitor, error) {
 		todos:       todos,
 		investigate: investigateWithPersona,
 		generate: func(ctx context.Context, history []lark.PrivateMessage) proposal {
-			return generateWithStyle(ctx, history, style.PromptContext())
+			peerID := ""
+			if len(history) > 0 {
+				peerID = history[0].Sender.ID
+			}
+			return generateWithStyle(ctx, history, style.PromptContextForPeer(peerID))
 		},
 		redraft: func(ctx context.Context, history []lark.PrivateMessage, opts RedraftOpts) proposal {
-			return generateWithOpts(ctx, history, style.PromptContext(), opts)
+			peerID := ""
+			if len(history) > 0 {
+				peerID = history[0].Sender.ID
+			}
+			return generateWithOpts(ctx, history, style.PromptContextForPeer(peerID), opts)
 		},
 	}
 	owner, err := m.cli.User(ctx)
@@ -162,6 +183,15 @@ func Open(ctx context.Context, home, profile string) (*Monitor, error) {
 	if err != nil {
 		f.Close()
 		return nil, err
+	}
+	if m.data.MutedSenders == nil {
+		m.data.MutedSenders = map[string]string{}
+	}
+	if m.data.MutedChats == nil {
+		m.data.MutedChats = map[string]string{}
+	}
+	if os.Getenv("STUDIO_INBOX_GROUP_AT_ME") == "1" {
+		m.data.GroupAtMe = true
 	}
 	if os.Getenv("STUDIO_INBOX_SIMPLE") == "1" {
 		m.simpleSince = time.Now()
@@ -267,6 +297,16 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	m.mu.Lock()
+	groupAtMe := m.data.GroupAtMe
+	m.mu.Unlock()
+	if groupAtMe {
+		if gmsgs, gerr := m.cli.SearchGroupAtMe(ctx, start, now); gerr == nil {
+			msgs = append(msgs, gmsgs...)
+		} else {
+			log.Print("群聊 @我 检索跳过（可能缺少群消息搜索权限或网络抖动）")
+		}
+	}
 	chats := map[string]bool{}
 	var incoming []lark.PrivateMessage
 	m.mu.Lock()
@@ -287,7 +327,11 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 		}
 	}
 	for _, msg := range msgs {
-		if msg.Type != "p2p" || msg.Deleted || msg.Sender.Type != "user" || !strings.HasPrefix(msg.Sender.ID, "ou_") || !strings.HasPrefix(msg.ID, "om_") || !strings.HasPrefix(msg.Chat, "oc_") {
+		isAllowedType := msg.Type == "p2p" || (groupAtMe && msg.Type == "group")
+		if !isAllowedType || msg.Deleted || msg.Sender.Type != "user" || !strings.HasPrefix(msg.Sender.ID, "ou_") || !strings.HasPrefix(msg.ID, "om_") || !strings.HasPrefix(msg.Chat, "oc_") {
+			continue
+		}
+		if m.isMutedLocked(msg.Chat, msg.Sender.ID) {
 			continue
 		}
 		if msg.Sender.ID == m.data.Owner {
@@ -299,7 +343,7 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 			}
 			continue
 		}
-		if !m.getSince.IsZero() && !msg.Sender.Agent && msg.Kind != "" && msg.Kind != "system" {
+		if msg.Type == "p2p" && !m.getSince.IsZero() && !msg.Sender.Agent && msg.Kind != "" && msg.Kind != "system" {
 			if _, ok := m.data.GetHandled[msg.ID]; !ok {
 				incoming = append(incoming, msg)
 			}
@@ -378,13 +422,51 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 		}
 		return saveErr
 	}
-	if last.Deleted || last.Sender.Agent || last.Sender.Type != "user" || !slices.ContainsFunc(msgs, func(v lark.PrivateMessage) bool {
-		return v.Type == "p2p" && v.Sender.Type == "user" && strings.HasPrefix(v.ID, "om_") && v.ID == last.ID && v.Chat == chat && v.Sender.ID == last.Sender.ID && strings.HasPrefix(v.Sender.ID, "ou_") && !v.Deleted
-	}) {
+	m.mu.Lock()
+	groupAtMe := m.data.GroupAtMe
+	muted := m.isMutedLocked(chat, last.Sender.ID)
+	m.mu.Unlock()
+	if muted {
 		m.mu.Lock()
 		delete(m.deferred, chat)
 		m.mu.Unlock()
 		return nil
+	}
+	matchIdx := -1
+	var matchedMsg *lark.PrivateMessage
+	for idx, cand := range history {
+		if cand.Sender.ID == m.data.Owner {
+			break // owner already replied newer than any older @me in this chat
+		}
+		for i := range msgs {
+			v := &msgs[i]
+			allowedType := v.Type == "p2p" || (groupAtMe && v.Type == "group")
+			if idx > 0 && v.Type != "group" {
+				continue // P2P always requires latest message; group @me allows newer chatter by others
+			}
+			if allowedType && v.Sender.Type == "user" && strings.HasPrefix(v.ID, "om_") && v.ID == cand.ID && v.Chat == chat && v.Sender.ID == cand.Sender.ID && strings.HasPrefix(v.Sender.ID, "ou_") && !v.Deleted {
+				matchIdx = idx
+				matchedMsg = v
+				break
+			}
+		}
+		if matchedMsg != nil {
+			break
+		}
+	}
+	if matchIdx > 0 {
+		history = history[matchIdx:]
+		last = history[0]
+	}
+	if last.Deleted || last.Sender.Agent || last.Sender.Type != "user" || matchedMsg == nil {
+		m.mu.Lock()
+		delete(m.deferred, chat)
+		m.mu.Unlock()
+		return nil
+	}
+	chatType := matchedMsg.Type
+	if chatType == "" {
+		chatType = "p2p"
 	}
 	m.mu.Lock()
 	_, exists := m.data.Drafts[last.ID]
@@ -435,16 +517,50 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 			return nil
 		}
 	}
-	simple := simpleReply(history, m.data.Owner)
-	if !slices.ContainsFunc(msgs, func(msg lark.PrivateMessage) bool {
-		return msg.Type == "p2p" && !msg.Deleted && !msg.Updated && !msg.Sender.Agent && msg.Sender.Type == "user" && fingerprint(msg) == fingerprint(last)
-	}) {
-		simple = ""
+	simple := ""
+	if chatType == "p2p" {
+		simple = simpleReply(history, m.data.Owner)
+		if !slices.ContainsFunc(msgs, func(msg lark.PrivateMessage) bool {
+			return msg.Type == "p2p" && !msg.Deleted && !msg.Updated && !msg.Sender.Agent && msg.Sender.Type == "user" && fingerprint(msg) == fingerprint(last)
+		}) {
+			simple = ""
+		}
 	}
 	for i, msg := range history {
 		if msg.Sender.ID != last.Sender.ID && msg.Sender.ID != m.data.Owner {
 			history = history[:i]
 			break
+		}
+	}
+	// Enrich multimodal attachments & merge_forward messages (read-only, redacted).
+	var attachments []string
+	_, mediaRefs := lark.ParseMediaRefs(last.Kind, last.Content)
+	for _, ref := range mediaRefs {
+		switch ref.Kind {
+		case "merge_forward":
+			if expanded, err := m.cli.ExpandMessage(ctx, "user", last.ID); err == nil && strings.TrimSpace(expanded) != "" {
+				history[0].Kind = "text"
+				history[0].Content = "[合并转发摘要]\n" + expanded
+				attachments = append(attachments, "合并转发已展开")
+			} else {
+				attachments = append(attachments, "合并转发")
+			}
+		case "image":
+			attachments = append(attachments, "图片")
+		case "file":
+			if ref.Name != "" {
+				attachments = append(attachments, "文件: "+ref.Name)
+			} else {
+				attachments = append(attachments, "文件")
+			}
+		case "audio":
+			attachments = append(attachments, "语音")
+		case "media":
+			if ref.Name != "" {
+				attachments = append(attachments, "媒体: "+ref.Name)
+			} else {
+				attachments = append(attachments, "媒体")
+			}
 		}
 	}
 	var draft proposal
@@ -464,8 +580,26 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 	if name == "" {
 		name = "联系人 " + last.Sender.ID[max(0, len(last.Sender.ID)-5):]
 	}
+	displayName := name
+	if chatType == "group" {
+		displayName = "[群聊@我] " + name
+	}
 	preview := burstPreview(history)
-	d := Draft{Key: hex.EncodeToString(nonce), Name: name, Chat: chat, Source: last.ID, Hash: fingerprint(last), Preview: preview, Reply: draft.Reply, Evidence: draft.Evidence, Created: time.Now(), Status: "pending"}
+	d := Draft{
+		Key:         hex.EncodeToString(nonce),
+		Name:        displayName,
+		SenderID:    last.Sender.ID,
+		ChatType:    chatType,
+		Attachments: attachments,
+		Chat:        chat,
+		Source:      last.ID,
+		Hash:        fingerprint(last),
+		Preview:     preview,
+		Reply:       draft.Reply,
+		Evidence:    draft.Evidence,
+		Created:     time.Now(),
+		Status:      "pending",
+	}
 	cardStatus := ""
 	if draft.Reply == "" {
 		d.Status = draft.Evidence
@@ -476,7 +610,7 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 		if e != nil {
 			return e
 		}
-		if current[0].Deleted || fingerprint(current[0]) != d.Hash {
+		if !draftStillFresh(d, current, m.data.Owner) {
 			return nil
 		}
 	}
@@ -511,7 +645,7 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 	for _, sid := range supersededIDs {
 		m.style.RecordSuperseded(sid)
 	}
-	d.Card, err = m.cli.PrivateCard(ctx, m.data.Owner, "card-"+d.Key, cards.PrivateReply(name, preview, d.Reply, d.Key, cardStatus, d.Evidence))
+	d.Card, err = m.cli.PrivateCard(ctx, m.data.Owner, "card-"+d.Key, cards.PrivateReply(displayName, preview, d.Reply, d.Key, cardStatus, d.Evidence))
 	m.data.Drafts[last.ID] = d
 	if saveErr := m.save(); saveErr != nil {
 		return saveErr
@@ -559,9 +693,32 @@ func (m *Monitor) card(ctx context.Context, ev map[string]any) {
 	}
 }
 
+func (m *Monitor) isMutedLocked(chatID, senderID string) bool {
+	if chatID != "" && m.data.MutedChats != nil {
+		if _, ok := m.data.MutedChats[chatID]; ok {
+			return true
+		}
+	}
+	if senderID != "" && m.data.MutedSenders != nil {
+		if _, ok := m.data.MutedSenders[senderID]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Monitor) Snapshot() any {
 	m.mu.Lock()
 	paused := m.data.Paused
+	groupAtMe := m.data.GroupAtMe
+	mutedSenders := make(map[string]string, len(m.data.MutedSenders))
+	for k, v := range m.data.MutedSenders {
+		mutedSenders[k] = v
+	}
+	mutedChats := make(map[string]string, len(m.data.MutedChats))
+	for k, v := range m.data.MutedChats {
+		mutedChats[k] = v
+	}
 	var list []Draft
 	for _, d := range m.data.Drafts {
 		list = append(list, d)
@@ -571,12 +728,16 @@ func (m *Monitor) Snapshot() any {
 	m.mu.Unlock()
 	slices.SortFunc(list, func(a, b Draft) int { return b.Created.Compare(a.Created) })
 	return map[string]any{
-		"drafts":   list,
-		"warning":  warning,
-		"cursor":   cursor,
-		"paused":   paused,
-		"todos":    m.todos.ListOpen(),
-		"learning": m.style.Summary(int(debounceWindow() / time.Second)),
+		"drafts":        list,
+		"warning":       warning,
+		"cursor":        cursor,
+		"paused":        paused,
+		"group_at_me":   groupAtMe,
+		"muted_senders": mutedSenders,
+		"muted_chats":   mutedChats,
+		"peer_tones":    m.style.PeerTonesMap(),
+		"todos":         m.todos.ListOpen(),
+		"learning":      m.style.Summary(int(debounceWindow() / time.Second)),
 	}
 }
 

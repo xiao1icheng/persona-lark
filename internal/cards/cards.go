@@ -306,6 +306,46 @@ func InboxStatusCard(paused bool, pending, snoozed, debounceSec, coalesced, samp
 	return baseCard("私聊智能回复中枢状态", color, []map[string]any{md(body), toggleBtn})
 }
 
+// TaskHistoryItem summarizes one recent Bridge task for Lark /history cards.
+type TaskHistoryItem struct {
+	TaskID    string
+	Title     string
+	Status    string
+	CWD       string
+	UpdatedAt string
+	Summary   string
+}
+
+// TaskHistoryCard renders the recent delegated task history inside Lark.
+func TaskHistoryCard(items []TaskHistoryItem, activeCWD string) map[string]any {
+	header := fmt.Sprintf("当前会话工作目录：`%s`\n最近 **%d** 条飞书派活记录：", nonEmpty(activeCWD, "(默认)"), len(items))
+	elems := []map[string]any{md(header)}
+	if len(items) == 0 {
+		elems = append(elems, md("暂无历史任务记录。发送任意需求或 `/fast <问题>` 即可开始。"))
+		return baseCard("最近任务历史", "blue", elems)
+	}
+	elems = append(elems, map[string]any{"tag": "hr"})
+	for i, it := range items {
+		if i >= 8 {
+			break
+		}
+		summary := clip(redact.Text(strings.ReplaceAll(it.Summary, "\n", " ")), 90)
+		line := fmt.Sprintf("**%d. [%s]** %s\n目录：`%s` · 时间 `%s`", i+1, it.Status, clip(redact.Text(it.Title), 60), nonEmpty(it.CWD, "-"), it.UpdatedAt)
+		if summary != "" {
+			line += "\n> " + summary
+		}
+		elems = append(elems, md(line))
+	}
+	return baseCard("最近任务历史", "blue", elems)
+}
+
+func nonEmpty(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
+}
+
 // ShortcutHelpCard lists Lark quick commands supported by Command Bot.
 func ShortcutHelpCard() map[string]any {
 	body := strings.Join([]string{
@@ -316,11 +356,16 @@ func ShortcutHelpCard() map[string]any {
 		"- `/dev <任务>` — 技术研发实现（独立 worktree）",
 		"- `/review <范围>` — 硬只读红队审查",
 		"",
-		"**日常高效控制（免占并发槽、秒回卡片）**",
+		"**会话与工作区控制（免占并发槽、秒回卡片）**",
+		"- `/cwd` 或 `/cwd <别名或路径>` — 查看或切换本聊天默认工作目录",
+		"- `/new` — 开启干净新会话（清空上一轮上下文续聊）",
+		"- `/history [条数]` — 查看最近飞书任务记录与摘要",
 		"- `/todo`（或 `待办`）— 查看未完待办与在途任务，支持卡片点完成",
 		"- `/inbox`（`/inbox pause` / `/inbox resume`）— 查看私聊草稿与暂停/恢复监控",
 		"- `/triage` — 立即手动触发一次未读实证分拣",
-		"- `/status`（或 `状态`）— 查看引擎并发与待拍板状态",
+		"- `/status`（或 `状态`）— 查看引擎并发、Outbox 与待拍板状态",
+		"",
+		"**多模态支持**：直接发送截图、文件或合并转发消息，自动下载落盘到本机临时目录供模型查看。",
 	}, "\n")
 	return baseCard("Lark 智能快捷指令手册", "blue", []map[string]any{md(body)})
 }

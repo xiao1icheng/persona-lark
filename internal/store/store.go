@@ -254,6 +254,17 @@ func (s *Store) GetKV(k string) string {
 	return s.data.KV[k]
 }
 
+// DeleteKV removes a string key/value pair if present.
+func (s *Store) DeleteKV(k string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.data.KV[k]; !ok {
+		return nil
+	}
+	delete(s.data.KV, k)
+	return s.flushLocked()
+}
+
 // AddAudit appends a redacted operational audit event (keeping latest 300).
 func (s *Store) AddAudit(kind, message string) error {
 	s.mu.Lock()
@@ -415,6 +426,39 @@ func (s *Store) PendingOutboxCount() int {
 		}
 	}
 	return n
+}
+
+// RetryOutboxNow resets an outbox entry (including dead-lettered items) so it is eligible for immediate redelivery.
+func (s *Store) RetryOutboxNow(id string) (OutboxItem, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	it, ok := s.data.Outbox[id]
+	if !ok {
+		return OutboxItem{}, false, nil
+	}
+	now := time.Now().UTC()
+	it.State = "pending"
+	it.NextRetryAt = now
+	if it.MaxAttempts <= 0 {
+		it.MaxAttempts = 8
+	}
+	if it.Attempts >= it.MaxAttempts {
+		it.MaxAttempts = it.Attempts + 3
+	}
+	it.UpdatedAt = now
+	s.data.Outbox[id] = it
+	return it, true, s.flushLocked()
+}
+
+// DeleteOutbox permanently discards an outbox entry by ID.
+func (s *Store) DeleteOutbox(id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.data.Outbox[id]; !ok {
+		return false, nil
+	}
+	delete(s.data.Outbox, id)
+	return true, s.flushLocked()
 }
 
 func (s *Store) pruneOutboxLocked(maxTerminal int) {

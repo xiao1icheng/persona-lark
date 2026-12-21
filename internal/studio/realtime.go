@@ -1,0 +1,303 @@
+package studio
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+)
+
+func (s *Server) resolveLogPath(source string) (string, string, bool) {
+	s.mu.Lock()
+	home := s.cfg.StudioHome
+	s.mu.Unlock()
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "", "inbox":
+		return "inbox", filepath.Join(home, "inbox.log"), true
+	case "bridge", "bridge_err":
+		return "bridge", filepath.Join(home, "logs", "bridge.err.log"), true
+	case "bridge_out":
+		return "bridge_out", filepath.Join(home, "logs", "bridge.out.log"), true
+	default:
+		return "", "", false
+	}
+}
+
+func readRedactedLogTail(path string, maxLines int) ([]string, time.Time, bool, error) {
+	if maxLines <= 0 {
+		maxLines = 120
+	}
+	if maxLines > 300 {
+		maxLines = 300
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []string{}, time.Time{}, false, nil
+		}
+		return nil, time.Time{}, false, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fi.ModTime(), true, err
+	}
+	defer f.Close()
+
+	const maxBytes int64 = 128 * 1024
+	size := fi.Size()
+	start := int64(0)
+	if size > maxBytes {
+		start = size - maxBytes
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return nil, fi.ModTime(), true, err
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return nil, fi.ModTime(), true, err
+	}
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	if start > 0 {
+		if idx := strings.IndexByte(text, '\n'); idx >= 0 {
+			text = text[idx+1:]
+		}
+	}
+	rawLines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	if len(rawLines) == 1 && rawLines[0] == "" {
+		return []string{}, fi.ModTime(), true, nil
+	}
+	if len(rawLines) > maxLines {
+		rawLines = rawLines[len(rawLines)-maxLines:]
+	}
+	out := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		out = append(out, redact.Text(line))
+	}
+	return out, fi.ModTime().UTC(), true, nil
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET required"})
+		return
+	}
+	src, path, ok := s.resolveLogPath(r.URL.Query().Get("source"))
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "不支持的日志源（仅支持 inbox / bridge / bridge_out）"})
+		return
+	}
+	linesN := 120
+	if raw := strings.TrimSpace(r.URL.Query().Get("lines")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			linesN = n
+		}
+	}
+	lines, modAt, exists, err := readRedactedLogTail(path, linesN)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	var updated string
+	if !modAt.IsZero() {
+		updated = modAt.Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"source":     src,
+		"exists":     exists,
+		"updated_at": updated,
+		"lines":      lines,
+	})
+}
+
+func (s *Server) handleOutboxAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		Action string `json:"action"` // retry | discard
+		ID     string `json:"id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	id := strings.TrimSpace(req.ID)
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少 Outbox ID"})
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "retry":
+		item, found, err := s.store.RetryOutboxNow(id)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if !found {
+			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "未找到该 Outbox 条目"})
+			return
+		}
+		_ = s.store.AddAudit("outbox_retry", "手动触发 Outbox 立即重试："+id)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已重置为立即重发状态", "item": item})
+	case "discard":
+		found, err := s.store.DeleteOutbox(id)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if !found {
+			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "未找到该 Outbox 条目"})
+			return
+		}
+		_ = s.store.AddAudit("outbox_discard", "手动丢弃 Outbox 条目："+id)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已丢弃该 Outbox 条目"})
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "不支持的操作（仅支持 retry / discard）"})
+	}
+}
+
+func (s *Server) handleInboxPrefs(w http.ResponseWriter, r *http.Request) {
+	if s.Inbox == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "disabled": true, "error": "私聊监控未启用"})
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		Action     string `json:"action"` // group_at_me | mute_sender | unmute_sender | mute_chat | unmute_chat | peer_tone
+		Enabled    bool   `json:"enabled"`
+		SenderID   string `json:"sender_id"`
+		ChatID     string `json:"chat_id"`
+		Name       string `json:"name"`
+		Preset     string `json:"preset"`
+		CustomHint string `json:"custom_hint"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	var (
+		err error
+		msg string
+	)
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "group_at_me":
+		err = s.Inbox.SetGroupAtMe(req.Enabled)
+		if req.Enabled {
+			msg = "已开启群聊 @我 拟稿确认"
+		} else {
+			msg = "已关闭群聊 @我 拟稿确认"
+		}
+	case "mute_sender":
+		err = s.Inbox.MuteSender(req.SenderID, req.Name)
+		msg = "已静音该联系人，后续不再生成草稿"
+	case "unmute_sender":
+		err = s.Inbox.UnmuteSender(req.SenderID)
+		msg = "已取消静音该联系人"
+	case "mute_chat":
+		err = s.Inbox.MuteChat(req.ChatID, req.Name)
+		msg = "已静音该会话，后续不再生成草稿"
+	case "unmute_chat":
+		err = s.Inbox.UnmuteChat(req.ChatID)
+		msg = "已取消静音该会话"
+	case "peer_tone":
+		err = s.Inbox.SetPeerTone(req.SenderID, req.Name, req.Preset, req.CustomHint)
+		msg = "已保存该联系人的专属语气配置"
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "不支持的偏好操作"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": msg})
+}
+
+func (s *Server) liveFingerprint() (ovSig, inboxSig, logSig string) {
+	tasks := s.store.ListTasks(1)
+	audits := s.store.ListAudit(1)
+	outbox := s.store.ListOutbox(1)
+	var tTS, aTS, oTS int64
+	if len(tasks) > 0 {
+		tTS = tasks[0].UpdatedAt.UnixNano()
+	}
+	if len(audits) > 0 {
+		aTS = audits[0].Time.UnixNano()
+	}
+	if len(outbox) > 0 {
+		oTS = outbox[0].UpdatedAt.UnixNano()
+	}
+	ovSig = fmt.Sprintf("%d:%d:%d:%d:%d", s.store.PendingOutboxCount(), len(s.store.ListOutbox(200)), tTS, aTS, oTS)
+
+	s.mu.Lock()
+	home := s.cfg.StudioHome
+	s.mu.Unlock()
+	statSig := func(p string) string {
+		if fi, err := os.Stat(p); err == nil {
+			return fmt.Sprintf("%d:%d", fi.Size(), fi.ModTime().UnixNano())
+		}
+		return "0:0"
+	}
+	inboxSig = statSig(filepath.Join(home, "inbox.json")) + "|" + statSig(filepath.Join(home, "style_memory.json"))
+	logSig = statSig(filepath.Join(home, "inbox.log")) + "|" + statSig(filepath.Join(home, "logs", "bridge.err.log"))
+	return ovSig, inboxSig, logSig
+}
+
+// handleEvents streams Server-Sent Events (SSE) over authenticated X-Studio-Token fetch streams.
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET required"})
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "streaming unsupported"})
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	lastOv, lastInbox, lastLog := s.liveFingerprint()
+	fmt.Fprintf(w, "event: ready\ndata: {\"ok\":true,\"ts\":%d}\n\n", time.Now().Unix())
+	flusher.Flush()
+
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	keepAlive := time.NewTicker(20 * time.Second)
+	defer keepAlive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-keepAlive.C:
+			fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+		case <-ticker.C:
+			ov, inb, lg := s.liveFingerprint()
+			ovChg := ov != lastOv
+			inbChg := inb != lastInbox
+			lgChg := lg != lastLog
+			if ovChg || inbChg || lgChg {
+				lastOv, lastInbox, lastLog = ov, inb, lg
+				fmt.Fprintf(w, "event: pulse\ndata: {\"overview\":%v,\"inbox\":%v,\"logs\":%v,\"ts\":%d}\n\n",
+					ovChg, inbChg, lgChg, time.Now().Unix())
+				flusher.Flush()
+			}
+		}
+	}
+}

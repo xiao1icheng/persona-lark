@@ -61,4 +61,31 @@ func TestReadsStudioConfigAndSearchesKB(t *testing.T) {
 	if err != nil || lv.Search != nil || lv.Sections[0].Items[2].Type != wire.ComponentField {
 		t.Fatalf("legacy view check failed: %v %+v", err, lv)
 	}
+
+	// Verify v1.6.0 local KB MCP search + Outbox/Draft stats
+	idxJSON := `{"files":{"memory/lessons.md":{"chunks":[{"path":"memory/lessons.md","title":"避坑台账","heading":"防抖窗口","snippet":"私聊连发 12s 防抖合并可显著减少无效调用"}]}}}`
+	if err := os.WriteFile(filepath.Join(tmp, "local-kb-index.json"), []byte(idxJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := a.mcpNamespace(ctx, "call", []byte(`{"contribution":"larkstudio_local_kb_search","args":{"query":"防抖"}}`))
+	if err != nil {
+		t.Fatalf("larkstudio_local_kb_search failed: %v", err)
+	}
+	res, ok := out.(wire.MCPToolCallResult)
+	if !ok || res.Text == "" || !containsSub(res.Text, "防抖窗口") {
+		t.Fatalf("unexpected local KB search MCP result: %+v", out)
+	}
+}
+
+func containsSub(s, sub string) bool {
+	return len(s) >= len(sub) && (s == sub || len(sub) == 0 || indexOf(s, sub) >= 0)
+}
+
+func indexOf(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
 }

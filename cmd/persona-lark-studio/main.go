@@ -37,7 +37,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
 )
 
-var Version = "v1.5.0"
+var Version = "v1.6.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -604,16 +604,13 @@ func parseInboundMessage(ev map[string]any) (bridge.InboundMessage, bool) {
 	rootID, _ := msg["root_id"].(string)
 	chatID, _ := msg["chat_id"].(string)
 	chatType, _ := msg["chat_type"].(string)
-
-	var text string
-	if rawContent, _ := msg["content"].(string); rawContent != "" {
-		var body map[string]any
-		if json.Unmarshal([]byte(rawContent), &body) == nil {
-			text, _ = body["text"].(string)
-		} else {
-			text = rawContent
-		}
+	msgType, _ := msg["message_type"].(string)
+	if msgType == "" {
+		msgType, _ = msg["msg_type"].(string)
 	}
+
+	rawContent, _ := msg["content"].(string)
+	text, mediaRefs := lark.ParseMediaRefs(msgType, rawContent)
 	var mentions []string
 	if rawMentions, ok := msg["mentions"].([]any); ok {
 		for _, rm := range rawMentions {
@@ -632,8 +629,10 @@ func parseInboundMessage(ev map[string]any) (bridge.InboundMessage, bool) {
 		RootMessageID: rootID,
 		ChatID:        chatID,
 		ChatType:      chatType,
+		MsgType:       msgType,
 		SenderOpenID:  openID,
 		Text:          strings.TrimSpace(text),
+		Media:         mediaRefs,
 		MentionBotIDs: mentions,
 	}, true
 }

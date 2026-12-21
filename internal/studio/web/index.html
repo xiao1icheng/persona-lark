@@ -208,10 +208,17 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
         </div>
       </div>
       <div class="card">
-        <h3>近期飞书派活任务 & 断线补偿队列 <span class="pill pill-accent" id="tasks-pill">0 条</span></h3>
+        <h3>近期飞书派活任务 <span class="pill pill-accent" id="tasks-pill">0 条</span></h3>
         <table>
           <thead><tr><th>任务</th><th>工作区</th><th>状态</th><th>更新时间</th></tr></thead>
           <tbody id="tasks-tbody"><tr><td colspan="4" style="color:var(--ink-3)">当前无飞书派活任务</td></tr></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h3>可靠投递 Outbox 队列（支持死信手动重发 / 丢弃） <span class="pill pill-ok" id="outbox-pill">0 条</span></h3>
+        <table>
+          <thead><tr><th>ID / 操作</th><th>状态 & 次数</th><th>最近错误</th><th>操作</th></tr></thead>
+          <tbody id="outbox-tbody"><tr><td colspan="4" style="color:var(--ink-3)">投递队列畅通，当前无待重发或失败记录。</td></tr></tbody>
         </table>
       </div>
       <div class="card">
@@ -381,6 +388,19 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
         </div>
       </div>
       <div class="card">
+        <h3>在线脱敏实时日志流 <span class="pill pill-ok" id="log-meta">SSE 实时同步</span></h3>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+          <select id="log-source" style="width:210px">
+            <option value="inbox">私聊监控日志 (inbox.log)</option>
+            <option value="bridge">双 Bot 桥接日志 (bridge.err.log)</option>
+            <option value="bridge_out">双 Bot 输出日志 (bridge.out.log)</option>
+          </select>
+          <button class="btn" id="btn-log-refresh">刷新日志</button>
+          <span style="font-size:12px;color:var(--ink-3)">所有密钥、令牌与凭证均在服务端实时脱敏后返回。</span>
+        </div>
+        <pre class="code" id="live-log-box" style="max-height:260px;overflow:auto;white-space:pre-wrap;word-break:break-all">点击刷新或等待 SSE 推送…</pre>
+      </div>
+      <div class="card">
         <h3>已保存的逻辑备份快照</h3>
         <table>
           <thead><tr><th>文件名</th><th>大小</th><th>SHA-256 指纹</th><th>时间</th></tr></thead>
@@ -485,7 +505,7 @@ document.querySelectorAll('.nav-item').forEach(btn => {
     if (btn.dataset.pane === 'models') loadModels();
     if (btn.dataset.pane === 'kb') loadKB();
     if (btn.dataset.pane === 'clis') loadCLIs();
-    if (btn.dataset.pane === 'ops') { loadBackups(); runDiskGC(false); }
+    if (btn.dataset.pane === 'ops') { loadBackups(); runDiskGC(false); loadLogs(); }
     if (btn.dataset.pane === 'settings') loadSettings();
   };
 });
@@ -534,6 +554,19 @@ async function loadOverview() {
     document.getElementById('tasks-tbody').innerHTML = tasks.length
       ? tasks.map(t => `<tr><td><strong>${esc(t.title || t.task_id)}</strong><div class="mono" style="font-size:11px;color:var(--ink-3)">${esc(t.task_id)}</div></td><td class="mono" style="font-size:11.5px">${esc(t.cwd || '-')}</td><td><span class="pill ${t.status==='done'?'pill-ok':(t.status==='error'||t.status==='stopped'?'pill-err':'pill-warn')}">${esc(t.status)}</span></td><td class="mono">${esc((t.updated_at||'').slice(0,19).replace('T',' '))}</td></tr>`).join('')
       : '<tr><td colspan="4" style="color:var(--ink-3)">当前无飞书派活任务 · 双 Bot 桥接就绪后发消息即在此展示</td></tr>';
+
+    const outboxList = d.outbox || [];
+    const obPill = document.getElementById('outbox-pill');
+    obPill.textContent = `${outboxList.length} 条`;
+    obPill.className = 'pill ' + (obPend > 0 ? 'pill-warn' : 'pill-ok');
+    document.getElementById('outbox-tbody').innerHTML = outboxList.length
+      ? outboxList.map(it => `<tr>
+          <td><strong class="mono">${esc(it.id)}</strong><div class="mono" style="font-size:11px;color:var(--ink-3)">${esc(it.lane)} · ${esc(it.op)} → ${esc(it.target_id)}</div></td>
+          <td><span class="pill ${it.state==='sent'?'pill-ok':(it.state==='dead'?'pill-err':'pill-warn')}">${esc(it.state)}</span> <span class="mono" style="font-size:11.5px">${it.attempts}/${it.max_attempts}</span></td>
+          <td style="font-size:12px;color:var(--ink-2)">${esc(it.last_error || '-')}</td>
+          <td>${it.state !== 'sent' ? `<button class="btn" onclick="outboxAction('${esc(it.id)}','retry')">立即重发</button> ` : ''}<button class="btn" onclick="outboxAction('${esc(it.id)}','discard')">丢弃</button></td>
+        </tr>`).join('')
+      : '<tr><td colspan="4" style="color:var(--ink-3)">投递队列畅通，当前无待重发或失败记录。</td></tr>';
 
     document.querySelectorAll('#mode-seg button').forEach(b => {
       b.classList.toggle('active', b.dataset.mode === d.models.mode);
@@ -994,6 +1027,32 @@ async function runDiskGC(apply) {
 document.getElementById('btn-gc-dry').onclick = () => runDiskGC(false);
 document.getElementById('btn-gc-apply').onclick = () => runDiskGC(true);
 
+window.outboxAction = async function(id, action) {
+  try {
+    const r = await api('/api/outbox/action', { method: 'POST', body: { id, action } });
+    toast(r.message || '操作已完成');
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
+
+async function loadLogs() {
+  const src = document.getElementById('log-source')?.value || 'inbox';
+  const box = document.getElementById('live-log-box');
+  const meta = document.getElementById('log-meta');
+  if (!box) return;
+  try {
+    const r = await api('/api/logs?source=' + encodeURIComponent(src) + '&lines=120');
+    const lines = r.lines || [];
+    box.textContent = r.exists
+      ? (lines.length ? lines.join('\n') : '（日志文件当前为空）')
+      : `（尚无 ${r.source} 日志文件）`;
+    box.scrollTop = box.scrollHeight;
+    if (meta) meta.textContent = r.updated_at ? ('更新于 ' + new Date(r.updated_at).toLocaleTimeString()) : 'SSE 实时同步';
+  } catch (e) { box.textContent = '日志加载失败：' + e.message; }
+}
+document.getElementById('btn-log-refresh').onclick = loadLogs;
+document.getElementById('log-source').onchange = loadLogs;
+
 // Settings & Presets
 async function loadSettings() {
   const [c, p] = await Promise.all([api('/api/config'), api('/api/presets')]);
@@ -1070,6 +1129,7 @@ async function loadInbox(force) {
     const lr = data.learning || {};
     const learnParts = [];
     if (data.paused) learnParts.push('监控已暂停');
+    if (data.group_at_me) learnParts.push('群聊@我已开');
     if (lr.debounce_sec > 0) learnParts.push('防抖 ' + lr.debounce_sec + 's');
     if (lr.coalesced_saved > 0) learnParts.push('合并省调用 ' + lr.coalesced_saved + ' 次');
     if (lr.examples_count > 0) learnParts.push('风格样本 ' + lr.examples_count + ' 条');
@@ -1090,8 +1150,54 @@ async function loadInbox(force) {
       catch (e) { toast(e.message); }
       await loadInbox(true);
     };
-    ctrlBar.append(pauseBtn);
+    const grpBtn = document.createElement('button');
+    grpBtn.className = data.group_at_me ? 'btn btn-accent' : 'btn';
+    grpBtn.id = 'btn-inbox-group-at';
+    grpBtn.textContent = data.group_at_me ? '群聊 @我拟稿：已开启' : '开启群聊 @我拟稿';
+    grpBtn.onclick = async () => {
+      grpBtn.disabled = true;
+      try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'group_at_me', enabled: !data.group_at_me } })).status); }
+      catch (e) { toast(e.message); }
+      await loadInbox(true);
+    };
+    ctrlBar.append(pauseBtn, grpBtn);
     nodes.push(ctrlBar);
+
+    const mutedSenders = Object.entries(data.muted_senders || {});
+    const mutedChats = Object.entries(data.muted_chats || {});
+    if (mutedSenders.length > 0 || mutedChats.length > 0) {
+      const mbox = document.createElement('div');
+      mbox.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:6px 0;font-size:12px;color:var(--ink-2)';
+      const lbl = document.createElement('span');
+      lbl.textContent = '已静音名单（点解除）：';
+      mbox.append(lbl);
+      for (const [sid, sname] of mutedSenders) {
+        const chip = document.createElement('button');
+        chip.className = 'btn';
+        chip.style.cssText = 'padding:3px 9px;font-size:11.5px';
+        chip.textContent = '✕ ' + sname;
+        chip.onclick = async () => {
+          try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'unmute_sender', sender_id: sid } })).status); }
+          catch (e) { toast(e.message); }
+          await loadInbox(true);
+        };
+        mbox.append(chip);
+      }
+      for (const [cid, cname] of mutedChats) {
+        const chip = document.createElement('button');
+        chip.className = 'btn';
+        chip.style.cssText = 'padding:3px 9px;font-size:11.5px';
+        chip.textContent = '✕ 会话:' + cname;
+        chip.onclick = async () => {
+          try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'unmute_chat', chat_id: cid } })).status); }
+          catch (e) { toast(e.message); }
+          await loadInbox(true);
+        };
+        mbox.append(chip);
+      }
+      nodes.push(mbox);
+    }
+    const peerTones = data.peer_tones || {};
 
     const todos = data.todos || [];
     if (todos.length > 0) {
@@ -1124,10 +1230,58 @@ async function loadInbox(force) {
     for (const d of [...pending, ...snoozed, ...drafts.filter(x => x.Status !== 'pending' && x.Status !== 'investigating' && x.Status !== 'redrafting' && x.Status !== 'snoozed').slice(0, 3)]) {
       const box = document.createElement('div');
       box.style.cssText = 'border-top:1px solid var(--line);margin-top:14px;padding-top:10px;white-space:pre-wrap;overflow-wrap:anywhere';
-      for (const text of [d.Name + ' · ' + new Date(d.Created).toLocaleString(), d.Preview, '仅你可见 · ' + (d.Evidence || '旧版草稿已失效'), '拟回复  ' + d.Reply]) {
+      const headMeta = [d.Name + ' · ' + new Date(d.Created).toLocaleString()];
+      if (d.Attachments && d.Attachments.length) headMeta[0] += ' · 附件：' + d.Attachments.join(' / ');
+      for (const text of [headMeta[0], d.Preview, '仅你可见 · ' + (d.Evidence || '旧版草稿已失效'), '拟回复  ' + d.Reply]) {
         const line = document.createElement('p');
         line.textContent = text;
         box.append(line);
+      }
+      if (d.SenderID) {
+        const toneRow = document.createElement('div');
+        toneRow.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0 6px;font-size:12px;color:var(--ink-2)';
+        const tLbl = document.createElement('span');
+        tLbl.textContent = '专属语气：';
+        const sel = document.createElement('select');
+        sel.style.cssText = 'width:auto;padding:4px 8px;font-size:12px';
+        const curPreset = (peerTones[d.SenderID] && peerTones[d.SenderID].preset) || '';
+        for (const [val, txt] of [['','默认全局'],['concise','简短直给'],['formal','正式敬语'],['english','英文简洁'],['warm','温和协作']]) {
+          const opt = document.createElement('option');
+          opt.value = val;
+          opt.textContent = txt;
+          if (val === curPreset) opt.selected = true;
+          sel.append(opt);
+        }
+        sel.onchange = async () => {
+          try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'peer_tone', sender_id: d.SenderID, name: d.Name, preset: sel.value } })).status); }
+          catch (e) { toast(e.message); }
+          await loadInbox(true);
+        };
+        const muteBtn = document.createElement('button');
+        muteBtn.className = 'btn';
+        muteBtn.style.cssText = 'padding:3px 9px;font-size:11.5px';
+        muteBtn.textContent = '静音此人';
+        muteBtn.onclick = async () => {
+          try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'mute_sender', sender_id: d.SenderID, name: d.Name } })).status); }
+          catch (e) { toast(e.message); }
+          await loadInbox(true);
+        };
+        toneRow.append(tLbl, sel, muteBtn);
+        box.append(toneRow);
+      } else if (d.Chat) {
+        const muteRow = document.createElement('div');
+        muteRow.style.cssText = 'margin:4px 0 6px';
+        const muteChatBtn = document.createElement('button');
+        muteChatBtn.className = 'btn';
+        muteChatBtn.style.cssText = 'padding:3px 9px;font-size:11.5px';
+        muteChatBtn.textContent = '静音此会话';
+        muteChatBtn.onclick = async () => {
+          try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'mute_chat', chat_id: d.Chat, name: d.Name } })).status); }
+          catch (e) { toast(e.message); }
+          await loadInbox(true);
+        };
+        muteRow.append(muteChatBtn);
+        box.append(muteRow);
       }
       if (d.Status !== 'pending') {
         const stEl = document.createElement('p');
@@ -1176,14 +1330,57 @@ async function loadInbox(force) {
   } catch (e) { status.textContent = e.message; }
 }
 loadInbox(true);
+loadOverview();
+
+// Authenticated SSE live push stream (token sent in header, never in URL).
+let sseAbort = null;
+async function startSSE() {
+  if (!TOKEN) return;
+  if (sseAbort) sseAbort.abort();
+  sseAbort = new AbortController();
+  try {
+    const resp = await fetch('/api/events', {
+      headers: { 'X-Studio-Token': TOKEN },
+      signal: sseAbort.signal,
+    });
+    if (!resp.ok || !resp.body) throw new Error('SSE HTTP ' + resp.status);
+    document.getElementById('conn-dot').className = 'dot';
+    document.getElementById('conn-text').textContent = '127.0.0.1 实时推送在线';
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) >= 0) {
+        const frame = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        const dataLine = frame.split('\n').find(l => l.startsWith('data:'));
+        if (!dataLine) continue;
+        try {
+          const ev = JSON.parse(dataLine.slice(5).trim());
+          if (ev.overview) loadOverview();
+          if (ev.inbox) loadInbox(false);
+          if (ev.logs && document.getElementById('pane-ops')?.classList.contains('active')) loadLogs();
+        } catch (_) {}
+      }
+    }
+  } catch (_) {
+    if (sseAbort && sseAbort.signal.aborted) return;
+  }
+  setTimeout(startSSE, 4000);
+}
+startSSE();
+window.addEventListener('beforeunload', () => { if (sseAbort) sseAbort.abort(); });
 setInterval(() => {
   if (document.visibilityState === 'hidden') return;
   loadInbox(false);
-}, 15000);
+}, 30000);
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') loadInbox(false);
+  if (document.visibilityState === 'visible') { loadInbox(false); loadOverview(); }
 });
-loadOverview();
 </script>
 </body>
 </html>

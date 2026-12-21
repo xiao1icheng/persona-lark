@@ -31,11 +31,21 @@ var (
 // StyleExample stores a single redacted local feedback pair for style learning.
 type StyleExample struct {
 	SourceID   string    `json:"source_id"`
+	PeerID     string    `json:"peer_id,omitempty"`
 	At         time.Time `json:"at"`
 	Incoming   string    `json:"incoming"`
 	AIDraft    string    `json:"ai_draft"`
 	OwnerReply string    `json:"owner_reply"`
 	Outcome    string    `json:"outcome"`
+}
+
+// PeerToneProfile configures per-contact tone preference stored locally (0600).
+type PeerToneProfile struct {
+	PeerID     string    `json:"peer_id"`
+	Name       string    `json:"name,omitempty"`
+	Preset     string    `json:"preset"` // "" | concise | formal | english | warm
+	CustomHint string    `json:"custom_hint,omitempty"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // StyleStats tracks cumulative local drafting & self-learning metrics across restarts.
@@ -50,13 +60,14 @@ type StyleStats struct {
 
 // StyleMemory is persisted locally (0600) in <home>/style_memory.json.
 type StyleMemory struct {
-	Version     int               `json:"version"`
-	UpdatedAt   time.Time         `json:"updated_at"`
-	Stats       StyleStats        `json:"stats"`
-	CustomRules []string          `json:"custom_rules,omitempty"`
-	Examples    []StyleExample    `json:"examples,omitempty"`
-	Seen        map[string]string `json:"seen,omitempty"`
-	SeenOrder   []string          `json:"seen_order,omitempty"`
+	Version     int                        `json:"version"`
+	UpdatedAt   time.Time                  `json:"updated_at"`
+	Stats       StyleStats                 `json:"stats"`
+	CustomRules []string                   `json:"custom_rules,omitempty"`
+	PeerTones   map[string]PeerToneProfile `json:"peer_tones,omitempty"`
+	Examples    []StyleExample             `json:"examples,omitempty"`
+	Seen        map[string]string          `json:"seen,omitempty"`
+	SeenOrder   []string                   `json:"seen_order,omitempty"`
 }
 
 // StyleFewShot is a compact sanitized contrast pair injected into model context.
@@ -111,8 +122,9 @@ func openStyleStore(path string) *styleStore {
 	s := &styleStore{
 		path: path,
 		data: StyleMemory{
-			Version: styleMemoryVersion,
-			Seen:    map[string]string{},
+			Version:   styleMemoryVersion,
+			PeerTones: map[string]PeerToneProfile{},
+			Seen:      map[string]string{},
 		},
 	}
 	b, err := os.ReadFile(path)
@@ -132,6 +144,9 @@ func openStyleStore(path string) *styleStore {
 	}
 	if loaded.Seen == nil {
 		loaded.Seen = map[string]string{}
+	}
+	if loaded.PeerTones == nil {
+		loaded.PeerTones = map[string]PeerToneProfile{}
 	}
 	if loaded.Version == 0 {
 		loaded.Version = styleMemoryVersion
@@ -246,6 +261,7 @@ func (s *styleStore) RecordOwnerReply(d Draft, ownerMsg lark.PrivateMessage) {
 		if okIn && okAI && okOwn {
 			s.appendExampleLocked(StyleExample{
 				SourceID:   d.Source,
+				PeerID:     d.SenderID,
 				At:         time.Now().UTC(),
 				Incoming:   in,
 				AIDraft:    ai,
@@ -276,6 +292,7 @@ func (s *styleStore) RecordSent(d Draft) {
 		if okIn && okAI {
 			s.appendExampleLocked(StyleExample{
 				SourceID:   d.Source,
+				PeerID:     d.SenderID,
 				At:         time.Now().UTC(),
 				Incoming:   in,
 				AIDraft:    ai,
@@ -307,6 +324,7 @@ func (s *styleStore) RecordEditedSend(origDraft Draft, finalText string) {
 		if okIn && okAI && okOwn {
 			s.appendExampleLocked(StyleExample{
 				SourceID:   origDraft.Source,
+				PeerID:     origDraft.SenderID,
 				At:         time.Now().UTC(),
 				Incoming:   in,
 				AIDraft:    ai,
@@ -368,8 +386,87 @@ func (s *styleStore) RecordCoalesced(msgID string) {
 	}
 }
 
+// SetPeerTone saves or clears a per-contact tone preset & optional custom hint.
+func (s *styleStore) SetPeerTone(peerID, name, preset, customHint string) error {
+	if s == nil {
+		return nil
+	}
+	peerID = strings.TrimSpace(peerID)
+	if peerID == "" {
+		return fmt.Errorf("缺少联系人 ID")
+	}
+	preset = strings.ToLower(strings.TrimSpace(preset))
+	switch preset {
+	case "", "default", "concise", "formal", "english", "warm":
+		if preset == "default" {
+			preset = ""
+		}
+	default:
+		return fmt.Errorf("不支持的语气预设：%s", preset)
+	}
+	cleanedHint := ""
+	if strings.TrimSpace(customHint) != "" {
+		c, ok := cleanForLearning(customHint, 100)
+		if !ok {
+			return fmt.Errorf("语气备注包含不允许的内容或过长")
+		}
+		cleanedHint = c
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.data.PeerTones == nil {
+		s.data.PeerTones = map[string]PeerToneProfile{}
+	}
+	if preset == "" && cleanedHint == "" {
+		delete(s.data.PeerTones, peerID)
+	} else {
+		s.data.PeerTones[peerID] = PeerToneProfile{
+			PeerID:     peerID,
+			Name:       strings.TrimSpace(name),
+			Preset:     preset,
+			CustomHint: cleanedHint,
+			UpdatedAt:  time.Now().UTC(),
+		}
+	}
+	return s.saveLocked()
+}
+
+// PeerTonesMap returns a snapshot copy of configured per-contact tone profiles.
+func (s *styleStore) PeerTonesMap() map[string]PeerToneProfile {
+	if s == nil {
+		return map[string]PeerToneProfile{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]PeerToneProfile, len(s.data.PeerTones))
+	for k, v := range s.data.PeerTones {
+		out[k] = v
+	}
+	return out
+}
+
+func peerTonePresetHint(preset string) string {
+	switch preset {
+	case "concise":
+		return "对该联系人采用极简直给口吻：1–2 句说清核心结论，不要客套铺垫。"
+	case "formal":
+		return "对该联系人采用正式礼貌措辞：表达完整得体、条理清晰、少口语缩写。"
+	case "english":
+		return "For this contact, reply in simple, concise everyday English with clear next steps."
+	case "warm":
+		return "对该联系人保持温和友好、积极协作的语气，回应及时且自然。"
+	default:
+		return ""
+	}
+}
+
 // PromptContext distills bounded, safe style hints and recent contrast examples for model drafters.
 func (s *styleStore) PromptContext() StylePromptContext {
+	return s.PromptContextForPeer("")
+}
+
+// PromptContextForPeer distills style hints prioritizing a specific contact's tone profile and examples.
+func (s *styleStore) PromptContextForPeer(peerID string) StylePromptContext {
 	if s == nil {
 		return StylePromptContext{}
 	}
@@ -378,9 +475,23 @@ func (s *styleStore) PromptContext() StylePromptContext {
 
 	var ctx StylePromptContext
 
+	// 0. Contact-specific tone preset and custom hint take top priority.
+	if peerID != "" && s.data.PeerTones != nil {
+		if prof, ok := s.data.PeerTones[peerID]; ok {
+			if h := peerTonePresetHint(prof.Preset); h != "" {
+				ctx.Hints = append(ctx.Hints, h)
+			}
+			if prof.CustomHint != "" {
+				if cleaned, ok := cleanForLearning(prof.CustomHint, 100); ok {
+					ctx.Hints = append(ctx.Hints, cleaned)
+				}
+			}
+		}
+	}
+
 	// 1. User-approved explicit custom rules (sanitized & capped).
 	for _, r := range s.data.CustomRules {
-		if len(ctx.Hints) >= maxCustomRules {
+		if len(ctx.Hints) >= maxCustomRules+2 {
 			break
 		}
 		if cleaned, ok := cleanForLearning(r, 100); ok {
@@ -388,13 +499,18 @@ func (s *styleStore) PromptContext() StylePromptContext {
 		}
 	}
 
-	// 2. Collect owner-edited & owner-replied contrast pairs (newest first, up to maxPromptExamples).
-	var ownerPairs []StyleExample
+	// 2. Collect owner-edited & owner-replied contrast pairs (prioritize same-peer examples first).
+	var peerPairs, otherPairs []StyleExample
 	for _, ex := range s.data.Examples {
 		if (ex.Outcome == "owner_replied" || ex.Outcome == "sent_edited") && ex.OwnerReply != "" && ex.AIDraft != "" {
-			ownerPairs = append(ownerPairs, ex)
+			if peerID != "" && ex.PeerID == peerID {
+				peerPairs = append(peerPairs, ex)
+			} else {
+				otherPairs = append(otherPairs, ex)
+			}
 		}
 	}
+	ownerPairs := append(append([]StyleExample{}, otherPairs...), peerPairs...)
 	if len(ownerPairs) >= 3 {
 		var sumOwner, sumAI, exclOwner, exclAI int
 		for _, ex := range ownerPairs {
@@ -419,13 +535,19 @@ func (s *styleStore) PromptContext() StylePromptContext {
 		}
 	}
 
-	// Only inject contrast pairs once we have at least 2 real examples so fresh installs stay zero-overhead.
-	if len(ownerPairs) >= 2 {
-		start := len(ownerPairs) - maxPromptExamples
-		if start < 0 {
-			start = 0
+	// Prioritize peer-specific contrast pairs first; fall back to global pairs once >= 2 total examples exist.
+	if len(peerPairs) >= 1 || len(ownerPairs) >= 2 {
+		picked := make([]StyleExample, 0, maxPromptExamples)
+		for i := len(peerPairs) - 1; i >= 0 && len(picked) < maxPromptExamples; i-- {
+			picked = append(picked, peerPairs[i])
 		}
-		for _, ex := range ownerPairs[start:] {
+		if len(ownerPairs) >= 2 {
+			for i := len(otherPairs) - 1; i >= 0 && len(picked) < maxPromptExamples; i-- {
+				picked = append(picked, otherPairs[i])
+			}
+		}
+		for i := len(picked) - 1; i >= 0; i-- {
+			ex := picked[i]
 			ctx.Examples = append(ctx.Examples, StyleFewShot{
 				Incoming:   ex.Incoming,
 				AIDraft:    ex.AIDraft,
