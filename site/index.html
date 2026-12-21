@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Persona Lark Studio v1.6.0 — 把你的多模型 AI 团队装进飞书 / Lark</title>
+<title>Persona Lark Studio v1.9.0 — 把你的多模型 AI 团队装进飞书 / Lark</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d1017'/%3E%3Cpath d='M8 23V9.5C8 8.4 8.9 7.5 10 7.5H17.5C21.1 7.5 24 10.4 24 14C24 17.6 21.1 20.5 17.5 20.5H13' stroke='%23fff' stroke-width='3' stroke-linecap='round' fill='none'/%3E%3Ccircle cx='22.5' cy='23.5' r='3' fill='%23e4521f'/%3E%3C/svg%3E">
-<meta name="description" content="8.0 MB 本地单二进制 AI 协作中枢：多模态截图与合并转发直通、私聊与群聊 @我防抖拟稿、按人语气与静音名单、断网 Outbox 重发、SSE 实时日志流、本地 BM25 检索与 160+ 文件零泄露门禁。">
+<meta name="description" content="8.6 MB 纯 Go 零依赖跨平台单二进制 AI 协作中枢（macOS / Linux / Windows）：支持零 Persona 独立轻量模式与跨引擎自动续办、Leader 租约防脑裂、写闸门、SHA-256 哈希链审计 WAL、自动回读找回、Codex 多号池与 197 文件零泄露门禁。">
 <script>
 (() => {
   try {
@@ -1055,28 +1055,28 @@ footer {
     <div class="nav-right">
       <button id="btn-site-theme" class="btn btn-sm" type="button" aria-label="切换深浅色主题">炭黑深色</button>
       <a id="nav-gh" href="https://github.com/xiao1icheng/persona-lark-studio" target="_blank" rel="noopener" class="btn btn-sm">GitHub</a>
-      <a href="#download" class="btn btn-accent btn-sm">下载 v1.6.0</a>
+      <a href="#download" class="btn btn-accent btn-sm">下载 v1.9.0</a>
     </div>
   </div>
 </header>
 
 <section class="wrap hero">
   <div class="release-pill">
-    <span class="release-tag">v1.6.0</span>
+    <span class="release-tag">v1.9.0</span>
     <span class="release-dot"></span>
-    <span>截图/文件/合并转发直通 · 群聊 @我拟稿 · 按人语气与静音 · SSE 实时日志 · /cwd /new /history</span>
+    <span>Leader 租约防脑裂 · 写闸门 · SHA-256 哈希链 WAL · 自动回读找回 · 零 Persona 独立模式 · Windows DPAPI/GUI 向导</span>
   </div>
   <h1>把你的多模型 AI 团队，<br>装进 <span class="hl">飞书 / Lark</span></h1>
-  <p class="hero-lead">仅 8.0 MB 的 Go 本地单二进制中枢。私聊与群聊 `@我` 强确认拟稿、按联系人分语气与静音名单、发截图/文件/合并转发自动下载展开；搭配断网 Outbox 持久化重发、SSE 实时日志流、手机 `/cwd /new /history` 会话控制与本地 BM25 知识检索。</p>
+  <p class="hero-lead">仅 8.6 MB 的纯 Go 零依赖跨平台中枢（macOS / Linux / Windows）。既可接入 Persona 多角色并行编排，也能一键走 30MB 零 Persona 独立轻量模式并支持中途跨引擎自动续办；内置 Leader 租约防脑裂、写闸门、SHA-256 审计 WAL、会话尾部指纹找回、Codex 多号池与四合一早晚报。</p>
   <div class="hero-actions">
-    <a href="#download" class="btn btn-accent">下载 macOS / Linux（v1.6.0）</a>
+    <a href="#download" class="btn btn-accent">下载 macOS / Linux / Windows（v1.9.0）</a>
     <a href="#playground" class="btn">体验 5 大实时互动演练 ↓</a>
   </div>
   <div class="proof-strip">
-    <span><i></i>单二进制 8.0 MB · Nice=10 节能</span>
-    <span><i></i>截图 / 文件 / 合并转发多模态</span>
-    <span><i></i>SSE 实时推送 &amp; Outbox 手动重发</span>
-    <span><i></i>162 文件零泄露硬门禁</span>
+    <span><i></i>纯 Go 零依赖 · 399 项竞态单测全绿</span>
+    <span><i></i>macOS / Linux / Windows 原生 GUI 向导</span>
+    <span><i></i>租约围栏 · 写闸门 · 哈希链审计 WAL</span>
+    <span><i></i>197 文件零泄露硬门禁</span>
   </div>
 </section>
 
@@ -1085,7 +1085,7 @@ footer {
     <div class="stage-topbar">
       <div class="win-dots" aria-hidden="true"><span></span><span></span><span></span></div>
       <div class="stage-addr">http://127.0.0.1:18770 · SSE Live Stream · Charcoal / Light</div>
-      <div class="stage-live">LIVE INTERACTIVE DEMO · v1.6.0</div>
+      <div class="stage-live">LIVE INTERACTIVE DEMO · v1.9.0</div>
     </div>
 
     <div class="stage-nav">
@@ -1096,7 +1096,7 @@ footer {
         <button class="stab" data-tab="roles" role="tab">早间 37→2 &amp; 10 角色</button>
         <button class="stab" data-tab="plugin" role="tab">开源内核 + 外置插件</button>
       </div>
-      <div class="mono" style="font-size:12px;color:var(--obs-dim)" id="stage-hint">点击下方按钮可直接体验 v1.5.0 真实工程链路</div>
+      <div class="mono" style="font-size:12px;color:var(--obs-dim)" id="stage-hint">点击下方按钮可直接体验 v1.9.0 真实工程链路</div>
     </div>
 
     <div class="stage-body" id="stage-body"></div>
@@ -1105,7 +1105,7 @@ footer {
 
 <section id="features" class="wrap sec">
   <div class="sec-head">
-    <div class="sec-eyebrow">BUILT FOR DAILY REALITY · v1.6.0</div>
+    <div class="sec-eyebrow">BUILT FOR DAILY REALITY · v1.9.0</div>
     <h2>不是又一个聊天机器人，是替你兜底的本地工程中枢</h2>
     <p>每一条能力都从真实痛点里长出来：看得懂截图和合并转发、分得清同事语气、不断网丢结果、不刷屏限流、不把私有逻辑写进仓库。</p>
   </div>
@@ -1131,13 +1131,13 @@ footer {
         <div class="bento-icon" aria-hidden="true">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
         </div>
-        <h3 style="margin-top:16px">多模态附件直通 + Outbox 手动重发 + SSE 实时流</h3>
-        <p>发截图、文件、富文本内嵌图或合并转发消息自动安全落盘（15 MB 上限 + <code>0600</code> 临时目录）或经 <code>+messages-mget</code> 脱敏展开传给模型；控制台接入 SSE 实时推送、在线脱敏日志查看器与 Outbox 死信一键「立即重发 / 丢弃」。</p>
+        <h3 style="margin-top:16px">防脑裂可靠投递 + 写闸门 + SHA-256 哈希链 WAL</h3>
+        <p>单写者 Leader 租约代际围栏彻底阻断多实例重发；控制台一键切换紧急外发写闸门进入只读冻结态，后台继续自动回读核验并通过会话尾部指纹找回无 ID 超时消息；全量状态跃迁落盘不可篡改 SHA-256 哈希链 WAL（支持 UI / CLI <code>journal --verify</code> 一键验伪）。</p>
       </div>
       <div class="bento-pills">
-        <span class="pill pill-accent">截图 / 文件 / 合并转发</span>
-        <span class="pill pill-ok">SSE 实时推送 &amp; 日志流</span>
-        <span class="pill">Outbox 手动重发</span>
+        <span class="pill pill-accent">Leader Epoch 防脑裂</span>
+        <span class="pill pill-ok">写闸门 + 自动回读找回</span>
+        <span class="pill">SHA-256 审计 WAL</span>
       </div>
     </article>
 
@@ -1179,8 +1179,8 @@ footer {
         <div class="bento-icon" aria-hidden="true">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
         </div>
-        <h3 style="margin-top:16px">开源内核 + 外置只读取证 + 160+ 文件零泄露门禁</h3>
-        <p>私有工单与数据查询放本机 <code>~/.persona-lark-studio/hooks/evidence</code>（标准 JSON stdin/stdout），每次构建与打包前强制运行 <code>leak-check</code> 扫描全仓 160+ 文件，任何私钥、Token、真实 ID 或私密词命中即阻断构建。</p>
+        <h3 style="margin-top:16px">开源内核 + 外置只读取证 + 197 文件零泄露门禁</h3>
+        <p>私有工单与数据查询放本机 <code>~/.persona-lark-studio/hooks/evidence</code>（标准 JSON stdin/stdout），每次构建与打包前强制运行 <code>leak-check</code> 扫描全仓 197 文件，任何私钥、Token、真实 ID 或私密词命中即阻断构建。</p>
       </div>
       <div class="bento-pills"><span class="pill pill-ok">0 泄露命中</span><span class="pill">JSON Hook 协议</span><span class="pill">炭黑/浅色双主题 UI</span></div>
     </article>
@@ -1190,10 +1190,10 @@ footer {
         <div class="bento-icon" aria-hidden="true">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
         </div>
-        <h3 style="margin-top:16px">nvm / Homebrew 免配探路 · Nice=10 节能 · 原地升级</h3>
-        <p><code>launchd</code> / <code>systemd</code> 后台自启自动扫描 <code>~/.nvm/versions/node/*</code>、Homebrew 与 <code>~/.local/bin</code> 定位 <code>lark-cli</code>；默认低优先级节能运行不抢前台 CPU；6-CLI 忙时跳过 <code>deferred_busy</code>，原地覆盖升级与卸载完整保留历史数据。</p>
+        <h3 style="margin-top:16px">全平台原生加固 · 零 Persona 独立模式 · 中途自动续办</h3>
+        <p>覆盖 macOS / Linux / Windows 四架构：支持 30MB 零 Persona 独立引擎（Codex 多号池 / Claude / AGY / CodeBuddy）与任务中途跨引擎自动续办；Windows 原生 DPAPI 密钥库、Win32 JobObject 无黑窗进程树强杀、无黑窗 <code>schtasks</code> 与免 UAC 中文 WinForms 安装向导。</p>
       </div>
-      <div class="bento-pills"><span class="pill">自动探路 nvm/brew</span><span class="pill">Nice=10 节能</span><span class="pill">--drain 平滑排空</span></div>
+      <div class="bento-pills"><span class="pill pill-accent">Windows DPAPI / GUI 向导</span><span class="pill pill-ok">零 Persona 独立模式</span><span class="pill">跨引擎自动续办</span></div>
     </article>
   </div>
 </section>
@@ -1237,9 +1237,9 @@ footer {
       <div class="arch-row">
         <div class="arch-label"><strong>LAYER 04 · 状态安全</strong><span>零明文 · 回环</span></div>
         <div class="arch-nodes">
-          <button class="anode" data-node="vault">Keychain / AES-256-GCM</button>
+          <button class="anode" data-node="vault">Keychain / DPAPI / AES-256</button>
           <button class="anode" data-node="acl">127.0.0.1 #token 守卫</button>
-          <button class="anode" data-node="nvmpath">nvm / Homebrew 自动探路</button>
+          <button class="anode" data-node="nvmpath">macOS / Linux / Windows 探路</button>
         </div>
       </div>
       <div class="arch-row">
@@ -1248,7 +1248,7 @@ footer {
           <button class="anode" data-node="difftier">S/M/L 变更分级 &amp; 磁盘 GC</button>
           <button class="anode" data-node="cliupd">6-CLI 忙时跳过更新</button>
           <button class="anode" data-node="backup">PG 定时快照轮转</button>
-          <button class="anode" data-node="leakgate">160+ 文件零泄露门禁</button>
+          <button class="anode" data-node="leakgate">197 文件零泄露门禁</button>
         </div>
       </div>
     </div>
@@ -1268,7 +1268,7 @@ footer {
     <div class="step-card"><div class="step-num">STEP 02</div><h3>6-CLI 全家桶就位</h3><p>统一检查与更新 agy、codex、claude、codebuddy、lark-cli、agent-browser，忙时自动跳过不打断任务。</p></div>
     <div class="step-card"><div class="step-num">STEP 03</div><h3>飞书双 Bot 验真绑定</h3><p>内置最小 Scopes 模板，调用开放平台验真抓取 bot_open_id，Secret 加密存入 Keychain / AES 保险箱。</p></div>
     <div class="step-card"><div class="step-num">STEP 04</div><h3>知识库与群聊灰度</h3><p>复用已登录 lark-cli 枚举 Wiki 空间按角色授权，配置本地 BM25 检索目录，按需开启群聊 @Bot 白名单。</p></div>
-    <div class="step-card"><div class="step-num">STEP 05</div><h3>低功耗后台服务注册</h3><p>macOS 注册 launchd（Nice=10 + Background 节能），Linux 注册 systemd --user，崩溃自启与平滑排空。</p></div>
+    <div class="step-card"><div class="step-num">STEP 05</div><h3>低功耗后台服务注册</h3><p>macOS 注册 launchd（Nice=10 节能），Linux 注册 systemd --user，Windows 注册无黑窗 schtasks 后台服务与平滑排空。</p></div>
     <div class="step-card"><div class="step-num">STEP 06</div><h3>7 项体检与发卡验收</h3><p>自检全绿后，一键向手机飞书分别发出指挥 Bot 与日报 Bot 的 Card 2.0 验收卡，立即投入日常使用。</p></div>
   </div>
 </section>
@@ -1276,37 +1276,39 @@ footer {
 <section id="download" class="wrap sec">
   <div class="ver-strip">
     <div class="ver-card">
-      <div class="vt">v1.1 — v1.3</div>
-      <h4>强确认改稿 &amp; 快捷指令</h4>
-      <p>12s 防抖、四级只读拟稿链、Card 2.0 原地改稿、外置只读取证与 /fast /pm /todo。</p>
+      <div class="vt">v1.1 — v1.6</div>
+      <h4>多模态与实时控台底座</h4>
+      <p>12s 防抖、四级拟稿链、截图/文件/合并转发直通、群 @我拟稿、SSE 实时日志、本地 BM25 与 10 角色路由。</p>
     </div>
     <div class="ver-card">
-      <div class="vt">v1.4.0 — v1.4.1</div>
-      <h4>本地 BM25 与运维门禁</h4>
-      <p>零依赖中英文 BM25 知识检索、S/M/L 变更分级、保守磁盘 GC、P0 DING 与 Nice=10 节能。</p>
+      <div class="vt">v1.7.0</div>
+      <h4>多号池与四合一早晚报</h4>
+      <p>跨进程 flock + 发后回读 Outbox、Codex 多账号池、60m 防抖熔断、四合一早晚报、群归档与零 Persona 二审。</p>
     </div>
     <div class="ver-card">
-      <div class="vt">v1.5.0</div>
-      <h4>可靠投递与双主题 UI</h4>
-      <p>断网 Outbox 重发、28KB 流式合批、休眠 45s 补捞、群聊 @Bot 灰度、nvm 探路与炭黑深色。</p>
+      <div class="vt">v1.8.0</div>
+      <h4>独立轻量与跨引擎续办</h4>
+      <p>30MB 零 Persona 独立引擎（standalone）、任务中途跨引擎自动续办（Handoff）与首批 Windows 跨平台支持。</p>
     </div>
     <div class="ver-card latest">
-      <div class="vt">v1.6.0 · LATEST</div>
-      <h4>多模态与全链路实时控台</h4>
-      <p>截图/文件/合并转发直通、群聊 @我拟稿、按人语气与静音、SSE 实时日志、Outbox 重发与 /cwd /new /history。</p>
+      <div class="vt">v1.9.0 · LATEST</div>
+      <h4>防脑裂投递与全平台原生</h4>
+      <p>Leader 租约围栏、写闸门、SHA-256 审计 WAL、会话尾部指纹找回；Windows DPAPI、JobObject、GUI 向导与多端发版 CI。</p>
     </div>
   </div>
 
   <div class="dl-shell">
     <div class="dl-head">
-      <div class="sec-eyebrow" style="color:#ff8e66">INSTALL &amp; VERIFY · v1.6.0</div>
+      <div class="sec-eyebrow" style="color:#ff8e66">INSTALL &amp; VERIFY · v1.9.0</div>
       <h2>准备好让飞书真正替你兜底干活了吗？</h2>
-      <p>仅 8.0 MB 裁剪版单二进制，发包前强制通过 162 文件零泄露硬门禁；需自备飞书 / Lark 开放平台应用及本地 Persona Hub。</p>
+      <p>仅 8.6 MB 纯 Go 零依赖单二进制，发包前强制通过 197 文件零泄露门禁；需自备飞书应用与本地 AI CLI（独立轻量模式免装 Persona Hub）。</p>
       <div style="margin-top:22px">
         <div class="plat-tabs" id="plat-tabs">
-          <button class="ptab active" data-plat="macos">macOS Apple Silicon (.dmg · 3.8 MB)</button>
-          <button class="ptab" data-plat="linux-amd64">Linux amd64 (3.6 MB)</button>
-          <button class="ptab" data-plat="linux-arm64">Linux arm64 (3.2 MB)</button>
+          <button class="ptab active" data-plat="macos">macOS Apple Silicon (.dmg · 4.1 MB)</button>
+          <button class="ptab" data-plat="win-amd64">Windows x64 (GUI 向导 .zip · 3.9 MB)</button>
+          <button class="ptab" data-plat="win-arm64">Windows ARM64 (.zip · 3.5 MB)</button>
+          <button class="ptab" data-plat="linux-amd64">Linux amd64 (3.8 MB)</button>
+          <button class="ptab" data-plat="linux-arm64">Linux arm64 (3.4 MB)</button>
           <button class="ptab" data-plat="ext">Persona 侧边栏扩展</button>
         </div>
       </div>
@@ -1315,25 +1317,25 @@ footer {
     <div class="dl-body">
       <div class="dl-row">
         <div>
-          <div style="font-size:17px;font-weight:700;color:#fff" id="dl-title">PersonaLarkStudio-v1.6.0-macos-arm64.dmg</div>
-          <div style="font-size:12.5px;color:var(--obs-muted);margin-top:3px" id="dl-sub">macOS 13+ · 拖拽至 Applications 启动，原地覆盖升级保留全部配置、草稿与风格记忆</div>
+          <div style="font-size:17px;font-weight:700;color:#fff" id="dl-title">PersonaLarkStudio-v1.9.0-macos-arm64.dmg</div>
+          <div style="font-size:12.5px;color:var(--obs-muted);margin-top:3px" id="dl-sub">macOS 13+ · 拖拽至 Applications 启动，原地覆盖升级保留全部配置、草稿与审计 WAL</div>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap">
-          <a id="dl-primary" href="https://github.com/xiao1icheng/persona-lark-studio/releases/download/v1.6.0/PersonaLarkStudio-v1.6.0-macos-arm64.dmg" target="_blank" rel="noopener" class="btn btn-accent">下载 macOS .dmg (v1.6.0)</a>
-          <a id="dl-release" href="https://github.com/xiao1icheng/persona-lark-studio/releases/tag/v1.6.0" target="_blank" rel="noopener" class="btn btn-ghost-dark">全部 Release 资产</a>
+          <a id="dl-primary" href="https://github.com/xiao1icheng/persona-lark-studio/releases/download/v1.9.0/PersonaLarkStudio-v1.9.0-macos-arm64.dmg" target="_blank" rel="noopener" class="btn btn-accent">下载 macOS .dmg (v1.9.0)</a>
+          <a id="dl-release" href="https://github.com/xiao1icheng/persona-lark-studio/releases/tag/v1.9.0" target="_blank" rel="noopener" class="btn btn-ghost-dark">全部 Release 资产</a>
         </div>
       </div>
 
       <div class="cmd-box">
-        <code id="dl-cmd">shasum -a 256 PersonaLarkStudio-v1.6.0-macos-arm64.dmg</code>
+        <code id="dl-cmd">shasum -a 256 PersonaLarkStudio-v1.9.0-macos-arm64.dmg</code>
         <button class="btn btn-sm btn-ghost-dark" id="btn-copy" type="button">复制命令</button>
       </div>
-      <div class="mono" style="margin-top:10px;font-size:11.5px;color:var(--obs-dim);word-break:break-all" id="dl-sha">SHA-256: cfa7a52970b002f82d9f5962698e6436c8d0232756cdd95b5a9eb3066e524572</div>
+      <div class="mono" style="margin-top:10px;font-size:11.5px;color:var(--obs-dim);word-break:break-all" id="dl-sha">SHA-256: 1176e17859f69143cc0b24c9711a6e57736a9c8fee6df805e7cdaa2d3fa4a901</div>
 
       <div class="dl-notes">
-        <div><b>v1.6.0 · 多模态与群 @我拟稿</b>截图/文件/合并转发自动下载或展开；群聊 @我进强确认流，支持按联系人分语气与静音名单。</div>
-        <div><b>v1.6.0 · 实时推送与会话控制</b>控制台上线 SSE 实时推送、在线脱敏日志流与 Outbox 一键重发；手机支持 /cwd /new /history。</div>
-        <div><b>零泄露硬门禁</b>所有密钥、草稿、私有取证与风格样本停留本机，162 文件零泄露门禁与裸 Token 脱敏双重把关。</div>
+        <div><b>v1.9.0 · 防脑裂与哈希链 WAL</b>单写者 Leader 租约围栏 + 紧急外发写闸门 + 后台自动回读与会话尾部找回 + SHA-256 哈希链审计 WAL。</div>
+        <div><b>v1.9.0 · 全平台与 Windows 原生</b>Windows DPAPI 密钥库、Win32 JobObject 无黑窗进程树强杀、无黑窗后台服务与免 UAC 中文 GUI 安装向导。</div>
+        <div><b>零泄露硬门禁</b>所有密钥、草稿、私有取证、风格样本与审计日志停留本机，197 文件零泄露门禁与裸 Token 脱敏双重把关。</div>
       </div>
     </div>
   </div>
@@ -1363,7 +1365,7 @@ footer {
 </section>
 
 <footer>
-  <div class="wrap">Persona Lark Studio · v1.6.0 · Built for Persona SuperAgent &amp; Lark / Feishu · Zero-Leak Certified (162 Files)</div>
+  <div class="wrap">Persona Lark Studio · v1.9.0 · Built for Persona SuperAgent &amp; Lark / Feishu · Zero-Leak Certified (197 Files)</div>
 </footer>
 
 <script>
@@ -1371,7 +1373,7 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-const VERSION = 'v1.6.0';
+const VERSION = 'v1.9.0';
 const REPO_FALLBACK = 'https://github.com/xiao1icheng/persona-lark-studio';
 function resolveRepo() {
   const host = location.hostname || '';
@@ -1506,7 +1508,7 @@ function renderSimPane() {
         <div class="lark-card">
           <div class="lark-card-head">
             <span>私聊回复确认 · Alex</span>
-            <span class="mono" style="font-size:11px;opacity:.85">v1.6.0</span>
+            <span class="mono" style="font-size:11px;opacity:.85">v1.9.0</span>
           </div>
           <div class="lark-card-body">
             <div>
@@ -1910,9 +1912,9 @@ function renderPluginPane() {
   document.getElementById('stage-body').innerHTML = `
     <div class="obs-grid-2">
       <div class="obs-card">
-        <span class="obs-tag obs-tag-ok">PUBLIC OPEN-SOURCE CORE · v1.6.0</span>
+        <span class="obs-tag obs-tag-ok">PUBLIC OPEN-SOURCE CORE · v1.9.0</span>
         <h4>通用内核（零业务硬编码）</h4>
-        <p style="margin-bottom:12px">包含双 Bot 网关、12s 防抖、4 档拟稿链、持久化 Outbox、28KB 流式合批、群聊 @Bot 灰度、本地 BM25 与 160+ 文件零泄露门禁。</p>
+        <p style="margin-bottom:12px">包含双 Bot 网关、12s 防抖、4 档拟稿链、Leader 租约围栏 Outbox、SHA-256 哈希链 WAL、零 Persona 独立引擎、Windows DPAPI/JobObject 与 197 文件零泄露门禁。</p>
         <div class="mono" style="background:#080a0f;border:1px solid var(--obs-line);border-radius:10px;padding:12px;font-size:12px;color:#a5f3fc;overflow-x:auto">// stdin → 外置取证插件
 {"messages":[{"speaker":"peer","text":"工单 #1042 进度？"}]}
 
@@ -1954,7 +1956,7 @@ const NODES = {
   digbot: ['LAYER 01 · READ LANE', '只读日报 Bot（独立身份）', '强制要求与指挥 Bot 使用不同 AppID，专责推送早间分拣拍板卡、早晚报、周报与只读告警。', '身份隔离', '独立 AppID 校验', '写权限', '仅只读推送'],
   catchup: ['LAYER 01 · RESILIENCE & GRAY', '休眠 P2P 补捞 & 群聊 @Bot 灰度', '默认每 45s 带 60s 重叠窗扫描私聊漏单（启动锚定高水位，零历史重放）；群聊默认关闭，仅开启灰度且命中群白名单+@Bot 才放行。', '去重键', '统一 mid:<MessageID>', '默认策略', '仅私聊 · 群白名单'],
   ext: ['LAYER 01 · PERSONA NATIVE', 'Persona 官方侧边栏扩展 + MCP 工具', '通过官方 Go SDK 与 exttest 认证，在 Persona 侧边栏展示状态，并向主脑暴露只读知识库与状态工具。', '协议认证', 'Persona Ext SDK', 'MCP 权限', '严格只读'],
-  outbox: ['LAYER 02 · DURABLE DELIVERY', '持久化 Outbox & 28KB 流式合批', '终态卡片发送失败写入 0600 state.json 按指数退避重试，重启自动续发；进度流按 300ms / 512 字合批并严控 28 KB 上限防限流。', '持久化', 'state.json 原子落盘', '限流保护', '300ms / 28KB 合批'],
+  outbox: ['LAYER 02 · DURABLE DELIVERY', 'Leader 租约防脑裂 + 写闸门 + 哈希链 WAL', '单写者 Epoch 围栏杜绝多进程重发；应急写闸门冻结外发期间后台继续只读回读核验与会话尾部指纹找回；全链路写入不可篡改 SHA-256 哈希链 WAL。', '防重机制', 'Epoch 围栏 + PayloadHash', '审计验伪', 'SHA-256 哈希链 WAL'],
   debounce: ['LAYER 02 · SELF-LEARNING INBOX', '12s 连发防抖 + 本地风格回流', '合并同一私聊连续刷屏消息（45s 防饿死），支持卡片内改稿直发，过滤 11 类敏感内容后沉淀本地 0600 风格记忆。', '存储权限', '0600 原子写入', '隐私防线', '11 类正则零入库'],
   triage: ['LAYER 02 · OBSERVER & DING', '未读实证分拣 + P0 告警加急', '调用 Persona 结合授权知识库剔除已结案旧账；P0 告警支持 App 内、短信与电话加急（DING）多通道。', '噪音压缩', '实证过滤已结案', '加急通道', 'App / 短信 / 电话'],
   drain: ['LAYER 02 · ZERO-DOWNTIME', '平滑排空 (--drain)', '收到 SIGHUP/SIGTERM 后拒绝新任务并等待在途任务收尾，原地升级绝不强杀脏状态。', '停机方式', '优雅等待在途收尾', '数据保留', '100% 完整保留'],
@@ -1962,13 +1964,13 @@ const NODES = {
   bm25: ['LAYER 03 · LOCAL SEARCH', '纯 Go 零依赖本地 BM25 检索', '自动按章节切分本地 Markdown 记忆与文档，支持中文 Bigram 与英文词干打分，毫秒级返回高相关证据片段。', '外部依赖', '零外部向量库', '数据流向', '100% 本地检索'],
   evhook: ['LAYER 03 · PLUGGABLE EVIDENCE', '外置只读取证插件协议', '通过 ~/.persona-lark-studio/hooks/evidence（JSON stdin/stdout）挂载私有只读取证逻辑，开源内核零业务耦合。', '解耦方式', 'JSON stdin/stdout', '业务隔离', '零私有代码入仓'],
   kb: ['LAYER 03 · KNOWLEDGE', 'Lark Wiki / Docx 知识库编排', '复用已登录 lark-cli 自动发现 Wiki 空间，粘贴链接自动识别文档类型，按角色胶囊细粒度授权。', '授权粒度', '按角色独立勾选', '依赖方式', '复用 lark-cli'],
-  vault: ['LAYER 04 · SECRETS', 'macOS Keychain / Linux AES-256-GCM', 'Bot Secret 与外部令牌永不明文写入 config.json，前端接口仅返回 configured 状态与脱敏尾号。', '加密后端', 'Keychain / AES-256', '回显策略', '永不返回明文'],
+  vault: ['LAYER 04 · SECRETS', 'macOS Keychain / Windows DPAPI / AES-256-GCM', 'Bot Secret 与外部令牌永不明文写入 config.json；Windows 使用原生 crypt32.dll DPAPI 绑定当前用户登录态，前端接口仅返回脱敏尾号。', '加密后端', 'Keychain / DPAPI / AES', '回显策略', '永不返回明文'],
   acl: ['LAYER 04 · BOUNDARY', '127.0.0.1 #token 守卫与 Host 校验', '仅绑定本机回环地址，拒绝非回环 Host（防 DNS Rebinding）与跨站 Origin，支持 #token= 启动后自动擦除地址栏令牌。', '监听范围', '127.0.0.1 独占', '令牌保护', '打开即擦除 URL'],
-  nvmpath: ['LAYER 04 · RUNTIME RESOLVE', 'nvm / Homebrew 自动探路', '后台服务无登录 shell 时自动按 Semver 降序扫描 ~/.nvm/versions/node/*、Homebrew 与 ~/.local/bin，稳定定位 lark-cli。', '兼容环境', 'nvm / brew / local', '版本优先', 'Semver 降序优选'],
-  difftier: ['LAYER 05 · OPS SUITE', 'S/M/L 变更分级 & 保守磁盘 GC', '按变更文件数、行数与敏感路径自动评定 S/M/L 推荐门禁；保守 GC 仅清 logs/tmp/cache 超期临时文件并跳过软链，搭配 Nice=10 节能。', '清理红线', '绝不触碰配置与密钥', '后台优先级', 'Nice=10 节能'],
+  nvmpath: ['LAYER 04 · RUNTIME RESOLVE', 'macOS / Linux / Windows 全平台自动探路', '自动按 Semver 降序扫描 nvm / Homebrew / ~/.local/bin，并在 Windows 自动扫描 npm / WinGet / Scoop / NVM_SYMLINK 定位 .exe/.cmd/.bat。', '兼容环境', 'macOS / Linux / Windows', '寻路规则', 'Semver + Win 扩展名'],
+  difftier: ['LAYER 05 · OPS SUITE', 'S/M/L 变更分级 & 保守磁盘 GC', '按变更文件数、行数与敏感路径自动评定 S/M/L 推荐门禁；保守 GC 仅清 logs/tmp/cache 超期临时文件并保护 journal 审计目录，搭配 Nice=10 / JobObject。', '清理红线', '绝不触碰配置与 WAL', '后台优先级', 'Nice=10 / JobObject'],
   cliupd: ['LAYER 05 · OPERATIONS', '6-CLI 忙时跳过更新', '统一管理 6 个原生 CLI，更新前实时检查进程活跃度，繁忙则返回 deferred_busy 安全跳过。', '防打断', 'deferred_busy 跳过', '纳管数', '6 大原生 CLI'],
   backup: ['LAYER 05 · DISASTER RECOVERY', 'PostgreSQL 定时逻辑快照', '调用 pg_dump 原子落盘并生成 SHA-256 校验文件，按保留天数自动轮转，连接凭据全程脱敏。', '完整性', 'SHA-256 校验文件', '轮转策略', '按天自动清理'],
-  leakgate: ['LAYER 05 · SUPPLY CHAIN', '构建期 160+ 文件零泄露硬门禁', '发包前全量扫描私钥、DSN 密码、真实 Lark ID、硬编码用户路径及自定义私密词表，命中即非零退出阻断构建。', '覆盖范围', '全仓 160+ 文件', '阻断策略', '命中即阻断打包']
+  leakgate: ['LAYER 05 · SUPPLY CHAIN', '构建期 197 文件零泄露硬门禁', '发包前全量扫描私钥、DSN 密码、真实 Lark ID、硬编码用户路径及自定义私密词表，命中即非零退出阻断构建。', '覆盖范围', '全仓 197 文件', '阻断策略', '命中即阻断打包']
 };
 
 function showNode(k) {
@@ -1990,30 +1992,46 @@ showNode('cmdbot');
 const PLATS = {
   macos: {
     title: `PersonaLarkStudio-${VERSION}-macos-arm64.dmg`,
-    sub: 'macOS 13+ (Apple Silicon · 3.8 MB 镜像 / 8.0 MB 单二进制) · 原地覆盖升级保留全部配置、草稿与风格记忆',
+    sub: 'macOS 13+ (Apple Silicon · 4.1 MB 镜像 / 8.6 MB 单二进制) · 原地覆盖升级保留全部配置、草稿与审计 WAL',
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-macos-arm64.dmg`,
     btn: `下载 macOS .dmg (${VERSION})`,
     cmd: `shasum -a 256 PersonaLarkStudio-${VERSION}-macos-arm64.dmg`,
-    sha: 'SHA-256: cfa7a52970b002f82d9f5962698e6436c8d0232756cdd95b5a9eb3066e524572'
+    sha: 'SHA-256: 1176e17859f69143cc0b24c9711a6e57736a9c8fee6df805e7cdaa2d3fa4a901'
+  },
+  'win-amd64': {
+    title: `PersonaLarkStudio-${VERSION}-windows-amd64.zip`,
+    sub: 'Windows 10/11 x64（3.9 MB · 免管理员 UAC）· 解压双击 Install-Wizard.bat 启动原生中文 GUI 向导（含 DPAPI / JobObject / 无黑窗服务）',
+    href: `${REL_DL}/PersonaLarkStudio-${VERSION}-windows-amd64.zip`,
+    btn: `下载 Windows x64 (${VERSION})`,
+    cmd: `certutil -hashfile PersonaLarkStudio-${VERSION}-windows-amd64.zip SHA256`,
+    sha: 'SHA-256: f1447cdf8bd7ebc17e475970ac8874dbfb7d8e07303ffe63ea43e831f458659c'
+  },
+  'win-arm64': {
+    title: `PersonaLarkStudio-${VERSION}-windows-arm64.zip`,
+    sub: 'Windows 11 ARM64（3.5 MB · 适配 Snapdragon / Parallels ARM）· 内含 Install-Wizard.bat 中文 GUI 向导与独立轻量模式',
+    href: `${REL_DL}/PersonaLarkStudio-${VERSION}-windows-arm64.zip`,
+    btn: `下载 Windows ARM64 (${VERSION})`,
+    cmd: `certutil -hashfile PersonaLarkStudio-${VERSION}-windows-arm64.zip SHA256`,
+    sha: 'SHA-256: 2943b6ca00ddcc08f6be02217e6bf06e087a403d0a66ed62a4be4614dbb7cec2'
   },
   'linux-amd64': {
     title: `PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz`,
-    sub: 'Linux x86_64 静态裁剪二进制（3.6 MB）· 内含 install.sh 与 systemd --user 引导',
+    sub: 'Linux x86_64 静态裁剪二进制（3.8 MB）· 内含 install.sh 与 systemd --user 引导',
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz`,
     btn: `下载 Linux amd64 (${VERSION})`,
     cmd: `tar -xzf PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz && cd PersonaLarkStudio-${VERSION}-linux-amd64 && ./install.sh`,
-    sha: 'SHA-256: bf470091a6b9047b6b3cb54cd2b593bbf39597261e2d75335017ef438345edfe'
+    sha: 'SHA-256: a261992dde3520d21b580f7011aa64186edef61384a20c6acfdf2d259cfdcb53'
   },
   'linux-arm64': {
     title: `PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz`,
-    sub: 'Linux ARM64 静态裁剪二进制（3.2 MB）· 适配树莓派 / ARM 云主机 / OrbStack',
+    sub: 'Linux ARM64 静态裁剪二进制（3.4 MB）· 适配树莓派 / ARM 云主机 / OrbStack',
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz`,
     btn: `下载 Linux arm64 (${VERSION})`,
     cmd: `tar -xzf PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz && cd PersonaLarkStudio-${VERSION}-linux-arm64 && ./install.sh`,
-    sha: 'SHA-256: eed5b08de333f3b029f5aa8f94cd7696a168637a4106adffe786d076821af0d3'
+    sha: 'SHA-256: c8aaa5b2458a30bc6858081032287ed27d7aa667bbfe648b3e9e3f4aecbb6b0c'
   },
   ext: {
-    title: 'Persona 官方侧边栏扩展 v1.6.0（extensions/lark-studio）',
+    title: 'Persona 官方侧边栏扩展 v1.9.0（extensions/lark-studio）',
     sub: '嵌入 Persona App / Web 侧边栏，展示草稿/Outbox/知识切片并暴露 larkstudio_local_kb_search 只读 MCP 工具',
     href: `${REPO}/tree/main/extensions/lark-studio`,
     btn: '查看扩展源码',
