@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -15,7 +16,10 @@ type HistoryLister interface {
 	ListChatMessages(ctx context.Context, chatID string, since time.Time) ([]map[string]any, error)
 }
 
-const catchupSinceKey = "bridge:catchup:since"
+const (
+	catchupSinceKey      = "bridge:catchup:since"
+	commandP2PChatIDKey  = "bridge:command_p2p_chat_id"
+)
 
 // StartCatchupLoop periodically performs bounded P2P tail-sweep catch-up on cfg.OwnerChatID
 // so owner commands sent while the laptop slept or WebSocket reconnected are never silently missed.
@@ -36,7 +40,11 @@ func (e *Engine) StartCatchupLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(3 * time.Second):
-			_, _ = e.RunCatchupOnce(ctx)
+			if n, err := e.RunCatchupOnce(ctx); err != nil {
+				fmt.Fprintf(os.Stderr, "[bridge] startup catchup error: %v\n", err)
+			} else if n > 0 {
+				fmt.Fprintf(os.Stderr, "[bridge] startup catchup dispatched %d missed command(s)\n", n)
+			}
 		}
 	}
 	interval := time.Duration(e.cfg.CatchupIntervalS) * time.Second
@@ -51,7 +59,11 @@ func (e *Engine) StartCatchupLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_, _ = e.RunCatchupOnce(ctx)
+			if n, err := e.RunCatchupOnce(ctx); err != nil {
+				fmt.Fprintf(os.Stderr, "[bridge] catchup error: %v\n", err)
+			} else if n > 0 {
+				fmt.Fprintf(os.Stderr, "[bridge] catchup dispatched %d missed command(s)\n", n)
+			}
 		}
 	}
 }
@@ -62,17 +74,17 @@ func (e *Engine) RunCatchupOnce(ctx context.Context) (int, error) {
 	if e.draining.Load() || e.commandBot == nil {
 		return 0, nil
 	}
-	chatID := strings.TrimSpace(e.cfg.OwnerChatID)
-	if strings.HasPrefix(chatID, "on_") {
-		// +chat-messages-list accepts --chat-id (oc_) or --user-id (ou_), not union_id (on_).
-		for _, part := range strings.Split(e.cfg.OwnerOpenID, ",") {
-			if p := strings.TrimSpace(part); strings.HasPrefix(p, "ou_") {
-				chatID = p
-				break
-			}
+	// Bot +chat-messages-list requires an oc_ chat_id (never ou_ or on_).
+	// Prefer auto-learned Command Bot P2P chat_id, falling back to cfg.OwnerChatID when it is an oc_ chat_id.
+	chatID := strings.TrimSpace(e.store.GetKV(commandP2PChatIDKey))
+	if !strings.HasPrefix(chatID, "oc_") {
+		if cand := strings.TrimSpace(e.cfg.OwnerChatID); strings.HasPrefix(cand, "oc_") {
+			chatID = cand
+		} else {
+			chatID = ""
 		}
 	}
-	if chatID == "" || strings.HasPrefix(chatID, "on_") || strings.TrimSpace(e.cfg.OwnerOpenID) == "" {
+	if chatID == "" || strings.TrimSpace(e.cfg.OwnerOpenID) == "" {
 		return 0, nil
 	}
 	lister, ok := e.commandBot.(HistoryLister)

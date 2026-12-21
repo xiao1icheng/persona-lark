@@ -207,6 +207,11 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 		_ = e.store.AddAudit("auth_deny", "拦截未授权发送者的消息")
 		return "", errors.New("unauthorized sender")
 	}
+	if msg.ChatType == "p2p" && strings.HasPrefix(strings.TrimSpace(msg.ChatID), "oc_") {
+		if e.store.GetKV(commandP2PChatIDKey) != strings.TrimSpace(msg.ChatID) {
+			_ = e.store.SetKV(commandP2PChatIDKey, strings.TrimSpace(msg.ChatID))
+		}
+	}
 	if msg.ChatType == "group" {
 		if !e.cfg.AllowGroupAt {
 			_ = e.store.AddAudit("group_gate", "群聊 @机器人 指令默认关闭（灰度开关未开启）")
