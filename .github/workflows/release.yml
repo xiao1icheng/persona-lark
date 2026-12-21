@@ -104,11 +104,7 @@ jobs:
             printf '@echo off\r\ncd /d "%%~dp0"\r\npowershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%%~dp0Install-LarkStudio-GUI.ps1"\r\n' > "$stage/Install-Wizard.bat"
             printf '@echo off\r\ncd /d "%%~dp0"\r\npersona-lark-studio.exe studio --port 18770\r\npause\r\n' > "$stage/Start-Studio.bat"
             printf '@echo off\r\ncd /d "%%~dp0"\r\npersona-lark-studio.exe bridge\r\npause\r\n' > "$stage/Start-Standalone-Bridge.bat"
-            cat > "$stage/README-Windows.txt" <<EOF
-Persona Lark Studio ${VERSION} for Windows (${arch})
-Zero external runtime dependencies (single native .exe).
-Run Install-Wizard.bat for GUI installation or Start-Studio.bat for portable mode.
-EOF
+            printf 'Persona Lark Studio %s for Windows (%s)\r\nZero external runtime dependencies (single native .exe).\r\nRun Install-Wizard.bat for GUI installation or Start-Studio.bat for portable mode.\r\n' "${VERSION}" "${arch}" > "$stage/README-Windows.txt"
             pwsh -NoProfile -Command "Compress-Archive -Path '${stage}/*' -DestinationPath 'dist/PersonaLarkStudio-${VERSION}-windows-${arch}.zip' -Force"
           done
       - name: Build Inno Setup Installer (.exe)
