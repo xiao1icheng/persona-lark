@@ -18,10 +18,17 @@ type TaskRecord struct {
 	ProgressCardID   string    `json:"progress_card_id,omitempty"`
 	Title            string    `json:"title"`
 	CWD              string    `json:"cwd"`
+	Role             string    `json:"role,omitempty"`
+	ReadOnly         bool      `json:"read_only,omitempty"`
+	CurrentStep      string    `json:"current_step,omitempty"`
+	QueuePos         int       `json:"queue_pos,omitempty"`
+	PlanTotal        int       `json:"plan_total,omitempty"`
+	PlanDone         int       `json:"plan_done,omitempty"`
 	PersonaMachineID string    `json:"persona_machine_id,omitempty"`
 	PersonaSessionID string    `json:"persona_session_id,omitempty"`
-	Status           string    `json:"status"` // queued | running | waiting | done | error | stopped | drained
+	Status           string    `json:"status"` // queued | running | waiting | done | error | stopped | drained | interrupted
 	LastSummary      string    `json:"last_summary,omitempty"`
+	LastActivityAt   time.Time `json:"last_activity_at,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`
 	UpdatedAt        time.Time `json:"updated_at"`
 }
@@ -201,6 +208,56 @@ func (s *Store) ListTasks(limit int) []TaskRecord {
 		out = out[:limit]
 	}
 	return out
+}
+
+// ListActiveTasks returns tasks currently in queued/running/waiting states sorted oldest first.
+func (s *Store) ListActiveTasks() []TaskRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]TaskRecord, 0)
+	for _, t := range s.data.Tasks {
+		if t.Status == "queued" || t.Status == "running" || t.Status == "waiting" {
+			out = append(out, t)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out
+}
+
+// ReconcileStaleTasks marks any persisted queued/running/waiting tasks left over from a prior
+// bridge process as interrupted so restarts never leave ghost active tasks behind.
+func (s *Store) ReconcileStaleTasks(reason string) []TaskRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if reason == "" {
+		reason = "服务重启前未完成，已自动收口（如需继续请直接重发或在原话题追问）"
+	}
+	now := time.Now()
+	reconciled := make([]TaskRecord, 0)
+	for id, t := range s.data.Tasks {
+		if t.Status == "queued" || t.Status == "running" || t.Status == "waiting" {
+			t.Status = "interrupted"
+			t.CurrentStep = ""
+			t.QueuePos = 0
+			if t.LastSummary == "" {
+				t.LastSummary = reason
+			} else {
+				t.LastSummary = t.LastSummary + "\n\n（" + reason + "）"
+			}
+			t.UpdatedAt = now
+			s.data.Tasks[id] = t
+			reconciled = append(reconciled, t)
+		}
+	}
+	if len(reconciled) > 0 {
+		sort.Slice(reconciled, func(i, j int) bool {
+			return reconciled[i].CreatedAt.Before(reconciled[j].CreatedAt)
+		})
+		_ = s.flushLocked()
+	}
+	return reconciled
 }
 
 // UpsertTriageItem stores a triage item.

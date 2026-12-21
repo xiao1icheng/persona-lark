@@ -119,6 +119,8 @@ func ProgressCard(title, status, current, body, taskID string, elapsed time.Dura
 		statusLabel, color = "出错了", "red"
 	case "stopped", "drained":
 		statusLabel, color = "已安全停止", "grey"
+	case "interrupted":
+		statusLabel, color = "已中断（重启收口）", "orange"
 	}
 
 	sec := int(elapsed.Seconds())
@@ -126,7 +128,7 @@ func ProgressCard(title, status, current, body, taskID string, elapsed time.Dura
 		sec = 0
 	}
 	lines := []string{fmt.Sprintf("**状态**：%s（%d 分 %d 秒）", statusLabel, sec/60, sec%60)}
-	if current != "" && (status == "running" || status == "waiting") {
+	if current != "" && (status == "queued" || status == "running" || status == "waiting") {
 		lines = append(lines, "**正在**："+clip(redact.Text(current), 200))
 	}
 	elems := []map[string]any{md(strings.Join(lines, "\n"))}
@@ -427,9 +429,223 @@ func ShortcutHelpCard() map[string]any {
 		"- `/todo`（或 `待办`）— 查看未完待办与在途任务，支持卡片点完成",
 		"- `/inbox`（`/inbox pause` / `/inbox resume`）— 查看私聊草稿与暂停/恢复监控",
 		"- `/triage` — 立即手动触发一次未读实证分拣",
-		"- `/status`（或 `状态`）— 查看引擎并发、Outbox 与待拍板状态",
+		"- `/progress`（或 `进度`）— 秒查所有在途与排队任务的实时进度、心跳和子计划步数",
+		"- `/status`（或 `状态`）— 卡片化查看引擎并发、目录锁、Outbox 与待拍板状态",
 		"",
 		"**多模态支持**：直接发送截图、文件或合并转发消息，自动下载落盘到本机临时目录供模型查看。",
 	}, "\n")
 	return baseCard("Lark 智能快捷指令手册", "blue", []map[string]any{md(body)})
+}
+
+// MultiTaskItem summarizes one active/queued/waiting task for multi-task progress cards.
+type MultiTaskItem struct {
+	TaskID       string
+	Title        string
+	Status       string // running | queued | waiting
+	Role         string
+	DirName      string
+	CurrentStep  string
+	Elapsed      time.Duration
+	LastActive   time.Duration // negative if unknown
+	QueuePos     int
+	PlanDone     int
+	PlanTotal    int
+	SameCWDWait  bool
+	StallWarning bool
+}
+
+// MultiTaskSummary carries engine-wide concurrency and queue metrics for progress/status cards.
+type MultiTaskSummary struct {
+	ActiveTasks    int
+	MaxConcurrent  int
+	PendingAnswers int
+	PendingOutbox  int
+	Draining       bool
+	LockedDirs     []string
+}
+
+func fmtDurCN(d time.Duration) string {
+	sec := int(d.Seconds())
+	if sec < 0 {
+		sec = 0
+	}
+	if sec < 60 {
+		return fmt.Sprintf("%d 秒", sec)
+	}
+	mins, rem := sec/60, sec%60
+	if mins < 60 {
+		if rem == 0 || mins >= 10 {
+			return fmt.Sprintf("%d 分钟", mins)
+		}
+		return fmt.Sprintf("%d 分 %d 秒", mins, rem)
+	}
+	hours, rmin := mins/60, mins%60
+	if rmin == 0 {
+		return fmt.Sprintf("%d 小时", hours)
+	}
+	return fmt.Sprintf("%d 小时 %d 分", hours, rmin)
+}
+
+// MultiTaskProgressCard renders the blue periodic / on-demand multi-task progress Card 2.0.
+func MultiTaskProgressCard(stamp string, items []MultiTaskItem, st MultiTaskSummary, manual bool, intervalMin int) map[string]any {
+	if stamp == "" {
+		stamp = time.Now().Format("01-02 15:04")
+	}
+	if intervalMin <= 0 {
+		intervalMin = 10
+	}
+	runningCnt, queuedCnt, waitingCnt := 0, 0, 0
+	hasWarn := false
+	for _, it := range items {
+		switch it.Status {
+		case "running":
+			runningCnt++
+		case "queued":
+			queuedCnt++
+		case "waiting":
+			waitingCnt++
+		}
+		if it.StallWarning || it.SameCWDWait {
+			hasWarn = true
+		}
+	}
+
+	var lines []string
+	if len(items) == 0 {
+		lines = append(lines, fmt.Sprintf("**运行中任务：0 个**（空闲，并发槽位 0/%d）", st.MaxConcurrent))
+	} else {
+		head := fmt.Sprintf("**运行中任务：%d 个**", runningCnt)
+		if waitingCnt > 0 {
+			head += fmt.Sprintf("　｜　**等你拍板：%d 个**", waitingCnt)
+		}
+		if queuedCnt > 0 {
+			head += fmt.Sprintf("　｜　**排队中：%d 个**", queuedCnt)
+		}
+		head += fmt.Sprintf("（名额 %d/%d）", st.ActiveTasks, st.MaxConcurrent)
+		lines = append(lines, head)
+
+		for i, it := range items {
+			if i >= 12 {
+				lines = append(lines, fmt.Sprintf("- … 另有 %d 个任务未展开", len(items)-12))
+				break
+			}
+			shortID := it.TaskID
+			if len(shortID) > 10 {
+				shortID = shortID[:10]
+			}
+			line1 := fmt.Sprintf("- **Task `%s`** · `%s` · %s", shortID, it.Status, clip(redact.Text(it.Title), 70))
+			if it.StallWarning {
+				line1 += " · ⚠️ 长时间静默"
+			}
+			if it.SameCWDWait {
+				line1 += " · ⏳ 同目录串行排队"
+			}
+			meta := []string{fmt.Sprintf("目录：`%s`", nonEmpty(it.DirName, "-"))}
+			if it.Role != "" {
+				meta = append(meta, "角色："+it.Role)
+			}
+			meta = append(meta, "已运行 "+fmtDurCN(it.Elapsed))
+			if it.Status == "running" && it.LastActive >= 0 {
+				meta = append(meta, "最近活跃 "+fmtDurCN(it.LastActive)+"前")
+			}
+			if it.Status == "queued" && it.QueuePos > 0 {
+				meta = append(meta, fmt.Sprintf("队列第 %d 位", it.QueuePos))
+			}
+			if it.PlanTotal > 0 {
+				meta = append(meta, fmt.Sprintf("子计划 %d/%d 步", it.PlanDone, it.PlanTotal))
+			}
+			if strings.TrimSpace(it.CurrentStep) != "" {
+				meta = append(meta, "正在："+clip(redact.Text(it.CurrentStep), 60))
+			}
+			lines = append(lines, line1+"\n  "+strings.Join(meta, " · "))
+		}
+	}
+
+	if st.PendingAnswers > 0 || st.PendingOutbox > 0 || st.Draining {
+		lines = append(lines, "")
+		lines = append(lines, fmt.Sprintf("待拍板确认：**%d**　｜　Outbox 待重发：**%d**　｜　排空状态：%v", st.PendingAnswers, st.PendingOutbox, st.Draining))
+	}
+
+	footer := fmt.Sprintf("PersonaHub 自动进度汇报 · 每 %d 分钟 · 只读状态，不触发或取消任务", intervalMin)
+	if manual {
+		footer = "PersonaHub 实时进度查询 · 秒回不占并发槽，不触发或取消任务"
+	}
+	elems := []map[string]any{
+		md(ClipCardMarkdown(strings.Join(lines, "\n"), MaxCardBytes-2000)),
+		md("<font color='grey'>" + footer + "</font>"),
+	}
+	color := "blue"
+	if hasWarn && runningCnt == 0 {
+		color = "orange"
+	}
+	return baseCard("任务进度 · "+stamp, color, elems)
+}
+
+// EngineStatusCard renders the structured /status Card 2.0 replacing plain text status replies.
+func EngineStatusCard(st MultiTaskSummary, items []MultiTaskItem) map[string]any {
+	lines := []string{
+		fmt.Sprintf("- **在途任务**：%d / %d", st.ActiveTasks, st.MaxConcurrent),
+		fmt.Sprintf("- **待拍板确认**：%d", st.PendingAnswers),
+		fmt.Sprintf("- **Outbox 待重发**：%d", st.PendingOutbox),
+		fmt.Sprintf("- **排空状态**：%v", st.Draining),
+	}
+	if len(st.LockedDirs) > 0 {
+		lines = append(lines, fmt.Sprintf("- **写任务占用目录**：`%s`", strings.Join(st.LockedDirs, "`, `")))
+	}
+	if len(items) > 0 {
+		lines = append(lines, "", "**当前在途与排队任务**")
+		for i, it := range items {
+			if i >= 6 {
+				lines = append(lines, fmt.Sprintf("- … 共 %d 个任务，发 `/progress` 查看完整详情", len(items)))
+				break
+			}
+			lines = append(lines, fmt.Sprintf("- `%s` [%s] %s（`%s` · %s）", it.TaskID, it.Status, clip(redact.Text(it.Title), 50), nonEmpty(it.DirName, "-"), fmtDurCN(it.Elapsed)))
+		}
+	}
+	lines = append(lines, "", "<font color='grey'>发送 /progress 查看详细心跳与子计划进度，发送 /help 查看全部快捷指令。</font>")
+	color := "green"
+	if st.Draining || st.PendingOutbox > 0 {
+		color = "orange"
+	}
+	return baseCard("PersonaHubStudio 运行状态", color, []map[string]any{md(strings.Join(lines, "\n"))})
+}
+
+// TaskAlertCard renders an orange/red proactive alert card for stalled tasks, timeout warnings, or restart recovery.
+func TaskAlertCard(title, severity string, lines []string, taskID string) map[string]any {
+	color := "orange"
+	if severity == "critical" || severity == "red" {
+		color = "red"
+	}
+	elems := []map[string]any{
+		md(ClipCardMarkdown(SanitizeLarkMarkdown(strings.Join(lines, "\n")), MaxCardBytes-2000)),
+	}
+	if taskID != "" {
+		elems = append(elems, button("停止任务", map[string]any{"kind": "stop", "task_id": taskID}, "danger"))
+	}
+	elems = append(elems, md("<font color='grey'>PersonaHub 自动巡检提醒 · 随时发「进度」查全局状态。</font>"))
+	return baseCard(title, color, elems)
+}
+
+// ApprovalReminderCard re-reminds the owner about an unanswered approval/decision card with direct action buttons.
+func ApprovalReminderCard(title, questionID, taskTitle string, waited time.Duration, options []string) map[string]any {
+	header := "待拍板催办提醒"
+	if strings.TrimSpace(title) != "" {
+		header = "待拍板催办 · " + clip(title, 36)
+	}
+	body := fmt.Sprintf("**任务**：%s\n**等待时长**：已等你拍板 **%s**，超时前仍可点击下方按钮或直接回复继续执行。",
+		clip(redact.Text(taskTitle), 80), fmtDurCN(waited))
+	elems := []map[string]any{md(body)}
+	for idx, opt := range options {
+		bt := "default"
+		if idx == 0 {
+			bt = "primary"
+		}
+		elems = append(elems, button(opt, map[string]any{
+			"kind":  "answer",
+			"id":    questionID,
+			"label": opt,
+		}, bt))
+	}
+	elems = append(elems, md("<font color='grey'>PersonaHub 自动催办 · 若已在电脑端确认请忽略。</font>"))
+	return baseCard(header, "orange", elems)
 }

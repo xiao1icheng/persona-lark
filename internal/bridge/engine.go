@@ -105,10 +105,15 @@ type RuntimeStatus struct {
 }
 
 type pendingQuestion struct {
-	taskID    string
-	cardTitle string
-	cardMsgID string
-	answerCh  chan string
+	taskID         string
+	taskTitle      string
+	chatID         string
+	cardTitle      string
+	cardMsgID      string
+	options        []string
+	askedAt        time.Time
+	lastRemindedAt time.Time
+	answerCh       chan string
 }
 
 // Engine coordinates the Dual-Bot write/read lanes, worker concurrency, session locks, approvals, and --drain.
@@ -119,15 +124,20 @@ type Engine struct {
 	commandBot Messenger
 	digestBot  Messenger // read-only lane for digests/alerts; falls back to commandBot only when digestBot is nil
 
-	sem          chan struct{}
-	draining     atomic.Bool
-	activeCount  atomic.Int64
-	wg           sync.WaitGroup
-	mu           sync.Mutex
-	sessionLocks map[string]*sync.Mutex
-	cancels      map[string]context.CancelFunc
-	pendingQ     map[string]*pendingQuestion
-	shortcuts    ShortcutDeps
+	sem                  chan struct{}
+	draining             atomic.Bool
+	activeCount          atomic.Int64
+	wg                   sync.WaitGroup
+	mu                   sync.Mutex
+	sessionLocks         map[string]*sync.Mutex
+	cwdLocks             map[string]chan struct{}
+	cwdOwners            map[string]string
+	taskMeta             map[string]*taskRuntimeMeta
+	cancels              map[string]context.CancelFunc
+	pendingQ             map[string]*pendingQuestion
+	shortcuts            ShortcutDeps
+	reactionBackoffUntil time.Time
+	nowFn                func() time.Time
 }
 
 // NewEngine creates a Dual-Bot bridge engine.
@@ -144,6 +154,9 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 		digestBot:    digestBot,
 		sem:          make(chan struct{}, maxConc),
 		sessionLocks: map[string]*sync.Mutex{},
+		cwdLocks:     map[string]chan struct{}{},
+		cwdOwners:    map[string]string{},
+		taskMeta:     map[string]*taskRuntimeMeta{},
 		cancels:      map[string]context.CancelFunc{},
 		pendingQ:     map[string]*pendingQuestion{},
 	}
@@ -257,6 +270,10 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 	if text == "" && len(msg.Media) == 0 && msg.ReplyToMessageID == "" {
 		return "", nil
 	}
+	// Instant non-blocking emoji receipt only after owner + group/@mention + non-empty gates pass.
+	if msg.MessageID != "" {
+		e.sendReactionReceipt(msg.MessageID)
+	}
 
 	rootID := msg.RootMessageID
 	if rootID == "" {
@@ -311,10 +328,8 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 	// Quick status & shortcut commands handled inline without occupying a worker slot.
 	if text == "状态" || strings.EqualFold(text, "/status") {
 		if e.commandBot != nil {
-			st := e.Status()
-			reply := fmt.Sprintf("Persona Lark Studio 运行正常\n- 在途任务：%d / %d\n- 待拍板确认：%d\n- Outbox 待重发：%d\n- 排空状态：%v\n发送 /help 查看全部快捷指令。",
-				st.ActiveTasks, st.MaxConcurrent, st.PendingAnswers, st.PendingOutbox, st.Draining)
-			_, _ = e.commandBot.SendText(ctx, msg.ChatID, reply)
+			summary, items := e.buildMultiTaskView(e.now())
+			_, _ = e.commandBot.SendCard(ctx, msg.ChatID, cards.EngineStatusCard(summary, items))
 		}
 		return "", nil
 	}
@@ -356,26 +371,65 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 		resumeSid = prev.PersonaSessionID
 	}
 
+	roleName := "main"
+	readOnly := false
+	if hasRole {
+		roleName = roleSpec.handle
+		readOnly = roleSpec.handle == "fast" || roleSpec.handle == "review1"
+	}
+	activeBefore := e.store.ListActiveTasks()
+	queuedBefore := 0
+	for _, t := range activeBefore {
+		if t.Status == "queued" {
+			queuedBefore++
+		}
+	}
+	qPos := queuedBefore + 1
+	initStep := fmt.Sprintf("已接单排队（当前槽位 %d/%d，目录 `%s`）", int(e.activeCount.Load()), cap(e.sem), cwdDisplayName(cwd))
+	if int(e.activeCount.Load()) >= cap(e.sem) {
+		initStep = fmt.Sprintf("并发槽位已满（%d/%d），排第 %d 位等待开工", int(e.activeCount.Load()), cap(e.sem), qPos)
+	}
+
+	now := e.now()
 	rec := store.TaskRecord{
 		TaskID:           taskID,
 		RootMessageID:    rootID,
 		ChatID:           msg.ChatID,
 		Title:            title,
 		CWD:              cwd,
+		Role:             roleName,
+		ReadOnly:         readOnly,
+		CurrentStep:      initStep,
+		QueuePos:         qPos,
 		PersonaMachineID: resumeMid,
 		PersonaSessionID: resumeSid,
 		Status:           "queued",
-		CreatedAt:        time.Now(),
+		LastActivityAt:   now,
+		CreatedAt:        now,
 	}
 	if err := e.store.UpsertTask(rec); err != nil {
 		return "", err
 	}
+	e.registerTaskMeta(rec)
 
 	if e.commandBot != nil && msg.MessageID != "" {
-		card := cards.ProgressCard(title, "queued", "已进入并发执行队列", "", taskID, 0)
+		card := cards.ProgressCard(title, "queued", initStep, "", taskID, 0)
 		if cardID, err := e.commandBot.ReplyCard(ctx, msg.MessageID, card, true); err == nil {
 			rec.ProgressCardID = cardID
 			_ = e.store.UpsertTask(rec)
+		} else {
+			// Persist initial receipt card into durable outbox so transient network errors never drop receipts.
+			_, _, _ = e.store.EnqueueOutbox(store.OutboxItem{
+				ID:             "obx_" + shortHex(6),
+				IdempotencyKey: "receipt:init:" + taskID,
+				Lane:           "command",
+				Op:             "reply_card",
+				TargetID:       msg.MessageID,
+				InThread:       true,
+				Card:           card,
+				NextRetryAt:    time.Now().UTC().Add(retryBackoff(0)),
+				LastError:      redact.Text(err.Error()),
+			})
 		}
 	}
 
@@ -534,9 +588,33 @@ func (e *Engine) runTask(rec store.TaskRecord, prompt string) {
 
 func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string) {
 	defer e.wg.Done()
+	defer e.unregisterTaskMeta(rec.TaskID)
 
-	// Acquire global concurrency slot
-	e.sem <- struct{}{}
+	// Register a cancelable context immediately so clicking Stop cancels tasks even while queued or waiting on a CWD lock.
+	waitCtx, waitCancel := context.WithCancel(context.Background())
+	e.mu.Lock()
+	e.cancels[rec.TaskID] = waitCancel
+	e.mu.Unlock()
+	defer func() {
+		waitCancel()
+		e.mu.Lock()
+		delete(e.cancels, rec.TaskID)
+		e.mu.Unlock()
+	}()
+
+	// Lock order: cwdLock -> e.sem -> sessionLock (strict total order prevents deadlocks and avoids wasting slots on same-dir waits).
+	releaseCWD, okCWD := e.acquireCWDLock(waitCtx, &rec)
+	if !okCWD {
+		return
+	}
+	defer releaseCWD()
+
+	// Acquire global concurrency slot (cancelable while queued).
+	select {
+	case e.sem <- struct{}{}:
+	case <-waitCtx.Done():
+		return
+	}
 	e.activeCount.Add(1)
 	defer func() {
 		e.activeCount.Add(-1)
@@ -561,20 +639,19 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 	if turnTimeout <= 0 {
 		turnTimeout = 30 * time.Minute
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), turnTimeout)
+	ctx, cancel := context.WithTimeout(waitCtx, turnTimeout)
 	e.mu.Lock()
 	e.cancels[rec.TaskID] = cancel
 	e.mu.Unlock()
-	defer func() {
-		cancel()
-		e.mu.Lock()
-		delete(e.cancels, rec.TaskID)
-		e.mu.Unlock()
-	}()
+	defer cancel()
 
 	rec.Status = "running"
+	rec.QueuePos = 0
+	rec.CurrentStep = "正在向 Persona 主脑派发任务"
+	rec.LastActivityAt = e.now()
 	_ = e.store.UpsertTask(rec)
-	e.patchProgress(ctx, rec, "正在向 Persona 主脑派发任务", "")
+	e.touchTaskActivity(rec.TaskID, rec.CurrentStep)
+	e.patchProgress(ctx, rec, rec.CurrentStep, "")
 
 	clientMsgID := "pls-" + shortHex(6)
 	var err error
@@ -648,12 +725,14 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 				seenItems[iid] = true
 				if it.Role == "assistant" && it.Kind == "text" && strings.TrimSpace(it.Text) != "" {
 					lastText = strings.TrimSpace(it.Text)
+					e.touchTaskActivity(rec.TaskID, "生成回复中")
 					_ = streamer.Add(lastText)
 				} else if it.Kind == "tool_use" {
 					cur := it.Summary
 					if cur == "" {
 						cur = it.ToolName
 					}
+					e.touchTaskActivity(rec.TaskID, cur)
 					setStep(cur)
 				}
 			}
@@ -663,7 +742,7 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 		// If an interaction or plan was resolved, give Persona a grace window to wake up and run
 		// the post-decision turn instead of exiting immediately on the pre-decision "done" status.
 		ixResolved := e.handlePendingInteractions(ctx, rec, handledIX, lastText)
-		planResolved := e.handlePendingPlans(ctx, rec, handledPlans, lastText)
+		planResolved := e.handlePendingPlans(ctx, &rec, handledPlans, lastText)
 		if ixResolved || planResolved {
 			hadInteraction = true
 			sawWorking = false
@@ -692,6 +771,7 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 					status = strings.ToLower(s.Status)
 					if status == "working" {
 						if act := s.ResolvedActivity(); act != "" {
+							e.touchTaskActivity(rec.TaskID, act)
 							setStep(act)
 						}
 					}
@@ -837,11 +917,12 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec store.TaskRe
 	return resolvedAny
 }
 
-func (e *Engine) handlePendingPlans(ctx context.Context, rec store.TaskRecord, handled map[string]bool, currentSummary string) bool {
+func (e *Engine) handlePendingPlans(ctx context.Context, rec *store.TaskRecord, handled map[string]bool, currentSummary string) bool {
 	plans, err := e.persona.ListTaskPlans(ctx, rec.PersonaSessionID)
 	if err != nil {
 		return false
 	}
+	e.recordTaskPlanCounts(rec, plans)
 	resolvedAny := false
 	for _, pl := range plans {
 		if pl.ID == "" || pl.State != "pending" || handled[pl.ID] {
@@ -849,7 +930,7 @@ func (e *Engine) handlePendingPlans(ctx context.Context, rec store.TaskRecord, h
 		}
 		handled[pl.ID] = true
 		prompt := fmt.Sprintf("Persona 生成了包含 %d 个子任务的执行计划，是否启动？", len(pl.Tasks))
-		ans, ok, extResolved := e.askOwner(ctx, rec, "Persona 执行计划待确认", "turquoise", "plan:"+pl.ID, prompt, currentSummary, []string{"确认启动（推荐）", "暂不启动"})
+		ans, ok, extResolved := e.askOwner(ctx, *rec, "Persona 执行计划待确认", "turquoise", "plan:"+pl.ID, prompt, currentSummary, []string{"确认启动（推荐）", "暂不启动"})
 		if extResolved {
 			resolvedAny = true
 			continue
@@ -869,7 +950,15 @@ func (e *Engine) handlePendingPlans(ctx context.Context, rec store.TaskRecord, h
 
 func (e *Engine) askOwner(ctx context.Context, rec store.TaskRecord, title, tpl, qid, prompt, progressBody string, opts []string) (ans string, ok bool, externallyResolved bool) {
 	ch := make(chan string, 1)
-	pq := &pendingQuestion{taskID: rec.TaskID, cardTitle: title, answerCh: ch}
+	pq := &pendingQuestion{
+		taskID:    rec.TaskID,
+		taskTitle: rec.Title,
+		chatID:    rec.ChatID,
+		cardTitle: title,
+		options:   append([]string(nil), opts...),
+		askedAt:   e.now(),
+		answerCh:  ch,
+	}
 	e.mu.Lock()
 	e.pendingQ[qid] = pq
 	e.mu.Unlock()

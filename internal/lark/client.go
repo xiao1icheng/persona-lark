@@ -233,6 +233,26 @@ func (c *CLIClient) PatchCard(ctx context.Context, messageID string, card map[st
 	return err
 }
 
+// AddReaction attaches a bot emoji reaction (e.g. "OK", "OnIt") to messageID as an instant receipt.
+func (c *CLIClient) AddReaction(ctx context.Context, messageID, emojiType string) error {
+	mid := strings.TrimSpace(messageID)
+	emoji := strings.TrimSpace(emojiType)
+	if mid == "" {
+		return errors.New("message_id is required")
+	}
+	if emoji == "" {
+		emoji = "OK"
+	}
+	bodyBytes, err := json.Marshal(map[string]any{
+		"reaction_type": map[string]string{"emoji_type": emoji},
+	})
+	if err != nil {
+		return err
+	}
+	_, err = c.runJSON(ctx, "", "api", "POST", fmt.Sprintf("/open-apis/im/v1/messages/%s/reactions", url.PathEscape(mid)), "--as", "bot", "--data", string(bodyBytes))
+	return err
+}
+
 // ListChatMessages lists recent messages in a chat (oc_...) or P2P user (ou_...) for triage / catch-up.
 func (c *CLIClient) ListChatMessages(ctx context.Context, chatID string, since time.Time) ([]map[string]any, error) {
 	start := since.Format(time.RFC3339)
@@ -530,6 +550,7 @@ func RecommendedScopesJSON() map[string]any {
 			"im:message.group_at_msg:readonly",
 			"im:message:send_as_bot",
 			"im:message:update",
+			"im:message.reactions:write_only",
 			"im:resource",
 			"wiki:wiki:readonly",
 			"docx:document:readonly",

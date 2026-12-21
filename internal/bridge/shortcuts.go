@@ -86,6 +86,15 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 	deps := e.getShortcuts()
 
 	switch {
+	case lower == "/progress" || lower == "进度" || lower == "任务进度" || lower == "/workers":
+		if e.commandBot != nil {
+			summary, items := e.buildMultiTaskView(e.now())
+			ncfg := e.cfg.EffectiveNotifications()
+			card := cards.MultiTaskProgressCard(e.now().Local().Format("01-02 15:04"), items, summary, true, ncfg.ProgressIntervalMin)
+			_, _ = e.commandBot.SendCard(ctx, msg.ChatID, card)
+		}
+		return true
+
 	case lower == "/new" || lower == "新会话":
 		_ = e.store.SetKV("reset:"+msg.ChatID, "1")
 		if e.commandBot != nil {

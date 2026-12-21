@@ -72,6 +72,59 @@ type TriageConfig struct {
 	RequireApproval bool     `json:"require_approval"`
 }
 
+// NotificationsConfig controls message receipts, periodic multi-task progress cards,
+// anomaly/approval reminders, and same-workspace write serialization.
+type NotificationsConfig struct {
+	ReactionReceipt     bool   `json:"reaction_receipt"`
+	ReactionEmoji       string `json:"reaction_emoji,omitempty"`
+	ProgressIntervalMin int    `json:"progress_interval_min"` // 0 disables periodic card; default 10
+	StallWarnMin        int    `json:"stall_warn_min"`        // silent running task warning; default 10
+	ApprovalRemindMin   int    `json:"approval_remind_min"`   // unanswered approval re-reminder; default 10
+	TimeoutWarnMin      int    `json:"timeout_warn_min"`      // warning before turn_timeout_s; default 5
+	SerializeSameCWD    bool   `json:"serialize_same_cwd"`    // serialize concurrent write tasks on same cwd
+}
+
+// DefaultNotifications returns recommended L2 multi-task receipt & reminder defaults.
+func DefaultNotifications() *NotificationsConfig {
+	return &NotificationsConfig{
+		ReactionReceipt:     true,
+		ReactionEmoji:       "OK",
+		ProgressIntervalMin: 10,
+		StallWarnMin:        10,
+		ApprovalRemindMin:   10,
+		TimeoutWarnMin:      5,
+		SerializeSameCWD:    true,
+	}
+}
+
+// EffectiveNotifications returns resolved notification settings with safe defaults
+// for configs upgraded from earlier versions that omitted the notifications block.
+func (c *Config) EffectiveNotifications() NotificationsConfig {
+	def := *DefaultNotifications()
+	if c == nil || c.Notifications == nil {
+		return def
+	}
+	n := *c.Notifications
+	if strings.TrimSpace(n.ReactionEmoji) == "" {
+		n.ReactionEmoji = def.ReactionEmoji
+	}
+	if n.ProgressIntervalMin < 0 {
+		n.ProgressIntervalMin = 0
+	} else if n.ProgressIntervalMin > 120 {
+		n.ProgressIntervalMin = 120
+	}
+	if n.StallWarnMin < 0 {
+		n.StallWarnMin = 0
+	}
+	if n.ApprovalRemindMin < 0 {
+		n.ApprovalRemindMin = 0
+	}
+	if n.TimeoutWarnMin < 0 {
+		n.TimeoutWarnMin = 0
+	}
+	return n
+}
+
 // Config is the root sanitized configuration persisted at ~/.persona-lark-studio/config.json.
 type Config struct {
 	SchemaVersion int               `json:"schema_version"`
@@ -94,10 +147,11 @@ type Config struct {
 	CommandBot BotConfig `json:"command_bot"`
 	DigestBot  BotConfig `json:"digest_bot"`
 
-	Models    ModelRoutingConfig `json:"models"`
-	Knowledge []KnowledgeSource  `json:"knowledge"`
-	Triage    TriageConfig       `json:"triage"`
-	Backup    BackupConfig       `json:"backup"`
+	Models        ModelRoutingConfig   `json:"models"`
+	Knowledge     []KnowledgeSource    `json:"knowledge"`
+	Triage        TriageConfig         `json:"triage"`
+	Backup        BackupConfig         `json:"backup"`
+	Notifications *NotificationsConfig `json:"notifications,omitempty"`
 
 	PromptTemplate string `json:"prompt_template"`
 	PresetName     string `json:"preset_name,omitempty"`
@@ -193,6 +247,7 @@ func Default(studioHome string) *Config {
 			KeepDays:  14,
 			BackupDir: filepath.Join(studioHome, "backups"),
 		},
+		Notifications:  DefaultNotifications(),
 		PromptTemplate: "这是通过飞书指挥 Bot 下发的任务。请先给出结论，内容简洁适合手机阅读；凡涉及对外发消息、生产写操作、合并主干或删除数据，必须通过交互确认卡征得确认后再执行。",
 		PresetName:     "personal-minimal",
 	}
