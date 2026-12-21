@@ -3,10 +3,47 @@
 // Author: xiaolicheng
 package store
 
-import "os"
+import (
+	"os"
+	"path/filepath"
+	"syscall"
+	"unsafe"
+)
 
-func lockFile(_ string, _ bool) (*os.File, error) {
-	return nil, nil
+var (
+	kernel32StoreLock = syscall.NewLazyDLL("kernel32.dll")
+	procStoreLockEx   = kernel32StoreLock.NewProc("LockFileEx")
+	procStoreUnlockEx = kernel32StoreLock.NewProc("UnlockFileEx")
+)
+
+const winLockExclusive = 0x00000002
+
+func lockFile(lockPath string, exclusive bool) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	var flags uintptr
+	if exclusive {
+		flags = winLockExclusive
+	}
+	var ol syscall.Overlapped
+	r1, _, callErr := procStoreLockEx.Call(f.Fd(), flags, 0, 1, 0, uintptr(unsafe.Pointer(&ol)))
+	if r1 == 0 {
+		_ = f.Close()
+		return nil, callErr
+	}
+	return f, nil
 }
 
-func unlockFile(_ *os.File) {}
+func unlockFile(f *os.File) {
+	if f == nil {
+		return
+	}
+	var ol syscall.Overlapped
+	_, _, _ = procStoreUnlockEx.Call(f.Fd(), 0, 1, 0, uintptr(unsafe.Pointer(&ol)))
+	_ = f.Close()
+}

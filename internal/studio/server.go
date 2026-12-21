@@ -41,6 +41,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/scheduler"
 	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
 	"github.com/xiao1icheng/persona-lark-studio/internal/service"
+	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
 	"github.com/xiao1icheng/persona-lark-studio/internal/store"
 	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
 )
@@ -106,6 +107,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/digest", s.authed(s.handleDigest))
 	mux.HandleFunc("/api/codex-pool", s.authed(s.handleCodexPool))
 	mux.HandleFunc("/api/models/failover", s.authed(s.handleModelsFailover))
+	mux.HandleFunc("/api/execution", s.authed(s.handleExecution))
 	mux.HandleFunc("/api/archive", s.authed(s.handleArchive))
 	mux.HandleFunc("/api/disk-gc", s.authed(s.handleDiskGC))
 	mux.HandleFunc("/api/kb/search", s.authed(s.handleLocalKBSearch))
@@ -316,8 +318,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"models":           cfg.Models,
 		"codex_pool":       codexSnap,
 		"failover":         failoverState,
-		"digest":           dcfg,
-		"archive":          archiveStats,
+		"digest":               dcfg,
+		"archive":              archiveStats,
+		"execution":            cfg.EffectiveExecution(),
+		"standalone_providers": standalone.ProbeProviders(),
 		"knowledge_count":  len(cfg.Knowledge),
 		"backup_count":     len(snaps),
 		"vault":            vaultMeta,

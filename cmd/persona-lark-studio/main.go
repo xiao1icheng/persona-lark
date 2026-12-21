@@ -37,12 +37,13 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/secondreview"
 	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
 	"github.com/xiao1icheng/persona-lark-studio/internal/service"
+	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
 	"github.com/xiao1icheng/persona-lark-studio/internal/store"
 	"github.com/xiao1icheng/persona-lark-studio/internal/studio"
 	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
 )
 
-var Version = "v1.7.0"
+var Version = "v1.8.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -66,6 +67,8 @@ func main() {
 		runArchiveSync(args)
 	case "second-review":
 		runSecondReview(args)
+	case "standalone-run":
+		runStandaloneCLI(args)
 	case "alert":
 		runAlert(args)
 	case "doctor":
@@ -113,6 +116,8 @@ func printUsage() {
                                  增量归档关注群消息与修订历史，并自动投影至本地 Markdown 知识库
   persona-lark-studio second-review [--repo .] [--base <ref>] [--head <ref>] [--provider auto|codex|agy|codebuddy] [--force]
                                  独立异构只读代码二审（零 Persona 依赖，内置 S/M/L 门禁与多号池自动容灾）
+  persona-lark-studio standalone-run --prompt <文本> [--cwd .] [--readonly=true] [--provider auto|codex|agy|claude|codebuddy]
+                                 免 Persona 独立轻量引擎直接执行任务（支持 Codex 多号池轮转与流式容灾）
   persona-lark-studio alert --title <标题> [--severity P0] [--urgency app|sms|phone] [--scope <范围>] [--push]
                                  发送只读 P0 异常告警（支持 phone→sms→app 加急降级 DING）
   persona-lark-studio diff-tier [--repo .] [--base <ref>] [--head <ref>]
@@ -204,9 +209,18 @@ func runBridge(args []string) {
 	_ = fs.Parse(args)
 
 	cfg, vault, st := loadCore(*home)
-	pc, err := persona.NewFromConfig(cfg)
-	if err != nil {
-		fatalf("连接 Persona 配置失败：%v", err)
+	execCfg := cfg.EffectiveExecution()
+	var pc *persona.Client
+	if execCfg.Mode != "standalone" {
+		c, err := persona.NewFromConfig(cfg)
+		if err != nil {
+			if execCfg.Mode == "persona" {
+				fatalf("连接 Persona 配置失败：%v", err)
+			}
+			fmt.Fprintf(os.Stderr, "[bridge] 未检测到 Persona Hub（%v），自动切换独立轻量引擎模式启动\n", redact.Text(err.Error()))
+		} else {
+			pc = c
+		}
 	}
 	cleanupPID, err := service.WritePID(cfg.StudioHome)
 	if err != nil {
@@ -222,7 +236,12 @@ func runBridge(args []string) {
 	if cfg.DigestBot.Enabled {
 		digBot = lark.NewCLIClient(cfg.LarkBin, cfg.DigestBot.Profile)
 	}
-	eng := bridge.NewEngine(cfg, st, pc, cmdBot, digBot)
+	var personaAPI bridge.PersonaAPI
+	if pc != nil {
+		personaAPI = pc
+	}
+	eng := bridge.NewEngine(cfg, st, personaAPI, cmdBot, digBot)
+	eng.SetStandaloneRunner(standalone.New(cfg.StudioHome, cfg.EffectiveCodexPool()))
 
 	streamCtx, cancelStreams := context.WithCancel(context.Background())
 	defer cancelStreams()
@@ -271,7 +290,10 @@ func runBridge(args []string) {
 		if len(items) == 0 {
 			return nil
 		}
-		verifier := triage.NewPersonaBatchVerifier(pc, cfg, time.Second)
+		var verifier triage.BatchVerifier
+		if pc != nil {
+			verifier = triage.NewPersonaBatchVerifier(pc, cfg, time.Second)
+		}
 		_, err := triage.NewRunner(cfg, st, digBot, verifier).Run(ctx, items, true)
 		return err
 	}
@@ -396,7 +418,10 @@ func runBridge(args []string) {
 			return nil
 		},
 		SystemHealth: func(ctx context.Context) *digest.SystemDigestHealth {
-			usage := pc.GetUsage(ctx, cfg.PersonaHome)
+			var usage persona.UsageSummary
+			if pc != nil {
+				usage = pc.GetUsage(ctx, cfg.PersonaHome)
+			}
 			fo := models.LoadFailoverState(st)
 			rem, prov := models.PrimaryRemainingQuota(cfg, fo, usage)
 			pool := codexpool.Open(cfg.StudioHome, cfg.EffectiveCodexPool()).Snapshot(time.Now().UTC())
@@ -475,11 +500,39 @@ func runBridge(args []string) {
 		}()
 	}
 
-	_ = st.AddAudit("bridge_start", fmt.Sprintf("双 Bot 桥接引擎与内置定时调度已启动（PID %d）", os.Getpid()))
-	fmt.Printf("Persona Lark Studio Bridge %s 运行中（PID %d，含内置定时调度），等待飞书长连接事件…\n", Version, os.Getpid())
+	// Cross-platform drain marker watcher (enables graceful --drain on Windows without SIGHUP).
+	drainFile := service.DrainMarkerPath(cfg.StudioHome)
+	_ = os.Remove(drainFile)
+	drainTrigger := make(chan struct{}, 1)
+	go func() {
+		tk := time.NewTicker(2 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-streamCtx.Done():
+				return
+			case <-tk.C:
+				if _, err := os.Stat(drainFile); err == nil {
+					_ = os.Remove(drainFile)
+					select {
+					case drainTrigger <- struct{}{}:
+					default:
+					}
+					return
+				}
+			}
+		}
+	}()
 
-	sig := <-sigCh
-	fmt.Printf("收到信号 %s，开始执行 --drain 优雅排空…\n", sig)
+	_ = st.AddAudit("bridge_start", fmt.Sprintf("双 Bot 桥接引擎与内置定时调度已启动（PID %d · mode=%s）", os.Getpid(), execCfg.Mode))
+	fmt.Printf("Persona Lark Studio Bridge %s 运行中（PID %d · mode=%s），等待飞书长连接事件…\n", Version, os.Getpid(), execCfg.Mode)
+
+	select {
+	case sig := <-sigCh:
+		fmt.Printf("收到信号 %s，开始执行 --drain 优雅排空…\n", sig)
+	case <-drainTrigger:
+		fmt.Println("收到跨平台排空标记（bridge.drain），开始执行 --drain 优雅排空…")
+	}
 	cancelStreams()
 	if err := eng.Drain(time.Duration(cfg.DrainTimeoutS) * time.Second); err != nil {
 		fmt.Fprintf(os.Stderr, "排空提示：%v\n", err)
@@ -640,6 +693,36 @@ func runSecondReview(args []string) {
 	printJSON(rep)
 	if err != nil {
 		fatalf("独立异构二审失败：%s", redact.Text(err.Error()))
+	}
+}
+
+func runStandaloneCLI(args []string) {
+	fs := flag.NewFlagSet("standalone-run", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	cwd := fs.String("cwd", ".", "工作区目录")
+	prompt := fs.String("prompt", "", "执行提示词（必填）")
+	readOnly := fs.Bool("readonly", true, "是否强制只读沙箱执行")
+	provider := fs.String("provider", "auto", "引擎选择（auto | codex | agy | claude | codebuddy）")
+	_ = fs.Parse(args)
+
+	if strings.TrimSpace(*prompt) == "" {
+		fatalf("请提供 --prompt 提示词")
+	}
+	cfg, _, _ := loadCore(*home)
+	providers := cfg.EffectiveExecution().StandaloneProviders
+	if p := strings.ToLower(strings.TrimSpace(*provider)); p != "" && p != "auto" {
+		providers = []string{p}
+	}
+	runner := standalone.New(cfg.StudioHome, cfg.EffectiveCodexPool())
+	res, err := runner.Run(context.Background(), standalone.RunRequest{
+		Prompt:    *prompt,
+		CWD:       *cwd,
+		ReadOnly:  *readOnly,
+		Providers: providers,
+	}, nil, nil)
+	printJSON(res)
+	if err != nil {
+		fatalf("独立轻量引擎执行失败：%s", redact.Text(err.Error()))
 	}
 }
 

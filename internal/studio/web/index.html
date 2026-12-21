@@ -377,9 +377,23 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
         <div class="card">
           <h3>配额自动熔断 & 60 分钟防抖驻留守护 <span class="pill pill-ok" id="fo-pill">待机</span></h3>
           <div class="kpi-sub" id="fo-summary" style="margin-bottom:10px">主力配额 ≤ 阈值时自动热切备用引擎并锁定驻留期，防反复横跳；恢复达标后自动回切。</div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
             <button class="btn btn-dark" id="btn-fo-eval">立即检测配额</button>
             <button class="btn" id="btn-fo-recover">手动解除驻留回切</button>
+          </div>
+          <h3 style="margin-top:8px">执行引擎模式 & 长任务跨引擎自动续办 <span class="pill pill-accent" id="exec-handoff-pill">续办 0 次</span></h3>
+          <div class="form-row"><label>执行引擎模式</label><select id="ex-mode">
+            <option value="auto_fallback">auto_fallback · Persona 主力 + 离线热降级（推荐）</option>
+            <option value="standalone">standalone · 31MB 纯独立轻装模式（免 Persona 底座）</option>
+            <option value="persona">persona · 仅使用 Persona Hub</option>
+          </select></div>
+          <div class="form-row"><label>长任务自动续办</label><label><input type="checkbox" id="ex-handoff"> 撞额度/429 时自动打包 git 现场并切备用引擎原地续办</label></div>
+          <div class="form-row"><label>独立模式写权限</label><label><input type="checkbox" id="ex-write"> 允许独立引擎免弹卡直接改工作区（默认关闭，推荐弹卡确认）</label></div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <span style="font-size:12px;color:var(--ink-2)">单任务续办上限</span>
+            <input type="number" id="ex-max" value="2" min="1" max="4" style="width:68px">
+            <button class="btn btn-dark" id="btn-ex-save">保存执行策略</button>
+            <span id="ex-cli-chips" style="font-size:12px;color:var(--ink-3)"></span>
           </div>
         </div>
       </div>
@@ -598,7 +612,11 @@ async function loadOverview() {
     const tasks = d.tasks || [];
     document.getElementById('tasks-pill').textContent = `${tasks.length} 条`;
     document.getElementById('tasks-tbody').innerHTML = tasks.length
-      ? tasks.map(t => `<tr><td><strong>${esc(t.title || t.task_id)}</strong><div class="mono" style="font-size:11px;color:var(--ink-3)">${esc(t.task_id)}</div></td><td class="mono" style="font-size:11.5px">${esc(t.cwd || '-')}</td><td><span class="pill ${t.status==='done'?'pill-ok':(t.status==='error'||t.status==='stopped'?'pill-err':'pill-warn')}">${esc(t.status)}</span></td><td class="mono">${esc((t.updated_at||'').slice(0,19).replace('T',' '))}</td></tr>`).join('')
+      ? tasks.map(t => {
+          const engBadge = t.engine_used ? ` <span class="pill pill-accent">${esc(t.engine_used)}</span>` : '';
+          const hoBadge = t.handoff_count > 0 ? ` <span class="pill pill-warn">↻ 续办×${t.handoff_count}</span>` : '';
+          return `<tr><td><strong>${esc(t.title || t.task_id)}</strong>${engBadge}${hoBadge}<div class="mono" style="font-size:11px;color:var(--ink-3)">${esc(t.task_id)}</div></td><td class="mono" style="font-size:11.5px">${esc(t.cwd || '-')}</td><td><span class="pill ${t.status==='done'?'pill-ok':(t.status==='error'||t.status==='stopped'?'pill-err':'pill-warn')}">${esc(t.status)}</span></td><td class="mono">${esc((t.updated_at||'').slice(0,19).replace('T',' '))}</td></tr>`;
+        }).join('')
       : '<tr><td colspan="4" style="color:var(--ink-3)">当前无飞书派活任务 · 双 Bot 桥接就绪后发消息即在此展示</td></tr>';
 
     const outboxList = d.outbox || [];
@@ -1122,11 +1140,12 @@ document.getElementById('btn-second-review').onclick = async () => {
 
 async function loadHardeningOps() {
   try {
-    const [cp, fo, dg, ar] = await Promise.all([
+    const [cp, fo, dg, ar, ex] = await Promise.all([
       api('/api/codex-pool'),
       api('/api/models/failover'),
       api('/api/digest'),
       api('/api/archive'),
+      api('/api/execution'),
     ]);
     const pool = cp.pool || {};
     document.getElementById('codex-pool-summary').textContent = `已纳管 ${pool.total || 0} 个 Codex 账号：可用 ${pool.healthy || 0} / 冷却中 ${pool.cooling || 0}。`;
@@ -1164,8 +1183,36 @@ async function loadHardeningOps() {
     document.getElementById('arch-tbody').innerHTML = curs.length
       ? curs.map(c => `<tr><td class="mono">${esc(c.safe_id || c.chat_id)}</td><td class="mono">${c.message_count} / ${c.revision_count}</td><td class="mono">${esc((c.last_synced_at||'').slice(0,19).replace('T',' '))}</td></tr>`).join('')
       : '<tr><td colspan="3" style="color:var(--ink-3)">暂无归档游标（配置关注群后自动增量归档）</td></tr>';
+
+    const ec = ex.execution || {};
+    document.getElementById('ex-mode').value = ec.mode || 'auto_fallback';
+    document.getElementById('ex-handoff').checked = ec.auto_handoff !== false;
+    document.getElementById('ex-write').checked = !!ec.standalone_allow_write;
+    document.getElementById('ex-max').value = ec.max_handoffs || 2;
+    document.getElementById('exec-handoff-pill').textContent = `续办 ${ex.total_handoffs || 0} 次`;
+    const provs = ex.standalone_providers || [];
+    document.getElementById('ex-cli-chips').innerHTML = provs.map(p =>
+      `<span class="pill ${p.installed ? 'pill-ok' : 'pill-warn'}" style="margin-right:4px">${esc(p.id)}:${p.installed ? '✓' : '✗'}</span>`
+    ).join('');
   } catch (e) { toast(e.message); }
 }
+
+document.getElementById('btn-ex-save').onclick = async () => {
+  try {
+    const r = await api('/api/execution', {
+      method: 'POST',
+      body: {
+        mode: document.getElementById('ex-mode').value,
+        auto_handoff: document.getElementById('ex-handoff').checked,
+        standalone_allow_write: document.getElementById('ex-write').checked,
+        max_handoffs: Number(document.getElementById('ex-max').value) || 2,
+      }
+    });
+    toast(r.message || '已保存执行策略');
+    loadHardeningOps();
+    loadOverview();
+  } catch (e) { toast(e.message); }
+};
 
 window.resetCodexAccount = async function(id) {
   try {

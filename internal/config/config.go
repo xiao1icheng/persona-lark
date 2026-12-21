@@ -97,6 +97,15 @@ type ArchiveConfig struct {
 	IndexToKB     bool `json:"index_to_kb"`
 }
 
+// ExecutionConfig governs Persona vs Standalone lightweight execution and mid-flight cross-engine task handoff.
+type ExecutionConfig struct {
+	Mode                 string   `json:"mode,omitempty"`                   // persona | auto_fallback | standalone
+	AutoHandoff          bool     `json:"auto_handoff"`                     // auto cross-engine handoff on mid-flight quota/provider errors
+	MaxHandoffs          int      `json:"max_handoffs,omitempty"`           // default 2 (max 4)
+	StandaloneProviders  []string `json:"standalone_providers,omitempty"`   // default ["codex","agy","claude","codebuddy"]
+	StandaloneAllowWrite bool     `json:"standalone_allow_write,omitempty"` // default false (read-only unless confirmed)
+}
+
 // BackupConfig governs scheduled PostgreSQL logical snapshots.
 type BackupConfig struct {
 	Enabled    bool   `json:"enabled"`
@@ -198,6 +207,7 @@ type Config struct {
 	Digest        *DigestConfig        `json:"digest,omitempty"`
 	CodexPool     *CodexPoolConfig     `json:"codex_pool,omitempty"`
 	Archive       *ArchiveConfig       `json:"archive,omitempty"`
+	Execution     *ExecutionConfig     `json:"execution,omitempty"`
 	Backup        BackupConfig         `json:"backup"`
 	Notifications *NotificationsConfig `json:"notifications,omitempty"`
 
@@ -292,6 +302,7 @@ func Default(studioHome string) *Config {
 		Digest:    DefaultDigest(),
 		CodexPool: DefaultCodexPool(),
 		Archive:   DefaultArchive(),
+		Execution: DefaultExecution(),
 		Backup: BackupConfig{
 			Enabled:   true,
 			Schedule:  "03:30",
@@ -464,6 +475,41 @@ func (c *Config) EffectiveArchive() ArchiveConfig {
 		a.RetentionDays = def.RetentionDays
 	}
 	return a
+}
+
+// DefaultExecution returns safe defaults: auto-fallback to standalone CLI when Persona is offline + mid-flight handoff enabled.
+func DefaultExecution() *ExecutionConfig {
+	return &ExecutionConfig{
+		Mode:                 "auto_fallback",
+		AutoHandoff:          true,
+		MaxHandoffs:          2,
+		StandaloneProviders:  []string{"codex", "agy", "claude", "codebuddy"},
+		StandaloneAllowWrite: false,
+	}
+}
+
+// EffectiveExecution resolves execution mode, handoff limits, and standalone provider order safely.
+func (c *Config) EffectiveExecution() ExecutionConfig {
+	def := *DefaultExecution()
+	if c == nil || c.Execution == nil {
+		return def
+	}
+	e := *c.Execution
+	switch strings.ToLower(strings.TrimSpace(e.Mode)) {
+	case "persona", "auto_fallback", "standalone":
+		e.Mode = strings.ToLower(strings.TrimSpace(e.Mode))
+	default:
+		e.Mode = def.Mode
+	}
+	if e.MaxHandoffs <= 0 {
+		e.MaxHandoffs = def.MaxHandoffs
+	} else if e.MaxHandoffs > 4 {
+		e.MaxHandoffs = 4
+	}
+	if len(e.StandaloneProviders) == 0 {
+		e.StandaloneProviders = append([]string(nil), def.StandaloneProviders...)
+	}
+	return e
 }
 
 // Load reads config.json, creating defaults when absent.

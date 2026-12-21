@@ -121,6 +121,7 @@ type Engine struct {
 	cfg        *config.Config
 	store      *store.Store
 	persona    PersonaAPI
+	standalone StandaloneExecutor
 	commandBot Messenger
 	digestBot  Messenger // read-only lane for digests/alerts; falls back to commandBot only when digestBot is nil
 
@@ -160,6 +161,20 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 		cancels:      map[string]context.CancelFunc{},
 		pendingQ:     map[string]*pendingQuestion{},
 	}
+}
+
+// SetStandaloneRunner attaches the zero-Persona lightweight CLI runner used for standalone mode
+// and automatic hot-fallback when Persona Hub is offline or exhausted.
+func (e *Engine) SetStandaloneRunner(r StandaloneExecutor) {
+	e.mu.Lock()
+	e.standalone = r
+	e.mu.Unlock()
+}
+
+func (e *Engine) standaloneRunner() StandaloneExecutor {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.standalone
 }
 
 // Status returns live runtime metrics.
@@ -647,6 +662,25 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 
 	rec.Status = "running"
 	rec.QueuePos = 0
+	execCfg := e.cfg.EffectiveExecution()
+
+	// Pure standalone mode or Persona absent -> execute directly via lightweight standalone CLI runner (~30MB footprint).
+	if execCfg.Mode == "standalone" || (e.persona == nil && execCfg.Mode == "auto_fallback") {
+		e.runStandaloneTask(ctx, &rec, prompt, "纯独立轻装模式（免 Persona 底座）")
+		return
+	}
+	if e.persona == nil {
+		rec.Status = "error"
+		rec.LastSummary = "Persona Hub 未连接，且当前执行模式为严格 persona 模式（可在控制台切换为 auto_fallback 或 standalone）"
+		_ = e.store.UpsertTask(rec)
+		e.deliverFinalCard(ctx, rec, rec.LastSummary)
+		return
+	}
+
+	rec.EngineUsed = "persona"
+	if roleHandle != "" {
+		rec.EngineUsed = "persona/@" + strings.TrimPrefix(roleHandle, "@")
+	}
 	rec.CurrentStep = "正在向 Persona 主脑派发任务"
 	rec.LastActivityAt = e.now()
 	_ = e.store.UpsertTask(rec)
@@ -663,6 +697,19 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 		err = e.persona.SendMessage(ctx, rec.PersonaMachineID, rec.PersonaSessionID, prompt, clientMsgID)
 	}
 	if err != nil {
+		// Automatic hot-fallback to standalone CLI runner when Persona Hub is unreachable/overloaded.
+		isQuota, qReason := IsRecoverableQuotaOrProviderError("error", "", err)
+		if e.standaloneRunner() != nil && execCfg.Mode == "auto_fallback" && (IsPersonaUnavailableError(err) || isQuota) {
+			reason := "Persona 暂不可用，已自动无缝降级至独立轻量引擎兜底"
+			if qReason != "" {
+				reason = qReason + "，已自动降级至独立轻量引擎兜底"
+			}
+			rec.HandoffCount++
+			rec.HandoffHistory = append(rec.HandoffHistory, fmt.Sprintf("%s %s", e.now().Format("15:04:05"), reason))
+			_ = e.store.AddAudit("standalone_fallback", fmt.Sprintf("任务 %s 触发热降级：%s", rec.TaskID, reason))
+			e.runStandaloneTask(ctx, &rec, prompt, reason)
+			return
+		}
 		rec.Status = "error"
 		rec.LastSummary = redact.Text(err.Error())
 		_ = e.store.UpsertTask(rec)
@@ -799,6 +846,48 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 					lastText = recovered
 				}
 			}
+
+			// Mid-flight cross-engine auto-handoff when Persona hits quota/rate-limit/provider outage.
+			if isQuotaErr, errReason := IsRecoverableQuotaOrProviderError(status, lastText, nil); isQuotaErr && execCfg.AutoHandoff && rec.HandoffCount < execCfg.MaxHandoffs {
+				nextRole := SelectAlternateRole(roleHandle, rec.HandoffCount)
+				rec.HandoffCount++
+				entry := fmt.Sprintf("%s %s → 切换 @%s 原地续办", e.now().Format("15:04:05"), errReason, nextRole)
+				rec.HandoffHistory = append(rec.HandoffHistory, entry)
+				handoffPrompt := BuildHandoffPacket(ctx, rec, prompt, lastText, errReason, nextRole)
+
+				stepMsg := fmt.Sprintf("检测到 %s，已自动封装现场进度并切至备用引擎 @%s 原地续办（第 %d/%d 次）",
+					errReason, nextRole, rec.HandoffCount, execCfg.MaxHandoffs)
+				rec.CurrentStep = stepMsg
+				rec.Role = nextRole
+				rec.EngineUsed = "persona/@" + nextRole
+				_ = e.store.UpsertTask(rec)
+				e.touchTaskActivity(rec.TaskID, stepMsg)
+				e.patchProgress(ctx, rec, stepMsg, "")
+				_ = e.store.AddAudit("task_handoff", fmt.Sprintf("任务 %s 触发自动跨引擎续办：%s", rec.TaskID, entry))
+
+				nextCID := "pls-ho-" + shortHex(5)
+				newMid, newSid, hoErr := e.startPersonaForRole(ctx, handoffPrompt, nextCID, nextRole)
+				if hoErr == nil && newSid != "" {
+					rec.PersonaMachineID = newMid
+					rec.PersonaSessionID = newSid
+					roleHandle = nextRole
+					clientMsgID = nextCID
+					wasNew = true
+					lastSeq = 0
+					lastText = ""
+					sawWorking = false
+					startedAt = time.Now()
+					seenItems = map[string]bool{}
+					_ = e.store.UpsertTask(rec)
+					continue
+				}
+				// If Persona itself cannot accept the handoff, seamlessly finish via standalone CLI runner!
+				if e.standaloneRunner() != nil && execCfg.Mode != "persona" {
+					e.runStandaloneTask(ctx, &rec, handoffPrompt, errReason+"，已切换独立轻量引擎续办")
+					return
+				}
+			}
+
 			if status == "error" && lastText == "" {
 				rec.Status = "error"
 				rec.LastSummary = "Persona 执行结束但返回异常状态"
@@ -810,8 +899,8 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 				rec.LastSummary = redact.Text(lastText)
 			}
 			e.deliverFinalCardWithNotify(ctx, rec, rec.LastSummary, hadInteraction)
-			_ = e.store.UpsertTask(rec)
 			_ = e.store.AddAudit("task_done", fmt.Sprintf("完成任务 %s (%s)", rec.TaskID, rec.Title))
+			_ = e.store.UpsertTask(rec)
 			return
 		}
 
@@ -995,7 +1084,8 @@ func (e *Engine) askOwner(ctx context.Context, rec store.TaskRecord, title, tpl,
 			return ans, true, false
 		case <-ticker.C:
 			// Detect if the owner answered directly in Persona desktop/mobile client instead of Lark.
-			if !strings.HasPrefix(qid, "plan:") {
+			// Skip when running in zero-Persona standalone mode or for local standalone ("sa-") approval cards.
+			if e.persona != nil && !strings.HasPrefix(qid, "plan:") && !strings.HasPrefix(qid, "sa-") {
 				if ixList, err := e.persona.ListInteractions(ctx); err == nil {
 					stillPending := false
 					for _, ix := range ixList {
@@ -1024,6 +1114,9 @@ func (e *Engine) askOwner(ctx context.Context, rec store.TaskRecord, title, tpl,
 }
 
 func (e *Engine) resolveDetachedAnswer(ctx context.Context, qid, ans string) {
+	if e.persona == nil || strings.HasPrefix(qid, "sa-") {
+		return
+	}
 	if strings.HasPrefix(qid, "plan:") {
 		planID := strings.TrimPrefix(qid, "plan:")
 		if strings.HasPrefix(ans, "确认启动") {

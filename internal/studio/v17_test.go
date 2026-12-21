@@ -145,4 +145,20 @@ func TestV17HardeningEndpoints(t *testing.T) {
 	if wSR.Code != http.StatusOK || !bytes.Contains(wSR.Body.Bytes(), []byte(`"skipped_by_tier":true`)) {
 		t.Fatalf("second-review S-tier failed: %d %s", wSR.Code, wSR.Body.String())
 	}
+
+	// 6. v1.8 execution policy GET + POST + invalid mode rejection.
+	wExGet := do(http.MethodGet, "/api/execution", nil)
+	if wExGet.Code != http.StatusOK || !bytes.Contains(wExGet.Body.Bytes(), []byte(`"standalone_providers"`)) {
+		t.Fatalf("execution GET failed: %d %s", wExGet.Code, wExGet.Body.String())
+	}
+	wExBad := do(http.MethodPost, "/api/execution", map[string]any{"mode": "invalid_mode"})
+	if wExBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid execution mode, got %d", wExBad.Code)
+	}
+	wExSave := do(http.MethodPost, "/api/execution", map[string]any{
+		"mode": "standalone", "auto_handoff": true, "max_handoffs": 3, "standalone_allow_write": false,
+	})
+	if wExSave.Code != http.StatusOK || !bytes.Contains(wExSave.Body.Bytes(), []byte(`"mode":"standalone"`)) {
+		t.Fatalf("execution POST save failed: %d %s", wExSave.Code, wExSave.Body.String())
+	}
 }

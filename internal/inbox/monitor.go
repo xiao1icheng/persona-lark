@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
@@ -164,7 +163,7 @@ func Open(ctx context.Context, home, profile string) (*Monitor, error) {
 	if err != nil {
 		return nil, err
 	}
-	if syscall.Flock(int(f.Fd()), syscall.LOCK_NB|syscall.LOCK_EX) != nil {
+	if tryLockExclusive(f) != nil {
 		f.Close()
 		return nil, errors.New("私聊监控已在运行")
 	}

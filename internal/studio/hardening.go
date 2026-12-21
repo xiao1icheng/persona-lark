@@ -21,6 +21,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
 	"github.com/xiao1icheng/persona-lark-studio/internal/scheduler"
 	"github.com/xiao1icheng/persona-lark-studio/internal/secondreview"
+	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
 )
 
 func (s *Server) buildDigestDeps(ctx context.Context, cfg *config.Config, pc *persona.Client) scheduler.DigestDeps {
@@ -552,4 +553,84 @@ func (s *Server) handleSecondReview(w http.ResponseWriter, r *http.Request) {
 	_ = s.store.AddAudit("second_review", fmt.Sprintf("独立异构二审完成（%s / 档位=%s / 引擎=%s / 发现=%d）",
 		rep.Verdict, rep.DiffReport.Tier, rep.ProviderUsed, len(rep.Findings)))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "report": rep})
+}
+
+func (s *Server) handleExecution(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		s.mu.Lock()
+		execCfg := s.cfg.EffectiveExecution()
+		s.mu.Unlock()
+		totalHandoffs := 0
+		for _, t := range s.store.ListTasks(100) {
+			totalHandoffs += t.HandoffCount
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                   true,
+			"execution":            execCfg,
+			"standalone_providers": standalone.ProbeProviders(),
+			"total_handoffs":       totalHandoffs,
+		})
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET or POST required"})
+		return
+	}
+	var req struct {
+		Mode                 string   `json:"mode"`
+		AutoHandoff          *bool    `json:"auto_handoff"`
+		MaxHandoffs          int      `json:"max_handoffs"`
+		StandaloneProviders  []string `json:"standalone_providers"`
+		StandaloneAllowWrite *bool    `json:"standalone_allow_write"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	s.mu.Lock()
+	next := *s.cfg
+	ec := next.EffectiveExecution()
+	if m := strings.ToLower(strings.TrimSpace(req.Mode)); m != "" {
+		if m != "persona" && m != "auto_fallback" && m != "standalone" {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "不支持的执行模式（仅支持 persona / auto_fallback / standalone）"})
+			return
+		}
+		ec.Mode = m
+	}
+	if req.AutoHandoff != nil {
+		ec.AutoHandoff = *req.AutoHandoff
+	}
+	if req.MaxHandoffs > 0 {
+		if req.MaxHandoffs > 4 {
+			req.MaxHandoffs = 4
+		}
+		ec.MaxHandoffs = req.MaxHandoffs
+	}
+	if len(req.StandaloneProviders) > 0 {
+		var clean []string
+		for _, p := range req.StandaloneProviders {
+			p = strings.ToLower(strings.TrimSpace(p))
+			if p == "codex" || p == "agy" || p == "claude" || p == "codebuddy" {
+				clean = append(clean, p)
+			}
+		}
+		if len(clean) > 0 {
+			ec.StandaloneProviders = clean
+		}
+	}
+	if req.StandaloneAllowWrite != nil {
+		ec.StandaloneAllowWrite = *req.StandaloneAllowWrite
+	}
+	next.Execution = &ec
+	bak, err := config.Save(&next)
+	if err != nil {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	*s.cfg = next
+	s.mu.Unlock()
+	_ = s.store.AddAudit("execution_save", fmt.Sprintf("更新执行模式与续办策略（mode=%s / auto_handoff=%v / max=%d）", ec.Mode, ec.AutoHandoff, ec.MaxHandoffs))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存执行引擎与自动续办策略", "backup": bak, "execution": ec})
 }

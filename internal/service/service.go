@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
@@ -18,6 +17,7 @@ import (
 const (
 	MacBridgeLabel   = "com.persona-lark-studio.bridge"
 	LinuxBridgeUnit  = "persona-lark-studio-bridge.service"
+	WinBridgeTask    = "PersonaLarkStudioBridge"
 	MacBackupLabel   = "com.persona-lark-studio.backup"
 	LinuxBackupTimer = "persona-lark-studio-backup.timer"
 )
@@ -144,8 +144,23 @@ func Install(ctx context.Context, binPath, studioHome string) (string, error) {
 			return unitPath, fmt.Errorf("systemctl enable 失败：%v (%s)", err, strings.TrimSpace(string(out)))
 		}
 		return unitPath, nil
+	case "windows":
+		launcher := filepath.Join(studioHome, "start-bridge.cmd")
+		script := fmt.Sprintf("@echo off\r\nset PERSONA_LARK_STUDIO_HOME=%s\r\n\"%s\" bridge --home \"%s\" >> \"%s\" 2>> \"%s\"\r\n",
+			studioHome, binPath, studioHome,
+			filepath.Join(studioHome, "logs", "bridge.out.log"),
+			filepath.Join(studioHome, "logs", "bridge.err.log"))
+		if err := os.WriteFile(launcher, []byte(script), 0o600); err != nil {
+			return "", err
+		}
+		_ = exec.CommandContext(ctx, "schtasks", "/Delete", "/TN", WinBridgeTask, "/F").Run()
+		if out, err := exec.CommandContext(ctx, "schtasks", "/Create", "/TN", WinBridgeTask, "/TR", fmt.Sprintf(`"%s"`, launcher), "/SC", "ONLOGON", "/RL", "LIMITED", "/F").CombinedOutput(); err != nil {
+			return launcher, fmt.Errorf("schtasks 注册失败：%v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		_ = exec.CommandContext(ctx, "schtasks", "/Run", "/TN", WinBridgeTask).Run()
+		return launcher, nil
 	default:
-		return "", fmt.Errorf("当前系统 %s 暂未启用原生服务注册（Windows 请使用 Phase 2 WSL2 引导模式）", runtime.GOOS)
+		return "", fmt.Errorf("当前系统 %s 暂未启用原生服务注册", runtime.GOOS)
 	}
 }
 
@@ -166,12 +181,22 @@ func Uninstall(ctx context.Context) error {
 		_ = os.Remove(filepath.Join(home, ".config", "systemd", "user", LinuxBridgeUnit))
 		_ = exec.CommandContext(ctx, "systemctl", "--user", "daemon-reload").Run()
 		return nil
+	case "windows":
+		_ = exec.CommandContext(ctx, "schtasks", "/End", "/TN", WinBridgeTask).Run()
+		_ = exec.CommandContext(ctx, "schtasks", "/Delete", "/TN", WinBridgeTask, "/F").Run()
+		return nil
 	default:
 		return nil
 	}
 }
 
-// TriggerDrain signals the running bridge daemon via SIGHUP/SIGTERM to drain in-flight tasks before restarting.
+// DrainMarkerPath returns the cross-platform graceful drain control file path (used on Windows and as fallback).
+func DrainMarkerPath(studioHome string) string {
+	return filepath.Join(studioHome, "bridge.drain")
+}
+
+// TriggerDrain signals the running bridge daemon via SIGHUP (Unix) or drain marker file (Windows)
+// to drain in-flight tasks before restarting.
 func TriggerDrain(studioHome string) (string, error) {
 	pidPath := filepath.Join(studioHome, "bridge.pid")
 	b, err := os.ReadFile(pidPath)
@@ -182,11 +207,16 @@ func TriggerDrain(studioHome string) (string, error) {
 	if err != nil || pid <= 0 {
 		return "bridge.pid 内容无效", nil
 	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return "", err
+	if runtime.GOOS == "windows" {
+		if !isPIDAlive(pid) {
+			return fmt.Sprintf("进程 PID %d 未响应（可能已停止）", pid), nil
+		}
+		if err := os.WriteFile(DrainMarkerPath(studioHome), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("已向 Windows 桥接进程 PID %d 写入平滑排空信号（--drain）", pid), nil
 	}
-	if err := proc.Signal(syscall.SIGHUP); err != nil {
+	if err := signalDrainPID(pid); err != nil {
 		return fmt.Sprintf("进程 PID %d 未响应（可能已停止）", pid), nil
 	}
 	return fmt.Sprintf("已向桥接进程 PID %d 发送平滑排空信号（--drain），将在在途任务完成后优雅重载", pid), nil
@@ -195,8 +225,11 @@ func TriggerDrain(studioHome string) (string, error) {
 // ProbeAll checks the 5-service logical topology for the dashboard.
 func ProbeAll(ctx context.Context, cfg *config.Config, personaOnline bool) []ServiceStatus {
 	mgr := "systemd"
-	if runtime.GOOS == "darwin" {
+	switch runtime.GOOS {
+	case "darwin":
 		mgr = "launchd"
+	case "windows":
+		mgr = "schtasks"
 	}
 	bridgePID := readAlivePID(filepath.Join(cfg.StudioHome, "bridge.pid"))
 	bridgeInstalled := isBridgeUnitInstalled()
@@ -239,6 +272,9 @@ func isBridgeUnitInstalled() bool {
 		_, err = os.Stat(filepath.Join(home, "Library", "LaunchAgents", MacBridgeLabel+".plist"))
 		return err == nil
 	}
+	if runtime.GOOS == "windows" {
+		return exec.Command("schtasks", "/Query", "/TN", WinBridgeTask).Run() == nil
+	}
 	_, err = os.Stat(filepath.Join(home, ".config", "systemd", "user", LinuxBridgeUnit))
 	return err == nil
 }
@@ -252,11 +288,7 @@ func readAlivePID(pidPath string) int {
 	if err != nil || pid <= 0 {
 		return 0
 	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return 0
-	}
-	if err := proc.Signal(syscall.Signal(0)); err != nil {
+	if !isPIDAlive(pid) {
 		return 0
 	}
 	return pid

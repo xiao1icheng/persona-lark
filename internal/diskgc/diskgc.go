@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -20,9 +19,13 @@ const (
 // Protected top-level names inside studioHome that disk GC must NEVER touch.
 var protectedTopNames = map[string]bool{
 	"secrets":           true,
-	"config.json":       true,
-	"state.json":        true,
-	"inbox.json":        true,
+	"config.json":          true,
+	"state.json":           true,
+	"state.json.lock":      true,
+	"codex-pool.json":      true,
+	"codex-pool.json.lock": true,
+	"archive":              true,
+	"inbox.json":           true,
 	"inbox.json.lock":   true,
 	"style_memory.json": true,
 	"todos.json":        true,
@@ -195,16 +198,14 @@ func Run(studioHome string, maxAgeDays int, apply bool) (Report, error) {
 
 // CheckWatermark inspects free disk space on the volume hosting path.
 func CheckWatermark(path string) Watermark {
-	var st syscall.Statfs_t
 	target := path
 	if _, err := os.Stat(target); err != nil {
 		target = filepath.Dir(target)
 	}
-	if err := syscall.Statfs(target, &st); err != nil {
+	freeBytes, totalBytes, ok := diskSpaceBytes(target)
+	if !ok {
 		return Watermark{Level: "unknown"}
 	}
-	freeBytes := float64(st.Bavail) * float64(st.Bsize)
-	totalBytes := float64(st.Blocks) * float64(st.Bsize)
 	const gib = 1024 * 1024 * 1024
 	freeG := freeBytes / gib
 	totalG := totalBytes / gib

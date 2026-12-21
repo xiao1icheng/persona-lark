@@ -34,6 +34,9 @@ type TaskRecord struct {
 	PlanDone         int       `json:"plan_done,omitempty"`
 	PersonaMachineID string    `json:"persona_machine_id,omitempty"`
 	PersonaSessionID string    `json:"persona_session_id,omitempty"`
+	EngineUsed       string    `json:"engine_used,omitempty"`
+	HandoffCount     int       `json:"handoff_count,omitempty"`
+	HandoffHistory   []string  `json:"handoff_history,omitempty"`
 	Status           string    `json:"status"` // queued | running | waiting | done | error | stopped | drained | interrupted
 	LastSummary      string    `json:"last_summary,omitempty"`
 	LastActivityAt   time.Time `json:"last_activity_at,omitempty"`

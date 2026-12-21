@@ -1,0 +1,292 @@
+// Author: xiaolicheng
+package bridge
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
+	"github.com/xiao1icheng/persona-lark-studio/internal/store"
+)
+
+// StandaloneExecutor abstracts the lightweight zero-Persona CLI runner for automatic fallback & standalone mode.
+type StandaloneExecutor interface {
+	Run(ctx context.Context, req standalone.RunRequest, onChunk func(string), onStep func(string)) (standalone.RunResult, error)
+}
+
+// IsRecoverableQuotaOrProviderError identifies mid-flight quota/rate-limit/provider outage failures
+// that warrant automatic cross-engine handoff (never matching owner cancels or normal responses).
+func IsRecoverableQuotaOrProviderError(status, text string, err error) (bool, string) {
+	var hay strings.Builder
+	if err != nil {
+		hay.WriteString(err.Error())
+		hay.WriteByte(' ')
+	}
+	// Only inspect assistant text when status is error or text is short diagnostic output (< 900 chars)
+	// so normal long answers discussing "429" or "rate limit" never trigger false handoffs!
+	if status == "error" || len(text) < 900 {
+		hay.WriteString(text)
+	}
+	low := strings.ToLower(hay.String())
+	if strings.TrimSpace(low) == "" {
+		return false, ""
+	}
+	patterns := []struct {
+		kw     string
+		reason string
+	}{
+		{"429", "上游返回 429 限流/配额耗尽"},
+		{"rate limit", "上游触发速率限制（rate limit）"},
+		{"rate_limit", "上游触发速率限制（rate_limit）"},
+		{"insufficient_quota", "模型配额不足（insufficient_quota）"},
+		{"quota exceeded", "模型配额已耗尽（quota exceeded）"},
+		{"usage limit", "账号触发用量上限（usage limit）"},
+		{"credit balance", "模型额度不足"},
+		{"额度不足", "模型配额不足"},
+		{"配额已用完", "模型配额已用完"},
+		{"配额耗尽", "模型配额耗尽"},
+		{"overloaded", "上游模型过载（overloaded）"},
+		{"503", "上游服务暂不可用（503）"},
+		{"502", "上游网关错误（502）"},
+		{"504", "上游网关超时（504）"},
+		{"capacity limit", "上游算力容量受限"},
+		{"model unavailable", "目标模型暂不可用"},
+	}
+	for _, p := range patterns {
+		if strings.Contains(low, p.kw) {
+			return true, p.reason
+		}
+	}
+	return false, ""
+}
+
+// IsPersonaUnavailableError returns true when Persona Hub itself is unreachable or offline.
+func IsPersonaUnavailableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"connection refused", "dial tcp", "no such host", "eof",
+		"timeout", "deadline exceeded", "502", "503", "504",
+		"persona unavailable", "hub offline",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// SelectAlternateRole picks the heterogeneous backup role handle for cross-engine continuation.
+func SelectAlternateRole(currentRole string, attempt int) string {
+	r := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(currentRole), "@"))
+	switch r {
+	case "dev1", "dev2":
+		return "dev3"
+	case "dev3", "dev4":
+		return "dev1"
+	case "review1":
+		return "review2"
+	case "review2":
+		return "review1"
+	case "pm", "design":
+		return "fast"
+	case "fast":
+		return "dev3"
+	default:
+		if attempt%2 == 1 {
+			return "dev1"
+		}
+		return "dev3"
+	}
+}
+
+type gitWorkspaceFact struct {
+	IsGit    bool
+	Branch   string
+	Status   string
+	DiffStat string
+}
+
+func probeGitFact(ctx context.Context, cwd string) gitWorkspaceFact {
+	if strings.TrimSpace(cwd) == "" {
+		return gitWorkspaceFact{}
+	}
+	gctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+
+	run := func(args ...string) (string, bool) {
+		out, err := exec.CommandContext(gctx, "git", append([]string{"-C", cwd}, args...)...).Output()
+		if err != nil {
+			return "", false
+		}
+		return strings.TrimSpace(string(out)), true
+	}
+	branch, ok := run("rev-parse", "--abbrev-ref", "HEAD")
+	if !ok {
+		return gitWorkspaceFact{}
+	}
+	st, _ := run("status", "--short")
+	ds, _ := run("diff", "--stat")
+	return gitWorkspaceFact{
+		IsGit:    true,
+		Branch:   branch,
+		Status:   clipLines(st, 25),
+		DiffStat: clipLines(ds, 18),
+	}
+}
+
+func clipLines(s string, maxLines int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) <= maxLines {
+		return s
+	}
+	return strings.Join(lines[:maxLines], "\n") + fmt.Sprintf("\n…（共 %d 行，已截断）", len(lines))
+}
+
+func clipRunes(s string, maxRunes int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= maxRunes {
+		return strings.TrimSpace(s)
+	}
+	return string(r[:maxRunes]) + "…"
+}
+
+// BuildHandoffPacket constructs a factual, redacted continuation brief from real workspace state
+// and prior verified progress (never passing noisy raw CLI logs).
+func BuildHandoffPacket(ctx context.Context, rec store.TaskRecord, origPrompt, lastSummary, reason, nextRole string) string {
+	var sb strings.Builder
+	sb.WriteString("【跨引擎原地续办交接包（Auto Handoff）】\n")
+	fmt.Fprintf(&sb, "- 任务编号：%s\n", rec.TaskID)
+	fmt.Fprintf(&sb, "- 交接原因：%s（第 %d 次自动续办，目标接手角色：`@%s`）\n", redact.Text(reason), rec.HandoffCount, nextRole)
+	if rec.CWD != "" {
+		fmt.Fprintf(&sb, "- 工作区目录：`%s`\n", rec.CWD)
+	}
+	if rec.PlanTotal > 0 {
+		fmt.Fprintf(&sb, "- 已知计划进度：%d / %d\n", rec.PlanDone, rec.PlanTotal)
+	}
+	sb.WriteString("\n### 原始用户目标\n")
+	sb.WriteString(clipRunes(redact.Text(origPrompt), 1800))
+	sb.WriteString("\n")
+
+	if gf := probeGitFact(ctx, rec.CWD); gf.IsGit {
+		sb.WriteString("\n### 磁盘工作区实时状态（只读 git 实况）\n")
+		fmt.Fprintf(&sb, "- 当前分支：`%s`\n", gf.Branch)
+		if gf.Status != "" {
+			sb.WriteString("```text\n" + redact.Text(gf.Status) + "\n```\n")
+		} else {
+			sb.WriteString("- 工作区当前无未提交改动。\n")
+		}
+		if gf.DiffStat != "" {
+			sb.WriteString("```text\n" + redact.Text(gf.DiffStat) + "\n```\n")
+		}
+	}
+
+	if strings.TrimSpace(lastSummary) != "" {
+		sb.WriteString("\n### 上一引擎中断前的阶段性输出摘要\n")
+		sb.WriteString(clipRunes(redact.Text(lastSummary), 1200))
+		sb.WriteString("\n")
+	}
+
+	sb.WriteString("\n### 交接执行红线\n")
+	sb.WriteString("1. 先基于磁盘现状核对已完成部分，**切勿重复执行已完成步骤**，直接接着未完成部分收尾。\n")
+	sb.WriteString("2. 严禁在未经负责人明确审批的情况下执行不可逆操作（对外发消息、合入主干、触发生产部署、删库/删数据）。\n")
+	sb.WriteString("3. 完成后给出简洁结论、改动清单与验证结果。\n")
+	return sb.String()
+}
+
+// runStandaloneTask executes a task directly via the zero-Persona lightweight CLI runner,
+// enforcing read-only safety by default unless the owner explicitly confirms workspace execution.
+func (e *Engine) runStandaloneTask(ctx context.Context, rec *store.TaskRecord, prompt, notice string) {
+	runner := e.standaloneRunner()
+	if runner == nil {
+		rec.Status = "error"
+		rec.LastSummary = "独立轻量引擎未挂载，且 Persona 不可用"
+		_ = e.store.UpsertTask(*rec)
+		e.deliverFinalCard(ctx, *rec, rec.LastSummary)
+		return
+	}
+
+	execCfg := e.cfg.EffectiveExecution()
+	readOnly := rec.ReadOnly || !execCfg.StandaloneAllowWrite
+	hadInteraction := false
+
+	// Safety gate: if prompt has write intent and standalone write is not pre-allowed, ask owner via Card 2.0.
+	if readOnly && !rec.ReadOnly && standalone.HasWriteIntent(prompt) && e.commandBot != nil {
+		hadInteraction = true
+		opts := []string{"仅只读分析（推荐）", "允许当前工作区执行", "取消任务"}
+		qid := "sa-" + shortHex(5)
+		askBody := fmt.Sprintf("当前由**独立轻量引擎**接单（%s），检测到请求可能涉及修改文件或执行命令。\n\n请选择执行权限：", notice)
+		ans, ok, _ := e.askOwner(ctx, *rec, "独立轻量引擎权限确认", "orange", qid, askBody, "", opts)
+		if !ok || strings.Contains(ans, "取消") {
+			rec.Status = "stopped"
+			rec.LastSummary = "已取消独立轻量引擎执行（等待 Persona 恢复或手动重试）。"
+			_ = e.store.UpsertTask(*rec)
+			e.deliverFinalCardWithNotify(ctx, *rec, rec.LastSummary, true)
+			return
+		}
+		if strings.Contains(ans, "允许当前工作区执行") {
+			readOnly = false
+		}
+	}
+
+	rec.Status = "running"
+	rec.EngineUsed = "standalone"
+	rec.CurrentStep = notice
+	_ = e.store.UpsertTask(*rec)
+	e.touchTaskActivity(rec.TaskID, notice)
+	e.patchProgress(ctx, *rec, notice, "")
+
+	streamer, setStep := e.newProgressStreamer(ctx, rec)
+	res, err := runner.Run(ctx, standalone.RunRequest{
+		Prompt:    prompt,
+		CWD:       rec.CWD,
+		ReadOnly:  readOnly,
+		Providers: execCfg.StandaloneProviders,
+		Timeout:   time.Duration(e.cfg.TurnTimeoutS) * time.Second,
+	}, func(chunk string) {
+		e.touchTaskActivity(rec.TaskID, "独立引擎生成中")
+		_ = streamer.Add(chunk)
+	}, func(step string) {
+		e.touchTaskActivity(rec.TaskID, step)
+		setStep(step)
+	})
+	_ = streamer.Flush()
+
+	if err != nil {
+		if latest, ok := e.store.GetTask(rec.TaskID); ok && latest.Status == "stopped" {
+			return
+		}
+		rec.Status = "error"
+		rec.LastSummary = fmt.Sprintf("独立轻量引擎执行失败：%s", redact.Text(err.Error()))
+		_ = e.store.AddAudit("standalone_error", fmt.Sprintf("独立引擎任务失败 %s：%s", rec.TaskID, redact.Text(err.Error())))
+		_ = e.store.UpsertTask(*rec)
+		e.deliverFinalCardWithNotify(ctx, *rec, rec.LastSummary, hadInteraction)
+		return
+	}
+
+	engineTag := "standalone/" + res.ProviderUsed
+	if res.AccountUsed != "" {
+		engineTag += "/" + res.AccountUsed
+	}
+	rec.EngineUsed = engineTag
+	rec.Status = "done"
+	modeNote := "只读模式"
+	if !readOnly {
+		modeNote = "工作区执行模式"
+	}
+	rec.LastSummary = fmt.Sprintf("%s\n\n<font color='grey'>引擎：%s（%s · %.1fs）</font>",
+		res.Output, engineTag, modeNote, float64(res.DurationMS)/1000.0)
+	_ = e.store.AddAudit("standalone_done", fmt.Sprintf("独立轻量引擎完成任务 %s（%s）", rec.TaskID, engineTag))
+	e.deliverFinalCardWithNotify(ctx, *rec, rec.LastSummary, hadInteraction)
+	_ = e.store.UpsertTask(*rec)
+}
