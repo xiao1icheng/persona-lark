@@ -152,7 +152,10 @@ func Run(ctx context.Context, cfg *config.Config, vault *secrets.Vault) Report {
 func SendAcceptanceCard(ctx context.Context, cfg *config.Config, lane, version string) (string, error) {
 	chatID := strings.TrimSpace(cfg.OwnerChatID)
 	if chatID == "" {
-		return "", fmt.Errorf("未配置 owner_chat_id，无法发送验收卡片")
+		chatID = strings.TrimSpace(cfg.OwnerOpenID)
+	}
+	if chatID == "" {
+		return "", fmt.Errorf("未配置 owner_chat_id 或 owner_open_id，无法发送验收卡片")
 	}
 	profile := cfg.CommandBot.Profile
 	label := "指挥 Bot（写通道）"

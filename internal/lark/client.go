@@ -129,13 +129,20 @@ func (c *CLIClient) Ping(ctx context.Context) (string, error) {
 	return "connected", nil
 }
 
-// SendCard sends a Card 2.0 interactive message to chatID and returns message_id.
+func targetFlag(targetID string) string {
+	if strings.HasPrefix(strings.TrimSpace(targetID), "ou_") {
+		return "--user-id"
+	}
+	return "--chat-id"
+}
+
+// SendCard sends a Card 2.0 interactive message to chatID (oc_...) or user open_id (ou_...) and returns message_id.
 func (c *CLIClient) SendCard(ctx context.Context, chatID string, card map[string]any) (string, error) {
 	b, err := json.Marshal(card)
 	if err != nil {
 		return "", err
 	}
-	res, err := c.runJSON(ctx, string(b), "im", "+messages-send", "--as", "bot", "--chat-id", chatID, "--msg-type", "interactive", "--content", "-")
+	res, err := c.runJSON(ctx, string(b), "im", "+messages-send", "--as", "bot", targetFlag(chatID), chatID, "--msg-type", "interactive", "--content", "-")
 	if err != nil {
 		return "", err
 	}
@@ -160,9 +167,9 @@ func (c *CLIClient) ReplyCard(ctx context.Context, messageID string, card map[st
 	return extractMessageID(res), nil
 }
 
-// SendText sends a plain text message to a chat.
+// SendText sends a plain text message to a chat (oc_...) or user open_id (ou_...).
 func (c *CLIClient) SendText(ctx context.Context, chatID, text string) (string, error) {
-	res, err := c.runJSON(ctx, "", "im", "+messages-send", "--as", "bot", "--chat-id", chatID, "--text", text)
+	res, err := c.runJSON(ctx, "", "im", "+messages-send", "--as", "bot", targetFlag(chatID), chatID, "--text", text)
 	if err != nil {
 		return "", err
 	}
@@ -434,8 +441,8 @@ func InitCLIProfile(ctx context.Context, bin, profile, domain, appID, appSecret 
 	runCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, bin,
-		"--profile", profile,
 		"config", "init",
+		"--name", profile,
 		"--app-id", appID,
 		"--app-secret-stdin",
 		"--brand", brand,
