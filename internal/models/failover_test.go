@@ -49,3 +49,27 @@ func TestQuotaFailoverDwellAndHysteresisAntiThrashing(t *testing.T) {
 		t.Fatalf("expected recover to auto, got dec=%+v st=%+v", dec, st)
 	}
 }
+
+func TestSwitchModeClaudePresetAndValidation(t *testing.T) {
+	cfg := config.Default(t.TempDir())
+	if err := SwitchMode(&cfg.Models, "claude"); err != nil {
+		t.Fatalf("SwitchMode(claude) failed: %v", err)
+	}
+	if cfg.Models.Mode != "claude" {
+		t.Fatalf("expected mode=claude, got %q", cfg.Models.Mode)
+	}
+	if drift := CheckDrift(cfg.Models); len(drift) != 0 {
+		t.Fatalf("unexpected drift after SwitchMode(claude): %v", drift)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate() failed with mode=claude: %v", err)
+	}
+	for _, r := range cfg.Models.Roles {
+		if r.Provider != "claude" || r.Model == "" {
+			t.Fatalf("expected every role on claude provider in claude mode, got %+v", r)
+		}
+	}
+	if err := SwitchMode(&cfg.Models, "unknown"); err == nil {
+		t.Fatal("expected invalid mode error")
+	}
+}

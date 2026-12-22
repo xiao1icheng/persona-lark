@@ -157,6 +157,7 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
             <button data-mode="auto">auto 智能</button>
             <button data-mode="agy">agy 优先</button>
             <button data-mode="codex">codex 优先</button>
+            <button data-mode="claude">claude 优先</button>
           </div>
           <button class="btn" id="btn-theme">🌙 炭黑</button>
           <button class="btn" id="btn-drain">↻ 平滑重载 (--drain)</button>
@@ -433,7 +434,7 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
             <button class="btn btn-dark" id="btn-diff-tier">计算风险档位</button>
             <button class="btn btn-accent" id="btn-second-review">独立异构二审</button>
           </div>
-          <div id="dt-out" style="font-size:13px;color:var(--ink-2)">按文件路径、SQL/资金/权限关键字与改动行数确定性分级；支持独立跨模型只读二审（Codex多号池 → AGY → CodeBuddy）。</div>
+          <div id="dt-out" style="font-size:13px;color:var(--ink-2)">按文件路径、SQL/资金/权限关键字与改动行数确定性分级；支持独立跨模型只读二审（Codex多号池 → AGY → Claude → CodeBuddy）。</div>
         </div>
         <div class="card">
           <h3>保守型磁盘 GC 与空间水位巡检 <span class="pill pill-ok" id="gc-level-pill">检测中</span></h3>

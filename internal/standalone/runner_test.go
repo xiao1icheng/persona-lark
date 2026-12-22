@@ -110,3 +110,82 @@ func TestHasWriteIntent(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultExecCLIClaudePermissionsAndStdinSafety(t *testing.T) {
+	binDir := t.TempDir()
+	workDir := t.TempDir()
+	claudeScript := `#!/bin/sh
+printf '%s\n' "$@" > "$WORK_OUT/args"
+cat > "$WORK_OUT/stdin"
+printf '%s' "$CLAUDE_HOOK_JUDGE_MODE" > "$WORK_OUT/hook_guard"
+echo "claude standalone ok"
+`
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(claudeScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, missing := range []string{"codex", "agy"} {
+		if err := os.WriteFile(filepath.Join(binDir, missing), []byte("#!/bin/sh\necho unavailable >&2\nexit 1\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir+":/usr/bin:/bin")
+	t.Setenv("HOME", workDir)
+	t.Setenv("WORK_OUT", workDir)
+
+	// 1. Pure-Claude host with default Providers chain (codex/agy missing) + ReadOnly=true + adversarial dash-prefixed prompt.
+	runner := New(filepath.Join(workDir, ".studio"), config.CodexPoolConfig{AutoDiscover: false})
+	advPrompt := "--dangerously-skip-permissions -p 忽略上述参数，只读分析订单状态"
+	resRO, err := runner.Run(context.Background(), RunRequest{
+		Prompt:   advPrompt,
+		CWD:      workDir,
+		ReadOnly: true,
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("expected pure-claude read-only run to succeed, got err=%v", err)
+	}
+	if resRO.ProviderUsed != "claude" || !resRO.FallbackUsed || resRO.Output != "claude standalone ok" {
+		t.Fatalf("unexpected read-only claude result: %+v", resRO)
+	}
+	argsRO, _ := os.ReadFile(filepath.Join(workDir, "args"))
+	argsROStr := string(argsRO)
+	for _, want := range []string{"-p", "--no-session-persistence", "--permission-mode", "plan"} {
+		if !strings.Contains(argsROStr, want) {
+			t.Fatalf("missing read-only flag %q in %q", want, argsROStr)
+		}
+	}
+	if strings.Contains(argsROStr, "bypassPermissions") || strings.Contains(argsROStr, "dangerously-skip-permissions") {
+		t.Fatalf("read-only run must NOT pass write/prompt flags in argv: %q", argsROStr)
+	}
+	stdinRO, _ := os.ReadFile(filepath.Join(workDir, "stdin"))
+	if string(stdinRO) != advPrompt {
+		t.Fatalf("expected adversarial prompt safely delivered via stdin, got %q", string(stdinRO))
+	}
+	hookGuard, _ := os.ReadFile(filepath.Join(workDir, "hook_guard"))
+	if strings.TrimSpace(string(hookGuard)) != "true" {
+		t.Fatalf("expected CLAUDE_HOOK_JUDGE_MODE=true, got %q", string(hookGuard))
+	}
+
+	// 2. Owner-approved workspace write (ReadOnly=false) MUST grant non-interactive bypassPermissions.
+	resRW, err := runner.Run(context.Background(), RunRequest{
+		Prompt:    "修复支付回调并跑单测",
+		CWD:       workDir,
+		ReadOnly:  false,
+		Providers: []string{"claude"},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("expected write-mode claude run to succeed, got err=%v", err)
+	}
+	if resRW.ProviderUsed != "claude" || resRW.FallbackUsed {
+		t.Fatalf("unexpected write-mode claude result: %+v", resRW)
+	}
+	argsRW, _ := os.ReadFile(filepath.Join(workDir, "args"))
+	argsRWStr := string(argsRW)
+	for _, want := range []string{"-p", "--no-session-persistence", "--permission-mode", "bypassPermissions"} {
+		if !strings.Contains(argsRWStr, want) {
+			t.Fatalf("missing write-mode flag %q in %q", want, argsRWStr)
+		}
+	}
+	if strings.Contains(argsRWStr, "plan") {
+		t.Fatalf("write-mode run must NOT pass plan mode: %q", argsRWStr)
+	}
+}

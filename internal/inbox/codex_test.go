@@ -204,6 +204,7 @@ printf '{"event":"result","result":{"status":"SUCCESS","response":"不该采纳�
 printf '{"is_error":false,"result":"好的，收到，我先跟进一下。","modelUsage":{"glm-5.4[1m]":{"inputTokens":10}}}\n'`,
 			`echo qwen >> "$HOME/trace"; exit 0`,
 		)
+		t.Setenv("STUDIO_INBOX_DRAFTER", "codex,gemini,glm,qwen")
 		p := generate(t.Context(), request("麻烦同步下进展"))
 		if p.Reply != "好的，收到，我先跟进一下。" || !strings.Contains(p.Evidence, "GLM (glm-5.4[1m])") || !strings.Contains(p.Evidence, "由 codex→gemini 降级") {
 			t.Fatalf("unexpected glm fallback: %+v", p)
@@ -234,6 +235,7 @@ printf '{"is_error":false,"result":"wrong provider","modelUsage":{"claude-sonnet
 			`echo qwen >> "$HOME/trace"; cat >/dev/null
 printf '<think>思考过程</think>收到，稍后我看一下回复你。[end of text]\n'`,
 		)
+		t.Setenv("STUDIO_INBOX_DRAFTER", "codex,gemini,glm,qwen")
 		p := generate(t.Context(), request("有空看一眼吗"))
 		if p.Reply != "收到，稍后我看一下回复你。" || !strings.Contains(p.Evidence, "本地 Qwen") || !strings.Contains(p.Evidence, "由 codex→gemini→glm 离线兜底") {
 			t.Fatalf("unexpected qwen fallback: %+v", p)
@@ -318,6 +320,116 @@ esac
 		poolText := string(poolBytes)
 		if !strings.Contains(poolText, `"last_error_kind": "quota"`) || strings.Contains(poolText, `"last_error": "OpenAI Codex v0.179.0`) {
 			t.Fatalf("expected quota classification with banner stripped, got:\n%s", poolText)
+		}
+	})
+}
+
+func TestDrafterPureClaudeZeroGLMAndFiveTierChain(t *testing.T) {
+	// 1. Pure-Claude external user: ONLY claude in PATH, NO codex, NO agy, NO glm-settings.json, NO qwen.gguf!
+	t.Run("pure_claude_auto_zero_glm", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("STUDIO_INBOX_DRAFTER", "auto")
+		t.Setenv("STUDIO_INBOX_CLAUDE_MODEL", "claude-sonnet-4-6")
+		t.Setenv("ANTHROPIC_API_KEY", "mock-anthropic-key-for-unit-test")
+		t.Setenv("HOME", dir)
+		t.Setenv("PATH", dir+":/usr/bin:/bin")
+		script := `#!/bin/sh
+echo "$@" > "$HOME/claude_flags"
+echo "$CLAUDE_HOOK_JUDGE_MODE|$ANTHROPIC_API_KEY" > "$HOME/claude_env"
+cat > "$HOME/claude_in"
+printf '{"is_error":false,"result":"[AUTO: 常规收到回复]\\n好的收到，我稍后看一下。","modelUsage":{"claude-sonnet-4-6":{"inputTokens":12}}}\n'
+`
+		if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := generateWithOpts(t.Context(), request("这个单子帮我看一下"), StylePromptContext{}, RedraftOpts{AllowAuto: true})
+		if p.Reply != "好的收到，我稍后看一下。" || p.ModelTier != "claude" || !p.AutoSafe || p.AutoWhy != "常规收到回复" {
+			t.Fatalf("unexpected pure-claude draft: %+v", p)
+		}
+		if !strings.Contains(p.Evidence, "Claude (claude-sonnet-4-6)") || !strings.Contains(p.Evidence, "由 codex→gemini 降级") {
+			t.Fatalf("unexpected pure-claude evidence: %q", p.Evidence)
+		}
+		flags, _ := os.ReadFile(filepath.Join(dir, "claude_flags"))
+		for _, want := range []string{"-p", "--tools ", "--strict-mcp-config", "--no-session-persistence", "--system-prompt", "--output-format json", "--model claude-sonnet-4-6"} {
+			if !strings.Contains(string(flags), want) {
+				t.Fatalf("claude tier missing flag %q in %s", want, string(flags))
+			}
+		}
+		if strings.Contains(string(flags), "glm-settings.json") {
+			t.Fatalf("native claude tier must NOT require glm-settings.json: %s", string(flags))
+		}
+		envOut, _ := os.ReadFile(filepath.Join(dir, "claude_env"))
+		if strings.TrimSpace(string(envOut)) != "true|mock-anthropic-key-for-unit-test" {
+			t.Fatalf("expected hook guard + ANTHROPIC_API_KEY passthrough, got %q", string(envOut))
+		}
+	})
+
+	// 2. Five-tier auto failover: codex fails -> gemini fails -> native claude fails (quota) -> glm succeeds!
+	t.Run("auto_claude_fail_to_glm", func(t *testing.T) {
+		dir := setupChainEnv(t,
+			`echo codex >> "$HOME/trace"; cat >/dev/null; exit 1`,
+			`echo agy >> "$HOME/trace"; cat >/dev/null; exit 1`,
+			`cat >/dev/null
+case "$*" in
+  *glm-settings.json*)
+    echo glm >> "$HOME/trace"
+    printf '{"is_error":false,"result":"收到，GLM 兜底拟稿。","modelUsage":{"glm-5.4":{"inputTokens":10}}}\n'
+    ;;
+  *)
+    echo claude_native >> "$HOME/trace"
+    printf '{"is_error":true,"result":"rate limit exceeded"}\n'
+    ;;
+esac`,
+			`echo qwen >> "$HOME/trace"; exit 0`,
+		)
+		p := generate(t.Context(), request("麻烦看下进度"))
+		if p.Reply != "收到，GLM 兜底拟稿。" || p.ModelTier != "glm" || !strings.Contains(p.Evidence, "由 codex→gemini→claude 降级") {
+			t.Fatalf("expected claude->glm fallback, got %+v", p)
+		}
+		trace, _ := os.ReadFile(filepath.Join(dir, "trace"))
+		if strings.TrimSpace(string(trace)) != "codex\nagy\nclaude_native\nglm" {
+			t.Fatalf("unexpected 5-tier trace: %q", string(trace))
+		}
+	})
+
+	// 3. Adversarial: native claude explicitly returns SKIP -> MUST halt immediately, never downgrade to glm/qwen!
+	t.Run("claude_explicit_skip_halts_chain", func(t *testing.T) {
+		dir := setupChainEnv(t,
+			`echo codex >> "$HOME/trace"; cat >/dev/null; exit 1`,
+			`echo agy >> "$HOME/trace"; cat >/dev/null; exit 1`,
+			`cat >/dev/null
+case "$*" in
+  *glm-settings.json*) echo glm >> "$HOME/trace"; printf '{"is_error":false,"result":"should not run","modelUsage":{"glm-5.4":{"inputTokens":1}}}\n' ;;
+  *) echo claude_native >> "$HOME/trace"; printf '{"is_error":false,"result":"SKIP","modelUsage":{"claude-sonnet-4-6":{"inputTokens":1}}}\n' ;;
+esac`,
+			`echo qwen >> "$HOME/trace"; echo "should not run"`,
+		)
+		p := generate(t.Context(), request("帮我决定要不要放行"))
+		if p.Reply != "" {
+			t.Fatalf("expected blocked empty reply on claude SKIP, got %+v", p)
+		}
+		trace, _ := os.ReadFile(filepath.Join(dir, "trace"))
+		if strings.TrimSpace(string(trace)) != "codex\nagy\nclaude_native" {
+			t.Fatalf("claude SKIP must halt chain before glm/qwen, got %q", string(trace))
+		}
+	})
+
+	// 4. Adversarial: claude leaks forbidden greeting ("老大") -> rejected cleanly!
+	t.Run("claude_forbidden_greeting_blocked", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("STUDIO_INBOX_DRAFTER", "claude")
+		t.Setenv("HOME", dir)
+		t.Setenv("PATH", dir+":/usr/bin:/bin")
+		script := `#!/bin/sh
+cat >/dev/null
+printf '{"is_error":false,"result":"老大，收到！","modelUsage":{"claude-sonnet-4-6":{"inputTokens":5}}}\n'
+`
+		if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := generate(t.Context(), request("在吗"))
+		if p.Reply != "" {
+			t.Fatalf("forbidden greeting must be blocked, got %+v", p)
 		}
 	})
 }

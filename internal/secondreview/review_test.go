@@ -174,3 +174,79 @@ func TestSecondReviewSurfacesTruncationWarningAndFileManifest(t *testing.T) {
 		t.Fatalf("UTF-8 truncation produced corrupted replacement rune")
 	}
 }
+
+func TestSecondReviewPureClaudeRealCLIRunnerAndAutoFailover(t *testing.T) {
+	repo := initTempGitRepo(t)
+	studioHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "payment", "wallet.go"), []byte("package payment\nfunc Deduct(a int) int { return a - 999 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Auto failover chain reaches claude when codex and agy fail.
+	var tried []string
+	rep, err := Run(context.Background(), Options{
+		RepoDir:    repo,
+		StudioHome: studioHome,
+		Provider:   "auto",
+		PoolCfg:    config.CodexPoolConfig{AutoDiscover: false},
+		ChunkRunner: func(_ context.Context, prov, _, _ string) (string, error) {
+			tried = append(tried, prov)
+			if prov == "codex" || prov == "agy" {
+				return "", errors.New("cli unavailable")
+			}
+			return `{"summary":"Claude 独立二审发现风险","findings":[{"severity":"P0","file":"payment/wallet.go","line":2,"title":"无下限扣减","evidence":"a - 999","suggestion":"检查余额足够"}]}`, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("auto failover to claude failed: %v", err)
+	}
+	if rep.ProviderUsed != "claude" || !rep.FallbackUsed || rep.Verdict != "request_changes" {
+		t.Fatalf("unexpected claude auto failover report: %+v", rep)
+	}
+	if strings.Join(tried, ",") != "codex,agy,claude" {
+		t.Fatalf("unexpected provider chain: %v", tried)
+	}
+
+	// 2. Real defaultCLIChunkRunner with fake claude binary in pure-Claude PATH (no codex/agy/codebuddy).
+	binDir := t.TempDir()
+	outDir := t.TempDir()
+	claudeScript := `#!/bin/sh
+printf '%s\n' "$@" > "$REVIEW_OUT/args"
+cat > "$REVIEW_OUT/stdin"
+printf '%s' "$CLAUDE_HOOK_JUDGE_MODE" > "$REVIEW_OUT/hook"
+printf '{"summary":"Claude 只读复审通过","findings":[]}\n'
+`
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(claudeScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":/usr/bin:/bin")
+	t.Setenv("REVIEW_OUT", outDir)
+
+	realRep, err := Run(context.Background(), Options{
+		RepoDir:    repo,
+		StudioHome: studioHome,
+		Provider:   "claude",
+		PoolCfg:    config.CodexPoolConfig{AutoDiscover: false},
+	})
+	if err != nil {
+		t.Fatalf("real claude second-review failed: %v", err)
+	}
+	if realRep.ProviderUsed != "claude" || realRep.Verdict != "pass" || realRep.ChunksReviewed != 1 {
+		t.Fatalf("unexpected real claude review report: %+v", realRep)
+	}
+	argsBytes, _ := os.ReadFile(filepath.Join(outDir, "args"))
+	argsStr := string(argsBytes)
+	for _, want := range []string{"-p", "--tools", "--strict-mcp-config", "--no-session-persistence", "--output-format", "text"} {
+		if !strings.Contains(argsStr, want) {
+			t.Fatalf("claude review missing flag %q in %q", want, argsStr)
+		}
+	}
+	stdinBytes, _ := os.ReadFile(filepath.Join(outDir, "stdin"))
+	if !strings.Contains(string(stdinBytes), "wallet.go") {
+		t.Fatalf("expected wallet.go diff on claude stdin")
+	}
+	hookBytes, _ := os.ReadFile(filepath.Join(outDir, "hook"))
+	if strings.TrimSpace(string(hookBytes)) != "true" {
+		t.Fatalf("expected CLAUDE_HOOK_JUDGE_MODE=true, got %q", string(hookBytes))
+	}
+}

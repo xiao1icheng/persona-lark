@@ -120,6 +120,10 @@ func TestStudioEndToEndWorkflowsAndNoPlaintextLeak(t *testing.T) {
 	if conf.Code != http.StatusOK {
 		t.Fatalf("confirmed mode switch failed: %d %s", conf.Code, conf.Body.String())
 	}
+	claudeMode := doReq(h, "POST", "/api/models/mode", "127.0.0.1:18770", "http://127.0.0.1:18770", tok, map[string]any{"mode": "claude", "confirmed": true})
+	if claudeMode.Code != http.StatusOK || !strings.Contains(claudeMode.Body.String(), `"provider":"claude"`) {
+		t.Fatalf("confirmed claude mode switch failed: %d %s", claudeMode.Code, claudeMode.Body.String())
+	}
 
 	// Low quota simulation triggers automatic free fallback for second_review
 	sim := doReq(h, "POST", "/api/quota/simulate", "127.0.0.1:18770", "http://127.0.0.1:18770", tok, map[string]any{"remaining_pct": 10})

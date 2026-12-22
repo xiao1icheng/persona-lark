@@ -247,12 +247,14 @@ func defaultExecCLI(ctx context.Context, provider, codexHome string, req RunRequ
 		if _, err := exec.LookPath(bin); err != nil {
 			return "", fmt.Errorf("claude unavailable: %w", err)
 		}
-		args := []string{"-p"}
+		args := []string{"-p", "--no-session-persistence"}
 		if req.ReadOnly {
 			args = append(args, "--permission-mode", "plan")
+		} else {
+			args = append(args, "--permission-mode", "bypassPermissions")
 		}
-		args = append(args, req.Prompt)
 		cmd = exec.CommandContext(ctx, bin, args...)
+		cmd.Stdin = strings.NewReader(req.Prompt)
 		cmd.Env = append(append([]string{}, os.Environ()...), "CLAUDE_HOOK_JUDGE_MODE=true")
 
 	case "codebuddy":

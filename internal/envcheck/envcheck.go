@@ -2,6 +2,7 @@ package envcheck
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
 )
 
 // Item represents one prerequisite check in Wizard Step 1.
@@ -59,7 +61,18 @@ func Run(ctx context.Context, cfg *config.Config) Report {
 	if _, err := os.Stat(personaHubBin); err != nil {
 		personaHubBin = "persona-hub"
 	}
-	standaloneMode := cfg.EffectiveExecution().Mode == "standalone" || runtime.GOOS == "windows"
+	execMode := cfg.EffectiveExecution().Mode
+	var localAI []string
+	for _, p := range standalone.ProbeProviders() {
+		if p.Installed {
+			localAI = append(localAI, p.ID)
+		}
+	}
+	personaOptional := execMode == "standalone" || runtime.GOOS == "windows" || (execMode == "auto_fallback" && len(localAI) > 0)
+	personaOptNote := "独立轻量模式可免装 Persona（本地 CLI 直跑）"
+	if len(localAI) > 0 {
+		personaOptNote = fmt.Sprintf("可选：已检测到本地 AI CLI（%s），免装 Persona 也可直接运行", strings.Join(localAI, ", "))
+	}
 
 	checks := []struct {
 		id, name, bin string
@@ -70,7 +83,7 @@ func Run(ctx context.Context, cfg *config.Config) Report {
 		installWin    string
 		optionalNote  string
 	}{
-		{"persona", "Persona Hub", personaHubBin, []string{"version"}, !standaloneMode, "curl -fsSL https://personaside.com/install.sh | sh", "curl -fsSL https://personaside.com/install.sh | sh", "可选：Windows 默认可走独立轻量引擎（Codex/Claude/AGY），或在 WSL2 中安装 Persona", "独立轻量模式可免装 Persona（本地 CLI 直跑）"},
+		{"persona", "Persona Hub", personaHubBin, []string{"version"}, !personaOptional, "curl -fsSL https://personaside.com/install.sh | sh", "curl -fsSL https://personaside.com/install.sh | sh", "可选：Windows 默认可走独立轻量引擎（Codex/Claude/AGY），或在 WSL2 中安装 Persona", personaOptNote},
 		{"lark-cli", "Lark / 飞书 CLI", cfg.LarkBin, []string{"--version"}, true, "npm i -g @larksuite/lark-cli", "npm i -g @larksuite/lark-cli", "npm i -g @larksuite/lark-cli", ""},
 		{"git", "Git", "git", []string{"--version"}, true, "brew install git", "sudo apt-get install -y git", "winget install -e --id Git.Git", ""},
 		{"node", "Node.js 20+", "node", []string{"--version"}, true, "brew install node@22", "curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs", "winget install -e --id OpenJS.NodeJS.LTS", ""},

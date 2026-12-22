@@ -82,7 +82,7 @@ type RoleModel struct {
 
 // ModelRoutingConfig is the single source of truth for multi-model orchestration and fallback.
 type ModelRoutingConfig struct {
-	Mode                string      `json:"mode"` // auto | agy | codex
+	Mode                string      `json:"mode"` // auto | agy | codex | claude
 	AutoFallbackFree    bool        `json:"auto_fallback_free"`
 	FallbackThreshold   int         `json:"fallback_threshold_pct"`
 	AutoFailoverEnabled bool        `json:"auto_failover_enabled,omitempty"`
@@ -408,7 +408,7 @@ func (c *Config) Validate() error {
 		return errors.New("poll_interval_s must be between 0 and 30")
 	}
 	switch c.Models.Mode {
-	case "auto", "agy", "codex":
+	case "auto", "agy", "codex", "claude":
 	default:
 		return fmt.Errorf("invalid model routing mode: %q", c.Models.Mode)
 	}

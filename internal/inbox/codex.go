@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -20,11 +21,12 @@ import (
 )
 
 const (
-	defaultCodexModel   = "gpt-6.3-astra"
-	defaultCodexEffort  = "medium"
-	defaultGeminiModel  = "gemini-4-neon-medium"
-	defaultGeminiEffort = "medium"
-	geminiDenySettings  = `{"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}`
+	defaultCodexModel       = "gpt-6.3-astra"
+	defaultCodexEffort      = "medium"
+	defaultGeminiModel      = "gemini-4-neon-medium"
+	defaultGeminiEffort     = "medium"
+	geminiDenySettings      = `{"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}`
+	claudeDraftSystemPrompt = "你是飞书私聊与群聊回复拟稿助手。严格遵守用户输入中的全部规则：只输出可直接发给同事的正文（若要求自动分级则首行输出 [AUTO: 原因] 或 [REVIEW: 原因] 后换行输出正文），严禁调用任何工具，严禁出现“老大”二字，不能安全拟稿时只输出 SKIP。"
 )
 
 func resolveCodexDraftSettings() (model, effort, label string) {
@@ -109,22 +111,22 @@ func speakerLabel(m, last lark.PrivateMessage, ownerID string, isGroup bool) str
 
 // drafterChain parses STUDIO_INBOX_DRAFTER:
 // - "" -> nil (rule-based drafter only)
-// - "auto" / "chain" -> codex -> gemini -> glm -> qwen
-// - comma-separated list (e.g. "codex", "codex,gemini,glm,qwen") -> exact order
+// - "auto" / "chain" -> codex -> gemini -> claude -> glm -> qwen
+// - comma-separated list (e.g. "claude", "codex,gemini,claude,glm,qwen") -> exact order
 func drafterChain() []string {
 	raw := strings.ToLower(strings.TrimSpace(os.Getenv("STUDIO_INBOX_DRAFTER")))
 	if raw == "" || raw == "off" || raw == "none" || raw == "rules" {
 		return nil
 	}
 	if raw == "auto" || raw == "chain" {
-		return []string{"codex", "gemini", "glm", "qwen"}
+		return []string{"codex", "gemini", "claude", "glm", "qwen"}
 	}
 	seen := map[string]bool{}
 	var out []string
 	for _, part := range strings.Split(raw, ",") {
 		p := strings.TrimSpace(part)
 		switch p {
-		case "codex", "gemini", "glm", "qwen":
+		case "codex", "gemini", "claude", "glm", "qwen":
 			if !seen[p] {
 				seen[p] = true
 				out = append(out, p)
@@ -285,6 +287,8 @@ func (a analyst) chainDraft(ctx context.Context, h []lark.PrivateMessage, chain 
 			res = a.runCodexTier(ctx, prompt, allowAuto)
 		case "gemini":
 			res = a.runGeminiTier(ctx, prompt, allowAuto)
+		case "claude":
+			res = a.runClaudeTier(ctx, prompt, allowAuto)
 		case "glm":
 			res = a.runGLMTier(ctx, prompt, allowAuto)
 		case "qwen":
@@ -341,7 +345,11 @@ func safeSubprocessEnv(home, tmpDir string, extra ...string) []string {
 		"LANG=en_US.UTF-8",
 		"TMPDIR=" + tmpDir,
 	}
-	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"} {
+	for _, k := range []string{
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+		"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+		"USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "COMSPEC", "PATHEXT", "TEMP", "TMP",
+	} {
 		if v := os.Getenv(k); v != "" {
 			env = append(env, k+"="+v)
 		}
@@ -546,9 +554,99 @@ func (a analyst) runGeminiTier(ctx context.Context, prompt string, allowAuto boo
 	return tierResult{reply: reply, label: fmt.Sprintf("Gemini (%s · %s)", model, effort), status: st, autoSafe: autoSafe, autoWhy: autoWhy}
 }
 
-func (a analyst) runGLMTier(ctx context.Context, prompt string, allowAuto bool) tierResult {
-	bin, err := exec.LookPath("claude")
+func (a analyst) runClaudeTier(ctx context.Context, prompt string, allowAuto bool) tierResult {
+	bin := config.ResolveBinary("claude")
+	if _, err := exec.LookPath(bin); err != nil {
+		return tierResult{status: draftRetryNext}
+	}
+
+	dir, err := os.MkdirTemp("", "persona-draft-claude-")
 	if err != nil {
+		return tierResult{status: draftRetryNext}
+	}
+	defer os.RemoveAll(dir)
+
+	runCtx, stop := context.WithTimeout(ctx, 55*time.Second)
+	defer stop()
+
+	args := []string{
+		"-p",
+		"--tools", "",
+		"--strict-mcp-config",
+		"--no-session-persistence",
+		"--system-prompt", claudeDraftSystemPrompt,
+		"--output-format", "json",
+	}
+	if model := strings.TrimSpace(os.Getenv("STUDIO_INBOX_CLAUDE_MODEL")); model != "" && !strings.HasPrefix(model, "-") {
+		args = append(args, "--model", model)
+	}
+	cmd := exec.CommandContext(runCtx, bin, args...)
+	cmd.Dir = dir
+	extraEnv := []string{"CLAUDE_HOOK_JUDGE_MODE=true"}
+	for _, k := range []string{
+		"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+		"ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CONFIG_DIR",
+		"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+	} {
+		if v := os.Getenv(k); v != "" {
+			extraEnv = append(extraEnv, k+"="+v)
+		}
+	}
+	cmd.Env = safeSubprocessEnv(a.home, dir, extraEnv...)
+	cmd.Stdin = strings.NewReader(prompt)
+	configureBackgroundCmd(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return tierResult{status: draftRetryNext}
+	}
+
+	var parsed struct {
+		IsError    bool                   `json:"is_error"`
+		Result     string                 `json:"result"`
+		ModelUsage map[string]interface{} `json:"modelUsage"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(out), &parsed) != nil || parsed.IsError {
+		return tierResult{status: draftRetryNext}
+	}
+	usedModel := pickClaudeModelName(parsed.ModelUsage)
+	label := "Claude"
+	if usedModel != "" {
+		if strings.Contains(strings.ToLower(usedModel), "glm") {
+			label = "GLM (" + usedModel + ")"
+		} else {
+			label = "Claude (" + usedModel + ")"
+		}
+	}
+	reply, autoSafe, autoWhy, st := parseDraftOutput(parsed.Result, allowAuto)
+	return tierResult{reply: reply, label: label, status: st, autoSafe: autoSafe, autoWhy: autoWhy}
+}
+
+func pickClaudeModelName(usage map[string]interface{}) string {
+	if len(usage) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(usage))
+	for k := range usage {
+		if s := strings.TrimSpace(k); s != "" {
+			keys = append(keys, s)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if strings.Contains(strings.ToLower(k), "claude") {
+			return k
+		}
+	}
+	if len(keys) > 0 {
+		return keys[0]
+	}
+	return ""
+}
+
+func (a analyst) runGLMTier(ctx context.Context, prompt string, allowAuto bool) tierResult {
+	bin := config.ResolveBinary("claude")
+	if _, err := exec.LookPath(bin); err != nil {
 		return tierResult{status: draftRetryNext}
 	}
 	settingsPath := strings.TrimSpace(os.Getenv("STUDIO_INBOX_GLM_SETTINGS"))

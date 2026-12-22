@@ -112,7 +112,7 @@ STUDIO_INBOX_DEBOUNCE_SEC=12 \
 
 - **连发防抖合并（`STUDIO_INBOX_DEBOUNCE_SEC=12`）**：同一私聊对方连续发多条消息时等待静默窗口后再合并拟稿（最长等待上限 45 秒防饿死）；若静默期内本人已回复则直接取消拟稿。
 - **本地脱敏风格自学习**：持续统计采纳率并在本人直接回复后对比「AI 原稿 vs 本人真实回复」，经 11 类隐私/凭证/线上变更/Prompt 注入过滤后写入本机 `~/.persona-lark-studio/style_memory.json`（权限 0600，绝不进仓库）。
-- **四级自动降级拟稿（`STUDIO_INBOX_DRAFTER=auto`）**：按 **Codex（默认 `gpt-6.3-astra · medium`，支持 `STUDIO_INBOX_CODEX_EFFORT` 覆盖）→ Gemini（默认 `gemini-4-neon-medium · medium`）→ GLM (`claude -p`，自动注入 `CLAUDE_HOOK_JUDGE_MODE=true`) → 本地 Qwen (`llama-completion` 离线兜底)** 顺序自动降级；全档位禁用工具调用与联网，上游明确输出 `SKIP` 时立即终止交由人工处理。
+- **五级自动降级拟稿（`STUDIO_INBOX_DRAFTER=auto`）**：按 **Codex（默认 `gpt-6.3-astra · medium`，支持 `STUDIO_INBOX_CODEX_EFFORT` 覆盖）→ Gemini（默认 `gemini-4-neon-medium · medium`）→ Claude（原生 `claude -p`，零 GLM 依赖，支持 `STUDIO_INBOX_CLAUDE_MODEL`）→ GLM (`claude -p --settings glm-settings.json`) → 本地 Qwen (`llama-completion` 离线兜底)** 顺序自动降级；全档位禁用工具调用与联网，上游明确输出 `SKIP` 时立即终止交由人工处理。
 - **红线守卫智能直回（可选开启）**：私聊经硬红线门禁（必审老板/重要联系人名单、敏感/资金/权限/生产词、附件检查）+ 模型二次分级 `[AUTO]/[REVIEW]` 双向放行后可自动直回并发送纯文本回执；群聊 `@我` 支持按群关注/静音分层治理且永远坚持强确认不自动直发。
 - **外置只读取证插件**：默认探测 `~/.persona-lark-studio/hooks/evidence`（JSON stdin/stdout），零侵入接入内部工单/数据只读核验，示例见 `templates/evidence-hook.example.sh`。
 - **强确认底线**：确认发送仅以本人身份回复文字，不执行派活、审批或线上变更；本机 `inbox.json` 权限 0600，停止进程即停止监控。

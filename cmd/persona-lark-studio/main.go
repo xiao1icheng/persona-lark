@@ -126,7 +126,7 @@ func printUsage() {
                                  查看或重置 Codex 多账号池轮转与分错冷却状态
   persona-lark-studio archive-sync [--home <dir>] [--lookback 24h]
                                  增量归档关注群消息与修订历史，并自动投影至本地 Markdown 知识库
-  persona-lark-studio second-review [--repo .] [--base <ref>] [--head <ref>] [--provider auto|codex|agy|codebuddy] [--force]
+  persona-lark-studio second-review [--repo .] [--base <ref>] [--head <ref>] [--provider auto|codex|agy|claude|codebuddy] [--force]
                                  独立异构只读代码二审（零 Persona 依赖，内置 S/M/L 门禁与多号池自动容灾）
   persona-lark-studio standalone-run --prompt <文本> [--cwd .] [--readonly=true] [--provider auto|codex|agy|claude|codebuddy]
                                  免 Persona 独立轻量引擎直接执行任务（支持 Codex 多号池轮转与流式容灾）
@@ -943,7 +943,7 @@ func runSecondReview(args []string) {
 	repo := fs.String("repo", ".", "Git 仓库路径")
 	base := fs.String("base", "", "基线 ref（留空比较工作区与 HEAD）")
 	head := fs.String("head", "", "目标 ref（配合 --base 使用）")
-	provider := fs.String("provider", "auto", "审查引擎（auto | codex | agy | codebuddy）")
+	provider := fs.String("provider", "auto", "审查引擎（auto | codex | agy | claude | codebuddy）")
 	force := fs.Bool("force", false, "即使是 S 级小改动也强制执行二审")
 	_ = fs.Parse(args)
 

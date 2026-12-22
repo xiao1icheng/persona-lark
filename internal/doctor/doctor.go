@@ -13,6 +13,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/models"
 	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
 	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
+	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
 	"github.com/xiao1icheng/persona-lark-studio/internal/teamcollab"
 )
 
@@ -32,9 +33,16 @@ type Report struct {
 	Items    []CheckItem `json:"items"`
 }
 
-// Run executes the 7-point self-check without altering user data.
+var (
+	probeStandaloneFn = standalone.ProbeProviders
+	checkAllCLIsFn    = func(ctx context.Context) []cliupd.Status {
+		return cliupd.NewManager().CheckAll(ctx)
+	}
+)
+
+// Run executes the 8-point self-check without altering user data.
 func Run(ctx context.Context, cfg *config.Config, vault *secrets.Vault) Report {
-	items := make([]CheckItem, 0, 7)
+	items := make([]CheckItem, 0, 8)
 
 	// 1. Model routing zero-drift
 	if drift := models.CheckDrift(cfg.Models); len(drift) == 0 {
@@ -49,13 +57,53 @@ func Run(ctx context.Context, cfg *config.Config, vault *secrets.Vault) Report {
 		})
 	}
 
-	// 2. Persona Hub reachability + token auth
-	if pc, err := persona.NewFromConfig(cfg); err != nil {
-		items = append(items, CheckItem{ID: "persona", Name: "Persona Hub 连通与鉴权", Status: "fail", Detail: err.Error()})
+	// 2. Persona Hub reachability + standalone-mode awareness
+	execMode := cfg.EffectiveExecution().Mode
+	var installedEngines []string
+	for _, p := range probeStandaloneFn() {
+		if p.Installed {
+			installedEngines = append(installedEngines, p.ID)
+		}
+	}
+	if execMode == "standalone" {
+		if len(installedEngines) > 0 {
+			items = append(items, CheckItem{
+				ID: "persona", Name: "执行底座（独立轻量模式）", Status: "ok",
+				Detail: fmt.Sprintf("免 Persona 底座，独立引擎已就绪：%s", strings.Join(installedEngines, ", ")),
+			})
+		} else {
+			items = append(items, CheckItem{
+				ID: "persona", Name: "执行底座（独立轻量模式）", Status: "fail",
+				Detail: "未检测到可用本地 AI CLI（请至少安装 claude / codex / agy / codebuddy 之一）",
+			})
+		}
+	} else if pc, err := persona.NewFromConfig(cfg); err != nil {
+		if execMode == "auto_fallback" && len(installedEngines) > 0 {
+			items = append(items, CheckItem{
+				ID: "persona", Name: "Persona Hub 连通与鉴权", Status: "ok",
+				Detail: fmt.Sprintf("未安装/未启动 Persona，已就绪独立轻量引擎：%s（纯 CLI 用户无需安装 Persona）", strings.Join(installedEngines, ", ")),
+			})
+		} else {
+			items = append(items, CheckItem{ID: "persona", Name: "Persona Hub 连通与鉴权", Status: "fail", Detail: err.Error()})
+		}
 	} else if h, err := pc.Health(ctx); err != nil {
-		items = append(items, CheckItem{ID: "persona", Name: "Persona Hub 连通与鉴权", Status: "fail", Detail: err.Error()})
+		if execMode == "auto_fallback" && len(installedEngines) > 0 {
+			items = append(items, CheckItem{
+				ID: "persona", Name: "Persona Hub 连通与鉴权", Status: "ok",
+				Detail: fmt.Sprintf("Persona 离线，已就绪独立轻量引擎热降级：%s", strings.Join(installedEngines, ", ")),
+			})
+		} else {
+			items = append(items, CheckItem{ID: "persona", Name: "Persona Hub 连通与鉴权", Status: "fail", Detail: err.Error()})
+		}
 	} else if a, err := pc.Assistant(ctx); err != nil {
-		items = append(items, CheckItem{ID: "persona", Name: "Persona Hub 连通与鉴权", Status: "fail", Detail: err.Error()})
+		if execMode == "auto_fallback" && len(installedEngines) > 0 {
+			items = append(items, CheckItem{
+				ID: "persona", Name: "Persona Hub 连通与鉴权", Status: "ok",
+				Detail: fmt.Sprintf("Persona 助理未就绪，已就绪独立轻量引擎热降级：%s", strings.Join(installedEngines, ", ")),
+			})
+		} else {
+			items = append(items, CheckItem{ID: "persona", Name: "Persona Hub 连通与鉴权", Status: "fail", Detail: err.Error()})
+		}
 	} else {
 		items = append(items, CheckItem{
 			ID: "persona", Name: "Persona Hub 连通与鉴权", Status: "ok",
@@ -89,24 +137,40 @@ func Run(ctx context.Context, cfg *config.Config, vault *secrets.Vault) Report {
 		})
 	}
 
-	// 5. 6-CLI family health
-	mgr := cliupd.NewManager()
-	cliStatuses := mgr.CheckAll(ctx)
+	// 5. CLI family health (green as long as lark-cli + >=1 AI execution CLI are ready)
+	cliStatuses := checkAllCLIsFn(ctx)
 	installed := 0
+	larkInstalled := false
+	var aiInstalled []string
 	for _, s := range cliStatuses {
-		if s.Installed {
-			installed++
+		if !s.Installed {
+			continue
+		}
+		installed++
+		switch s.ID {
+		case "lark-cli":
+			larkInstalled = true
+		case "claude", "codex", "agy", "codebuddy":
+			aiInstalled = append(aiInstalled, s.ID)
 		}
 	}
 	cliSt := "ok"
-	if installed == 0 {
+	cliDetail := fmt.Sprintf("已检测到 %d / %d 项 CLI", installed, len(cliStatuses))
+	switch {
+	case installed == 0:
 		cliSt = "fail"
-	} else if installed < len(cliStatuses) {
+	case len(aiInstalled) == 0:
 		cliSt = "warn"
+		cliDetail = fmt.Sprintf("已检测到 %d / %d 项 CLI，但缺少 AI 执行引擎（请至少安装 claude / codex / agy / codebuddy 之一）", installed, len(cliStatuses))
+	case !larkInstalled:
+		cliSt = "warn"
+		cliDetail = fmt.Sprintf("已检测到 %d / %d 项 CLI（AI 引擎：%s），缺少 lark-cli", installed, len(cliStatuses), strings.Join(aiInstalled, ", "))
+	case installed < len(cliStatuses):
+		cliDetail = fmt.Sprintf("核心 CLI 已就绪（%d / %d：lark-cli + %s）", installed, len(cliStatuses), strings.Join(aiInstalled, ", "))
 	}
 	items = append(items, CheckItem{
 		ID: "clis", Name: "6-CLI 全家桶健康度", Status: cliSt,
-		Detail: fmt.Sprintf("已检测到 %d / %d 项 CLI", installed, len(cliStatuses)),
+		Detail: cliDetail,
 	})
 
 	// 6. Knowledge orchestration & cloud sync cache

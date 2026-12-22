@@ -21,16 +21,16 @@ type QuotaSnapshot struct {
 	Simulated         bool   `json:"simulated"`
 }
 
-// SwitchMode updates the single-source-of-truth routing mode (auto | agy | codex)
+// SwitchMode updates the single-source-of-truth routing mode (auto | agy | codex | claude)
 // and re-aligns primary roles without losing custom fallback or read-only flags.
 func SwitchMode(cfg *config.ModelRoutingConfig, mode string) error {
 	if cfg == nil {
 		return errors.New("model config is nil")
 	}
 	switch mode {
-	case "auto", "agy", "codex":
+	case "auto", "agy", "codex", "claude":
 	default:
-		return fmt.Errorf("不支持的路由模式：%s（仅支持 auto / agy / codex）", mode)
+		return fmt.Errorf("不支持的路由模式：%s（仅支持 auto / agy / codex / claude）", mode)
 	}
 	cfg.Mode = mode
 	for i := range cfg.Roles {
@@ -44,6 +44,18 @@ func SwitchMode(cfg *config.ModelRoutingConfig, mode string) error {
 			if r.Role == "main" || r.Role == "worker" || r.Role == "second_review" {
 				r.Provider = "codex"
 				r.Model = "codex-latest"
+			}
+		case "claude":
+			switch r.Role {
+			case "main", "planner", "primary_review":
+				r.Provider = "claude"
+				r.Model = "claude-opus"
+			case "worker", "worker_alt", "second_review":
+				r.Provider = "claude"
+				r.Model = "claude-sonnet"
+			case "observer", "digest", "fallback":
+				r.Provider = "claude"
+				r.Model = "claude-haiku"
 			}
 		case "auto":
 			switch r.Role {

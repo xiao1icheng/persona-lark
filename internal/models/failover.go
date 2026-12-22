@@ -72,7 +72,7 @@ func resolveFailoverParams(m config.ModelRoutingConfig) (threshold, recovery, dw
 		dwellMin = 60
 	}
 	backupMode = strings.ToLower(strings.TrimSpace(m.BackupMode))
-	if backupMode != "codex" && backupMode != "agy" {
+	if backupMode != "codex" && backupMode != "agy" && backupMode != "claude" {
 		if m.Mode == "codex" {
 			backupMode = "agy"
 		} else {
@@ -188,8 +188,11 @@ func PrimaryRemainingQuota(cfg *config.Config, prev FailoverState, usage persona
 		wantMode = prev.OriginMode
 	}
 	wantProvider := "agy"
-	if wantMode == "codex" {
+	switch wantMode {
+	case "codex":
 		wantProvider = "codex"
+	case "claude":
+		wantProvider = "claude"
 	}
 	var picked *persona.QuotaWindow
 	for i := range usage.Windows {

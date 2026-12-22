@@ -51,7 +51,7 @@ type Options struct {
 	RepoDir    string
 	BaseRef    string
 	HeadRef    string
-	Provider   string // auto | codex | agy | codebuddy
+	Provider   string // auto | codex | agy | claude | codebuddy
 	Force      bool   // force review even on S-tier diffs
 	StudioHome string
 	PoolCfg    config.CodexPoolConfig
@@ -369,7 +369,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 			rep.Summary = "独立二审执行失败：" + redact.Text(lastErr.Error())
 			return rep, lastErr
 		}
-		rep.Summary = "无可用二审引擎（Codex / AGY / CodeBuddy 均不可用）"
+		rep.Summary = "无可用二审引擎（Codex / AGY / Claude / CodeBuddy 均不可用）"
 		return rep, errors.New(rep.Summary)
 	}
 
@@ -406,10 +406,12 @@ func resolveProviderChain(requested string) []string {
 		return []string{"codex"}
 	case "agy", "gemini":
 		return []string{"agy"}
+	case "claude":
+		return []string{"claude"}
 	case "codebuddy":
 		return []string{"codebuddy"}
 	default:
-		return []string{"codex", "agy", "codebuddy"}
+		return []string{"codex", "agy", "claude", "codebuddy"}
 	}
 }
 
@@ -528,6 +530,31 @@ func defaultCLIChunkRunner(ctx context.Context, provider, codexHome, prompt stri
 		cmd.Stderr = &errBuf
 		if err := cmd.Run(); err != nil {
 			return "", fmt.Errorf("agy review failed: %s (%v)", redact.Text(errBuf.String()), err)
+		}
+		return out.String(), nil
+
+	case "claude":
+		bin := config.ResolveBinary("claude")
+		if _, err := exec.LookPath(bin); err != nil {
+			return "", fmt.Errorf("claude cli unavailable: %w", err)
+		}
+		cmd := exec.CommandContext(runCtx, bin,
+			"-p",
+			"--tools", "",
+			"--strict-mcp-config",
+			"--no-session-persistence",
+			"--system-prompt", "You are a strict read-only code reviewer. Output ONLY the requested JSON object with summary and findings. Never invoke tools.",
+			"--output-format", "text",
+		)
+		cmd.Dir = tmpDir
+		cmd.Env = append(append([]string{}, os.Environ()...), "CLAUDE_HOOK_JUDGE_MODE=true")
+		cmd.Stdin = strings.NewReader(prompt)
+		var out, errBuf bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			combined := strings.TrimSpace(errBuf.String() + "\n" + out.String())
+			return "", fmt.Errorf("claude review failed: %s (%v)", redact.Text(combined), err)
 		}
 		return out.String(), nil
 
