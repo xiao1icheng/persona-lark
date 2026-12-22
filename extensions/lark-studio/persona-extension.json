@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "lark-studio",
   "name": "Lark Studio 中枢",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "在 Persona App 与 Web 侧边栏直接查看 Lark 双 Bot 桥接状态、A2A 团队协同黑板、私聊/群@我待确认草稿、Outbox 投递队列、云端/本地知识库，并向主脑暴露只读知识检索与团队防撞车 MCP 工具。",
   "engines": {
     "extension_protocol": 1,

@@ -1,9 +1,11 @@
-# Persona Lark Studio (v2.0.0)
+# Persona Lark Studio (v2.0.1)
 
 > 把多模型 AI 工程团队与个人飞书消息中枢装进飞书 / Lark —— 面向 **macOS / Linux / Windows** 的纯 Go 零外部依赖本地协作中枢与双 Bot 网关（既可对接 Persona SuperAgent，也支持零 Persona 的 30MB 独立轻量模式）。
 
 ## 核心特性
 
+- **纯 Claude Code 开箱即用（v2.0.1 · 零 GLM / 零 Persona 依赖）**：
+  - 电脑里只需安装官方 `claude` CLI + `lark-cli`，无需 GLM 配置与 Persona 底座即可全链路可用：独立模式写权限审批后自动启用 `bypassPermissions`（只读锁 `plan`）并经 `stdin` 传参防注入；私聊/群 `@我` 升级五级拟稿链（内置原生 `claude` 档，零工具调用并透传 `ANTHROPIC_*` 鉴权）；`second-review` 接入 `claude` 纯文本只读二审；控制台新增 `claude 优先` 一键路由；`doctor` 与环境体检针对独立模式/单 CLI 用户不再误报红黄灯。
 - **五类内置结构化角色提示词 & Token 深度控费（v2.0.0）**：
   - 内置统一提示词契约库（`internal/prompts`），覆盖**安全栅门（含独立兜底模式自动红线注入与 `/triage` 防注入）、产品逻辑梳理（`/pm` 六维度 + `Given/When/Then`）、UI 设计与真截图 ≥90% 还原度走查（`/design`）、S/M/L 分级技术实现（`/dev`）、红队对抗审查与返工核销闭环（`/review`）**。
   - **自动 `@fast` 轻量分流**：单行、纯只读、无写意图的短查询自动分流至硬只读 `@fast` 并收窄至 `observer` 最小知识库，不再背负重型主脑上下文；含写/改代码/需求/设计/审批意图则严格保底回落 `main`。
@@ -46,7 +48,7 @@ go build -o dist/persona-lark-studio ./cmd/persona-lark-studio
 # 启动可视化控制中枢（自动打开浏览器，仅监听 127.0.0.1）
 ./dist/persona-lark-studio studio
 
-# 运行 7 项端到端健康体检
+# 运行 8 项端到端健康体检
 ./dist/persona-lark-studio doctor
 
 # 运行双 Bot 桥接引擎（带 Leader 租约与自动回读对账）
@@ -89,7 +91,8 @@ Windows 用户解压 Release 压缩包后，直接双击 `Install-Wizard.bat` �
 
 ## 版本演进
 
-- **v2.0.0（当前版本）**：**全能工作总控台与精细控费升级** —— 完整移植 A2A 团队协同黑板（兼容 Lark Hub Studio v1.3.1 三表防撞车）与云端知识库按角色增量同步（`kb-sync`/`/kb`/`/conflicts`）；私聊红线守卫智能直回（含必审联系人名单与纯文本回执）+ 群聊 `@我` 分层关注/静音治理；五类内置结构化角色提示词契约（安全栅门 / `/pm` / `/design` / `/dev` / `/review`）与独立模式安全红线封装；自动 `@fast` 轻量只读分流、拟稿 `medium` 降档、Codex 账号池 `stdout+stderr` 限额精准识别与阶梯冷却退避、`second-review` 全局文件全览与 240KB UTF-8 安全截断显式告警、`/triage` 防注入加固。
+- **v2.0.1（当前版本）**：**纯 Claude Code 全链路开箱兼容** —— 补齐无 GLM / 无 Persona 场景下纯 Claude 用户的 5 处核心体验：独立轻量引擎审批后写权限（`bypassPermissions`）与 `stdin` 安全传参、私聊/群 `@我` 原生 `claude` 拟稿档位（五级链 `codex → gemini → claude → glm → qwen`）、`second-review` 接入 `claude` 零工具只读二审、控制台 `claude 优先` 一键路由预设，以及 `doctor`/环境检测适配独立模式与单 AI 引擎自动绿灯。
+- **v2.0.0**：**全能工作总控台与精细控费升级** —— 完整移植 A2A 团队协同黑板（兼容 Lark Hub Studio v1.3.1 三表防撞车）与云端知识库按角色增量同步（`kb-sync`/`/kb`/`/conflicts`）；私聊红线守卫智能直回（含必审联系人名单与纯文本回执）+ 群聊 `@我` 分层关注/静音治理；五类内置结构化角色提示词契约（安全栅门 / `/pm` / `/design` / `/dev` / `/review`）与独立模式安全红线封装；自动 `@fast` 轻量只读分流、拟稿 `medium` 降档、Codex 账号池 `stdout+stderr` 限额精准识别与阶梯冷却退避、`second-review` 全局文件全览与 240KB UTF-8 安全截断显式告警、`/triage` 防注入加固。
 - **v1.9.0**：**可靠投递与跨平台深度加固** —— 单写者 Leader 租约代际围栏（防脑裂）、紧急外发写闸门、幂等键 `PayloadHash` 冲突拦截、SHA-256 哈希链投递审计 WAL（UI/API/CLI 核验）、后台自动只读回读对账与会话尾部指纹找回无 ID 超时消息；Windows 原生 DPAPI 密钥库、Win32 JobObject 无黑窗进程树强杀、npm/WinGet/Scoop `.cmd/.exe` 自动寻路、无黑窗 `schtasks`、零依赖 WinForms 中文 GUI 安装向导、Inno Setup `.iss` 与 GitHub Actions 多平台发版 CI。
 - **v1.8.0**：**任务中途跨引擎自动续办（Task Handoff）**、**30MB 零 Persona 独立轻量引擎（Standalone Runner）**、首批 Windows 交叉编译与跨平台文件锁/磁盘水位/排空标记支持。
 - **v1.7.0**：跨进程 `flock` + 6 态 Outbox 发后回读核验、四合一早晚报（含云效只读整合 + 90m 补跑 + 28KB 二级压缩）、Codex 多账号池自动轮转、60 分钟防抖配额熔断、群聊增量归档投影 `localkb`、零 Persona 独立异构只读代码二审（`second-review`）。
