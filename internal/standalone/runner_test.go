@@ -88,10 +88,25 @@ func TestStandaloneRunnerCodexPoolRotationAndProviderFailover(t *testing.T) {
 }
 
 func TestHasWriteIntent(t *testing.T) {
-	if HasWriteIntent("帮我查一下今天的订单汇总和报错原因") {
-		t.Fatalf("read-only query misclassified as write intent")
+	for _, ro := range []string{
+		"帮我查一下今天的订单汇总和报错原因",
+		"给我看下A2A这个群的群聊信息",
+		"列出当前有哪些服务状态",
+	} {
+		if HasWriteIntent(ro) {
+			t.Fatalf("read-only query %q misclassified as write intent", ro)
+		}
 	}
-	if !HasWriteIntent("帮我修改支付回调逻辑并提交分支") {
-		t.Fatalf("write request not detected")
+	for _, wr := range []string{
+		"帮我修改支付回调逻辑并提交分支",
+		"帮我跑一下脚本清理临时表",
+		"重启一下测试服务",
+		"给这个群发消息通知大家",
+		"帮我解锁这张卡",
+		"帮我建单记录这个问题",
+	} {
+		if !HasWriteIntent(wr) {
+			t.Fatalf("write/side-effect request %q not detected", wr)
+		}
 	}
 }

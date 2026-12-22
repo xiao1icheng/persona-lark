@@ -12,7 +12,7 @@ func TestExternalEvidenceHookIntegrationAndSecurity(t *testing.T) {
 	t.Run("hook_injected_into_model_chain", func(t *testing.T) {
 		dir := setupChainEnv(t,
 			`cat > "$HOME/codex_in"
-printf 'Codex\nmodel: gpt-6.3-astra\nreasoning effort: xhigh\nuser\n' >&2
+printf 'Codex\nmodel: gpt-6.3-astra\nreasoning effort: medium\nuser\n' >&2
 echo 'PROJ-42 当前正在测试中，稍后同步你具体发布时间。'`,
 			"", "", "",
 		)
@@ -62,7 +62,7 @@ printf '{"reply":"PROJ-42 状态为测试中","evidence":"外置只读看板核�
 	t.Run("failing_hook_does_not_block_drafter", func(t *testing.T) {
 		dir := setupChainEnv(t,
 			`cat >/dev/null
-printf 'Codex\nmodel: gpt-6.3-astra\nreasoning effort: xhigh\nuser\n' >&2
+printf 'Codex\nmodel: gpt-6.3-astra\nreasoning effort: medium\nuser\n' >&2
 echo '收到，我稍后核实一下。'`,
 			"", "", "",
 		)

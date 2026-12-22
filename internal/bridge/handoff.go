@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xiao1icheng/persona-lark-studio/internal/prompts"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
 	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
 	"github.com/xiao1icheng/persona-lark-studio/internal/store"
@@ -247,8 +248,9 @@ func (e *Engine) runStandaloneTask(ctx context.Context, rec *store.TaskRecord, p
 	e.patchProgress(ctx, *rec, notice, "")
 
 	streamer, setStep := e.newProgressStreamer(ctx, rec)
+	guardedPrompt := prompts.BuildStandalonePrompt(rec.Role, rec.CWD, readOnly, prompt)
 	res, err := runner.Run(ctx, standalone.RunRequest{
-		Prompt:    prompt,
+		Prompt:    guardedPrompt,
 		CWD:       rec.CWD,
 		ReadOnly:  readOnly,
 		Providers: execCfg.StandaloneProviders,

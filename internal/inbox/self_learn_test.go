@@ -335,7 +335,7 @@ func TestStyleContextInjectedIntoModelPromptOnlyWhenNonEmpty(t *testing.T) {
 cat > "` + capturedPath + `"
 echo "codex" >&2
 echo "model: gpt-6.3-astra" >&2
-echo "reasoning effort: xhigh" >&2
+echo "reasoning effort: medium" >&2
 echo "user" >&2
 echo "好的，下午同步你。"
 `

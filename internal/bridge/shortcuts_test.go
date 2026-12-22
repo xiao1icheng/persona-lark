@@ -217,3 +217,75 @@ func TestInlineCommandsTodoInboxHelpTriageAndCardActions(t *testing.T) {
 		t.Fatalf("inbox_auto_off failed: autoOn=%v err=%v", autoOn, err)
 	}
 }
+
+func TestAutoRouteFastConservativeAndStructuredRoleContracts(t *testing.T) {
+	// 1. Positive read-only lookups auto-route to @fast
+	for _, q := range []string{
+		"给我看下A2A这个群的群聊信息",
+		"帮我查一下今天的服务状态",
+		"看一下当前有哪些活跃会话",
+		"check current queue status",
+	} {
+		if !ShouldAutoRouteFast(q) {
+			t.Errorf("expected read-only query %q to auto-route to @fast", q)
+		}
+	}
+	// 2. Adversarial / risky / write / complex tasks MUST stay on main (fail closed)
+	for _, heavy := range []string{
+		"帮我查一下这个bug怎么修并提交分支",
+		"看一下这个需求方案怎么设计",
+		"查一下日志然后重启一下服务",
+		"帮我看下表结构并执行 sql",
+		"帮我查一下\n顺便改一下文案",
+		"给我看下" + strings.Repeat("很长的背景描述信息", 25),
+	} {
+		if ShouldAutoRouteFast(heavy) {
+			t.Errorf("expected complex/write query %q to stay on main, not @fast", heavy)
+		}
+	}
+
+	// 3. End-to-end Engine verification: short lookup auto-routes to @fast with observer KB isolation,
+	// while /pm, /design, /dev, /review inject full structured contracts.
+	base := &fakePersona{finalText: "ok"}
+	tp := &fakeTieredPersona{fakePersona: base}
+	eng, _, _, _ := newTestEngine(t, base, true)
+	eng.persona = tp
+
+	for idx, tc := range []struct {
+		text     string
+		wantRole string
+		wantFrag string
+	}{
+		{"给我看下A2A这个群的群聊信息", "fast", "轻量只读快查 @fast"},
+		{"/pm 梳理退款审批边界", "pm", "Given / When / Then"},
+		{"/design 走查列表页原型还原度", "design", "≥90%"},
+		{"/dev 修复空指针", "dev1", "S 级小改"},
+		{"/review 审查支付回调改动", "review1", "返工复审闭环"},
+	} {
+		tid, err := eng.HandleMessage(t.Context(), InboundMessage{
+			EventID:      "ev_sc_" + string(rune('a'+idx)),
+			MessageID:    "om_sc_" + string(rune('a'+idx)),
+			ChatID:       "oc_sc",
+			ChatType:     "p2p",
+			SenderOpenID: "owner_001",
+			Text:         tc.text,
+		})
+		if err != nil || tid == "" {
+			t.Fatalf("HandleMessage(%q) failed: tid=%q err=%v", tc.text, tid, err)
+		}
+	}
+	if err := eng.Drain(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	tp.mu.Lock()
+	defer tp.mu.Unlock()
+	if len(tp.startedPrompt) != 5 {
+		t.Fatalf("expected 5 role-routed starts, got %d (roles=%v)", len(tp.startedPrompt), tp.resolvedRoles)
+	}
+	joined := strings.Join(tp.startedPrompt, "\n---\n")
+	for _, want := range []string{"轻量只读快查 @fast", "Given / When / Then", "≥90%", "S 级小改", "返工复审闭环"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing structured role contract %q across prompts", want)
+		}
+	}
+}

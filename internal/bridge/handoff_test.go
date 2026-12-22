@@ -182,6 +182,9 @@ func TestAutoFallbackToStandaloneWhenPersonaOffline(t *testing.T) {
 			if sa.calls != 1 || !sa.last.ReadOnly {
 				t.Fatalf("expected 1 read-only standalone fallback call, got calls=%d readOnly=%v", sa.calls, sa.last.ReadOnly)
 			}
+			if !strings.Contains(sa.last.Prompt, "安全栅门与工程红线") || !strings.Contains(sa.last.Prompt, "严格只读") {
+				t.Fatalf("expected standalone safety guardrails injected, got: %q", sa.last.Prompt)
+			}
 			if !strings.HasPrefix(rec.EngineUsed, "standalone/codex") {
 				t.Fatalf("expected standalone engine tag, got %q", rec.EngineUsed)
 			}
@@ -267,6 +270,9 @@ func TestPureStandaloneZeroPersonaWriteApprovalGate(t *testing.T) {
 		if rec, ok := st.GetTask(tid); ok && rec.Status == "done" {
 			if sa.calls != 1 || sa.last.ReadOnly {
 				t.Fatalf("expected workspace write unlocked after owner approval, calls=%d readOnly=%v", sa.calls, sa.last.ReadOnly)
+			}
+			if !strings.Contains(sa.last.Prompt, "安全栅门与工程红线") || !strings.Contains(sa.last.Prompt, "已获工作区读写确认") {
+				t.Fatalf("expected standalone writable safety guardrails injected, got: %q", sa.last.Prompt)
 			}
 			return
 		}

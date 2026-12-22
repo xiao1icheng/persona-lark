@@ -18,6 +18,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/kb"
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
 	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
+	"github.com/xiao1icheng/persona-lark-studio/internal/prompts"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
 	"github.com/xiao1icheng/persona-lark-studio/internal/store"
 )
@@ -396,10 +397,17 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 	}
 
 	roleName := "main"
+	roleHandle := roleSpec.handle
 	readOnly := false
 	if hasRole {
 		roleName = roleSpec.handle
 		readOnly = roleSpec.handle == "fast" || roleSpec.handle == "review1"
+	} else if resumeSid == "" && len(extraBlocks) == 0 && ShouldAutoRouteFast(cleanPrompt) {
+		roleName = "fast"
+		roleHandle = "fast"
+		readOnly = true
+		title = clipTitle("[⚡@fast] " + title)
+		cleanPrompt = prompts.FastDirective + cleanPrompt
 	}
 	activeBefore := e.store.ListActiveTasks()
 	queuedBefore := 0
@@ -458,7 +466,7 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 	}
 
 	e.wg.Add(1)
-	go e.runTaskWithRole(rec, cleanPrompt, roleSpec.handle)
+	go e.runTaskWithRole(rec, cleanPrompt, roleHandle)
 	return taskID, nil
 }
 
@@ -731,7 +739,7 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 	var err error
 	wasNew := rec.PersonaSessionID == "" || rec.PersonaMachineID == ""
 	if wasNew {
-		fullPrompt := e.buildInitialPrompt(rec.CWD, prompt)
+		fullPrompt := e.buildInitialPromptForRole(rec.CWD, prompt, rec.Role)
 		rec.PersonaMachineID, rec.PersonaSessionID, err = e.startPersonaForRole(ctx, fullPrompt, clientMsgID, roleHandle)
 	} else {
 		err = e.persona.SendMessage(ctx, rec.PersonaMachineID, rec.PersonaSessionID, prompt, clientMsgID)
@@ -1231,6 +1239,10 @@ func (e *Engine) patchProgress(ctx context.Context, rec store.TaskRecord, curren
 }
 
 func (e *Engine) buildInitialPrompt(cwd, userPrompt string) string {
+	return e.buildInitialPromptForRole(cwd, userPrompt, "main")
+}
+
+func (e *Engine) buildInitialPromptForRole(cwd, userPrompt, role string) string {
 	var sb strings.Builder
 	if strings.TrimSpace(cwd) != "" {
 		if info, err := os.Stat(cwd); err == nil && info.IsDir() {
@@ -1241,8 +1253,13 @@ func (e *Engine) buildInitialPrompt(cwd, userPrompt string) string {
 	} else {
 		sb.WriteString(fmt.Sprintf("[飞书任务]\n%s\n", e.cfg.PromptTemplate))
 	}
-	if authKB := kb.FilterForRole(e.cfg.Knowledge, "main"); len(authKB) > 0 {
-		sb.WriteString("\n[已授权 Lark 知识库（角色：main，仅可读取以下授权范围）]\n")
+	kbRole := "main"
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "fast", "review1", "review2", "observer":
+		kbRole = "observer"
+	}
+	if authKB := kb.FilterForRole(e.cfg.Knowledge, kbRole); len(authKB) > 0 {
+		sb.WriteString(fmt.Sprintf("\n[已授权 Lark 知识库（角色：%s，仅可读取以下授权范围）]\n", kbRole))
 		for _, k := range authKB {
 			ref := k.URL
 			if ref == "" {

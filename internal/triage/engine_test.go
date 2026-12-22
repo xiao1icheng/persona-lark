@@ -74,6 +74,9 @@ func TestPersonaBackedTriageAndMalformedFallback(t *testing.T) {
 	if !strings.Contains(stub.gotPrompt, "研发核验库") || strings.Contains(stub.gotPrompt, "私密财务表") {
 		t.Fatalf("observer KB isolation failed in triage prompt: %s", stub.gotPrompt)
 	}
+	if !strings.Contains(stub.gotPrompt, "严格安全防注入规则") || !strings.Contains(stub.gotPrompt, "不可信外部输入") {
+		t.Fatalf("expected anti-injection security header in triage prompt: %s", stub.gotPrompt)
+	}
 
 	// Adversarial: malformed JSON from Persona falls back gracefully without crashing
 	badStub := &stubPersonaVerifier{replyJSON: "sorry not json"}

@@ -33,7 +33,7 @@ func mockDraftCLI(t *testing.T, script string) string {
 	err := os.WriteFile(filepath.Join(dir, "codex"), []byte(`#!/bin/sh
 echo "$@" > "$HOME/flags"
 cat >"$HOME/input"
-printf 'Codex\nmodel: gpt-6.3-astra\nreasoning effort: xhigh\nuser\n' >&2
+printf 'Codex\nmodel: gpt-6.3-astra\nreasoning effort: medium\nuser\n' >&2
 `+script), 0700)
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +46,7 @@ func TestModelDraft(t *testing.T) {
 	h := []lark.PrivateMessage{{Kind: "text", Content: "正在复核", Created: "2026-12-20 18:10"}, {Kind: "text", Content: "权限核对好了吗？a@example.com https://example.com", Created: "2026-12-20 18:05"}, {Kind: "text", Content: "验证码 abcd", Created: "2026-12-20 18:04"}}
 	h[1].Sender.ID = "owner"
 	p := generate(t.Context(), h)
-	if p.Reply != "好的，辛苦了！" || !strings.Contains(p.Evidence, "xhigh") {
+	if p.Reply != "好的，辛苦了！" || !strings.Contains(p.Evidence, "medium") {
 		t.Fatal(p)
 	}
 	b, _ := os.ReadFile(dir + "/input")
@@ -54,7 +54,7 @@ func TestModelDraft(t *testing.T) {
 		t.Fatal("context filtering")
 	}
 	flags, _ := os.ReadFile(dir + "/flags")
-	for _, v := range []string{"-m gpt-6.3-astra", `model_reasoning_effort="xhigh"`, "--sandbox read-only", "--ignore-user-config", "features.apps=false", "features.shell_tool=false", "features.multi_agent=false", "--ephemeral"} {
+	for _, v := range []string{"-m gpt-6.3-astra", `model_reasoning_effort="medium"`, "--sandbox read-only", "--ignore-user-config", "features.apps=false", "features.shell_tool=false", "features.multi_agent=false", "--ephemeral"} {
 		if !strings.Contains(string(flags), v) {
 			t.Fatal(v)
 		}
@@ -170,7 +170,7 @@ func TestDrafterChainOrderCodexGeminiGLMQwen(t *testing.T) {
 		dir := setupChainEnv(t,
 			`echo codex >> "$HOME/trace"; cat >/dev/null; exit 1`,
 			`echo agy >> "$HOME/trace"; echo "$@" > "$HOME/agy_flags"; cat > "$HOME/agy_in"
-printf '{"event":"init","init":{"model":"gemini-4-neon-xhigh"}}\n'
+printf '{"event":"init","init":{"model":"gemini-4-neon-medium"}}\n'
 printf '{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE"}}\n'
 printf '{"event":"result","result":{"status":"SUCCESS","response":"收到，我稍后核对一下。\\n"}}\n'`,
 			`echo claude >> "$HOME/trace"; exit 0`,
@@ -185,7 +185,7 @@ printf '{"event":"result","result":{"status":"SUCCESS","response":"收到，我�
 			t.Fatalf("unexpected call trace: %q", string(trace))
 		}
 		flags, _ := os.ReadFile(filepath.Join(dir, "agy_flags"))
-		for _, want := range []string{"--no-server", "--sandbox", "--disable-slash-commands", "--model gemini-4-neon-xhigh", "--effort xhigh", "--input-format stream-json", "--output-format stream-json", "read_file(*)"} {
+		for _, want := range []string{"--no-server", "--sandbox", "--disable-slash-commands", "--model gemini-4-neon-medium", "--effort medium", "--input-format stream-json", "--output-format stream-json", "read_file(*)"} {
 			if !strings.Contains(string(flags), want) {
 				t.Fatalf("agy missing safety flag %q in %s", want, string(flags))
 			}
@@ -197,10 +197,10 @@ printf '{"event":"result","result":{"status":"SUCCESS","response":"收到，我�
 		dir := setupChainEnv(t,
 			`echo codex >> "$HOME/trace"; cat >/dev/null; exit 1`,
 			`echo agy >> "$HOME/trace"; cat >/dev/null
-printf '{"event":"init","init":{"model":"gemini-4-neon-xhigh"}}\n'
+printf '{"event":"init","init":{"model":"gemini-4-neon-medium"}}\n'
 printf '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE"}}\n'
 printf '{"event":"result","result":{"status":"SUCCESS","response":"不该采纳的带工具结果"}}\n'`,
-			`echo claude >> "$HOME/trace"; echo "$@" > "$HOME/glm_flags"; cat >/dev/null
+			`echo claude >> "$HOME/trace"; echo "$@" > "$HOME/glm_flags"; echo "$CLAUDE_HOOK_JUDGE_MODE" > "$HOME/glm_hook_guard"; cat >/dev/null
 printf '{"is_error":false,"result":"好的，收到，我先跟进一下。","modelUsage":{"glm-5.4[1m]":{"inputTokens":10}}}\n'`,
 			`echo qwen >> "$HOME/trace"; exit 0`,
 		)
@@ -217,6 +217,10 @@ printf '{"is_error":false,"result":"好的，收到，我先跟进一下。","mo
 			if !strings.Contains(string(flags), want) {
 				t.Fatalf("claude(glm) missing safety flag %q in %s", want, string(flags))
 			}
+		}
+		hookGuard, _ := os.ReadFile(filepath.Join(dir, "glm_hook_guard"))
+		if strings.TrimSpace(string(hookGuard)) != "true" {
+			t.Fatalf("expected CLAUDE_HOOK_JUDGE_MODE=true for GLM claude subprocess, got %q", string(hookGuard))
 		}
 	})
 
@@ -244,7 +248,7 @@ printf '<think>思考过程</think>收到，稍后我看一下回复你。[end o
 	t.Run("explicit_skip_does_not_downgrade", func(t *testing.T) {
 		dir := setupChainEnv(t,
 			`echo codex >> "$HOME/trace"; cat >/dev/null
-printf 'Codex\nmodel: gpt-6.3-astra\nreasoning effort: xhigh\nuser\n' >&2
+printf 'Codex\nmodel: gpt-6.3-astra\nreasoning effort: medium\nuser\n' >&2
 echo 'SKIP'`,
 			`echo agy >> "$HOME/trace"; exit 0`,
 			`echo claude >> "$HOME/trace"; exit 0`,
@@ -271,6 +275,49 @@ echo 'SKIP'`,
 		p := generate(t.Context(), request("帮忙看下"))
 		if p.Reply != "" {
 			t.Fatalf("unclosed <think> leaked into reply: %+v", p)
+		}
+	})
+
+	// 6. Adversarial: codex-primary prints startup banner to stderr and quota limit to stdout ->
+	// MUST classify as quota (30m cooldown) and rotate to codex-second without looping temporary 1m.
+	t.Run("codex_stdout_quota_classified_and_rotated", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("STUDIO_INBOX_DRAFTER", "codex")
+		t.Setenv("HOME", dir)
+		t.Setenv("PERSONA_LARK_STUDIO_HOME", filepath.Join(dir, ".persona-lark-studio"))
+		t.Setenv("PATH", dir+":/usr/bin:/bin")
+		for _, sub := range []string{".codex", ".codex-second"} {
+			_ = os.MkdirAll(filepath.Join(dir, sub), 0o700)
+			_ = os.WriteFile(filepath.Join(dir, sub, "auth.json"), []byte(`{}`), 0o600)
+		}
+		script := `#!/bin/sh
+cat >/dev/null
+printf 'OpenAI Codex v0.179.0\n--------\nworkdir: /tmp/x\nmodel: gpt-6.3-astra\nreasoning effort: medium\nuser\n' >&2
+case "$CODEX_HOME" in
+  */.codex)
+    echo "You've hit your usage limit. Try again at Dec 27."
+    exit 1
+    ;;
+  *)
+    echo "收到，马上核对回复你。"
+    exit 0
+    ;;
+esac
+`
+		if err := os.WriteFile(filepath.Join(dir, "codex"), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := generate(t.Context(), request("麻烦确认一下"))
+		if p.Reply != "收到，马上核对回复你。" {
+			t.Fatalf("expected rotation to codex-second, got %+v", p)
+		}
+		poolBytes, err := os.ReadFile(filepath.Join(dir, ".persona-lark-studio", "codex-pool.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		poolText := string(poolBytes)
+		if !strings.Contains(poolText, `"last_error_kind": "quota"`) || strings.Contains(poolText, `"last_error": "OpenAI Codex v0.179.0`) {
+			t.Fatalf("expected quota classification with banner stripped, got:\n%s", poolText)
 		}
 	})
 }

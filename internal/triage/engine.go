@@ -14,6 +14,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 	"github.com/xiao1icheng/persona-lark-studio/internal/kb"
 	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
+	"github.com/xiao1icheng/persona-lark-studio/internal/prompts"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
 	"github.com/xiao1icheng/persona-lark-studio/internal/store"
 )
@@ -82,7 +83,7 @@ func NewPersonaBatchVerifier(pc bridge.PersonaAPI, cfg *config.Config, pollInter
 			return HeuristicBatchVerifier(ctx, items)
 		}
 		var sb strings.Builder
-		sb.WriteString("请以【只读实证观察者】身份核验以下未读消息的真实落地状态，剔除已经解决/合入/关闭的旧消息，只保留真正需要负责人拍板的事项。\n")
+		sb.WriteString(prompts.TriageSecurityPrefix)
 		if authKB := kb.FilterForRole(cfg.Knowledge, "observer"); len(authKB) > 0 {
 			sb.WriteString("可参考的已授权知识源：\n")
 			for _, k := range authKB {

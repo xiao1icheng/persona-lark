@@ -77,3 +77,44 @@ func TestCodexPoolAutoDiscoverRotationAndDifferentiatedCooldown(t *testing.T) {
 		t.Fatalf("expected all healthy after reset, got %+v", s2)
 	}
 }
+
+func TestCodexPoolProgressiveBackoffAndBannerExtraction(t *testing.T) {
+	fakeHome := t.TempDir()
+	studioHome := filepath.Join(fakeHome, ".studio")
+	_ = os.MkdirAll(filepath.Join(fakeHome, ".codex"), 0o700)
+	_ = os.WriteFile(filepath.Join(fakeHome, ".codex", "auth.json"), []byte(`{}`), 0o600)
+
+	pool := OpenWithUserHome(studioHome, fakeHome, config.CodexPoolConfig{AutoDiscover: true})
+	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+
+	// Consecutive temporary failures escalate 1m -> 5m -> 15m -> 30m (never spin at 1m forever).
+	wantDurs := []time.Duration{1 * time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute}
+	for i, want := range wantDurs {
+		kind, until, err := pool.RecordFailure("codex-primary", "OpenAI Codex v0.179.0\n--------\nworkdir: /tmp/a\nmodel: gpt-6.3-astra\nunknown transient failure", now)
+		if err != nil || kind != ErrorTemporary {
+			t.Fatalf("step %d: expected temporary, got kind=%q err=%v", i+1, kind, err)
+		}
+		if got := until.Sub(now); got != want {
+			t.Fatalf("step %d: expected cooldown %v, got %v", i+1, want, got)
+		}
+	}
+	snap := pool.Snapshot(now.Add(10 * time.Second))
+	if len(snap.Accounts) != 1 || snap.Accounts[0].LastError != "unknown transient failure" {
+		t.Fatalf("expected Codex banner stripped from LastError, got %+v", snap.Accounts)
+	}
+
+	// Expanded quota phrase after reset -> 30m -> 60m -> 120m.
+	_ = pool.ResetCooldown("all")
+	kind, until1, _ := pool.RecordFailure("codex-primary", "OpenAI Codex v0.179.0\nYou've hit your usage limit. Resets at Dec 27.", now)
+	if kind != ErrorQuota || until1.Sub(now) != 30*time.Minute {
+		t.Fatalf("expected 1st quota cooldown 30m, got kind=%q dur=%v", kind, until1.Sub(now))
+	}
+	_, until2, _ := pool.RecordFailure("codex-primary", "weekly limit reached", now)
+	if until2.Sub(now) != 60*time.Minute {
+		t.Fatalf("expected 2nd quota cooldown 60m, got %v", until2.Sub(now))
+	}
+	_, until3, _ := pool.RecordFailure("codex-primary", "quota exhausted", now)
+	if until3.Sub(now) != 120*time.Minute {
+		t.Fatalf("expected 3rd quota cooldown 120m, got %v", until3.Sub(now))
+	}
+}

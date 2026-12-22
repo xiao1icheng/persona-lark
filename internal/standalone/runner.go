@@ -20,7 +20,7 @@ import (
 
 const agyReadOnlySettings = `{"permissions":{"deny":["write_file(*)","command(*)","execute_url(*)"]}}`
 
-var writeIntentRe = regexp.MustCompile(`(?i)(修改|改一下|重构|实现|新增|开发|修复|修一下|提交|合入|合并|推送|删除|清理|写一个|建表|执行\s*sql|部署|发布|\b(fix|implement|refactor|modify|edit|write|create|delete|commit|push|merge|deploy)\b)`)
+var writeIntentRe = regexp.MustCompile(`(?i)(修改|改一下|改配置|重构|实现|新增|开发|修复|修一下|提交|合入|合并|推送|删除|清理|写一个|写入|建表|执行\s*sql|执行|运行脚本|跑一下脚本|跑脚本|重启|停止服务|启动服务|部署|发布|发消息|发送|群发|通知|更新|回滚|迁移|扩容|解锁|审批通过|关单|建单|创建|\b(fix|implement|refactor|modify|edit|write|create|delete|commit|push|merge|deploy|restart|stop|send|update|migrate|rollback|exec|apply|patch|bump|unlock)\b)`)
 
 // HasWriteIntent detects whether a prompt likely asks for workspace modifications
 // rather than read-only inspection, summarization, or Q&A.
@@ -253,6 +253,7 @@ func defaultExecCLI(ctx context.Context, provider, codexHome string, req RunRequ
 		}
 		args = append(args, req.Prompt)
 		cmd = exec.CommandContext(ctx, bin, args...)
+		cmd.Env = append(append([]string{}, os.Environ()...), "CLAUDE_HOOK_JUDGE_MODE=true")
 
 	case "codebuddy":
 		bin := config.ResolveBinary("codebuddy")
@@ -306,6 +307,17 @@ func defaultExecCLI(ctx context.Context, provider, codexHome string, req RunRequ
 	}
 	if waitErr != nil {
 		detail := strings.TrimSpace(errBuf.String())
+		outTail := strings.TrimSpace(fullOut.String())
+		if outTail != "" {
+			if r := []rune(outTail); len(r) > 600 {
+				outTail = string(r[len(r)-600:])
+			}
+			if detail != "" {
+				detail = detail + "\n" + outTail
+			} else {
+				detail = outTail
+			}
+		}
 		if detail == "" {
 			detail = waitErr.Error()
 		}

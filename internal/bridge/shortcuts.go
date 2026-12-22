@@ -13,6 +13,8 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 	"github.com/xiao1icheng/persona-lark-studio/internal/kbsync"
 	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
+	"github.com/xiao1icheng/persona-lark-studio/internal/prompts"
+	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
 	"github.com/xiao1icheng/persona-lark-studio/internal/teamcollab"
 )
 
@@ -71,11 +73,48 @@ type roleSpec struct {
 }
 
 var roleShortcuts = map[string]roleSpec{
-	"/fast":   {handle: "fast", label: "@fast 快手", directive: "请使用硬只读轻量角色 @fast 快速核查并简明给出结论（严禁修改代码或配置）：\n"},
-	"/pm":     {handle: "pm", label: "@pm 产品", directive: "请由产品经理角色 @pm 梳理业务边界、待拍板清单与验收标准，按需在 doc/ 或指定目录落盘 PRD/流程图（严禁改业务源码）：\n"},
-	"/design": {handle: "design", label: "@design 设计", directive: "请由 UI/UX 设计角色 @design 输出交互原型、视觉与状态规范或还原度走查（严禁改业务源码）：\n"},
-	"/dev":    {handle: "dev1", label: "@dev 研发", directive: "请按标准研发流程派发技术角色在独立 worktree 中完成以下任务并过异构审查验证：\n"},
-	"/review": {handle: "review1", label: "@review 红队审查", directive: "请以硬只读红队审查角色 @review1 对以下对象做逐行 diff 审查与对抗反例核验（严禁修改代码）：\n"},
+	"/fast":   {handle: "fast", label: "@fast 快手", directive: prompts.FastDirective},
+	"/pm":     {handle: "pm", label: "@pm 产品", directive: prompts.PMDirective},
+	"/design": {handle: "design", label: "@design 设计", directive: prompts.DesignDirective},
+	"/dev":    {handle: "dev1", label: "@dev 研发", directive: prompts.DevDirective},
+	"/review": {handle: "review1", label: "@review 红队审查", directive: prompts.ReviewDirective},
+}
+
+// ShouldAutoRouteFast conservatively identifies short, purely read-only lookup queries
+// that can run on lightweight @fast instead of heavy main orchestration, saving tokens and latency.
+// Any write, dev, design, PM, review, approval, or multi-line task fails closed back to main.
+func ShouldAutoRouteFast(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || strings.Contains(trimmed, "\n") {
+		return false
+	}
+	if len([]rune(trimmed)) > 140 {
+		return false
+	}
+	if standalone.HasWriteIntent(trimmed) {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	for _, block := range []string{
+		"需求", "缺陷", "原型", "设计", "方案", "规划", "审查", "复盘", "拉取", "处理", "排查并",
+		"审批", "批准", "放行", "发版", "上线", "合入", "合并", "分支", "pr", "mr", "sql",
+		"bug", "review", "design", "prd", "spec", "plan", "refactor", "test", "验证", "测试",
+		"帮我写", "写个", "生成", "整理报告", "出报告", "出文档", "周报", "日报", "报价",
+	} {
+		if strings.Contains(low, block) {
+			return false
+		}
+	}
+	for _, cue := range []string{
+		"看下", "看一下", "查下", "查一下", "帮我看", "帮我查", "给我看", "查查", "查看",
+		"列出", "有哪些", "是什么", "在哪", "状态怎么样", "进度怎么样", "目前状态", "检查状态",
+		"总结一下", "多少", "show ", "list ", "check ", "what is ", "where is ", "status of ",
+	} {
+		if strings.Contains(low, cue) {
+			return true
+		}
+	}
+	return false
 }
 
 // parseRoleCommand splits "/fast <prompt>" style commands into roleSpec and remaining user prompt.

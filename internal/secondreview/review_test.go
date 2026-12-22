@@ -128,3 +128,49 @@ func TestSplitDiffExcludesSecretsAndChunksLargeDiff(t *testing.T) {
 		}
 	}
 }
+
+func TestSecondReviewSurfacesTruncationWarningAndFileManifest(t *testing.T) {
+	repo := initTempGitRepo(t)
+	studioHome := t.TempDir()
+
+	// Create a >240KB diff in payment/wallet.go so MaxTotalDiff truncation triggers.
+	bigBody := "package payment\n// " + strings.Repeat("A", MaxTotalDiff+8192) + "\nfunc Deduct(a int) int { return a - 1 }\n"
+	if err := os.WriteFile(filepath.Join(repo, "payment", "wallet.go"), []byte(bigBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var gotPrompt string
+	rep, err := Run(context.Background(), Options{
+		RepoDir:    repo,
+		StudioHome: studioHome,
+		Provider:   "agy",
+		PoolCfg:    config.CodexPoolConfig{AutoDiscover: false},
+		ChunkRunner: func(_ context.Context, _, _, prompt string) (string, error) {
+			if gotPrompt == "" {
+				gotPrompt = prompt
+			}
+			return `{"summary":"已审前缀无明显阻断问题","findings":[]}`, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !rep.Truncated || rep.OmittedBytes <= 0 {
+		t.Fatalf("expected Truncated=true with OmittedBytes>0, got %+v", rep)
+	}
+	if !strings.Contains(rep.Summary, "已截断") || !strings.Contains(rep.Summary, "尾部变更未审查") {
+		t.Fatalf("expected explicit truncation warning in Summary, got %q", rep.Summary)
+	}
+	if !strings.Contains(gotPrompt, "[本次变更文件全览]") || !strings.Contains(gotPrompt, "payment/wallet.go") {
+		t.Fatalf("expected global changed-file manifest in chunk prompt")
+	}
+
+	// UTF-8 rune-boundary safety when MaxTotalDiff lands mid-Chinese-rune.
+	zhRaw := "diff --git a/pkg/zh.go b/pkg/zh.go\n+" + strings.Repeat("资", MaxTotalDiff/3+50)
+	secs, trunc, omitted := SplitDiffSectionsWithMeta(zhRaw)
+	if !trunc || omitted <= 0 || len(secs) != 1 {
+		t.Fatalf("expected truncated UTF-8 diff, got trunc=%v omitted=%d secs=%d", trunc, omitted, len(secs))
+	}
+	if strings.ContainsRune(secs[0], '\uFFFD') {
+		t.Fatalf("UTF-8 truncation produced corrupted replacement rune")
+	}
+}

@@ -28,25 +28,64 @@ const (
 
 // CooldownDuration returns the default cooldown window for a classified error kind.
 func CooldownDuration(kind ErrorKind) time.Duration {
+	return CooldownDurationForFailures(kind, 1)
+}
+
+// CooldownDurationForFailures applies progressive backoff on repeated consecutive failures
+// so an exhausted or persistently broken account never spins in a tight 1-minute retry loop.
+func CooldownDurationForFailures(kind ErrorKind, consecutiveFailures int) time.Duration {
+	if consecutiveFailures < 1 {
+		consecutiveFailures = 1
+	}
 	switch kind {
 	case ErrorQuota:
-		return 30 * time.Minute
+		switch {
+		case consecutiveFailures == 1:
+			return 30 * time.Minute
+		case consecutiveFailures == 2:
+			return 60 * time.Minute
+		default:
+			return 120 * time.Minute
+		}
 	case ErrorAuth:
+		if consecutiveFailures >= 2 {
+			return 120 * time.Minute
+		}
 		return 60 * time.Minute
 	case ErrorUnavailable:
-		return 5 * time.Minute
+		switch {
+		case consecutiveFailures == 1:
+			return 5 * time.Minute
+		case consecutiveFailures == 2:
+			return 15 * time.Minute
+		default:
+			return 30 * time.Minute
+		}
 	default:
-		return 1 * time.Minute
+		switch {
+		case consecutiveFailures == 1:
+			return 1 * time.Minute
+		case consecutiveFailures == 2:
+			return 5 * time.Minute
+		case consecutiveFailures == 3:
+			return 15 * time.Minute
+		default:
+			return 30 * time.Minute
+		}
 	}
 }
 
-// ClassifyError maps Codex CLI stderr/errors into differentiated cooldown buckets.
+// ClassifyError maps Codex CLI stderr/stdout errors into differentiated cooldown buckets.
 func ClassifyError(errText string) ErrorKind {
 	low := strings.ToLower(errText)
 	for _, kw := range []string{
 		"429", "rate limit", "rate_limit", "too many requests",
 		"quota", "usage limit", "usage_limit", "exceeded your current quota",
 		"credit balance", "insufficient_quota", "capacity limit",
+		"limit reached", "weekly limit", "daily limit", "plan limit",
+		"hit your usage", "hit your limit", "out of quota", "quota exhausted",
+		"billing", "try again at", "resets at", "resets in", "resets on",
+		"额度", "配额", "限流",
 	} {
 		if strings.Contains(low, kw) {
 			return ErrorQuota
@@ -55,7 +94,7 @@ func ClassifyError(errText string) ErrorKind {
 	for _, kw := range []string{
 		"401", "403", "unauthorized", "forbidden", "invalid_api_key",
 		"token expired", "login required", "not logged in", "authentication failed",
-		"refresh token", "sign in",
+		"refresh token", "sign in", "re-authenticate",
 	} {
 		if strings.Contains(low, kw) {
 			return ErrorAuth
@@ -64,12 +103,55 @@ func ClassifyError(errText string) ErrorKind {
 	for _, kw := range []string{
 		"502", "503", "504", "bad gateway", "service unavailable",
 		"overloaded", "gateway timeout", "temporarily unavailable",
+		"context deadline exceeded", "timed out", "connection reset",
 	} {
 		if strings.Contains(low, kw) {
 			return ErrorUnavailable
 		}
 	}
 	return ErrorTemporary
+}
+
+// extractErrorSnippet skips noisy Codex startup banners so LastError surfaces the actual failure line.
+func extractErrorSnippet(errText string) string {
+	redacted := strings.TrimSpace(redact.Text(errText))
+	if redacted == "" {
+		return ""
+	}
+	lines := strings.Split(redacted, "\n")
+	var meaningful []string
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" || line == "--------" || line == "user" {
+			continue
+		}
+		low := strings.ToLower(line)
+		if strings.HasPrefix(low, "openai codex v") ||
+			strings.HasPrefix(low, "workdir:") ||
+			strings.HasPrefix(low, "model:") ||
+			strings.HasPrefix(low, "provider:") ||
+			strings.HasPrefix(low, "approval:") ||
+			strings.HasPrefix(low, "sandbox:") ||
+			strings.HasPrefix(low, "reasoning effort:") ||
+			strings.HasPrefix(low, "reasoning summaries:") ||
+			strings.HasPrefix(low, "session id:") {
+			continue
+		}
+		meaningful = append(meaningful, line)
+	}
+	summary := redacted
+	if len(meaningful) > 0 {
+		// Prefer the tail lines where CLI error diagnostics actually appear.
+		if len(meaningful) > 3 {
+			meaningful = meaningful[len(meaningful)-3:]
+		}
+		summary = strings.Join(meaningful, " | ")
+	}
+	runes := []rune(summary)
+	if len(runes) > 160 {
+		summary = string(runes[:160]) + "…"
+	}
+	return summary
 }
 
 // AccountState represents one Codex account home and its live cooldown health.
@@ -437,7 +519,7 @@ func (p *Pool) RecordSuccess(accountID string, now time.Time) error {
 	return p.saveDiskLocked(st)
 }
 
-// RecordFailure classifies errText and puts accountID into differentiated cooldown.
+// RecordFailure classifies errText and puts accountID into differentiated progressive cooldown.
 func (p *Pool) RecordFailure(accountID, errText string, now time.Time) (ErrorKind, time.Time, error) {
 	if strings.TrimSpace(accountID) == "" {
 		return ErrorTemporary, time.Time{}, errors.New("empty account id")
@@ -446,25 +528,21 @@ func (p *Pool) RecordFailure(accountID, errText string, now time.Time) (ErrorKin
 		now = time.Now().UTC()
 	}
 	kind := ClassifyError(errText)
-	until := now.UTC().Add(CooldownDuration(kind))
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	lf, err := lockFile(p.lockPath, true)
 	if err != nil {
-		return kind, until, err
+		return kind, now.UTC().Add(CooldownDuration(kind)), err
 	}
 	defer unlockFile(lf)
 	st := p.loadDiskLocked()
 	h := st.Health[accountID]
+	h.Failures++
+	until := now.UTC().Add(CooldownDurationForFailures(kind, h.Failures))
 	h.CooldownUntil = &until
 	h.LastErrorKind = kind
-	redacted := redact.Text(strings.TrimSpace(errText))
-	if len([]rune(redacted)) > 160 {
-		redacted = string([]rune(redacted)[:160]) + "…"
-	}
-	h.LastError = redacted
-	h.Failures++
+	h.LastError = extractErrorSnippet(errText)
 	t := now.UTC()
 	h.LastUsedAt = &t
 	st.Health[accountID] = h
