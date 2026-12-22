@@ -19,10 +19,17 @@ import (
 )
 
 // MultiAccountPersonaAPI is an optional PersonaAPI capability for discovering
-// same-family backup launchers registered in Persona Hub (e.g. agy-2, codex-2, claude-2, glm-2).
+// same-family backup launchers registered in Persona Hub (e.g. agy@backup1, agy-2, codex-2, claude-2, glm-2).
 type MultiAccountPersonaAPI interface {
 	ListLaunchers(ctx context.Context) ([]persona.LauncherInfo, error)
 	GetUsageAccounts(ctx context.Context) ([]persona.UsageAccount, error)
+}
+
+// AgyProfilesPersonaAPI is an optional PersonaAPI capability for verifying whether
+// Persona native agy@<id> profiles are enabled and signed in before routing traffic to them.
+type AgyProfilesPersonaAPI interface {
+	Assistant(ctx context.Context) (*persona.AssistantInfo, error)
+	ListAgyProfiles(ctx context.Context, machineID string) ([]persona.AgyProfileInfo, error)
 }
 
 // StandaloneExecutor abstracts the lightweight zero-Persona CLI runner for automatic fallback & standalone mode.
@@ -201,7 +208,7 @@ func LauncherFamily(name, agent string) string {
 					return pair.family
 				}
 				next := s[len(pair.prefix)]
-				if next == '-' || next == '_' || next == '.' || (next >= '0' && next <= '9') {
+				if next == '@' || next == '-' || next == '_' || next == '.' || (next >= '0' && next <= '9') {
 					return pair.family
 				}
 			}
@@ -250,8 +257,8 @@ func isPersonaLauncherExhausted(launcher string, accounts []persona.UsageAccount
 }
 
 // pickSameFamilyBackupLauncher looks for another healthy launcher in the same model family
-// (e.g. agy -> agy-2, codex -> codex-2, claude -> claude-2, glm -> glm-2) before cross-model failover.
-func (e *Engine) pickSameFamilyBackupLauncher(ctx context.Context, currentLauncher string, failedLaunchers map[string]bool) string {
+// (e.g. agy -> agy@backup1, codex -> codex-2, claude -> claude-2, glm -> glm-2) before cross-model failover.
+func (e *Engine) pickSameFamilyBackupLauncher(ctx context.Context, machineID, currentLauncher string, failedLaunchers map[string]bool) string {
 	family := LauncherFamily(currentLauncher, "")
 	if family == "" {
 		return ""
@@ -277,7 +284,40 @@ func (e *Engine) pickSameFamilyBackupLauncher(ctx context.Context, currentLaunch
 		}
 	}
 
-	// 2. Discover additional same-family launchers directly from Persona Hub (if supported).
+	// 2. For Gemini/AGY, query Persona native agy-profiles so unsigned-in or disabled agy@<id> slots are never picked.
+	var knownAgyProfiles map[string]bool
+	var readyAgyProfiles map[string]bool
+	if family == "gemini" {
+		if ap, ok := e.persona.(AgyProfilesPersonaAPI); ok {
+			mid := strings.TrimSpace(machineID)
+			if mid == "" {
+				if info, err := ap.Assistant(ctx); err == nil && info != nil {
+					mid = strings.TrimSpace(info.MachineID)
+				}
+			}
+			if mid != "" {
+				if profiles, err := ap.ListAgyProfiles(ctx, mid); err == nil && len(profiles) > 0 {
+					knownAgyProfiles = make(map[string]bool, len(profiles))
+					readyAgyProfiles = make(map[string]bool, len(profiles))
+					for _, prof := range profiles {
+						lname := strings.TrimSpace(prof.Launcher)
+						if lname == "" {
+							continue
+						}
+						key := strings.ToLower(lname)
+						knownAgyProfiles[key] = true
+						ready := prof.Enabled && prof.SignedIn && prof.Gemini5h < 99.5
+						readyAgyProfiles[key] = ready
+						if ready {
+							addCandidate(lname)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Discover additional same-family launchers directly from Persona Hub (if supported).
 	var usageAccounts []persona.UsageAccount
 	if mp, ok := e.persona.(MultiAccountPersonaAPI); ok {
 		if launchers, err := mp.ListLaunchers(ctx); err == nil {
@@ -294,6 +334,12 @@ func (e *Engine) pickSameFamilyBackupLauncher(ctx context.Context, currentLaunch
 
 	now := e.now().UTC()
 	for _, cand := range ordered {
+		if len(knownAgyProfiles) > 0 {
+			key := strings.ToLower(cand)
+			if knownAgyProfiles[key] && !readyAgyProfiles[key] {
+				continue
+			}
+		}
 		if isPersonaLauncherExhausted(cand, usageAccounts, now) {
 			continue
 		}

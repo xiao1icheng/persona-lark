@@ -434,6 +434,32 @@ func isValidClaudeDir(dir string) bool {
 	return false
 }
 
+// isSignedInGeminiHome verifies an isolated AGY/Gemini home contains a non-empty OAuth token file
+// so newly created unsigned-in Persona agy-profiles slots are never falsely registered as healthy.
+func isSignedInGeminiHome(homeDir string) bool {
+	geminiDir := filepath.Join(homeDir, ".gemini")
+	for _, rel := range []string{
+		"jetski-standalone-oauth-token-unified",
+		filepath.Join("antigravity-cli", "antigravity-oauth-token-unified"),
+	} {
+		info, err := os.Stat(filepath.Join(geminiDir, rel))
+		if err == nil && !info.IsDir() && info.Size() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isSafePersonaProfileID(id string) bool {
+	if id == "" || id == "." || id == ".." || id == "default" || id == "native" {
+		return false
+	}
+	if strings.HasPrefix(id, ".") || strings.ContainsAny(id, `/\`) {
+		return false
+	}
+	return filepath.Base(id) == id
+}
+
 func isValidGeminiHome(homeDir string) bool {
 	geminiDir := filepath.Join(homeDir, ".gemini")
 	fi, err := os.Stat(geminiDir)
@@ -732,11 +758,11 @@ func (p *Pool) discoverGemini(addAcc func(AccountState)) {
 			AutoDiscovered: true,
 		})
 	}
+	nextPrio := p.discoverPersonaAgyProfiles(addAcc, 101)
 	scanRoots := []string{
 		filepath.Join(p.userHome, ".agy-accounts"),
 		filepath.Join(p.studioHome, "accounts", "gemini"),
 	}
-	nextPrio := 101
 	for _, root := range scanRoots {
 		entries, err := os.ReadDir(root)
 		if err != nil {
@@ -791,6 +817,100 @@ func (p *Pool) discoverGemini(addAcc func(AccountState)) {
 			nextPrio++
 		}
 	}
+}
+
+func (p *Pool) discoverPersonaAgyProfiles(addAcc func(AccountState), startPrio int) int {
+	profilesRoot := filepath.Join(p.userHome, ".persona", "agy-profiles")
+	type meta struct {
+		id          string
+		displayName string
+		enabled     bool
+		priority    int
+	}
+	byID := map[string]meta{}
+
+	if raw, err := os.ReadFile(filepath.Join(profilesRoot, "profiles.json")); err == nil && len(raw) > 0 {
+		var entries []struct {
+			ID          string `json:"id"`
+			DisplayName string `json:"display_name"`
+			Enabled     *bool  `json:"enabled"`
+			Priority    int    `json:"priority"`
+		}
+		if json.Unmarshal(raw, &entries) == nil {
+			for _, e := range entries {
+				id := strings.TrimSpace(e.ID)
+				if !isSafePersonaProfileID(id) {
+					continue
+				}
+				enabled := true
+				if e.Enabled != nil {
+					enabled = *e.Enabled
+				}
+				byID[id] = meta{
+					id:          id,
+					displayName: strings.TrimSpace(e.DisplayName),
+					enabled:     enabled,
+					priority:    e.Priority,
+				}
+			}
+		}
+	}
+	if dirEntries, err := os.ReadDir(profilesRoot); err == nil {
+		for _, e := range dirEntries {
+			if !e.IsDir() {
+				continue
+			}
+			id := strings.TrimSpace(e.Name())
+			if !isSafePersonaProfileID(id) {
+				continue
+			}
+			if _, exists := byID[id]; !exists {
+				byID[id] = meta{id: id, enabled: true, priority: 1000}
+			}
+		}
+	}
+	if len(byID) == 0 {
+		return startPrio
+	}
+	ordered := make([]meta, 0, len(byID))
+	for _, m := range byID {
+		ordered = append(ordered, m)
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].priority != ordered[j].priority {
+			return ordered[i].priority < ordered[j].priority
+		}
+		return ordered[i].id < ordered[j].id
+	})
+
+	nextPrio := startPrio
+	for _, prof := range ordered {
+		homeDir := filepath.Join(profilesRoot, prof.id, "home")
+		if !isSignedInGeminiHome(homeDir) {
+			continue
+		}
+		sanitized := SanitizeAccountID(prof.id)
+		accID := "gemini-" + sanitized
+		if sanitized == "primary" {
+			accID = "gemini-agy-primary"
+		}
+		label := fmt.Sprintf("Gemini/AGY 备号（agy@%s）", prof.id)
+		if prof.displayName != "" {
+			label = fmt.Sprintf("%s（agy@%s）", prof.displayName, prof.id)
+		}
+		addAcc(AccountState{
+			ID:             accID,
+			Label:          label,
+			AuthMode:       "dir",
+			Home:           homeDir,
+			Launcher:       "agy@" + prof.id,
+			Priority:       nextPrio,
+			Enabled:        prof.enabled,
+			AutoDiscovered: true,
+		})
+		nextPrio++
+	}
+	return nextPrio
 }
 
 func (p *Pool) discoverGLM(addAcc func(AccountState), seenFP map[string]bool) {

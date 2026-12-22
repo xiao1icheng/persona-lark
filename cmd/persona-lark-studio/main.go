@@ -982,7 +982,7 @@ func runAccountPool(args []string) {
 	apiKeyEnv := fs.String("api-key-env", "", "从指定环境变量读取 API Key 写入加密保险箱（避免命令行明文留痕）")
 	baseURL := fs.String("base-url", "", "可选 API Base URL")
 	model := fs.String("model", "", "可选模型覆盖")
-	launcher := fs.String("launcher", "", "可选 Persona Launcher 名称（如 agy-2 / codex-2 / glm-2）")
+	launcher := fs.String("launcher", "", "可选 Persona Launcher 名称（如 agy@backup1 / codex-2 / glm-2）")
 	priority := fs.Int("priority", 10, "优先级（越小越优先）")
 	_ = fs.Parse(args)
 

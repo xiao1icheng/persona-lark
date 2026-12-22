@@ -786,7 +786,7 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 		if useBackup {
 			targetLauncher := guard.CurrentMode
 			if guard.LastProvider != "" {
-				if sameFam := e.pickSameFamilyBackupLauncher(ctx, guard.LastProvider, map[string]bool{guard.LastProvider: true}); sameFam != "" {
+				if sameFam := e.pickSameFamilyBackupLauncher(ctx, rec.PersonaMachineID, guard.LastProvider, map[string]bool{guard.LastProvider: true}); sameFam != "" {
 					targetLauncher = sameFam
 				}
 			}
@@ -969,7 +969,7 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 			isQuotaErr, errReason := IsRecoverableQuotaOrProviderError(status, lastText, nil)
 			if isQuotaErr && execCfg.AutoHandoff && rec.HandoffCount < execCfg.MaxHandoffs {
 				failedLaunchers[launcher] = true
-				sameFamilyLauncher := e.pickSameFamilyBackupLauncher(ctx, launcher, failedLaunchers)
+				sameFamilyLauncher := e.pickSameFamilyBackupLauncher(ctx, rec.PersonaMachineID, launcher, failedLaunchers)
 				nextRole := SelectAlternateRole(roleHandle, rec.HandoffCount)
 				if roleHandle == "" || roleHandle == "fast" {
 					switch LauncherFamily(launcher, "") {

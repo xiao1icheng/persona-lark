@@ -303,18 +303,21 @@ func (p *sameFamilyMockPersona) GetLatestTurnItems(ctx context.Context, mid, sid
 
 func TestLauncherFamilyMapping(t *testing.T) {
 	cases := map[string]string{
-		"agy":       "gemini",
-		"agy-2":     "gemini",
-		"agy_work":  "gemini",
-		"gemini2":   "gemini",
-		"codex":     "codex",
-		"codex-2":   "codex",
-		"claude":    "claude",
-		"claude_2":  "claude",
-		"glm":       "glm",
-		"glm-pro2":  "glm",
-		"zhipu_alt": "glm",
-		"other":     "",
+		"agy":         "gemini",
+		"agy@backup1": "gemini",
+		"agy-2":       "gemini",
+		"agy_work":    "gemini",
+		"agybackup":   "",
+		"gemini2":     "gemini",
+		"codex":       "codex",
+		"codex@2":     "codex",
+		"codex-2":     "codex",
+		"claude":      "claude",
+		"claude_2":    "claude",
+		"glm":         "glm",
+		"glm-pro2":    "glm",
+		"zhipu_alt":   "glm",
+		"other":       "",
 	}
 	for in, want := range cases {
 		if got := LauncherFamily(in, ""); got != want {
@@ -383,6 +386,131 @@ func TestSameFamilyBackupLauncherBeforeCrossModelFailover(t *testing.T) {
 		rec, _ := st.GetTask(tid)
 		if rec.Status != "done" || rec.HandoffCount != 2 || !strings.Contains(rec.LastSummary, "resolved by codex") {
 			t.Fatalf("expected agy -> agy-3 -> codex failover, got rec=%+v launchers=%v", rec, p.launchers)
+		}
+	})
+}
+
+type agyProfileMockPersona struct {
+	sameFamilyMockPersona
+	machineID   string
+	agyProfiles []persona.AgyProfileInfo
+}
+
+func (p *agyProfileMockPersona) Assistant(context.Context) (*persona.AssistantInfo, error) {
+	mid := p.machineID
+	if mid == "" {
+		mid = "m1"
+	}
+	return &persona.AssistantInfo{MachineID: mid, Launcher: "agy"}, nil
+}
+
+func (p *agyProfileMockPersona) ListAgyProfiles(context.Context, string) ([]persona.AgyProfileInfo, error) {
+	return p.agyProfiles, nil
+}
+
+func TestPersonaAgyProfileAtSyntaxAndUnsignedSkip(t *testing.T) {
+	t.Run("skips unsigned-in and disabled agy@ profiles and picks signed-in agy@backup2", func(t *testing.T) {
+		p := &agyProfileMockPersona{
+			sameFamilyMockPersona: sameFamilyMockPersona{
+				registered: []persona.LauncherInfo{
+					{Name: "agy", Agent: "agy", Source: "agy"},
+					{Name: "agy@backup1", Agent: "agy", Source: "agy-profile"},
+					{Name: "agy@disabled", Agent: "agy", Source: "agy-profile"},
+					{Name: "agy@backup2", Agent: "agy", Source: "agy-profile"},
+					{Name: "codex", Agent: "codex"},
+				},
+				failLaunchers: map[string]bool{"agy": true},
+			},
+			agyProfiles: []persona.AgyProfileInfo{
+				{Launcher: "agy", Enabled: true, SignedIn: true},
+				{Launcher: "agy@backup1", Enabled: true, SignedIn: false},
+				{Launcher: "agy@disabled", Enabled: false, SignedIn: true},
+				{Launcher: "agy@backup2", Enabled: true, SignedIn: true},
+			},
+		}
+		eng, st, cfg := newMonitorTestEngine(t, &monitorFakeBot{}, p)
+		cfg.Execution.AutoHandoff = true
+		cfg.Execution.MaxHandoffs = 2
+		tid, err := eng.HandleMessage(t.Context(), InboundMessage{MessageID: "p1", ChatID: "c1", ChatType: "p2p", SenderOpenID: "ou_owner", Text: "check"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Drain(3 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		rec, _ := st.GetTask(tid)
+		if rec.Status != "done" || rec.EngineUsed != "persona/agy@backup2" || !strings.Contains(rec.LastSummary, "resolved by agy@backup2") {
+			t.Fatalf("expected handoff to agy@backup2 skipping unsigned/disabled profiles, got rec=%+v launchers=%v", rec, p.launchers)
+		}
+	})
+
+	t.Run("agy -> agy@backup2 -> codex cross-model failover never routes to unsigned agy@backup1", func(t *testing.T) {
+		p := &agyProfileMockPersona{
+			sameFamilyMockPersona: sameFamilyMockPersona{
+				registered: []persona.LauncherInfo{
+					{Name: "agy", Agent: "agy", Source: "agy"},
+					{Name: "agy@backup1", Agent: "agy", Source: "agy-profile"},
+					{Name: "agy@backup2", Agent: "agy", Source: "agy-profile"},
+					{Name: "codex", Agent: "codex"},
+				},
+				failLaunchers: map[string]bool{"agy": true, "agy@backup2": true},
+			},
+			agyProfiles: []persona.AgyProfileInfo{
+				{Launcher: "agy", Enabled: true, SignedIn: true},
+				{Launcher: "agy@backup1", Enabled: true, SignedIn: false},
+				{Launcher: "agy@backup2", Enabled: true, SignedIn: true},
+			},
+		}
+		eng, st, cfg := newMonitorTestEngine(t, &monitorFakeBot{}, p)
+		cfg.Execution.AutoHandoff = true
+		cfg.Execution.MaxHandoffs = 2
+		tid, err := eng.HandleMessage(t.Context(), InboundMessage{MessageID: "p2", ChatID: "c1", ChatType: "p2p", SenderOpenID: "ou_owner", Text: "check"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Drain(3 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		rec, _ := st.GetTask(tid)
+		if rec.Status != "done" || rec.HandoffCount != 2 || !strings.Contains(rec.LastSummary, "resolved by codex") {
+			t.Fatalf("expected agy -> agy@backup2 -> codex, got rec=%+v launchers=%v", rec, p.launchers)
+		}
+		for _, l := range p.launchers {
+			if l == "agy@backup1" {
+				t.Fatalf("must never route to unsigned-in agy@backup1, launchers=%v", p.launchers)
+			}
+		}
+	})
+
+	t.Run("failover guard on new chat skips unsigned agy@backup1 and falls back to codex", func(t *testing.T) {
+		p := &agyProfileMockPersona{
+			sameFamilyMockPersona: sameFamilyMockPersona{
+				registered: []persona.LauncherInfo{
+					{Name: "agy", Agent: "agy", Source: "agy"},
+					{Name: "agy@backup1", Agent: "agy", Source: "agy-profile"},
+					{Name: "codex", Agent: "codex"},
+				},
+			},
+			agyProfiles: []persona.AgyProfileInfo{
+				{Launcher: "agy", Enabled: true, SignedIn: true},
+				{Launcher: "agy@backup1", Enabled: true, SignedIn: false},
+			},
+		}
+		eng, st, cfg := newMonitorTestEngine(t, &monitorFakeBot{}, p)
+		cfg.Models.AutoFailoverEnabled = true
+		if err := models.SaveFailoverState(st, models.FailoverState{Active: true, LastProvider: "agy", CurrentMode: "codex"}); err != nil {
+			t.Fatal(err)
+		}
+		tid, err := eng.HandleMessage(t.Context(), InboundMessage{MessageID: "p3", ChatID: "c1", ChatType: "p2p", SenderOpenID: "ou_owner", Text: "check"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Drain(3 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		rec, _ := st.GetTask(tid)
+		if rec.Status != "done" || rec.EngineUsed != "persona/codex" || !strings.Contains(rec.LastSummary, "resolved by codex") {
+			t.Fatalf("expected guarded new chat to skip unsigned agy@backup1 and use codex, got rec=%+v launchers=%v", rec, p.launchers)
 		}
 	})
 }

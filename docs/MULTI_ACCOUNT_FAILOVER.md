@@ -10,7 +10,7 @@ Persona Lark Studio 内置统一四模型多账号号池（`account-pool`），�
 |---|---|---|---|
 | **Codex** | `CODEX_HOME=<dir>` | `~/.codex`、`~/.codex-*` | 任意目录 + 可选 Persona Launcher |
 | **Claude** | `CLAUDE_CONFIG_DIR=<dir>`（含 Keychain 隔离） / `--settings` / `ANTHROPIC_API_KEY` | `~/.claude`、`~/.claude-*`、`~/.persona-lark-studio/accounts/claude/*` | 目录 / settings.json / 加密保险箱 API Key / Launcher |
-| **Gemini (AGY)** | 独立 `HOME=<dir>`（兼容 Persona `agy-profiles`） | `~/.gemini`（主号）、`~/.agy-accounts/*`、`~/.agy-*`、`~/.persona-lark-studio/accounts/gemini/*` | 独立 HOME 目录 + 可选 Persona Launcher |
+| **Gemini (AGY)** | 独立 `HOME=<dir>`（原生互通 Persona `agy-profiles`） | `~/.gemini`（主号）、`~/.persona/agy-profiles/*/home`（自动过滤未登录槽位）、`~/.agy-accounts/*`、`~/.agy-*`、`~/.persona-lark-studio/accounts/gemini/*` | 独立 HOME 目录 + Persona Launcher（`agy@<id>`） |
 | **智谱 GLM** | `claude --settings <json> --setting-sources ""`（按密钥指纹去重） | `~/.persona/launcher-settings/glm*.json`、`~/.persona-lark-studio/accounts/glm/*.json` | settings.json / 加密保险箱 API Key（瞬时 0600 文件用后即删） / Launcher |
 
 ---
@@ -37,11 +37,16 @@ CODEX_HOME="$HOME/.codex-second" codex login
   ```
 
 ### Gemini / AGY 备号
-```bash
-mkdir -p "$HOME/.agy-accounts/backup2"
-HOME="$HOME/.agy-accounts/backup2" agy login
-```
-登录后自动纳入 Gemini 号池。也可在 Persona App 的 Antigravity 多账号池（`agy-profiles`）中添加并登录对应 launcher（如 `agy-2`）。
+- **推荐（一次登录，Persona + Studio 双端互通）**：通过 Persona 原生多号池添加并登录，Studio 自动发现已登录的 `~/.persona/agy-profiles/<id>/home` 并自动绑定 `agy@<id>`：
+  ```bash
+  ~/.persona/bin/personad node agy-profile add backup1 --name "Gemini 备号 1"
+  ~/.persona/bin/personad node agy-profile login backup1
+  ```
+- **独立目录方式**（仅给 Studio 独立执行器使用）：
+  ```bash
+  mkdir -p "$HOME/.agy-accounts/backup2"
+  HOME="$HOME/.agy-accounts/backup2" agy login
+  ```
 
 ### 智谱 GLM 备号
 - **通过加密保险箱添加**（推荐，运行时仅生成瞬时 `0600` 文件、执行完立即销毁）：
@@ -77,6 +82,6 @@ HOME="$HOME/.agy-accounts/backup2" agy login
 ## 4. Persona 本体主对话同族切号联动
 
 飞书桥接（`bridge`）在通过 Persona Hub 执行任务时，若收到可恢复的配额/限流报错或命中熔断守卫：
-1. 优先查询已配置的同族 `launcher` 绑定与 Persona Hub `GET /api/v1/launchers` + `GET /api/v1/usage/windows`；
-2. 若同模型家族存在其他健康且未满额的 launcher（例如 `agy` → `agy-2`、`codex` → `codex-2`、`claude` → `claude-2`、`glm` → `glm-2`），**优先切到同族备号**；
+1. 优先查询已配置的同族 `launcher` 绑定与 Persona Hub `GET /api/v1/launchers`、`GET /api/v1/machines/{id}/agy-profiles`（自动跳过未登录/已禁用槽位）与 `GET /api/v1/usage/windows`；
+2. 若同模型家族存在其他健康且未满额的 launcher（例如 `agy` → `agy@backup1`、`codex` → `codex-2`、`claude` → `claude-2`、`glm` → `glm-2`），**优先切到同族备号**；
 3. 同族所有账号都已尝试失败或耗尽时，再自动跨模型切换并可热降级至 `standalone` 四模型多账号执行器。
