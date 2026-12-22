@@ -74,6 +74,27 @@ func TestMarkReqInProgressHappyPathAndAdversarialGuards(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&putBody)
 			w.WriteHeader(http.StatusOK)
 
+		case r.Method == http.MethodGet && r.URL.Path == "/oapi/v1/projex/organizations/org1/workitems/PROJ-103":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":            "wi_103",
+				"serialNumber":  "PROJ-103",
+				"categoryId":    "Req",
+				"logicalStatus": "NORMAL",
+				"status":        map[string]any{"displayName": "待处理"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/oapi/v1/projex/organizations/org1/workitems/wi_103/workflow":
+			wfCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"statuses": []map[string]any{
+					{"id": "st_test", "displayName": "测试中", "statusStageId": 2},
+					{"id": "st_custom_mid", "displayName": "方案实施中", "statusStageId": 2},
+				},
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/oapi/v1/projex/organizations/org1/workitems/wi_103":
+			putCalls++
+			_ = json.NewDecoder(r.Body).Decode(&putBody)
+			w.WriteHeader(http.StatusOK)
+
 		case r.Method == http.MethodGet && r.URL.Path == "/oapi/v1/projex/organizations/org1/workitems/BUG-9":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":            "wi_bug",
@@ -118,6 +139,12 @@ func TestMarkReqInProgressHappyPathAndAdversarialGuards(t *testing.T) {
 	tr2, err := MarkReqInProgress(context.Background(), cfg, "PROJ-102")
 	if err != nil || !tr2.Updated || tr2.ToStatus != "开发中" || putBody["status"] != "st_dev" {
 		t.Fatalf("expected PROJ-102 fallback to 开发中, got tr=%+v put=%v err=%v", tr2, putBody, err)
+	}
+
+	// 2b. Fallback to stage-2 custom mid-status (never picking 测试中)
+	tr3, err := MarkReqInProgress(context.Background(), cfg, "PROJ-103")
+	if err != nil || !tr3.Updated || tr3.ToStatus != "方案实施中" || putBody["status"] != "st_custom_mid" {
+		t.Fatalf("expected PROJ-103 stage-2 fallback to 方案实施中, got tr=%+v put=%v err=%v", tr3, putBody, err)
 	}
 
 	// 3. Adversarial: Bug, already-testing Req, and archived Req MUST NOT call workflow or PUT

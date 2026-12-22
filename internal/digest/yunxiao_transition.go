@@ -33,7 +33,11 @@ var (
 		"待处理": true, "待开发": true, "待确认": true, "待排期": true, "未开始": true, "待分析": true, "需求池": true, "新建": true,
 		"open": true, "to do": true, "todo": true, "backlog": true, "pending": true, "new": true,
 	}
-	inProgressPreferredOrder = []string{"处理中", "开发中", "进行中", "In Progress"}
+	inProgressPreferredOrder = []string{
+		"处理中", "开发中", "进行中", "研发中", "实现中",
+		"In Progress", "Developing", "Doing", "In Development",
+	}
+	midStageExcludeRe = regexp.MustCompile(`(?i)(测试|验收|发布|上线|完成|关闭|挂起|暂停|取消|作废|拒绝|待|test|verify|done|closed|cancel|reject|pending|todo)`)
 )
 
 // WorkitemTransitionResult describes the outcome of attempting to move a Yunxiao Req to 「处理中」.
@@ -226,9 +230,11 @@ func MarkReqInProgress(ctx context.Context, cfg YunxiaoConfig, serial string) (W
 	}
 	var wf struct {
 		Statuses []struct {
-			ID          string `json:"id"`
-			Name        string `json:"name"`
-			DisplayName string `json:"displayName"`
+			ID            string `json:"id"`
+			Name          string `json:"name"`
+			DisplayName   string `json:"displayName"`
+			StatusStageID any    `json:"statusStageId"`
+			Stage         any    `json:"stage"`
 		} `json:"statuses"`
 	}
 	if err := json.Unmarshal(wfRaw, &wf); err != nil {
@@ -258,6 +264,30 @@ func MarkReqInProgress(ctx context.Context, cfg YunxiaoConfig, serial string) (W
 		if entry, ok := byNorm[strings.ToLower(pref)]; ok {
 			target = entry
 			break
+		}
+	}
+	if target.id == "" {
+		// Fallback: select first workflow status tagged as mid/in-progress stage (stage 2) excluding test/done/closed.
+		for _, st := range wf.Statuses {
+			sid := strings.TrimSpace(st.ID)
+			if sid == "" {
+				continue
+			}
+			stg := strings.ToLower(stageString(st.StatusStageID))
+			if stg == "" {
+				stg = strings.ToLower(stageString(st.Stage))
+			}
+			if stg != "2" && stg != "in_progress" && stg != "inprogress" && stg != "doing" {
+				continue
+			}
+			nm := strings.TrimSpace(st.DisplayName)
+			if nm == "" {
+				nm = strings.TrimSpace(st.Name)
+			}
+			if nm != "" && !midStageExcludeRe.MatchString(nm) {
+				target = stEntry{id: sid, name: nm}
+				break
+			}
 		}
 	}
 	if target.id == "" {

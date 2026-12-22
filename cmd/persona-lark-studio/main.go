@@ -541,7 +541,7 @@ func runBridge(args []string) {
 			if len(updated) == 0 {
 				return ""
 			}
-			return "已自动更新云效需求单状态为处理中：" + strings.Join(updated, "、")
+			return "已自动更新云效需求单进入中间态：" + strings.Join(updated, "、")
 		},
 	})
 
