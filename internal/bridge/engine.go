@@ -784,8 +784,14 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 		}
 		fullPrompt := e.buildInitialPromptForRole(rec.CWD, taskPrompt, rec.Role)
 		if useBackup {
-			rec.EngineUsed = "persona/" + guard.CurrentMode
-			opts := persona.ConversationOptions{Launcher: guard.CurrentMode}
+			targetLauncher := guard.CurrentMode
+			if guard.LastProvider != "" {
+				if sameFam := e.pickSameFamilyBackupLauncher(ctx, guard.LastProvider, map[string]bool{guard.LastProvider: true}); sameFam != "" {
+					targetLauncher = sameFam
+				}
+			}
+			rec.EngineUsed = "persona/" + targetLauncher
+			opts := persona.ConversationOptions{Launcher: targetLauncher}
 			rec.PersonaMachineID, rec.PersonaSessionID, err = tp.StartConversationWithOptions(ctx, fullPrompt, clientMsgID, opts)
 		} else {
 			rec.PersonaMachineID, rec.PersonaSessionID, err = e.startPersonaForRole(ctx, fullPrompt, clientMsgID, roleHandle, nil)
@@ -963,17 +969,27 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 			isQuotaErr, errReason := IsRecoverableQuotaOrProviderError(status, lastText, nil)
 			if isQuotaErr && execCfg.AutoHandoff && rec.HandoffCount < execCfg.MaxHandoffs {
 				failedLaunchers[launcher] = true
+				sameFamilyLauncher := e.pickSameFamilyBackupLauncher(ctx, launcher, failedLaunchers)
 				nextRole := SelectAlternateRole(roleHandle, rec.HandoffCount)
-				if (roleHandle == "" || roleHandle == "fast") && launcher == "codex" {
-					nextRole = "dev1"
+				if roleHandle == "" || roleHandle == "fast" {
+					switch LauncherFamily(launcher, "") {
+					case "codex":
+						nextRole = "dev1"
+					case "gemini":
+						nextRole = "dev3"
+					}
 				}
 				rec.HandoffCount++
-				entry := fmt.Sprintf("%s %s → 尝试切换 @%s", e.now().Format("15:04:05"), errReason, nextRole)
+				targetLabel := "@" + nextRole
+				if sameFamilyLauncher != "" {
+					targetLabel = sameFamilyLauncher + "（同族备号）"
+				}
+				entry := fmt.Sprintf("%s %s → 尝试切换 %s", e.now().Format("15:04:05"), errReason, targetLabel)
 				rec.HandoffHistory = append(rec.HandoffHistory, entry)
-				handoffPrompt := BuildHandoffPacket(ctx, rec, prompt, previousAnswer, errReason, nextRole)
+				handoffPrompt := BuildHandoffPacket(ctx, rec, prompt, previousAnswer, errReason, strings.TrimPrefix(targetLabel, "@"))
 
-				stepMsg := fmt.Sprintf("检测到 %s，正在切换备用引擎 @%s（第 %d/%d 次）",
-					errReason, nextRole, rec.HandoffCount, execCfg.MaxHandoffs)
+				stepMsg := fmt.Sprintf("检测到 %s，正在切换备用引擎 %s（第 %d/%d 次）",
+					errReason, targetLabel, rec.HandoffCount, execCfg.MaxHandoffs)
 				rec.CurrentStep = stepMsg
 				_ = e.store.UpsertTask(rec)
 				e.touchTaskActivity(rec.TaskID, stepMsg)
@@ -981,16 +997,46 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 				_ = e.store.AddAudit("task_handoff", fmt.Sprintf("任务 %s 触发自动跨引擎续办：%s", rec.TaskID, entry))
 
 				nextCID := "pls-ho-" + shortHex(5)
-				newMid, newSid, hoErr := e.startPersonaForRole(ctx, handoffPrompt, nextCID, nextRole, failedLaunchers)
+				var newMid, newSid string
+				var hoErr error
+				switchedEngine := "persona/@" + nextRole
+				switchedRole := nextRole
+				if sameFamilyLauncher != "" {
+					if tp, ok := e.persona.(TieredPersonaAPI); ok {
+						newMid, newSid, hoErr = tp.StartConversationWithOptions(ctx, handoffPrompt, nextCID, persona.ConversationOptions{Launcher: sameFamilyLauncher})
+						if hoErr == nil && newSid != "" {
+							switchedEngine = "persona/" + sameFamilyLauncher
+							switchedRole = roleHandle
+						} else {
+							failedLaunchers[sameFamilyLauncher] = true
+						}
+					}
+				}
+				if newSid == "" && ctx.Err() == nil {
+					candidates := []string{nextRole}
+					if alt := SelectAlternateRole(roleHandle, rec.HandoffCount); alt != nextRole {
+						candidates = append(candidates, alt)
+					}
+					for _, candRole := range candidates {
+						mid, sid, rErr := e.startPersonaForRole(ctx, handoffPrompt, nextCID, candRole, failedLaunchers)
+						if rErr == nil && sid != "" {
+							newMid, newSid, hoErr = mid, sid, nil
+							switchedRole = candRole
+							switchedEngine = "persona/@" + candRole
+							break
+						}
+						hoErr = rErr
+					}
+				}
 				if ctx.Err() != nil {
 					continue
 				}
 				if hoErr == nil && newSid != "" {
-					rec.Role = nextRole
-					rec.EngineUsed = "persona/@" + nextRole
+					rec.Role = switchedRole
+					rec.EngineUsed = switchedEngine
 					rec.PersonaMachineID = newMid
 					rec.PersonaSessionID = newSid
-					roleHandle = nextRole
+					roleHandle = switchedRole
 					clientMsgID = nextCID
 					wasNew = true
 					lastSeq = 0

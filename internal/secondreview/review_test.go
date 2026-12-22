@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xiao1icheng/persona-lark-studio/internal/accountpool"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 )
 
@@ -248,5 +249,57 @@ printf '{"summary":"Claude 只读复审通过","findings":[]}\n'
 	hookBytes, _ := os.ReadFile(filepath.Join(outDir, "hook"))
 	if strings.TrimSpace(string(hookBytes)) != "true" {
 		t.Fatalf("expected CLAUDE_HOOK_JUDGE_MODE=true, got %q", string(hookBytes))
+	}
+}
+
+func TestSecondReviewMultiAccountRotationAcrossClaudeAndGLM(t *testing.T) {
+	repo := initTempGitRepo(t)
+	fakeHome := t.TempDir()
+	studioHome := filepath.Join(fakeHome, ".persona-lark-studio")
+	if err := os.WriteFile(filepath.Join(repo, "payment", "wallet.go"), []byte("package payment\nfunc Deduct(a int) int { return a - 999 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{".claude", ".claude-b2"} {
+		d := filepath.Join(fakeHome, sub)
+		_ = os.MkdirAll(d, 0o700)
+		_ = os.WriteFile(filepath.Join(d, "settings.json"), []byte(`{}`), 0o600)
+	}
+	_ = os.MkdirAll(filepath.Join(studioHome, "accounts", "glm"), 0o700)
+	_ = os.WriteFile(filepath.Join(studioHome, "accounts", "glm", "g1.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"https://open.bigmodel.cn/api/anthropic","ANTHROPIC_AUTH_TOKEN":"tok1"}}`), 0o600)
+	_ = os.WriteFile(filepath.Join(studioHome, "accounts", "glm", "g2.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"https://open.bigmodel.cn/api/anthropic","ANTHROPIC_AUTH_TOKEN":"tok2"}}`), 0o600)
+
+	poolsCfg := *config.DefaultAccountPools()
+	repC, err := Run(t.Context(), Options{
+		RepoDir:    repo,
+		StudioHome: studioHome,
+		UserHome:   fakeHome,
+		Provider:   "claude",
+		PoolsCfg:   &poolsCfg,
+		AccountChunkRunner: func(_ context.Context, _ string, acc accountpool.AccountState, _ string) (string, error) {
+			if acc.ID == "claude-primary" {
+				return "", errors.New("429 rate_limit_error")
+			}
+			return `{"summary":"Claude 备号二审通过","findings":[]}`, nil
+		},
+	})
+	if err != nil || repC.ProviderUsed != "claude" || repC.AccountUsed != "claude-b2" || !repC.FallbackUsed {
+		t.Fatalf("expected claude backup rotation in secondreview, got rep=%+v err=%v", repC, err)
+	}
+
+	repG, err := Run(t.Context(), Options{
+		RepoDir:    repo,
+		StudioHome: studioHome,
+		UserHome:   fakeHome,
+		Provider:   "glm",
+		PoolsCfg:   &poolsCfg,
+		AccountChunkRunner: func(_ context.Context, _ string, acc accountpool.AccountState, _ string) (string, error) {
+			if acc.ID == "glm-g1" {
+				return "", errors.New(`{"code":"1113","message":"余额不足"}`)
+			}
+			return `{"summary":"GLM 备号二审通过","findings":[]}`, nil
+		},
+	})
+	if err != nil || repG.ProviderUsed != "glm" || repG.AccountUsed != "glm-g2" || !repG.FallbackUsed {
+		t.Fatalf("expected glm backup rotation in secondreview, got rep=%+v err=%v", repG, err)
 	}
 }

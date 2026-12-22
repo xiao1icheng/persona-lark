@@ -14,10 +14,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/codexpool"
+	"github.com/xiao1icheng/persona-lark-studio/internal/accountpool"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
 )
 
 const (
@@ -395,7 +396,7 @@ func safeSubprocessEnv(home, tmpDir string, extra ...string) []string {
 	return append(env, extra...)
 }
 
-func (a analyst) runCodexTier(ctx context.Context, prompt string, allowAuto bool) tierResult {
+func (a analyst) openAccountPool() (string, *accountpool.Pool, *secrets.Vault) {
 	studioHome := strings.TrimSpace(os.Getenv("PERSONA_LARK_STUDIO_HOME"))
 	if studioHome == "" && a.home != "" {
 		studioHome = filepath.Join(a.home, ".persona-lark-studio")
@@ -403,8 +404,21 @@ func (a analyst) runCodexTier(ctx context.Context, prompt string, allowAuto bool
 	if studioHome == "" {
 		studioHome = config.DefaultHome()
 	}
-	pool := codexpool.OpenWithUserHome(studioHome, a.home, config.CodexPoolConfig{AutoDiscover: true})
-	candidates := pool.SelectOrdered(time.Now().UTC(), false)
+	poolsCfg := *config.DefaultAccountPools()
+	if cfg, err := config.Load(studioHome); err == nil && cfg != nil {
+		poolsCfg = cfg.EffectiveAccountPools()
+	}
+	pool := accountpool.OpenWithUserHome(studioHome, a.home, poolsCfg)
+	var vault *secrets.Vault
+	if _, err := os.Stat(filepath.Join(studioHome, "secrets")); err == nil {
+		vault, _ = secrets.New(filepath.Join(studioHome, "secrets"), true)
+	}
+	return studioHome, pool, vault
+}
+
+func (a analyst) runCodexTier(ctx context.Context, prompt string, allowAuto bool) tierResult {
+	_, pool, _ := a.openAccountPool()
+	candidates := pool.SelectOrdered("codex", time.Now().UTC(), false)
 	if len(candidates) == 0 {
 		return a.runCodexOnce(ctx, prompt, "", "", allowAuto)
 	}
@@ -414,13 +428,13 @@ func (a analyst) runCodexTier(ctx context.Context, prompt string, allowAuto bool
 		}
 		res, diagText := a.runCodexOnceWithDiag(ctx, prompt, acc.Home, acc.Label, allowAuto)
 		if res.status == draftOK || res.status == draftSkip {
-			_ = pool.RecordSuccess(acc.ID, time.Now().UTC())
+			_ = pool.RecordSuccess("codex", acc.ID, time.Now().UTC())
 			if idx > 0 && res.status == draftOK && acc.Label != "" {
 				res.label = fmt.Sprintf("%s [%s]", res.label, acc.Label)
 			}
 			return res
 		}
-		_, _, _ = pool.RecordFailure(acc.ID, diagText, time.Now().UTC())
+		_, _, _ = pool.RecordFailure("codex", acc.ID, diagText, time.Now().UTC())
 	}
 	return tierResult{status: draftRetryNext}
 }
@@ -490,7 +504,34 @@ func (a analyst) runGeminiTier(ctx context.Context, prompt string, allowAuto boo
 			return tierResult{status: draftRetryNext}
 		}
 	}
-	model := strings.TrimSpace(os.Getenv("STUDIO_INBOX_GEMINI_MODEL"))
+	_, pool, _ := a.openAccountPool()
+	candidates := pool.SelectOrdered("gemini", time.Now().UTC(), false)
+	if len(candidates) == 0 {
+		res, _ := a.runGeminiOnceWithDiag(ctx, bin, prompt, accountpool.AccountState{}, allowAuto)
+		return res
+	}
+	for idx, acc := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		res, diagText := a.runGeminiOnceWithDiag(ctx, bin, prompt, acc, allowAuto)
+		if res.status == draftOK || res.status == draftSkip {
+			_ = pool.RecordSuccess("gemini", acc.ID, time.Now().UTC())
+			if idx > 0 && res.status == draftOK && acc.Label != "" {
+				res.label = fmt.Sprintf("%s [%s]", res.label, acc.Label)
+			}
+			return res
+		}
+		_, _, _ = pool.RecordFailure("gemini", acc.ID, diagText, time.Now().UTC())
+	}
+	return tierResult{status: draftRetryNext}
+}
+
+func (a analyst) runGeminiOnceWithDiag(ctx context.Context, bin, prompt string, acc accountpool.AccountState, allowAuto bool) (tierResult, string) {
+	model := strings.TrimSpace(acc.Model)
+	if model == "" {
+		model = strings.TrimSpace(os.Getenv("STUDIO_INBOX_GEMINI_MODEL"))
+	}
 	if model == "" {
 		model = defaultGeminiModel
 	}
@@ -501,7 +542,7 @@ func (a analyst) runGeminiTier(ctx context.Context, prompt string, allowAuto boo
 
 	dir, err := os.MkdirTemp("", "persona-draft-gemini-")
 	if err != nil {
-		return tierResult{status: draftRetryNext}
+		return tierResult{status: draftRetryNext}, err.Error()
 	}
 	defer os.RemoveAll(dir)
 
@@ -518,7 +559,7 @@ func (a analyst) runGeminiTier(ctx context.Context, prompt string, allowAuto boo
 		"message": map[string]any{"content": geminiPrompt},
 	})
 	if err != nil {
-		return tierResult{status: draftRetryNext}
+		return tierResult{status: draftRetryNext}, err.Error()
 	}
 
 	cmd := exec.CommandContext(runCtx, bin,
@@ -533,17 +574,28 @@ func (a analyst) runGeminiTier(ctx context.Context, prompt string, allowAuto boo
 		"--print-timeout", "55s",
 	)
 	cmd.Dir = dir
-	cmd.Env = safeSubprocessEnv(a.home, dir)
+	effectiveHome := a.home
+	if strings.TrimSpace(acc.Home) != "" {
+		effectiveHome = strings.TrimSpace(acc.Home)
+	}
+	cmd.Env = safeSubprocessEnv(effectiveHome, dir)
 	cmd.Stdin = bytes.NewReader(append(inLine, '\n'))
 	configureBackgroundCmd(cmd)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
 	out, err := cmd.Output()
+	combinedDiag := strings.TrimSpace(errBuf.String() + "\n" + string(out))
+	if runCtx.Err() != nil {
+		combinedDiag = strings.TrimSpace(combinedDiag + "\n" + runCtx.Err().Error())
+	}
 	if err != nil {
-		return tierResult{status: draftRetryNext}
+		return tierResult{status: draftRetryNext}, strings.TrimSpace(combinedDiag + " " + err.Error())
 	}
 
 	initModelOK := false
 	usedTool := false
 	var finalResp string
+	var resultErr string
 	resultOK := false
 
 	sc := bufio.NewScanner(bytes.NewReader(out))
@@ -564,7 +616,9 @@ func (a analyst) runGeminiTier(ctx context.Context, prompt string, allowAuto boo
 			Result struct {
 				Status   string `json:"status"`
 				Response string `json:"response"`
+				Error    string `json:"error"`
 			} `json:"result"`
+			Error string `json:"error"`
 		}
 		if json.Unmarshal([]byte(line), &ev) != nil {
 			continue
@@ -582,14 +636,25 @@ func (a analyst) runGeminiTier(ctx context.Context, prompt string, allowAuto boo
 			if ev.Result.Status == "SUCCESS" {
 				resultOK = true
 				finalResp = ev.Result.Response
+			} else if ev.Result.Error != "" {
+				resultErr = ev.Result.Error
+			} else if ev.Result.Response != "" {
+				resultErr = ev.Result.Response
+			}
+		case "error":
+			if ev.Error != "" {
+				resultErr = ev.Error
 			}
 		}
 	}
 	if !initModelOK || usedTool || !resultOK {
-		return tierResult{status: draftRetryNext}
+		if resultErr != "" {
+			return tierResult{status: draftRetryNext}, resultErr
+		}
+		return tierResult{status: draftRetryNext}, combinedDiag
 	}
 	reply, autoSafe, autoWhy, st := parseDraftOutput(finalResp, allowAuto)
-	return tierResult{reply: reply, label: fmt.Sprintf("Gemini (%s · %s)", model, effort), status: st, autoSafe: autoSafe, autoWhy: autoWhy}
+	return tierResult{reply: reply, label: fmt.Sprintf("Gemini (%s · %s)", model, effort), status: st, autoSafe: autoSafe, autoWhy: autoWhy}, combinedDiag
 }
 
 func (a analyst) runClaudeTier(ctx context.Context, prompt string, allowAuto bool) tierResult {
@@ -597,10 +662,33 @@ func (a analyst) runClaudeTier(ctx context.Context, prompt string, allowAuto boo
 	if _, err := exec.LookPath(bin); err != nil {
 		return tierResult{status: draftRetryNext}
 	}
+	_, pool, vault := a.openAccountPool()
+	candidates := pool.SelectOrdered("claude", time.Now().UTC(), false)
+	if len(candidates) == 0 {
+		res, _ := a.runClaudeOnceWithDiag(ctx, bin, prompt, accountpool.AccountState{}, vault, allowAuto)
+		return res
+	}
+	for idx, acc := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		res, diagText := a.runClaudeOnceWithDiag(ctx, bin, prompt, acc, vault, allowAuto)
+		if res.status == draftOK || res.status == draftSkip {
+			_ = pool.RecordSuccess("claude", acc.ID, time.Now().UTC())
+			if idx > 0 && res.status == draftOK && acc.Label != "" {
+				res.label = fmt.Sprintf("%s [%s]", res.label, acc.Label)
+			}
+			return res
+		}
+		_, _, _ = pool.RecordFailure("claude", acc.ID, diagText, time.Now().UTC())
+	}
+	return tierResult{status: draftRetryNext}
+}
 
+func (a analyst) runClaudeOnceWithDiag(ctx context.Context, bin, prompt string, acc accountpool.AccountState, vault *secrets.Vault, allowAuto bool) (tierResult, string) {
 	dir, err := os.MkdirTemp("", "persona-draft-claude-")
 	if err != nil {
-		return tierResult{status: draftRetryNext}
+		return tierResult{status: draftRetryNext}, err.Error()
 	}
 	defer os.RemoveAll(dir)
 
@@ -615,7 +703,14 @@ func (a analyst) runClaudeTier(ctx context.Context, prompt string, allowAuto boo
 		"--system-prompt", claudeDraftSystemPrompt,
 		"--output-format", "json",
 	}
-	if model := strings.TrimSpace(os.Getenv("STUDIO_INBOX_CLAUDE_MODEL")); model != "" && !strings.HasPrefix(model, "-") {
+	if strings.TrimSpace(acc.SettingsFile) != "" {
+		args = append(args, "--settings", strings.TrimSpace(acc.SettingsFile), "--setting-sources", "")
+	}
+	model := strings.TrimSpace(acc.Model)
+	if model == "" {
+		model = strings.TrimSpace(os.Getenv("STUDIO_INBOX_CLAUDE_MODEL"))
+	}
+	if model != "" && !strings.HasPrefix(model, "-") {
 		args = append(args, "--model", model)
 	}
 	cmd := exec.CommandContext(runCtx, bin, args...)
@@ -631,12 +726,32 @@ func (a analyst) runClaudeTier(ctx context.Context, prompt string, allowAuto boo
 			extraEnv = append(extraEnv, k+"="+v)
 		}
 	}
-	cmd.Env = safeSubprocessEnv(a.home, dir, extraEnv...)
+	env := safeSubprocessEnv(a.home, dir, extraEnv...)
+	if strings.TrimSpace(acc.Home) != "" {
+		env = accountpool.ReplaceEnv(env, "CLAUDE_CONFIG_DIR", strings.TrimSpace(acc.Home))
+	}
+	if strings.TrimSpace(acc.BaseURL) != "" {
+		env = accountpool.ReplaceEnv(env, "ANTHROPIC_BASE_URL", strings.TrimSpace(acc.BaseURL))
+	}
+	if strings.TrimSpace(acc.SecretKey) != "" {
+		apiKey, sErr := accountpool.ResolveVaultSecret(acc, vault)
+		if sErr != nil {
+			return tierResult{status: draftRetryNext}, sErr.Error()
+		}
+		env = accountpool.ReplaceEnv(env, "ANTHROPIC_API_KEY", apiKey)
+	}
+	cmd.Env = env
 	cmd.Stdin = strings.NewReader(prompt)
 	configureBackgroundCmd(cmd)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
 	out, err := cmd.Output()
+	combinedDiag := strings.TrimSpace(errBuf.String() + "\n" + string(out))
+	if runCtx.Err() != nil {
+		combinedDiag = strings.TrimSpace(combinedDiag + "\n" + runCtx.Err().Error())
+	}
 	if err != nil {
-		return tierResult{status: draftRetryNext}
+		return tierResult{status: draftRetryNext}, strings.TrimSpace(combinedDiag + " " + err.Error())
 	}
 
 	var parsed struct {
@@ -645,7 +760,10 @@ func (a analyst) runClaudeTier(ctx context.Context, prompt string, allowAuto boo
 		ModelUsage map[string]interface{} `json:"modelUsage"`
 	}
 	if json.Unmarshal(bytes.TrimSpace(out), &parsed) != nil || parsed.IsError {
-		return tierResult{status: draftRetryNext}
+		if parsed.Result != "" {
+			return tierResult{status: draftRetryNext}, parsed.Result
+		}
+		return tierResult{status: draftRetryNext}, combinedDiag
 	}
 	usedModel := pickClaudeModelName(parsed.ModelUsage)
 	label := "Claude"
@@ -657,7 +775,7 @@ func (a analyst) runClaudeTier(ctx context.Context, prompt string, allowAuto boo
 		}
 	}
 	reply, autoSafe, autoWhy, st := parseDraftOutput(parsed.Result, allowAuto)
-	return tierResult{reply: reply, label: label, status: st, autoSafe: autoSafe, autoWhy: autoWhy}
+	return tierResult{reply: reply, label: label, status: st, autoSafe: autoSafe, autoWhy: autoWhy}, combinedDiag
 }
 
 func pickClaudeModelName(usage map[string]interface{}) string {
@@ -687,17 +805,50 @@ func (a analyst) runGLMTier(ctx context.Context, prompt string, allowAuto bool) 
 	if _, err := exec.LookPath(bin); err != nil {
 		return tierResult{status: draftRetryNext}
 	}
-	settingsPath := strings.TrimSpace(os.Getenv("STUDIO_INBOX_GLM_SETTINGS"))
-	if settingsPath == "" {
-		settingsPath = filepath.Join(a.home, ".persona", "launcher-settings", "glm-settings.json")
+	if override := strings.TrimSpace(os.Getenv("STUDIO_INBOX_GLM_SETTINGS")); override != "" {
+		if info, err := os.Stat(override); err != nil || info.IsDir() {
+			return tierResult{status: draftRetryNext}
+		}
+		res, _ := a.runGLMOnceWithDiag(ctx, bin, prompt, override, allowAuto)
+		return res
 	}
-	if info, err := os.Stat(settingsPath); err != nil || info.IsDir() {
-		return tierResult{status: draftRetryNext}
+	_, pool, vault := a.openAccountPool()
+	candidates := pool.SelectOrdered("glm", time.Now().UTC(), false)
+	if len(candidates) == 0 {
+		fallbackPath := filepath.Join(a.home, ".persona", "launcher-settings", "glm-settings.json")
+		if info, err := os.Stat(fallbackPath); err != nil || info.IsDir() {
+			return tierResult{status: draftRetryNext}
+		}
+		res, _ := a.runGLMOnceWithDiag(ctx, bin, prompt, fallbackPath, allowAuto)
+		return res
 	}
+	for idx, acc := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		settingsPath, cleanup, err := accountpool.MaterializeGLMSettings(acc, vault)
+		if err != nil {
+			_, _, _ = pool.RecordFailure("glm", acc.ID, err.Error(), time.Now().UTC())
+			continue
+		}
+		res, diagText := a.runGLMOnceWithDiag(ctx, bin, prompt, settingsPath, allowAuto)
+		cleanup()
+		if res.status == draftOK || res.status == draftSkip {
+			_ = pool.RecordSuccess("glm", acc.ID, time.Now().UTC())
+			if idx > 0 && res.status == draftOK && acc.Label != "" {
+				res.label = fmt.Sprintf("%s [%s]", res.label, acc.Label)
+			}
+			return res
+		}
+		_, _, _ = pool.RecordFailure("glm", acc.ID, diagText, time.Now().UTC())
+	}
+	return tierResult{status: draftRetryNext}
+}
 
+func (a analyst) runGLMOnceWithDiag(ctx context.Context, bin, prompt, settingsPath string, allowAuto bool) (tierResult, string) {
 	dir, err := os.MkdirTemp("", "persona-draft-glm-")
 	if err != nil {
-		return tierResult{status: draftRetryNext}
+		return tierResult{status: draftRetryNext}, err.Error()
 	}
 	defer os.RemoveAll(dir)
 
@@ -717,9 +868,15 @@ func (a analyst) runGLMTier(ctx context.Context, prompt string, allowAuto bool) 
 	cmd.Env = safeSubprocessEnv(a.home, dir, "CLAUDE_HOOK_JUDGE_MODE=true")
 	cmd.Stdin = strings.NewReader(prompt)
 	configureBackgroundCmd(cmd)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
 	out, err := cmd.Output()
+	combinedDiag := strings.TrimSpace(errBuf.String() + "\n" + string(out))
+	if runCtx.Err() != nil {
+		combinedDiag = strings.TrimSpace(combinedDiag + "\n" + runCtx.Err().Error())
+	}
 	if err != nil {
-		return tierResult{status: draftRetryNext}
+		return tierResult{status: draftRetryNext}, strings.TrimSpace(combinedDiag + " " + err.Error())
 	}
 
 	var parsed struct {
@@ -728,7 +885,10 @@ func (a analyst) runGLMTier(ctx context.Context, prompt string, allowAuto bool) 
 		ModelUsage map[string]interface{} `json:"modelUsage"`
 	}
 	if json.Unmarshal(bytes.TrimSpace(out), &parsed) != nil || parsed.IsError {
-		return tierResult{status: draftRetryNext}
+		if parsed.Result != "" {
+			return tierResult{status: draftRetryNext}, parsed.Result
+		}
+		return tierResult{status: draftRetryNext}, combinedDiag
 	}
 	glmModel := ""
 	for m := range parsed.ModelUsage {
@@ -738,10 +898,10 @@ func (a analyst) runGLMTier(ctx context.Context, prompt string, allowAuto bool) 
 		}
 	}
 	if glmModel == "" {
-		return tierResult{status: draftRetryNext}
+		return tierResult{status: draftRetryNext}, combinedDiag
 	}
 	reply, autoSafe, autoWhy, st := parseDraftOutput(parsed.Result, allowAuto)
-	return tierResult{reply: reply, label: "GLM (" + glmModel + ")", status: st, autoSafe: autoSafe, autoWhy: autoWhy}
+	return tierResult{reply: reply, label: "GLM (" + glmModel + ")", status: st, autoSafe: autoSafe, autoWhy: autoWhy}, combinedDiag
 }
 
 func (a analyst) runQwenTier(ctx context.Context, payloadJSON string) tierResult {

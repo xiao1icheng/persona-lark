@@ -14,13 +14,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xiao1icheng/persona-lark-studio/internal/accountpool"
 	"github.com/xiao1icheng/persona-lark-studio/internal/alerts"
 	"github.com/xiao1icheng/persona-lark-studio/internal/archive"
 	"github.com/xiao1icheng/persona-lark-studio/internal/backup"
 	"github.com/xiao1icheng/persona-lark-studio/internal/bridge"
 	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
 	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
-	"github.com/xiao1icheng/persona-lark-studio/internal/codexpool"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 	"github.com/xiao1icheng/persona-lark-studio/internal/difftier"
 	"github.com/xiao1icheng/persona-lark-studio/internal/digest"
@@ -63,6 +63,8 @@ func main() {
 		runTriage(args)
 	case "digest":
 		runDigest(args)
+	case "account-pool":
+		runAccountPool(args)
 	case "codex-pool":
 		runCodexPool(args)
 	case "archive-sync":
@@ -122,14 +124,16 @@ func printUsage() {
                                  运行未读实证分拣（默认调用 Persona 主脑核验，加 --push 经只读日报 Bot 发卡）
   persona-lark-studio digest [--home <dir>] [--slot morning|evening|weekly] [--preview] [--push]
                                  生成或推送四合一早晚报（Persona任务 + 云效未完结 + 私聊/待办 + 系统健康，带回读防重）
+  persona-lark-studio account-pool [--home <dir>] [--provider all|codex|claude|gemini|glm] [--reset <id|all>] [--strategy priority|round_robin] [--add ...] [--remove <id>]
+                                 管理四模型（Codex / Claude / Gemini / GLM）多账号自动切号池与分错冷却状态
   persona-lark-studio codex-pool [--home <dir>] [--reset <id|all>]
-                                 查看或重置 Codex 多账号池轮转与分错冷却状态
+                                 查看或重置 Codex 多账号池轮转与分错冷却状态（兼容别名）
   persona-lark-studio archive-sync [--home <dir>] [--lookback 24h]
                                  增量归档关注群消息与修订历史，并自动投影至本地 Markdown 知识库
-  persona-lark-studio second-review [--repo .] [--base <ref>] [--head <ref>] [--provider auto|codex|agy|claude|codebuddy] [--force]
-                                 独立异构只读代码二审（零 Persona 依赖，内置 S/M/L 门禁与多号池自动容灾）
-  persona-lark-studio standalone-run --prompt <文本> [--cwd .] [--readonly=true] [--provider auto|codex|agy|claude|codebuddy]
-                                 免 Persona 独立轻量引擎直接执行任务（支持 Codex 多号池轮转与流式容灾）
+  persona-lark-studio second-review [--repo .] [--base <ref>] [--head <ref>] [--provider auto|codex|agy|gemini|claude|glm|codebuddy] [--force]
+                                 独立异构只读代码二审（零 Persona 依赖，内置 S/M/L 门禁与四模型多号池自动容灾）
+  persona-lark-studio standalone-run --prompt <文本> [--cwd .] [--readonly=true] [--provider auto|codex|agy|gemini|claude|glm|codebuddy]
+                                 免 Persona 独立轻量引擎直接执行任务（支持四模型多号池轮转与流式容灾）
   persona-lark-studio journal [--home <dir>] [--lane command|digest] [--state <状态>] [--verify] [--limit 30]
                                  查询投递审计 WAL（SHA-256 哈希链）并核验防篡改完整性
   persona-lark-studio alert --title <标题> [--severity P0] [--urgency app|sms|phone] [--scope <范围>] [--push]
@@ -263,7 +267,7 @@ func runBridge(args []string) {
 		personaAPI = pc
 	}
 	eng := bridge.NewEngine(cfg, st, personaAPI, cmdBot, digBot)
-	eng.SetStandaloneRunner(standalone.New(cfg.StudioHome, cfg.EffectiveCodexPool()))
+	eng.SetStandaloneRunner(standalone.NewWithPools(cfg.StudioHome, cfg.EffectiveAccountPools(), vault))
 
 	streamCtx, cancelStreams := context.WithCancel(context.Background())
 	defer cancelStreams()
@@ -587,7 +591,8 @@ func runBridge(args []string) {
 			}
 			fo := models.LoadFailoverState(st)
 			rem, prov := models.PrimaryRemainingQuota(cfg, fo, usage)
-			pool := codexpool.Open(cfg.StudioHome, cfg.EffectiveCodexPool()).Snapshot(time.Now().UTC())
+			multiSnap := accountpool.Open(cfg.StudioHome, cfg.EffectiveAccountPools()).SnapshotAll(time.Now().UTC())
+			codexSnap := multiSnap.Providers["codex"]
 			dwell := ""
 			if fo.DwellUntil != nil {
 				dwell = fo.DwellUntil.Format(time.RFC3339)
@@ -598,8 +603,9 @@ func runBridge(args []string) {
 				QuotaWindowLabel:   prov,
 				FailoverActive:     fo.Active,
 				FailoverDwellUntil: dwell,
-				CodexPoolHealthy:   pool.Healthy,
-				CodexPoolTotal:     pool.Total,
+				CodexPoolHealthy:   codexSnap.Healthy,
+				CodexPoolTotal:     codexSnap.Total,
+				AccountPoolSummary: accountpool.FormatSummary(multiSnap),
 			}
 		},
 	}
@@ -961,6 +967,150 @@ func runDigest(args []string) {
 	printJSON(res)
 }
 
+func runAccountPool(args []string) {
+	fs := flag.NewFlagSet("account-pool", flag.ExitOnError)
+	home := fs.String("home", "", "Studio 数据目录")
+	provider := fs.String("provider", "all", "模型类型（all | codex | claude | gemini | glm）")
+	resetID := fs.String("reset", "", "重置冷却的账号 ID（或 all）")
+	strategy := fs.String("strategy", "", "设置调度策略（priority | round_robin）")
+	addFlag := fs.Bool("add", false, "新增或更新一个账号节点")
+	removeID := fs.String("remove", "", "移除指定配置账号 ID")
+	accID := fs.String("id", "", "账号 ID（可选，自动生成）")
+	label := fs.String("label", "", "账号备注名")
+	dir := fs.String("dir", "", "隔离账号目录（CODEX_HOME / CLAUDE_CONFIG_DIR / AGY HOME）")
+	settingsFile := fs.String("settings", "", "配置文件路径（如 GLM/Claude settings.json）")
+	apiKeyEnv := fs.String("api-key-env", "", "从指定环境变量读取 API Key 写入加密保险箱（避免命令行明文留痕）")
+	baseURL := fs.String("base-url", "", "可选 API Base URL")
+	model := fs.String("model", "", "可选模型覆盖")
+	launcher := fs.String("launcher", "", "可选 Persona Launcher 名称（如 agy-2 / codex-2 / glm-2）")
+	priority := fs.Int("priority", 10, "优先级（越小越优先）")
+	_ = fs.Parse(args)
+
+	cfg, vault, _ := loadCore(*home)
+	normProv := config.NormalizePoolProvider(*provider)
+
+	if strings.TrimSpace(*strategy) != "" {
+		strat := strings.ToLower(strings.TrimSpace(*strategy))
+		if strat != accountpool.StrategyPriority && strat != accountpool.StrategyRoundRobin {
+			fatalf("无效策略 %q，仅支持 priority 或 round_robin", *strategy)
+		}
+		targets := accountpool.AllProviders
+		if normProv != "" {
+			targets = []string{normProv}
+		}
+		for _, tp := range targets {
+			pcfg := cfg.EffectiveProviderPool(tp)
+			pcfg.Strategy = strat
+			cfg.SetProviderPool(tp, pcfg)
+		}
+		if _, err := config.Save(cfg); err != nil {
+			fatalf("保存策略失败：%v", err)
+		}
+	}
+
+	if *addFlag {
+		if normProv == "" {
+			fatalf("添加账号时必须指定 --provider（codex | claude | gemini | glm）")
+		}
+		apiKey := ""
+		if envName := strings.TrimSpace(*apiKeyEnv); envName != "" {
+			apiKey = strings.TrimSpace(os.Getenv(envName))
+			if apiKey == "" {
+				fatalf("环境变量 %s 为空，未读取到 API Key", envName)
+			}
+		}
+		if strings.TrimSpace(*dir) == "" && strings.TrimSpace(*settingsFile) == "" && apiKey == "" && strings.TrimSpace(*launcher) == "" {
+			fatalf("请至少提供 --dir、--settings、--api-key-env 或 --launcher 之一")
+		}
+		pcfg := cfg.EffectiveProviderPool(normProv)
+		id := accountpool.SanitizeAccountID(*accID)
+		if strings.TrimSpace(*accID) == "" {
+			id = fmt.Sprintf("%s-%d", normProv, len(pcfg.Accounts)+1)
+		}
+		lbl := strings.TrimSpace(*label)
+		if lbl == "" {
+			lbl = fmt.Sprintf("%s · %s", accountpool.ProviderDisplayName(normProv), id)
+		}
+		secretKey := ""
+		if apiKey != "" {
+			secretKey = fmt.Sprintf("pool_%s_%s_key", normProv, id)
+			if err := vault.Set(secretKey, apiKey); err != nil {
+				fatalf("写入加密保险箱失败：%v", err)
+			}
+		}
+		entry := config.ProviderAccountConfig{
+			ID:           id,
+			Label:        lbl,
+			Home:         strings.TrimSpace(*dir),
+			SettingsFile: strings.TrimSpace(*settingsFile),
+			SecretKey:    secretKey,
+			BaseURL:      strings.TrimSpace(*baseURL),
+			Model:        strings.TrimSpace(*model),
+			Launcher:     strings.TrimSpace(*launcher),
+			Priority:     *priority,
+			Enabled:      true,
+		}
+		updated := false
+		for i := range pcfg.Accounts {
+			if pcfg.Accounts[i].ID == id {
+				if entry.SecretKey == "" {
+					entry.SecretKey = pcfg.Accounts[i].SecretKey
+				}
+				pcfg.Accounts[i] = entry
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			pcfg.Accounts = append(pcfg.Accounts, entry)
+		}
+		cfg.SetProviderPool(normProv, pcfg)
+		if _, err := config.Save(cfg); err != nil {
+			fatalf("保存账号池配置失败：%v", err)
+		}
+	}
+
+	if strings.TrimSpace(*removeID) != "" {
+		if normProv == "" {
+			fatalf("移除账号时必须指定 --provider（codex | claude | gemini | glm）")
+		}
+		target := strings.TrimSpace(*removeID)
+		pcfg := cfg.EffectiveProviderPool(normProv)
+		var kept []config.ProviderAccountConfig
+		for _, a := range pcfg.Accounts {
+			if a.ID == target {
+				if a.SecretKey != "" {
+					_ = vault.Set(a.SecretKey, "")
+				}
+				continue
+			}
+			kept = append(kept, a)
+		}
+		pcfg.Accounts = kept
+		cfg.SetProviderPool(normProv, pcfg)
+		if _, err := config.Save(cfg); err != nil {
+			fatalf("移除账号失败：%v", err)
+		}
+	}
+
+	pool := accountpool.Open(cfg.StudioHome, cfg.EffectiveAccountPools())
+	if strings.TrimSpace(*resetID) != "" {
+		resetProv := normProv
+		if resetProv == "" {
+			resetProv = "all"
+		}
+		if err := pool.ResetCooldown(resetProv, strings.TrimSpace(*resetID)); err != nil {
+			fatalf("重置账号池冷却失败：%v", err)
+		}
+	}
+	now := time.Now().UTC()
+	if normProv != "" {
+		printJSON(pool.SnapshotProvider(normProv, now))
+		return
+	}
+	printJSON(pool.SnapshotAll(now))
+}
+
 func runCodexPool(args []string) {
 	fs := flag.NewFlagSet("codex-pool", flag.ExitOnError)
 	home := fs.String("home", "", "Studio 数据目录")
@@ -968,13 +1118,13 @@ func runCodexPool(args []string) {
 	_ = fs.Parse(args)
 
 	cfg, _, _ := loadCore(*home)
-	pool := codexpool.Open(cfg.StudioHome, cfg.EffectiveCodexPool())
+	pool := accountpool.Open(cfg.StudioHome, cfg.EffectiveAccountPools())
 	if strings.TrimSpace(*resetID) != "" {
-		if err := pool.ResetCooldown(strings.TrimSpace(*resetID)); err != nil {
+		if err := pool.ResetCooldown("codex", strings.TrimSpace(*resetID)); err != nil {
 			fatalf("重置 Codex 账号池失败：%v", err)
 		}
 	}
-	printJSON(pool.Snapshot(time.Now().UTC()))
+	printJSON(pool.SnapshotProvider("codex", time.Now().UTC()))
 }
 
 func runArchiveSync(args []string) {
@@ -1004,7 +1154,8 @@ func runSecondReview(args []string) {
 	force := fs.Bool("force", false, "即使是 S 级小改动也强制执行二审")
 	_ = fs.Parse(args)
 
-	cfg, _, _ := loadCore(*home)
+	cfg, vault, _ := loadCore(*home)
+	poolsCfg := cfg.EffectiveAccountPools()
 	rep, err := secondreview.Run(context.Background(), secondreview.Options{
 		RepoDir:    *repo,
 		BaseRef:    *base,
@@ -1012,7 +1163,8 @@ func runSecondReview(args []string) {
 		Provider:   *provider,
 		Force:      *force,
 		StudioHome: cfg.StudioHome,
-		PoolCfg:    cfg.EffectiveCodexPool(),
+		PoolsCfg:   &poolsCfg,
+		Vault:      vault,
 	})
 	printJSON(rep)
 	if err != nil {
@@ -1032,12 +1184,12 @@ func runStandaloneCLI(args []string) {
 	if strings.TrimSpace(*prompt) == "" {
 		fatalf("请提供 --prompt 提示词")
 	}
-	cfg, _, _ := loadCore(*home)
+	cfg, vault, _ := loadCore(*home)
 	providers := cfg.EffectiveExecution().StandaloneProviders
 	if p := strings.ToLower(strings.TrimSpace(*provider)); p != "" && p != "auto" {
 		providers = []string{p}
 	}
-	runner := standalone.New(cfg.StudioHome, cfg.EffectiveCodexPool())
+	runner := standalone.NewWithPools(cfg.StudioHome, cfg.EffectiveAccountPools(), vault)
 	res, err := runner.Run(context.Background(), standalone.RunRequest{
 		Prompt:    *prompt,
 		CWD:       *cwd,

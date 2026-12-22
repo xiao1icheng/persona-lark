@@ -34,6 +34,48 @@ type AssistantInfo struct {
 	Launcher  string `json:"launcher"`
 }
 
+// LauncherInfo summarizes one registered launcher from GET /api/v1/launchers.
+type LauncherInfo struct {
+	Name        string   `json:"name"`
+	DisplayName string   `json:"display_name,omitempty"`
+	Agent       string   `json:"agent,omitempty"`
+	Source      string   `json:"source,omitempty"`
+	Model       string   `json:"model,omitempty"`
+	HasKey      bool     `json:"has_key,omitempty"`
+	Machines    []string `json:"machines,omitempty"`
+}
+
+// AgyProfileInfo summarizes one Antigravity multi-account profile from GET /api/v1/machines/{id}/agy-profiles.
+type AgyProfileInfo struct {
+	Launcher       string  `json:"launcher"`
+	Enabled        bool    `json:"enabled"`
+	SignedIn       bool    `json:"signed_in"`
+	ActiveSessions int     `json:"active_sessions"`
+	IsolationMode  string  `json:"isolation_mode,omitempty"`
+	PoolMode       string  `json:"pool_mode,omitempty"`
+	Gemini5h       float64 `json:"gemini_5h,omitempty"`
+	ClaudeGPT5h    float64 `json:"claude_gpt_5h,omitempty"`
+}
+
+// UsageAccountWindow represents one quota window on a Persona usage account.
+type UsageAccountWindow struct {
+	Label         string  `json:"label"`
+	WindowMinutes int     `json:"window_minutes"`
+	UsedPercent   float64 `json:"used_percent"`
+	ResetsAt      string  `json:"resets_at,omitempty"`
+	Model         string  `json:"model,omitempty"`
+}
+
+// UsageAccount represents one account entry from GET /api/v1/usage/windows (without leaking account emails).
+type UsageAccount struct {
+	ID               string               `json:"id"`
+	Provider         string               `json:"provider"`
+	Name             string               `json:"name"`
+	Plan             string               `json:"plan,omitempty"`
+	Windows          []UsageAccountWindow `json:"windows"`
+	MachineLaunchers map[string][]string  `json:"machine_launchers,omitempty"`
+}
+
 // SessionSummary describes a Persona session from GET /api/v1/sessions.
 type SessionSummary struct {
 	Launcher            string `json:"launcher"`
@@ -507,6 +549,46 @@ func (c *Client) DismissTaskPlan(ctx context.Context, planID string) error {
 		return nil
 	}
 	return err
+}
+
+// ListLaunchers fetches registered launchers from GET /api/v1/launchers.
+func (c *Client) ListLaunchers(ctx context.Context) ([]LauncherInfo, error) {
+	var out struct {
+		Launchers []LauncherInfo `json:"launchers"`
+	}
+	_, err := c.doJSON(ctx, http.MethodGet, "/api/v1/launchers", nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out.Launchers, nil
+}
+
+// ListAgyProfiles fetches Antigravity multi-account profiles on machineID.
+func (c *Client) ListAgyProfiles(ctx context.Context, machineID string) ([]AgyProfileInfo, error) {
+	if strings.TrimSpace(machineID) == "" {
+		return nil, nil
+	}
+	var out struct {
+		Profiles []AgyProfileInfo `json:"profiles"`
+	}
+	path := fmt.Sprintf("/api/v1/machines/%s/agy-profiles", url.PathEscape(machineID))
+	_, err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out.Profiles, nil
+}
+
+// GetUsageAccounts fetches per-account quota windows from GET /api/v1/usage/windows.
+func (c *Client) GetUsageAccounts(ctx context.Context) ([]UsageAccount, error) {
+	var out struct {
+		Accounts []UsageAccount `json:"accounts"`
+	}
+	_, err := c.doJSON(ctx, http.MethodGet, "/api/v1/usage/windows", nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out.Accounts, nil
 }
 
 func firstNonEmpty(m map[string]any, keys ...string) string {

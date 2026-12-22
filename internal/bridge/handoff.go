@@ -9,11 +9,21 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xiao1icheng/persona-lark-studio/internal/accountpool"
+	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
 	"github.com/xiao1icheng/persona-lark-studio/internal/prompts"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
 	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
 	"github.com/xiao1icheng/persona-lark-studio/internal/store"
 )
+
+// MultiAccountPersonaAPI is an optional PersonaAPI capability for discovering
+// same-family backup launchers registered in Persona Hub (e.g. agy-2, codex-2, claude-2, glm-2).
+type MultiAccountPersonaAPI interface {
+	ListLaunchers(ctx context.Context) ([]persona.LauncherInfo, error)
+	GetUsageAccounts(ctx context.Context) ([]persona.UsageAccount, error)
+}
 
 // StandaloneExecutor abstracts the lightweight zero-Persona CLI runner for automatic fallback & standalone mode.
 type StandaloneExecutor interface {
@@ -162,6 +172,134 @@ func clipRunes(s string, maxRunes int) string {
 		return strings.TrimSpace(s)
 	}
 	return string(r[:maxRunes]) + "…"
+}
+
+// LauncherFamily maps a Persona launcher name or agent field to a canonical provider family:
+// codex | claude | gemini | glm (or "" if unrecognized).
+func LauncherFamily(name, agent string) string {
+	for _, raw := range []string{agent, name} {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "" {
+			continue
+		}
+		if norm := config.NormalizePoolProvider(s); norm != "" {
+			return norm
+		}
+		for _, pair := range []struct {
+			prefix string
+			family string
+		}{
+			{"agy", "gemini"},
+			{"gemini", "gemini"},
+			{"codex", "codex"},
+			{"claude", "claude"},
+			{"glm", "glm"},
+			{"zhipu", "glm"},
+		} {
+			if strings.HasPrefix(s, pair.prefix) {
+				if len(s) == len(pair.prefix) {
+					return pair.family
+				}
+				next := s[len(pair.prefix)]
+				if next == '-' || next == '_' || next == '.' || (next >= '0' && next <= '9') {
+					return pair.family
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func isPersonaLauncherExhausted(launcher string, accounts []persona.UsageAccount, now time.Time) bool {
+	if launcher == "" || len(accounts) == 0 {
+		return false
+	}
+	for _, acc := range accounts {
+		matched := false
+		for _, ls := range acc.MachineLaunchers {
+			for _, l := range ls {
+				if strings.EqualFold(strings.TrimSpace(l), launcher) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		for _, w := range acc.Windows {
+			if w.UsedPercent < 99.5 {
+				continue
+			}
+			if strings.TrimSpace(w.ResetsAt) != "" {
+				if rt, err := time.Parse(time.RFC3339, w.ResetsAt); err == nil && !rt.After(now) {
+					continue
+				}
+			}
+			// For Antigravity accounts, Gemini launcher only blocks on Gemini/all windows, not Claude/GPT-only windows.
+			if strings.EqualFold(acc.Provider, "antigravity") && strings.Contains(strings.ToLower(w.Model), "claude") {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// pickSameFamilyBackupLauncher looks for another healthy launcher in the same model family
+// (e.g. agy -> agy-2, codex -> codex-2, claude -> claude-2, glm -> glm-2) before cross-model failover.
+func (e *Engine) pickSameFamilyBackupLauncher(ctx context.Context, currentLauncher string, failedLaunchers map[string]bool) string {
+	family := LauncherFamily(currentLauncher, "")
+	if family == "" {
+		return ""
+	}
+	var ordered []string
+	seen := map[string]bool{}
+	addCandidate := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || strings.EqualFold(name, currentLauncher) || failedLaunchers[name] || seen[name] {
+			return
+		}
+		seen[name] = true
+		ordered = append(ordered, name)
+	}
+
+	// 1. Prefer ordered healthy accounts from Studio's unified account pool that bind a Persona launcher.
+	if e.cfg != nil {
+		pool := accountpool.Open(e.cfg.StudioHome, e.cfg.EffectiveAccountPools())
+		for _, acc := range pool.SelectOrdered(family, e.now().UTC(), false) {
+			if acc.Launcher != "" && LauncherFamily(acc.Launcher, "") == family {
+				addCandidate(acc.Launcher)
+			}
+		}
+	}
+
+	// 2. Discover additional same-family launchers directly from Persona Hub (if supported).
+	var usageAccounts []persona.UsageAccount
+	if mp, ok := e.persona.(MultiAccountPersonaAPI); ok {
+		if launchers, err := mp.ListLaunchers(ctx); err == nil {
+			for _, l := range launchers {
+				if LauncherFamily(l.Name, l.Agent) == family {
+					addCandidate(l.Name)
+				}
+			}
+		}
+		if accs, err := mp.GetUsageAccounts(ctx); err == nil {
+			usageAccounts = accs
+		}
+	}
+
+	now := e.now().UTC()
+	for _, cand := range ordered {
+		if isPersonaLauncherExhausted(cand, usageAccounts, now) {
+			continue
+		}
+		return cand
+	}
+	return ""
 }
 
 // previousThreadAnswer skips earlier quota diagnostics that older versions saved as successes.

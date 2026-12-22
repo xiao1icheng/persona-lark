@@ -13,9 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/codexpool"
+	"github.com/xiao1icheng/persona-lark-studio/internal/accountpool"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
 )
 
 const agyReadOnlySettings = `{"permissions":{"deny":["write_file(*)","command(*)","execute_url(*)"]}}`
@@ -54,18 +55,24 @@ type ProviderStatus struct {
 }
 
 // ExecFunc allows deterministic testing without invoking external LLM CLIs.
-type ExecFunc func(ctx context.Context, provider, codexHome string, req RunRequest, onChunk func(string)) (string, error)
+type ExecFunc func(ctx context.Context, provider, accountHome string, req RunRequest, onChunk func(string)) (string, error)
 
-// Runner executes tasks directly via local CLIs (Codex multi-account pool -> AGY -> Claude -> CodeBuddy)
+// AccountExecFunc is the rich test/injection hook receiving the full resolved AccountState.
+type AccountExecFunc func(ctx context.Context, provider string, acc accountpool.AccountState, req RunRequest, onChunk func(string)) (string, error)
+
+// Runner executes tasks directly via local CLIs across multi-account pools (Codex / AGY(Gemini) / Claude / GLM -> CodeBuddy)
 // with zero Persona Hub dependency, keeping memory footprint around ~30MB.
 type Runner struct {
-	StudioHome string
-	UserHome   string
-	PoolCfg    config.CodexPoolConfig
-	ExecFn     ExecFunc
+	StudioHome    string
+	UserHome      string
+	PoolCfg       config.CodexPoolConfig
+	PoolsCfg      *config.AccountPoolsConfig
+	Vault         *secrets.Vault
+	ExecFn        ExecFunc
+	AccountExecFn AccountExecFunc
 }
 
-// New creates a standalone lightweight runner bound to studioHome's Codex multi-account pool.
+// New creates a standalone lightweight runner bound to studioHome's legacy Codex multi-account pool.
 func New(studioHome string, poolCfg config.CodexPoolConfig) *Runner {
 	uh, _ := os.UserHomeDir()
 	return &Runner{
@@ -75,12 +82,28 @@ func New(studioHome string, poolCfg config.CodexPoolConfig) *Runner {
 	}
 }
 
+// NewWithPools creates a standalone lightweight runner bound to the unified 4-provider account pool and encrypted vault.
+func NewWithPools(studioHome string, poolsCfg config.AccountPoolsConfig, vault *secrets.Vault) *Runner {
+	uh, _ := os.UserHomeDir()
+	cp := poolsCfg
+	return &Runner{
+		StudioHome: studioHome,
+		UserHome:   uh,
+		PoolsCfg:   &cp,
+		Vault:      vault,
+	}
+}
+
 // ProbeProviders checks which standalone execution CLIs are installed on this host.
 func ProbeProviders() []ProviderStatus {
-	ids := []string{"codex", "agy", "claude", "codebuddy"}
+	ids := []string{"codex", "agy", "claude", "glm", "codebuddy"}
 	out := make([]ProviderStatus, 0, len(ids))
 	for _, id := range ids {
-		resolved := config.ResolveBinary(id)
+		binName := id
+		if id == "glm" {
+			binName = "claude"
+		}
+		resolved := config.ResolveBinary(binName)
 		p, err := exec.LookPath(resolved)
 		out = append(out, ProviderStatus{
 			ID:        id,
@@ -114,21 +137,37 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, onChunk func(string), 
 
 	providers := req.Providers
 	if len(providers) == 0 {
-		providers = []string{"codex", "agy", "claude", "codebuddy"}
+		providers = []string{"codex", "agy", "claude", "glm", "codebuddy"}
 	}
-	runCLI := r.ExecFn
-	if runCLI == nil {
-		runCLI = defaultExecCLI
-	}
-	execFn := func(provider, home string) (string, error) {
-		out, err := runCLI(runCtx, provider, home, req, onChunk)
+	execAccount := func(provider string, acc accountpool.AccountState) (string, error) {
+		var out string
+		var err error
+		switch {
+		case r.AccountExecFn != nil:
+			out, err = r.AccountExecFn(runCtx, provider, acc, req, onChunk)
+		case r.ExecFn != nil:
+			ref := acc.Home
+			if ref == "" {
+				ref = acc.SettingsFile
+			}
+			if ref == "" {
+				ref = acc.SecretKey
+			}
+			out, err = r.ExecFn(runCtx, provider, ref, req, onChunk)
+		default:
+			out, err = defaultExecCLI(runCtx, provider, acc, r.Vault, req, onChunk)
+		}
 		if err == nil && IsAPIError(out) {
 			return "", errors.New(redact.Text(out))
 		}
 		return out, err
 	}
 
-	pool := codexpool.OpenWithUserHome(r.StudioHome, r.UserHome, r.PoolCfg)
+	poolsCfg := accountpool.FromLegacyCodexConfig(r.PoolCfg)
+	if r.PoolsCfg != nil {
+		poolsCfg = *r.PoolsCfg
+	}
+	pool := accountpool.OpenWithUserHome(r.StudioHome, r.UserHome, poolsCfg)
 	var lastErr error
 
 	for pIdx, rawProv := range providers {
@@ -139,17 +178,26 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, onChunk func(string), 
 		if prov == "" {
 			continue
 		}
+		if prov == "gemini" {
+			prov = "agy"
+		}
 
-		if prov == "codex" {
-			candidates := pool.SelectOrdered(time.Now().UTC(), false)
+		poolProv := config.NormalizePoolProvider(prov)
+		if poolProv != "" {
+			candidates := pool.SelectOrdered(poolProv, time.Now().UTC(), false)
 			if len(candidates) == 0 {
-				if onStep != nil {
-					onStep("独立轻量引擎运行中：codex (default)")
+				if prov == "glm" {
+					// GLM requires a configured settings file or vault key; skip cleanly if none exist.
+					lastErr = errors.New("no configured GLM account available")
+					continue
 				}
-				out, err := execFn("codex", "")
+				if onStep != nil {
+					onStep(fmt.Sprintf("独立轻量引擎运行中：%s (default)", prov))
+				}
+				out, err := execAccount(prov, accountpool.AccountState{Provider: poolProv})
 				if err == nil && strings.TrimSpace(out) != "" {
 					return RunResult{
-						ProviderUsed: "codex",
+						ProviderUsed: prov,
 						AccountUsed:  "default",
 						FallbackUsed: pIdx > 0,
 						Output:       redact.Text(strings.TrimSpace(out)),
@@ -166,13 +214,13 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, onChunk func(string), 
 					return RunResult{}, runCtx.Err()
 				}
 				if onStep != nil {
-					onStep(fmt.Sprintf("独立轻量引擎运行中：codex / %s", acc.ID))
+					onStep(fmt.Sprintf("独立轻量引擎运行中：%s / %s", prov, acc.ID))
 				}
-				out, err := execFn("codex", acc.Home)
+				out, err := execAccount(prov, acc)
 				if err == nil && strings.TrimSpace(out) != "" {
-					_ = pool.RecordSuccess(acc.ID, time.Now().UTC())
+					_ = pool.RecordSuccess(poolProv, acc.ID, time.Now().UTC())
 					return RunResult{
-						ProviderUsed: "codex",
+						ProviderUsed: prov,
 						AccountUsed:  acc.ID,
 						FallbackUsed: pIdx > 0 || aIdx > 0,
 						Output:       redact.Text(strings.TrimSpace(out)),
@@ -180,10 +228,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, onChunk func(string), 
 					}, nil
 				}
 				if err == nil {
-					err = errors.New("codex returned empty output")
+					err = fmt.Errorf("%s returned empty output", prov)
 				}
 				lastErr = err
-				_, _, _ = pool.RecordFailure(acc.ID, err.Error(), time.Now().UTC())
+				_, _, _ = pool.RecordFailure(poolProv, acc.ID, err.Error(), time.Now().UTC())
 			}
 			continue
 		}
@@ -191,7 +239,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, onChunk func(string), 
 		if onStep != nil {
 			onStep("独立轻量引擎运行中：" + prov)
 		}
-		out, err := execFn(prov, "")
+		out, err := execAccount(prov, accountpool.AccountState{Provider: prov})
 		if err == nil && strings.TrimSpace(out) != "" {
 			return RunResult{
 				ProviderUsed: prov,
@@ -211,7 +259,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, onChunk func(string), 
 	return RunResult{DurationMS: time.Since(started).Milliseconds()}, fmt.Errorf("standalone execution failed: %s", redact.Text(lastErr.Error()))
 }
 
-func defaultExecCLI(ctx context.Context, provider, codexHome string, req RunRequest, onChunk func(string)) (string, error) {
+func defaultExecCLI(ctx context.Context, provider string, acc accountpool.AccountState, vault *secrets.Vault, req RunRequest, onChunk func(string)) (string, error) {
 	cwd := strings.TrimSpace(req.CWD)
 	if cwd != "" {
 		cwd = config.ExpandHome(cwd)
@@ -224,6 +272,13 @@ func defaultExecCLI(ctx context.Context, provider, codexHome string, req RunRequ
 	}
 
 	var cmd *exec.Cmd
+	var cleanupFn func()
+	defer func() {
+		if cleanupFn != nil {
+			cleanupFn()
+		}
+	}()
+
 	switch provider {
 	case "codex":
 		bin := config.ResolveBinary("codex")
@@ -240,22 +295,28 @@ func defaultExecCLI(ctx context.Context, provider, codexHome string, req RunRequ
 		cmd = exec.CommandContext(ctx, bin, args...)
 		cmd.Stdin = strings.NewReader(req.Prompt)
 		env := append([]string{}, os.Environ()...)
-		if strings.TrimSpace(codexHome) != "" {
-			env = append(env, "CODEX_HOME="+codexHome)
+		if strings.TrimSpace(acc.Home) != "" {
+			env = accountpool.ReplaceEnv(env, "CODEX_HOME", strings.TrimSpace(acc.Home))
 		}
 		cmd.Env = env
 
-	case "agy":
+	case "agy", "gemini":
 		bin := config.ResolveBinary("agy")
 		if _, err := exec.LookPath(bin); err != nil {
 			return "", fmt.Errorf("agy unavailable: %w", err)
 		}
 		args := []string{"--no-server", "--disable-slash-commands", "--print-timeout", "300s"}
+		if strings.TrimSpace(acc.Model) != "" && !strings.HasPrefix(strings.TrimSpace(acc.Model), "-") {
+			args = append(args, "--model", strings.TrimSpace(acc.Model))
+		}
 		if req.ReadOnly {
 			args = append(args, "--sandbox", "--settings", agyReadOnlySettings)
 		}
 		args = append(args, "-p", req.Prompt)
 		cmd = exec.CommandContext(ctx, bin, args...)
+		if strings.TrimSpace(acc.Home) != "" {
+			cmd.Env = accountpool.ReplaceEnv(os.Environ(), "HOME", strings.TrimSpace(acc.Home))
+		}
 
 	case "claude":
 		bin := config.ResolveBinary("claude")
@@ -263,6 +324,12 @@ func defaultExecCLI(ctx context.Context, provider, codexHome string, req RunRequ
 			return "", fmt.Errorf("claude unavailable: %w", err)
 		}
 		args := []string{"-p", "--no-session-persistence"}
+		if strings.TrimSpace(acc.SettingsFile) != "" {
+			args = append(args, "--settings", strings.TrimSpace(acc.SettingsFile), "--setting-sources", "")
+		}
+		if strings.TrimSpace(acc.Model) != "" && !strings.HasPrefix(strings.TrimSpace(acc.Model), "-") {
+			args = append(args, "--model", strings.TrimSpace(acc.Model))
+		}
 		if req.ReadOnly {
 			args = append(args, "--permission-mode", "plan")
 		} else {
@@ -270,7 +337,41 @@ func defaultExecCLI(ctx context.Context, provider, codexHome string, req RunRequ
 		}
 		cmd = exec.CommandContext(ctx, bin, args...)
 		cmd.Stdin = strings.NewReader(req.Prompt)
-		cmd.Env = append(append([]string{}, os.Environ()...), "CLAUDE_HOOK_JUDGE_MODE=true")
+		env := accountpool.ReplaceEnv(os.Environ(), "CLAUDE_HOOK_JUDGE_MODE", "true")
+		if strings.TrimSpace(acc.Home) != "" {
+			env = accountpool.ReplaceEnv(env, "CLAUDE_CONFIG_DIR", strings.TrimSpace(acc.Home))
+		}
+		if strings.TrimSpace(acc.BaseURL) != "" {
+			env = accountpool.ReplaceEnv(env, "ANTHROPIC_BASE_URL", strings.TrimSpace(acc.BaseURL))
+		}
+		if strings.TrimSpace(acc.SecretKey) != "" {
+			apiKey, err := accountpool.ResolveVaultSecret(acc, vault)
+			if err != nil {
+				return "", err
+			}
+			env = accountpool.ReplaceEnv(env, "ANTHROPIC_API_KEY", apiKey)
+		}
+		cmd.Env = env
+
+	case "glm":
+		bin := config.ResolveBinary("claude")
+		if _, err := exec.LookPath(bin); err != nil {
+			return "", fmt.Errorf("claude cli unavailable for glm: %w", err)
+		}
+		settingsPath, cleanup, err := accountpool.MaterializeGLMSettings(acc, vault)
+		if err != nil {
+			return "", fmt.Errorf("glm account unavailable: %w", err)
+		}
+		cleanupFn = cleanup
+		args := []string{"-p", "--settings", settingsPath, "--setting-sources", "", "--no-session-persistence"}
+		if req.ReadOnly {
+			args = append(args, "--permission-mode", "plan")
+		} else {
+			args = append(args, "--permission-mode", "bypassPermissions")
+		}
+		cmd = exec.CommandContext(ctx, bin, args...)
+		cmd.Stdin = strings.NewReader(req.Prompt)
+		cmd.Env = accountpool.ReplaceEnv(os.Environ(), "CLAUDE_HOOK_JUDGE_MODE", "true")
 
 	case "codebuddy":
 		bin := config.ResolveBinary("codebuddy")

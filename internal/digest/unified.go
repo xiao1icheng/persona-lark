@@ -34,6 +34,7 @@ type SystemDigestHealth struct {
 	FailoverDwellUntil string `json:"failover_dwell_until,omitempty"`
 	CodexPoolHealthy   int    `json:"codex_pool_healthy"`
 	CodexPoolTotal     int    `json:"codex_pool_total"`
+	AccountPoolSummary string `json:"account_pool_summary,omitempty"`
 }
 
 // Inputs bundles all 4 real-time sources for the unified morning/evening/weekly digest card.
@@ -241,7 +242,9 @@ func BuildUnifiedCard(in Inputs) Result {
 			if in.Health.FailoverActive {
 				healthParts = append(healthParts, "⚠️ 已触发配额自动熔断驻留")
 			}
-			if in.Health.CodexPoolTotal > 0 {
+			if strings.TrimSpace(in.Health.AccountPoolSummary) != "" {
+				healthParts = append(healthParts, "多模型号池 "+in.Health.AccountPoolSummary)
+			} else if in.Health.CodexPoolTotal > 0 {
 				healthParts = append(healthParts, fmt.Sprintf("Codex号池 %d/%d 可用", in.Health.CodexPoolHealthy, in.Health.CodexPoolTotal))
 			}
 		}

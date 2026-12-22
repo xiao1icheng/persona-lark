@@ -226,3 +226,163 @@ func TestQuotaGuardFollowup(t *testing.T) {
 		})
 	}
 }
+
+type sameFamilyMockPersona struct {
+	quotaPersona
+	registered    []persona.LauncherInfo
+	usageAccounts []persona.UsageAccount
+	failLaunchers map[string]bool
+	sessLaunchers map[string]string
+}
+
+func (p *sameFamilyMockPersona) ListLaunchers(context.Context) ([]persona.LauncherInfo, error) {
+	return p.registered, nil
+}
+
+func (p *sameFamilyMockPersona) GetUsageAccounts(context.Context) ([]persona.UsageAccount, error) {
+	return p.usageAccounts, nil
+}
+
+func (p *sameFamilyMockPersona) StartConversationWithOptions(ctx context.Context, prompt, cid string, opts persona.ConversationOptions) (string, string, error) {
+	p.mu.Lock()
+	p.launchers = append(p.launchers, opts.Launcher)
+	p.mu.Unlock()
+	mid, sid, err := p.StartConversation(ctx, prompt, cid)
+	if err == nil {
+		p.mu.Lock()
+		if p.sessLaunchers == nil {
+			p.sessLaunchers = map[string]string{}
+		}
+		l := opts.Launcher
+		if l == "" {
+			l = "agy"
+		}
+		p.sessLaunchers[sid] = l
+		p.mu.Unlock()
+	}
+	return mid, sid, err
+}
+
+func (p *sameFamilyMockPersona) ListSessions(context.Context, int) ([]persona.SessionSummary, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]persona.SessionSummary, 0, p.startCount)
+	for i := 1; i <= p.startCount; i++ {
+		sid := "sess-" + string(rune('0'+i))
+		l := p.sessLaunchers[sid]
+		if l == "" {
+			l = "agy"
+		}
+		out = append(out, persona.SessionSummary{
+			MachineID: "m1",
+			SessionID: sid,
+			Status:    "idle",
+			Launcher:  l,
+		})
+	}
+	return out, nil
+}
+
+func (p *sameFamilyMockPersona) GetItems(_ context.Context, _, sid string, _ int) (*persona.ItemsResponse, error) {
+	p.mu.Lock()
+	l := p.sessLaunchers[sid]
+	p.mu.Unlock()
+	if l == "" {
+		l = "agy"
+	}
+	text := "resolved by " + l
+	if p.failLaunchers[l] {
+		text = quotaMessage
+	}
+	return &persona.ItemsResponse{ToSeq: 1, Items: []persona.Item{{Seq: 1, Role: "assistant", Kind: "text", Text: text}}}, nil
+}
+
+func (p *sameFamilyMockPersona) GetLatestTurnItems(ctx context.Context, mid, sid string) (*persona.ItemsResponse, error) {
+	return p.GetItems(ctx, mid, sid, 0)
+}
+
+func TestLauncherFamilyMapping(t *testing.T) {
+	cases := map[string]string{
+		"agy":       "gemini",
+		"agy-2":     "gemini",
+		"agy_work":  "gemini",
+		"gemini2":   "gemini",
+		"codex":     "codex",
+		"codex-2":   "codex",
+		"claude":    "claude",
+		"claude_2":  "claude",
+		"glm":       "glm",
+		"glm-pro2":  "glm",
+		"zhipu_alt": "glm",
+		"other":     "",
+	}
+	for in, want := range cases {
+		if got := LauncherFamily(in, ""); got != want {
+			t.Fatalf("LauncherFamily(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestSameFamilyBackupLauncherBeforeCrossModelFailover(t *testing.T) {
+	future := time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339)
+
+	// 1. agy hits quota -> agy-2 is 100% exhausted in usage -> MUST pick healthy same-family agy-3 BEFORE touching codex!
+	t.Run("prefers healthy same-family backup launcher", func(t *testing.T) {
+		p := &sameFamilyMockPersona{
+			registered: []persona.LauncherInfo{
+				{Name: "agy", Agent: "agy"},
+				{Name: "agy-2", Agent: "agy"},
+				{Name: "agy-3", Agent: "agy"},
+				{Name: "codex", Agent: "codex"},
+			},
+			usageAccounts: []persona.UsageAccount{
+				{
+					ID: "a2", Provider: "antigravity",
+					MachineLaunchers: map[string][]string{"m1": {"agy-2"}},
+					Windows:          []persona.UsageAccountWindow{{Label: "7d", UsedPercent: 100, ResetsAt: future, Model: "Gemini Models"}},
+				},
+			},
+			failLaunchers: map[string]bool{"agy": true},
+		}
+		eng, st, cfg := newMonitorTestEngine(t, &monitorFakeBot{}, p)
+		cfg.Execution.AutoHandoff = true
+		cfg.Execution.MaxHandoffs = 2
+		tid, err := eng.HandleMessage(t.Context(), InboundMessage{MessageID: "m1", ChatID: "c1", ChatType: "p2p", SenderOpenID: "ou_owner", Text: "check"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Drain(3 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		rec, _ := st.GetTask(tid)
+		if rec.Status != "done" || rec.EngineUsed != "persona/agy-3" || !strings.Contains(rec.LastSummary, "resolved by agy-3") {
+			t.Fatalf("expected same-family handoff to agy-3, got rec=%+v launchers=%v", rec, p.launchers)
+		}
+	})
+
+	// 2. Both agy and agy-3 fail with quota -> cleanly falls back cross-model to codex!
+	t.Run("falls back cross-model when all same-family launchers exhausted", func(t *testing.T) {
+		p := &sameFamilyMockPersona{
+			registered: []persona.LauncherInfo{
+				{Name: "agy", Agent: "agy"},
+				{Name: "agy-3", Agent: "agy"},
+				{Name: "codex", Agent: "codex"},
+			},
+			failLaunchers: map[string]bool{"agy": true, "agy-3": true},
+		}
+		eng, st, cfg := newMonitorTestEngine(t, &monitorFakeBot{}, p)
+		cfg.Execution.AutoHandoff = true
+		cfg.Execution.MaxHandoffs = 2
+		tid, err := eng.HandleMessage(t.Context(), InboundMessage{MessageID: "m2", ChatID: "c1", ChatType: "p2p", SenderOpenID: "ou_owner", Text: "check"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Drain(3 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		rec, _ := st.GetTask(tid)
+		if rec.Status != "done" || rec.HandoffCount != 2 || !strings.Contains(rec.LastSummary, "resolved by codex") {
+			t.Fatalf("expected agy -> agy-3 -> codex failover, got rec=%+v launchers=%v", rec, p.launchers)
+		}
+	})
+}

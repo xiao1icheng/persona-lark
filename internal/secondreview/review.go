@@ -15,11 +15,12 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/codexpool"
+	"github.com/xiao1icheng/persona-lark-studio/internal/accountpool"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 	"github.com/xiao1icheng/persona-lark-studio/internal/difftier"
 	"github.com/xiao1icheng/persona-lark-studio/internal/prompts"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
 )
 
 const (
@@ -51,12 +52,16 @@ type Options struct {
 	RepoDir    string
 	BaseRef    string
 	HeadRef    string
-	Provider   string // auto | codex | agy | claude | codebuddy
+	Provider   string // auto | codex | agy | gemini | claude | glm | codebuddy
 	Force      bool   // force review even on S-tier diffs
 	StudioHome string
+	UserHome   string
 	PoolCfg    config.CodexPoolConfig
-	// Optional injection for deterministic unit/adversarial tests.
-	ChunkRunner func(ctx context.Context, provider, codexHome, prompt string) (string, error)
+	PoolsCfg   *config.AccountPoolsConfig
+	Vault      *secrets.Vault
+	// Optional injections for deterministic unit/adversarial tests.
+	ChunkRunner        func(ctx context.Context, provider, accountRef, prompt string) (string, error)
+	AccountChunkRunner func(ctx context.Context, provider string, acc accountpool.AccountState, prompt string) (string, error)
 }
 
 // Report summarizes the S/M/L gate decision and aggregated cross-model review findings.
@@ -318,11 +323,33 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	manifest := buildDiffFileManifest(sections)
 	chunks := ChunkSections(sections, MaxChunkChars)
 
-	runner := opts.ChunkRunner
-	if runner == nil {
-		runner = defaultCLIChunkRunner
+	execChunk := func(ctx context.Context, provider string, acc accountpool.AccountState, prompt string) (string, error) {
+		switch {
+		case opts.AccountChunkRunner != nil:
+			return opts.AccountChunkRunner(ctx, provider, acc, prompt)
+		case opts.ChunkRunner != nil:
+			ref := acc.Home
+			if ref == "" {
+				ref = acc.SettingsFile
+			}
+			if ref == "" {
+				ref = acc.SecretKey
+			}
+			return opts.ChunkRunner(ctx, provider, ref, prompt)
+		default:
+			return defaultCLIChunkRunner(ctx, provider, acc, opts.Vault, prompt)
+		}
 	}
-	pool := codexpool.Open(opts.StudioHome, opts.PoolCfg)
+	poolsCfg := accountpool.FromLegacyCodexConfig(opts.PoolCfg)
+	if opts.PoolsCfg != nil {
+		poolsCfg = *opts.PoolsCfg
+	}
+	var pool *accountpool.Pool
+	if strings.TrimSpace(opts.UserHome) != "" {
+		pool = accountpool.OpenWithUserHome(opts.StudioHome, opts.UserHome, poolsCfg)
+	} else {
+		pool = accountpool.Open(opts.StudioHome, poolsCfg)
+	}
 	providerOrder := resolveProviderChain(opts.Provider)
 
 	seenFinding := map[string]bool{}
@@ -336,7 +363,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		}
 		prompt := fmt.Sprintf("%s%s[分片 %d/%d · 风险等级 %s]\n```diff\n%s\n```\n",
 			reviewPromptPrefix, manifestLine, idx+1, len(chunks), diffRep.Tier, chunk)
-		parsed, provUsed, accUsed, fbUsed, runErr := reviewChunkWithFailover(ctx, prompt, providerOrder, pool, runner)
+		parsed, provUsed, accUsed, fbUsed, runErr := reviewChunkWithFailover(ctx, prompt, providerOrder, pool, execChunk)
 		if runErr != nil {
 			lastErr = runErr
 			continue
@@ -408,10 +435,12 @@ func resolveProviderChain(requested string) []string {
 		return []string{"agy"}
 	case "claude":
 		return []string{"claude"}
+	case "glm":
+		return []string{"glm"}
 	case "codebuddy":
 		return []string{"codebuddy"}
 	default:
-		return []string{"codex", "agy", "claude", "codebuddy"}
+		return []string{"codex", "agy", "claude", "glm", "codebuddy"}
 	}
 }
 
@@ -419,19 +448,23 @@ func reviewChunkWithFailover(
 	ctx context.Context,
 	prompt string,
 	providers []string,
-	pool *codexpool.Pool,
-	runner func(ctx context.Context, provider, codexHome, prompt string) (string, error),
+	pool *accountpool.Pool,
+	runner func(ctx context.Context, provider string, acc accountpool.AccountState, prompt string) (string, error),
 ) (rawReviewPayload, string, string, bool, error) {
 	var lastErr error
 	for pIdx, prov := range providers {
-		if prov == "codex" {
-			candidates := pool.SelectOrdered(time.Now().UTC(), false)
+		poolProv := config.NormalizePoolProvider(prov)
+		if poolProv != "" {
+			candidates := pool.SelectOrdered(poolProv, time.Now().UTC(), false)
 			if len(candidates) == 0 {
-				// No discovered/configured homes -> try default codex environment once.
-				raw, err := runner(ctx, "codex", "", prompt)
+				if prov == "glm" {
+					lastErr = errors.New("no configured GLM account available")
+					continue
+				}
+				raw, err := runner(ctx, prov, accountpool.AccountState{Provider: poolProv}, prompt)
 				if err == nil {
 					if parsed, perr := ParseReviewJSON(raw); perr == nil {
-						return parsed, "codex", "default", pIdx > 0, nil
+						return parsed, prov, "default", pIdx > 0, nil
 					} else {
 						lastErr = perr
 					}
@@ -441,23 +474,24 @@ func reviewChunkWithFailover(
 				continue
 			}
 			for aIdx, acc := range candidates {
-				raw, err := runner(ctx, "codex", acc.Home, prompt)
+				raw, err := runner(ctx, prov, acc, prompt)
 				if err == nil {
 					if parsed, perr := ParseReviewJSON(raw); perr == nil {
-						_ = pool.RecordSuccess(acc.ID, time.Now().UTC())
-						return parsed, "codex", acc.ID, pIdx > 0 || aIdx > 0, nil
+						_ = pool.RecordSuccess(poolProv, acc.ID, time.Now().UTC())
+						return parsed, prov, acc.ID, pIdx > 0 || aIdx > 0, nil
 					} else {
 						lastErr = perr
+						_, _, _ = pool.RecordFailure(poolProv, acc.ID, perr.Error(), time.Now().UTC())
 					}
 				} else {
 					lastErr = err
-					_, _, _ = pool.RecordFailure(acc.ID, err.Error(), time.Now().UTC())
+					_, _, _ = pool.RecordFailure(poolProv, acc.ID, err.Error(), time.Now().UTC())
 				}
 			}
 			continue
 		}
 
-		raw, err := runner(ctx, prov, "", prompt)
+		raw, err := runner(ctx, prov, accountpool.AccountState{Provider: prov}, prompt)
 		if err != nil {
 			lastErr = err
 			continue
@@ -475,7 +509,7 @@ func reviewChunkWithFailover(
 	return rawReviewPayload{}, "", "", false, lastErr
 }
 
-func defaultCLIChunkRunner(ctx context.Context, provider, codexHome, prompt string) (string, error) {
+func defaultCLIChunkRunner(ctx context.Context, provider string, acc accountpool.AccountState, vault *secrets.Vault, prompt string) (string, error) {
 	tmpDir, err := os.MkdirTemp("", "persona-second-review-")
 	if err != nil {
 		return "", err
@@ -500,8 +534,8 @@ func defaultCLIChunkRunner(ctx context.Context, provider, codexHome, prompt stri
 			"--color", "never", "-")
 		cmd.Dir = tmpDir
 		env := append([]string{}, os.Environ()...)
-		if strings.TrimSpace(codexHome) != "" {
-			env = append(env, "CODEX_HOME="+codexHome)
+		if strings.TrimSpace(acc.Home) != "" {
+			env = accountpool.ReplaceEnv(env, "CODEX_HOME", strings.TrimSpace(acc.Home))
 		}
 		cmd.Env = env
 		cmd.Stdin = strings.NewReader(prompt)
@@ -514,22 +548,31 @@ func defaultCLIChunkRunner(ctx context.Context, provider, codexHome, prompt stri
 		}
 		return out.String(), nil
 
-	case "agy":
+	case "agy", "gemini":
 		bin := config.ResolveBinary("agy")
 		if _, err := exec.LookPath(bin); err != nil {
 			return "", fmt.Errorf("agy cli unavailable: %w", err)
 		}
-		cmd := exec.CommandContext(runCtx, bin,
+		args := []string{
 			"--no-server", "--sandbox", "--disable-slash-commands",
 			"--settings", agyReadOnlySettings,
 			"--print-timeout", "80s",
-			"-p", prompt)
+		}
+		if strings.TrimSpace(acc.Model) != "" && !strings.HasPrefix(strings.TrimSpace(acc.Model), "-") {
+			args = append(args, "--model", strings.TrimSpace(acc.Model))
+		}
+		args = append(args, "-p", prompt)
+		cmd := exec.CommandContext(runCtx, bin, args...)
 		cmd.Dir = tmpDir
+		if strings.TrimSpace(acc.Home) != "" {
+			cmd.Env = accountpool.ReplaceEnv(os.Environ(), "HOME", strings.TrimSpace(acc.Home))
+		}
 		var out, errBuf bytes.Buffer
 		cmd.Stdout = &out
 		cmd.Stderr = &errBuf
 		if err := cmd.Run(); err != nil {
-			return "", fmt.Errorf("agy review failed: %s (%v)", redact.Text(errBuf.String()), err)
+			combined := strings.TrimSpace(errBuf.String() + "\n" + out.String())
+			return "", fmt.Errorf("agy review failed: %s (%v)", redact.Text(combined), err)
 		}
 		return out.String(), nil
 
@@ -538,16 +581,37 @@ func defaultCLIChunkRunner(ctx context.Context, provider, codexHome, prompt stri
 		if _, err := exec.LookPath(bin); err != nil {
 			return "", fmt.Errorf("claude cli unavailable: %w", err)
 		}
-		cmd := exec.CommandContext(runCtx, bin,
+		args := []string{
 			"-p",
 			"--tools", "",
 			"--strict-mcp-config",
 			"--no-session-persistence",
 			"--system-prompt", "You are a strict read-only code reviewer. Output ONLY the requested JSON object with summary and findings. Never invoke tools.",
 			"--output-format", "text",
-		)
+		}
+		if strings.TrimSpace(acc.SettingsFile) != "" {
+			args = append(args, "--settings", strings.TrimSpace(acc.SettingsFile), "--setting-sources", "")
+		}
+		if strings.TrimSpace(acc.Model) != "" && !strings.HasPrefix(strings.TrimSpace(acc.Model), "-") {
+			args = append(args, "--model", strings.TrimSpace(acc.Model))
+		}
+		cmd := exec.CommandContext(runCtx, bin, args...)
 		cmd.Dir = tmpDir
-		cmd.Env = append(append([]string{}, os.Environ()...), "CLAUDE_HOOK_JUDGE_MODE=true")
+		env := accountpool.ReplaceEnv(os.Environ(), "CLAUDE_HOOK_JUDGE_MODE", "true")
+		if strings.TrimSpace(acc.Home) != "" {
+			env = accountpool.ReplaceEnv(env, "CLAUDE_CONFIG_DIR", strings.TrimSpace(acc.Home))
+		}
+		if strings.TrimSpace(acc.BaseURL) != "" {
+			env = accountpool.ReplaceEnv(env, "ANTHROPIC_BASE_URL", strings.TrimSpace(acc.BaseURL))
+		}
+		if strings.TrimSpace(acc.SecretKey) != "" {
+			apiKey, err := accountpool.ResolveVaultSecret(acc, vault)
+			if err != nil {
+				return "", err
+			}
+			env = accountpool.ReplaceEnv(env, "ANTHROPIC_API_KEY", apiKey)
+		}
+		cmd.Env = env
 		cmd.Stdin = strings.NewReader(prompt)
 		var out, errBuf bytes.Buffer
 		cmd.Stdout = &out
@@ -555,6 +619,38 @@ func defaultCLIChunkRunner(ctx context.Context, provider, codexHome, prompt stri
 		if err := cmd.Run(); err != nil {
 			combined := strings.TrimSpace(errBuf.String() + "\n" + out.String())
 			return "", fmt.Errorf("claude review failed: %s (%v)", redact.Text(combined), err)
+		}
+		return out.String(), nil
+
+	case "glm":
+		bin := config.ResolveBinary("claude")
+		if _, err := exec.LookPath(bin); err != nil {
+			return "", fmt.Errorf("claude cli unavailable for glm review: %w", err)
+		}
+		settingsPath, cleanup, err := accountpool.MaterializeGLMSettings(acc, vault)
+		if err != nil {
+			return "", fmt.Errorf("glm review account unavailable: %w", err)
+		}
+		defer cleanup()
+		cmd := exec.CommandContext(runCtx, bin,
+			"-p",
+			"--settings", settingsPath,
+			"--setting-sources", "",
+			"--tools", "",
+			"--strict-mcp-config",
+			"--no-session-persistence",
+			"--system-prompt", "You are a strict read-only code reviewer. Output ONLY the requested JSON object with summary and findings. Never invoke tools.",
+			"--output-format", "text",
+		)
+		cmd.Dir = tmpDir
+		cmd.Env = accountpool.ReplaceEnv(os.Environ(), "CLAUDE_HOOK_JUDGE_MODE", "true")
+		cmd.Stdin = strings.NewReader(prompt)
+		var out, errBuf bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			combined := strings.TrimSpace(errBuf.String() + "\n" + out.String())
+			return "", fmt.Errorf("glm review failed: %s (%v)", redact.Text(combined), err)
 		}
 		return out.String(), nil
 

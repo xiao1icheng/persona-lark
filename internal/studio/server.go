@@ -21,11 +21,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xiao1icheng/persona-lark-studio/internal/accountpool"
 	"github.com/xiao1icheng/persona-lark-studio/internal/alerts"
 	"github.com/xiao1icheng/persona-lark-studio/internal/archive"
 	"github.com/xiao1icheng/persona-lark-studio/internal/backup"
 	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
-	"github.com/xiao1icheng/persona-lark-studio/internal/codexpool"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 	"github.com/xiao1icheng/persona-lark-studio/internal/difftier"
 	"github.com/xiao1icheng/persona-lark-studio/internal/diskgc"
@@ -112,6 +112,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/diff-tier", s.authed(s.handleDiffTier))
 	mux.HandleFunc("/api/second-review", s.authed(s.handleSecondReview))
 	mux.HandleFunc("/api/digest", s.authed(s.handleDigest))
+	mux.HandleFunc("/api/account-pool", s.authed(s.handleAccountPool))
 	mux.HandleFunc("/api/codex-pool", s.authed(s.handleCodexPool))
 	mux.HandleFunc("/api/models/failover", s.authed(s.handleModelsFailover))
 	mux.HandleFunc("/api/execution", s.authed(s.handleExecution))
@@ -318,7 +319,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	dcfg := cfg.EffectiveDigest()
 	vaultMeta := s.vault.Status([]string{"command_bot_secret", "digest_bot_secret", "tracker_token", dcfg.Yunxiao.TokenKey})
 	scheds := scheduler.New(&cfg, s.store, scheduler.JobHandlers{}).ListStatus()
-	codexSnap := codexpool.Open(cfg.StudioHome, cfg.EffectiveCodexPool()).Snapshot(time.Now().UTC())
+	accountSnap := accountpool.Open(cfg.StudioHome, cfg.EffectiveAccountPools()).SnapshotAll(time.Now().UTC())
+	codexSnap := accountSnap.Providers["codex"]
 	failoverState := models.LoadFailoverState(s.store)
 	archiveStats := archive.Open(cfg.StudioHome).Stats()
 
@@ -337,6 +339,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"schedules":        scheds,
 		"models":           cfg.Models,
 		"codex_pool":       codexSnap,
+		"account_pools":    accountSnap,
 		"failover":         failoverState,
 		"digest":               dcfg,
 		"archive":              archiveStats,

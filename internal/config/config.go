@@ -134,6 +134,51 @@ type CodexPoolConfig struct {
 	Accounts     []CodexAccountConfig `json:"accounts,omitempty"`
 }
 
+// ProviderAccountConfig describes one isolated account slot for codex / claude / gemini / glm.
+type ProviderAccountConfig struct {
+	ID           string `json:"id"`
+	Label        string `json:"label,omitempty"`
+	Home         string `json:"home,omitempty"`          // CODEX_HOME (codex), CLAUDE_CONFIG_DIR (claude), isolated HOME (gemini/agy)
+	SettingsFile string `json:"settings_file,omitempty"` // claude --settings file (glm or custom claude settings)
+	SecretKey    string `json:"secret_key,omitempty"`    // key name inside encrypted secrets Vault (never plaintext API key)
+	BaseURL      string `json:"base_url,omitempty"`      // optional API endpoint (e.g. GLM Anthropic-compatible URL)
+	Model        string `json:"model,omitempty"`         // optional per-account model override
+	Launcher     string `json:"launcher,omitempty"`      // optional Persona launcher name for same-family failover
+	Priority     int    `json:"priority,omitempty"`
+	Enabled      bool   `json:"enabled"`
+}
+
+// ProviderPoolConfig governs multi-account rotation for a single model provider.
+type ProviderPoolConfig struct {
+	AutoDiscover bool                    `json:"auto_discover"`
+	Strategy     string                  `json:"strategy,omitempty"` // priority (default) | round_robin
+	Accounts     []ProviderAccountConfig `json:"accounts,omitempty"`
+}
+
+// AccountPoolsConfig governs unified multi-account auto-switching across codex, claude, gemini, and glm.
+type AccountPoolsConfig struct {
+	Codex  *ProviderPoolConfig `json:"codex,omitempty"`
+	Claude *ProviderPoolConfig `json:"claude,omitempty"`
+	Gemini *ProviderPoolConfig `json:"gemini,omitempty"`
+	GLM    *ProviderPoolConfig `json:"glm,omitempty"`
+}
+
+// NormalizePoolProvider maps provider aliases to one of: codex, claude, gemini, glm.
+func NormalizePoolProvider(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "codex", "openai":
+		return "codex"
+	case "claude", "anthropic":
+		return "claude"
+	case "gemini", "agy", "antigravity":
+		return "gemini"
+	case "glm", "zhipu", "bigmodel":
+		return "glm"
+	default:
+		return ""
+	}
+}
+
 // ArchiveConfig controls incremental group chat archiving and local KB indexing.
 type ArchiveConfig struct {
 	Enabled       bool `json:"enabled"`
@@ -253,6 +298,7 @@ type Config struct {
 	Triage        TriageConfig         `json:"triage"`
 	Digest        *DigestConfig        `json:"digest,omitempty"`
 	CodexPool     *CodexPoolConfig     `json:"codex_pool,omitempty"`
+	AccountPools  *AccountPoolsConfig  `json:"account_pools,omitempty"`
 	Archive       *ArchiveConfig       `json:"archive,omitempty"`
 	Execution     *ExecutionConfig     `json:"execution,omitempty"`
 	Backup        BackupConfig         `json:"backup"`
@@ -608,6 +654,136 @@ func (c *Config) EffectiveCodexPool() CodexPoolConfig {
 	return *c.CodexPool
 }
 
+// DefaultProviderPool returns default auto-discovery priority-ordered pool settings for one provider.
+func DefaultProviderPool() *ProviderPoolConfig {
+	return &ProviderPoolConfig{
+		AutoDiscover: true,
+		Strategy:     "priority",
+	}
+}
+
+// DefaultAccountPools returns unified multi-account defaults for codex, claude, gemini, and glm.
+func DefaultAccountPools() *AccountPoolsConfig {
+	return &AccountPoolsConfig{
+		Codex:  DefaultProviderPool(),
+		Claude: DefaultProviderPool(),
+		Gemini: DefaultProviderPool(),
+		GLM:    DefaultProviderPool(),
+	}
+}
+
+// EffectiveAccountPools resolves multi-provider account pools while staying backwards-compatible with legacy codex_pool.
+func (c *Config) EffectiveAccountPools() AccountPoolsConfig {
+	out := AccountPoolsConfig{
+		Codex:  DefaultProviderPool(),
+		Claude: DefaultProviderPool(),
+		Gemini: DefaultProviderPool(),
+		GLM:    DefaultProviderPool(),
+	}
+	if c == nil {
+		return out
+	}
+	clonePool := func(src *ProviderPoolConfig) *ProviderPoolConfig {
+		cp := *src
+		if cp.Strategy != "round_robin" {
+			cp.Strategy = "priority"
+		}
+		if len(src.Accounts) > 0 {
+			cp.Accounts = append([]ProviderAccountConfig(nil), src.Accounts...)
+		}
+		return &cp
+	}
+	if c.AccountPools != nil {
+		if c.AccountPools.Codex != nil {
+			out.Codex = clonePool(c.AccountPools.Codex)
+		}
+		if c.AccountPools.Claude != nil {
+			out.Claude = clonePool(c.AccountPools.Claude)
+		}
+		if c.AccountPools.Gemini != nil {
+			out.Gemini = clonePool(c.AccountPools.Gemini)
+		}
+		if c.AccountPools.GLM != nil {
+			out.GLM = clonePool(c.AccountPools.GLM)
+		}
+	}
+	// Backwards compatibility: fold legacy codex_pool settings when account_pools.codex was not explicitly set.
+	if c.CodexPool != nil && (c.AccountPools == nil || c.AccountPools.Codex == nil) {
+		out.Codex.AutoDiscover = c.CodexPool.AutoDiscover
+		for _, a := range c.CodexPool.Accounts {
+			out.Codex.Accounts = append(out.Codex.Accounts, ProviderAccountConfig{
+				ID:       a.ID,
+				Label:    a.Label,
+				Home:     a.Home,
+				Priority: a.Priority,
+				Enabled:  a.Enabled,
+			})
+		}
+	}
+	return out
+}
+
+// EffectiveProviderPool returns the effective ProviderPoolConfig for one canonical provider (or alias like agy).
+func (c *Config) EffectiveProviderPool(provider string) ProviderPoolConfig {
+	pools := c.EffectiveAccountPools()
+	switch NormalizePoolProvider(provider) {
+	case "codex":
+		if pools.Codex != nil {
+			return *pools.Codex
+		}
+	case "claude":
+		if pools.Claude != nil {
+			return *pools.Claude
+		}
+	case "gemini":
+		if pools.Gemini != nil {
+			return *pools.Gemini
+		}
+	case "glm":
+		if pools.GLM != nil {
+			return *pools.GLM
+		}
+	}
+	return *DefaultProviderPool()
+}
+
+// SetProviderPool updates one provider pool and keeps legacy codex_pool in sync for codex.
+func (c *Config) SetProviderPool(provider string, pool ProviderPoolConfig) {
+	if c == nil {
+		return
+	}
+	if pool.Strategy != "round_robin" {
+		pool.Strategy = "priority"
+	}
+	cp := pool
+	cp.Accounts = append([]ProviderAccountConfig(nil), pool.Accounts...)
+	if c.AccountPools == nil {
+		eff := c.EffectiveAccountPools()
+		c.AccountPools = &eff
+	}
+	switch NormalizePoolProvider(provider) {
+	case "codex":
+		c.AccountPools.Codex = &cp
+		legacy := CodexPoolConfig{AutoDiscover: cp.AutoDiscover}
+		for _, a := range cp.Accounts {
+			legacy.Accounts = append(legacy.Accounts, CodexAccountConfig{
+				ID:       a.ID,
+				Label:    a.Label,
+				Home:     a.Home,
+				Priority: a.Priority,
+				Enabled:  a.Enabled,
+			})
+		}
+		c.CodexPool = &legacy
+	case "claude":
+		c.AccountPools.Claude = &cp
+	case "gemini":
+		c.AccountPools.Gemini = &cp
+	case "glm":
+		c.AccountPools.GLM = &cp
+	}
+}
+
 // DefaultArchive returns incremental group chat archive defaults.
 func DefaultArchive() *ArchiveConfig {
 	return &ArchiveConfig{
@@ -642,7 +818,7 @@ func DefaultExecution() *ExecutionConfig {
 		Mode:                 "auto_fallback",
 		AutoHandoff:          true,
 		MaxHandoffs:          2,
-		StandaloneProviders:  []string{"codex", "agy", "claude", "codebuddy"},
+		StandaloneProviders:  []string{"codex", "agy", "claude", "glm", "codebuddy"},
 		StandaloneAllowWrite: false,
 	}
 }

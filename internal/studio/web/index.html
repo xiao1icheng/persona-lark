@@ -448,12 +448,45 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
       </div>
       <div class="grid-2">
         <div class="card">
-          <h3>Codex 多账号池 & 分错冷却轮转 <button class="btn" id="btn-codex-reset-all">全部解除冷却</button></h3>
-          <div class="kpi-sub" id="codex-pool-summary">自动发现本机 ~/.codex* 账号目录，按 quota(30m) / auth(60m) / unavailable(5m) 独立冷却轮转。</div>
+          <h3>四模型多账号自动切号池（Codex / Claude / Gemini / GLM） <button class="btn" id="btn-pool-reset-all">全部解除冷却</button></h3>
+          <div class="kpi-sub" id="account-pool-summary">同模型主→备优先切号，全耗尽再跨模型降级；支持按 quota(30m) / auth(60m) / unavailable(5m) 独立冷却与轮询均摊。</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:8px">
+            <button class="btn btn-dark" data-pool-tab="all" onclick="selectPoolTab('all')">全部</button>
+            <button class="btn" data-pool-tab="codex" onclick="selectPoolTab('codex')">Codex <span id="pool-cnt-codex">0/0</span></button>
+            <button class="btn" data-pool-tab="claude" onclick="selectPoolTab('claude')">Claude <span id="pool-cnt-claude">0/0</span></button>
+            <button class="btn" data-pool-tab="gemini" onclick="selectPoolTab('gemini')">Gemini <span id="pool-cnt-gemini">0/0</span></button>
+            <button class="btn" data-pool-tab="glm" onclick="selectPoolTab('glm')">GLM <span id="pool-cnt-glm">0/0</span></button>
+            <select id="pool-strategy-sel" style="margin-left:auto;width:auto">
+              <option value="priority">顺序切号 (Priority)</option>
+              <option value="round_robin">轮询均摊 (Round-Robin)</option>
+            </select>
+            <button class="btn" id="btn-pool-strategy-save">应用策略</button>
+          </div>
           <table style="margin-top:8px">
-            <thead><tr><th>账号 / 目录</th><th>状态</th><th>成功/失败</th><th>操作</th></tr></thead>
-            <tbody id="codex-pool-tbody"><tr><td colspan="4" style="color:var(--ink-3)">加载中…</td></tr></tbody>
+            <thead><tr><th>模型 / 账号</th><th>状态</th><th>成功/失败</th><th>操作</th></tr></thead>
+            <tbody id="account-pool-tbody"><tr><td colspan="4" style="color:var(--ink-3)">加载中…</td></tr></tbody>
           </table>
+          <details style="margin-top:10px">
+            <summary style="cursor:pointer;font-size:12px;color:var(--ink-2)">+ 添加新账号节点（目录 / 配置文件 / 加密 API Key / Persona Launcher）</summary>
+            <div style="margin-top:8px;display:grid;grid-template-columns:1fr 1fr;gap:6px">
+              <select id="ap-prov">
+                <option value="codex">Codex (CODEX_HOME 目录)</option>
+                <option value="claude">Claude (CLAUDE_CONFIG_DIR / API Key)</option>
+                <option value="gemini">Gemini / AGY (独立 HOME 目录)</option>
+                <option value="glm">智谱 GLM (API Key / settings.json)</option>
+              </select>
+              <input type="text" id="ap-label" placeholder="账号备注名（如 GLM 备号2）">
+              <input type="text" id="ap-home" placeholder="目录路径（如 ~/.claude-second / ~/.agy-accounts/b2）">
+              <input type="text" id="ap-settings" placeholder="或 settings.json 路径（GLM/Claude）">
+              <input type="password" id="ap-apikey" placeholder="或 API Key（仅存加密保险箱，永不回显）">
+              <input type="text" id="ap-launcher" placeholder="可选 Persona Launcher（如 agy-2 / codex-2 / glm-2）">
+            </div>
+            <div style="margin-top:6px;display:flex;gap:8px;align-items:center">
+              <input type="number" id="ap-prio" value="10" min="1" max="999" style="width:74px" title="优先级（越小越优先）">
+              <input type="text" id="ap-model" placeholder="可选模型覆盖（如 glm-5.4）" style="flex:1">
+              <button class="btn btn-dark" id="btn-ap-add">保存账号节点</button>
+            </div>
+          </details>
         </div>
         <div class="card">
           <h3>配额自动熔断 & 60 分钟防抖驻留守护 <span class="pill pill-ok" id="fo-pill">待机</span></h3>
@@ -1484,26 +1517,62 @@ document.getElementById('btn-second-review').onclick = async () => {
   } catch (e) { out.textContent = '独立二审失败：' + e.message; }
 };
 
+let activePoolTab = 'all';
+let latestPoolsData = null;
+
+function renderAccountPoolTable() {
+  const pools = (latestPoolsData && latestPoolsData.providers) || {};
+  ['codex', 'claude', 'gemini', 'glm'].forEach(p => {
+    const ps = pools[p] || {};
+    const el = document.getElementById('pool-cnt-' + p);
+    if (el) el.textContent = `${ps.healthy || 0}/${ps.total || 0}`;
+  });
+  const total = (latestPoolsData && latestPoolsData.total) || 0;
+  const healthy = (latestPoolsData && latestPoolsData.healthy) || 0;
+  const cooling = (latestPoolsData && latestPoolsData.cooling) || 0;
+  document.getElementById('account-pool-summary').textContent = `已纳管四模型共 ${total} 个账号：可用 ${healthy} / 冷却中 ${cooling}（同模型优先切备号，全耗尽再跨模型降级）。`;
+  if (activePoolTab !== 'all' && pools[activePoolTab] && pools[activePoolTab].strategy) {
+    document.getElementById('pool-strategy-sel').value = pools[activePoolTab].strategy;
+  }
+  const provOrder = activePoolTab === 'all' ? ['codex', 'claude', 'gemini', 'glm'] : [activePoolTab];
+  const rows = [];
+  provOrder.forEach(p => {
+    const ps = pools[p];
+    if (!ps || !ps.accounts) return;
+    ps.accounts.forEach(a => rows.push(a));
+  });
+  document.getElementById('account-pool-tbody').innerHTML = rows.length
+    ? rows.map(a => `<tr>
+        <td><span class="pill" style="margin-right:4px">${esc(a.provider)}</span><strong>${esc(a.label)}</strong><div class="mono" style="font-size:11px;color:var(--ink-3)">${esc(a.display_source || a.display_home || '')}${a.launcher ? ' · launcher:' + esc(a.launcher) : ''}</div></td>
+        <td><span class="pill ${!a.enabled ? '' : (a.healthy ? 'pill-ok' : 'pill-warn')}">${!a.enabled ? '已停用' : (a.healthy ? '可用' : ('冷却 ' + Math.ceil((a.cooldown_remain_s||0)/60) + 'm · ' + esc(a.last_error_kind || '')))}</span></td>
+        <td class="mono">${a.successes || 0} / ${a.failures || 0}</td>
+        <td style="white-space:nowrap">
+          <button class="btn" onclick="resetPoolAccount('${esc(a.provider)}','${esc(a.id)}')">解冷却</button>
+          ${a.auto_discovered ? '' : `<button class="btn" onclick="removePoolAccount('${esc(a.provider)}','${esc(a.id)}')">删</button>`}
+        </td>
+      </tr>`).join('')
+    : '<tr><td colspan="4" style="color:var(--ink-3)">当前筛选下暂无账号节点，可展开下方表单添加或放入自动发现目录</td></tr>';
+}
+
+window.selectPoolTab = function(tab) {
+  activePoolTab = tab || 'all';
+  document.querySelectorAll('[data-pool-tab]').forEach(btn => {
+    btn.className = btn.getAttribute('data-pool-tab') === activePoolTab ? 'btn btn-dark' : 'btn';
+  });
+  renderAccountPoolTable();
+};
+
 async function loadHardeningOps() {
   try {
-    const [cp, fo, dg, ar, ex] = await Promise.all([
-      api('/api/codex-pool'),
+    const [ap, fo, dg, ar, ex] = await Promise.all([
+      api('/api/account-pool'),
       api('/api/models/failover'),
       api('/api/digest'),
       api('/api/archive'),
       api('/api/execution'),
     ]);
-    const pool = cp.pool || {};
-    document.getElementById('codex-pool-summary').textContent = `已纳管 ${pool.total || 0} 个 Codex 账号：可用 ${pool.healthy || 0} / 冷却中 ${pool.cooling || 0}。`;
-    const accs = pool.accounts || [];
-    document.getElementById('codex-pool-tbody').innerHTML = accs.length
-      ? accs.map(a => `<tr>
-          <td><strong>${esc(a.label)}</strong><div class="mono" style="font-size:11px;color:var(--ink-3)">${esc(a.display_home)}</div></td>
-          <td><span class="pill ${a.healthy ? 'pill-ok' : 'pill-warn'}">${a.healthy ? '可用' : ('冷却 ' + Math.ceil((a.cooldown_remain_s||0)/60) + 'm · ' + esc(a.last_error_kind || ''))}</span></td>
-          <td class="mono">${a.successes || 0} / ${a.failures || 0}</td>
-          <td><button class="btn" onclick="resetCodexAccount('${esc(a.id)}')">解冷却</button></td>
-        </tr>`).join('')
-      : '<tr><td colspan="4" style="color:var(--ink-3)">未发现本机 ~/.codex* 账号目录</td></tr>';
+    latestPoolsData = ap.pools || {};
+    renderAccountPoolTable();
 
     const st = fo.state || {};
     const fp = document.getElementById('fo-pill');
@@ -1561,14 +1630,51 @@ document.getElementById('btn-ex-save').onclick = async () => {
   } catch (e) { toast(e.message); }
 };
 
-window.resetCodexAccount = async function(id) {
+window.resetPoolAccount = async function(provider, id) {
   try {
-    const r = await api('/api/codex-pool', { method: 'POST', body: { action: 'reset', account_id: id } });
+    const r = await api('/api/account-pool', { method: 'POST', body: { action: 'reset', provider: provider || 'all', account_id: id || 'all' } });
     toast(r.message);
     loadHardeningOps();
   } catch (e) { toast(e.message); }
 };
-document.getElementById('btn-codex-reset-all').onclick = () => resetCodexAccount('all');
+window.removePoolAccount = async function(provider, id) {
+  if (!confirm(`确认移除 ${provider}/${id} 配置节点？（关联加密密钥将同步删除）`)) return;
+  try {
+    const r = await api('/api/account-pool', { method: 'POST', body: { action: 'remove', provider, account_id: id } });
+    toast(r.message);
+    loadHardeningOps();
+  } catch (e) { toast(e.message); }
+};
+document.getElementById('btn-pool-reset-all').onclick = () => resetPoolAccount(activePoolTab === 'all' ? 'all' : activePoolTab, 'all');
+document.getElementById('btn-pool-strategy-save').onclick = async () => {
+  try {
+    const strat = document.getElementById('pool-strategy-sel').value;
+    const r = await api('/api/account-pool', { method: 'POST', body: { action: 'set_strategy', provider: activePoolTab === 'all' ? '' : activePoolTab, strategy: strat } });
+    toast(r.message);
+    loadHardeningOps();
+  } catch (e) { toast(e.message); }
+};
+document.getElementById('btn-ap-add').onclick = async () => {
+  try {
+    const r = await api('/api/account-pool', {
+      method: 'POST',
+      body: {
+        action: 'add',
+        provider: document.getElementById('ap-prov').value,
+        label: document.getElementById('ap-label').value.trim(),
+        home: document.getElementById('ap-home').value.trim(),
+        settings_file: document.getElementById('ap-settings').value.trim(),
+        api_key: document.getElementById('ap-apikey').value.trim(),
+        launcher: document.getElementById('ap-launcher').value.trim(),
+        model: document.getElementById('ap-model').value.trim(),
+        priority: Number(document.getElementById('ap-prio').value) || 10,
+      }
+    });
+    document.getElementById('ap-apikey').value = '';
+    toast(r.message || '已保存账号节点');
+    loadHardeningOps();
+  } catch (e) { toast(e.message); }
+};
 document.getElementById('btn-fo-eval').onclick = async () => {
   try {
     const r = await api('/api/models/failover', { method: 'POST', body: { action: 'evaluate' } });

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xiao1icheng/persona-lark-studio/internal/accountpool"
 	"github.com/xiao1icheng/persona-lark-studio/internal/codexpool"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 )
@@ -205,5 +206,59 @@ echo "claude standalone ok"
 	}
 	if strings.Contains(argsRWStr, "plan") {
 		t.Fatalf("write-mode run must NOT pass plan mode: %q", argsRWStr)
+	}
+}
+
+func TestStandaloneRunnerFourProviderMultiAccountFailover(t *testing.T) {
+	fakeHome := t.TempDir()
+	studioHome := filepath.Join(fakeHome, ".persona-lark-studio")
+
+	// Setup 2 accounts for gemini (agy) and 2 accounts for glm
+	_ = os.MkdirAll(filepath.Join(fakeHome, ".gemini", "antigravity"), 0o700)
+	_ = os.MkdirAll(filepath.Join(fakeHome, ".agy-accounts", "b2", ".gemini", "antigravity"), 0o700)
+	_ = os.MkdirAll(filepath.Join(studioHome, "accounts", "glm"), 0o700)
+	_ = os.WriteFile(filepath.Join(studioHome, "accounts", "glm", "g1.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"https://open.bigmodel.cn/api/anthropic","ANTHROPIC_AUTH_TOKEN":"tok1"}}`), 0o600)
+	_ = os.WriteFile(filepath.Join(studioHome, "accounts", "glm", "g2.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"https://open.bigmodel.cn/api/anthropic","ANTHROPIC_AUTH_TOKEN":"tok2"}}`), 0o600)
+
+	poolsCfg := *config.DefaultAccountPools()
+	var calls []string
+	r := Runner{
+		StudioHome: studioHome,
+		UserHome:   fakeHome,
+		PoolsCfg:   &poolsCfg,
+		AccountExecFn: func(_ context.Context, provider string, acc accountpool.AccountState, _ RunRequest, _ func(string)) (string, error) {
+			calls = append(calls, provider+":"+acc.ID)
+			switch acc.ID {
+			case "gemini-primary":
+				return "API Error: Individual quota reached.", nil
+			case "gemini-b2":
+				return "resolved by gemini backup", nil
+			case "glm-g1":
+				return "", errors.New(`{"code":"1302","message":"并发限制"}`)
+			case "glm-g2":
+				return "resolved by glm backup", nil
+			default:
+				return "", errors.New("unexpected account " + acc.ID)
+			}
+		},
+	}
+
+	// 1. Gemini primary quota -> rotates to gemini-b2 before ever falling back to claude/glm!
+	resG, err := r.Run(t.Context(), RunRequest{Prompt: "check", Providers: []string{"agy", "claude"}}, nil, nil)
+	if err != nil || resG.ProviderUsed != "agy" || resG.AccountUsed != "gemini-b2" || !resG.FallbackUsed {
+		t.Fatalf("expected gemini backup rotation, got res=%+v err=%v calls=%v", resG, err, calls)
+	}
+	// 2. GLM primary 1302 -> rotates to glm-g2!
+	resM, err := r.Run(t.Context(), RunRequest{Prompt: "check", Providers: []string{"glm"}}, nil, nil)
+	if err != nil || resM.ProviderUsed != "glm" || resM.AccountUsed != "glm-g2" || !resM.FallbackUsed {
+		t.Fatalf("expected glm backup rotation, got res=%+v err=%v calls=%v", resM, err, calls)
+	}
+	// Verify primary accounts are cooled in accountpool!
+	pool := accountpool.OpenWithUserHome(studioHome, fakeHome, poolsCfg)
+	if snap := pool.SnapshotProvider("gemini", time.Now().UTC()); snap.Cooling != 1 || snap.Healthy != 1 {
+		t.Fatalf("expected 1 cooling + 1 healthy gemini account, got %+v", snap)
+	}
+	if snap := pool.SnapshotProvider("glm", time.Now().UTC()); snap.Cooling != 1 || snap.Healthy != 1 {
+		t.Fatalf("expected 1 cooling + 1 healthy glm account, got %+v", snap)
 	}
 }

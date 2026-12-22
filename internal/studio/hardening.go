@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xiao1icheng/persona-lark-studio/internal/accountpool"
 	"github.com/xiao1icheng/persona-lark-studio/internal/archive"
 	"github.com/xiao1icheng/persona-lark-studio/internal/bridge"
-	"github.com/xiao1icheng/persona-lark-studio/internal/codexpool"
 	"github.com/xiao1icheng/persona-lark-studio/internal/config"
 	"github.com/xiao1icheng/persona-lark-studio/internal/digest"
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
@@ -54,7 +54,8 @@ func (s *Server) buildDigestDeps(ctx context.Context, cfg *config.Config, pc *pe
 		},
 		SystemHealth: func(c context.Context) *digest.SystemDigestHealth {
 			q, _ := s.resolveQuota(c, cfg, pc)
-			pool := codexpool.Open(cfg.StudioHome, cfg.EffectiveCodexPool()).Snapshot(time.Now().UTC())
+			multiSnap := accountpool.Open(cfg.StudioHome, cfg.EffectiveAccountPools()).SnapshotAll(time.Now().UTC())
+			codexSnap := multiSnap.Providers["codex"]
 			fo := models.LoadFailoverState(s.store)
 			dwellStr := ""
 			if fo.DwellUntil != nil {
@@ -66,8 +67,9 @@ func (s *Server) buildDigestDeps(ctx context.Context, cfg *config.Config, pc *pe
 				QuotaWindowLabel:   q.WindowLabel,
 				FailoverActive:     fo.Active,
 				FailoverDwellUntil: dwellStr,
-				CodexPoolHealthy:   pool.Healthy,
-				CodexPoolTotal:     pool.Total,
+				CodexPoolHealthy:   codexSnap.Healthy,
+				CodexPoolTotal:     codexSnap.Total,
+				AccountPoolSummary: accountpool.FormatSummary(multiSnap),
 			}
 		},
 	}
@@ -241,18 +243,307 @@ func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) handleAccountPool(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	studioHome := s.cfg.StudioHome
+	poolsCfg := s.cfg.EffectiveAccountPools()
+	s.mu.Unlock()
+	pool := accountpool.Open(studioHome, poolsCfg)
+
+	if r.Method == http.MethodGet {
+		now := time.Now().UTC()
+		if qProv := config.NormalizePoolProvider(r.URL.Query().Get("provider")); qProv != "" {
+			s.mu.Lock()
+			pcfg := s.cfg.EffectiveProviderPool(qProv)
+			s.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":       true,
+				"provider": qProv,
+				"config":   pcfg,
+				"pool":     pool.SnapshotProvider(qProv, now),
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"configs": poolsCfg,
+			"pools":   pool.SnapshotAll(now),
+		})
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET or POST required"})
+		return
+	}
+	var req struct {
+		Action       string `json:"action"` // reset | add | remove | toggle_autodiscover | set_strategy | set_enabled
+		Provider     string `json:"provider"`
+		AccountID    string `json:"account_id"`
+		Label        string `json:"label"`
+		Home         string `json:"home"`
+		SettingsFile string `json:"settings_file"`
+		APIKey       string `json:"api_key"` // write-only: stored exclusively in encrypted Vault
+		BaseURL      string `json:"base_url"`
+		Model        string `json:"model"`
+		Launcher     string `json:"launcher"`
+		Priority     int    `json:"priority"`
+		Enabled      bool   `json:"enabled"`
+		AutoDiscover bool   `json:"auto_discover"`
+		Strategy     string `json:"strategy"` // priority | round_robin
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	prov := config.NormalizePoolProvider(req.Provider)
+
+	switch action {
+	case "reset":
+		targetProv := prov
+		if targetProv == "" {
+			targetProv = "all"
+		}
+		targetID := strings.TrimSpace(req.AccountID)
+		if targetID == "" {
+			targetID = "all"
+		}
+		if err := pool.ResetCooldown(targetProv, targetID); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		_ = s.store.AddAudit("account_pool_reset", fmt.Sprintf("手动重置账号池冷却：%s / %s", targetProv, targetID))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"message": fmt.Sprintf("已解除冷却：%s (%s)", targetProv, targetID),
+			"pools":   pool.SnapshotAll(time.Now().UTC()),
+		})
+
+	case "add":
+		if prov == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请选择模型类型（codex / claude / gemini / glm）"})
+			return
+		}
+		home := strings.TrimSpace(req.Home)
+		settingsFile := strings.TrimSpace(req.SettingsFile)
+		apiKey := strings.TrimSpace(req.APIKey)
+		launcher := strings.TrimSpace(req.Launcher)
+		if home == "" && settingsFile == "" && apiKey == "" && launcher == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请至少提供账号目录、配置文件路径、API Key 或 Persona Launcher 之一"})
+			return
+		}
+		s.mu.Lock()
+		pcfg := s.cfg.EffectiveProviderPool(prov)
+		id := accountpool.SanitizeAccountID(req.AccountID)
+		if strings.TrimSpace(req.AccountID) == "" {
+			id = fmt.Sprintf("%s-%d", prov, len(pcfg.Accounts)+1)
+		}
+		lbl := strings.TrimSpace(req.Label)
+		if lbl == "" {
+			lbl = fmt.Sprintf("%s · %s", accountpool.ProviderDisplayName(prov), id)
+		}
+		secretKey := ""
+		for _, existing := range pcfg.Accounts {
+			if existing.ID == id {
+				secretKey = existing.SecretKey
+				break
+			}
+		}
+		if apiKey != "" {
+			secretKey = fmt.Sprintf("pool_%s_%s_key", prov, id)
+			if err := s.vault.Set(secretKey, apiKey); err != nil {
+				s.mu.Unlock()
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "写入加密保险箱失败：" + err.Error()})
+				return
+			}
+		}
+		entry := config.ProviderAccountConfig{
+			ID:           id,
+			Label:        lbl,
+			Home:         home,
+			SettingsFile: settingsFile,
+			SecretKey:    secretKey,
+			BaseURL:      strings.TrimSpace(req.BaseURL),
+			Model:        strings.TrimSpace(req.Model),
+			Launcher:     launcher,
+			Priority:     req.Priority,
+			Enabled:      true,
+		}
+		updated := false
+		for i := range pcfg.Accounts {
+			if pcfg.Accounts[i].ID == id {
+				pcfg.Accounts[i] = entry
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			pcfg.Accounts = append(pcfg.Accounts, entry)
+		}
+		s.cfg.SetProviderPool(prov, pcfg)
+		_, err := config.Save(s.cfg)
+		newPoolsCfg := s.cfg.EffectiveAccountPools()
+		s.mu.Unlock()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		pool = accountpool.Open(studioHome, newPoolsCfg)
+		_ = s.store.AddAudit("account_pool_add", fmt.Sprintf("保存多模型账号池节点：%s/%s", prov, id))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"message": fmt.Sprintf("已保存 %s 账号节点：%s", accountpool.ProviderDisplayName(prov), lbl),
+			"pools":   pool.SnapshotAll(time.Now().UTC()),
+		})
+
+	case "remove":
+		if prov == "" || strings.TrimSpace(req.AccountID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请指定模型类型与账号 ID"})
+			return
+		}
+		id := strings.TrimSpace(req.AccountID)
+		s.mu.Lock()
+		pcfg := s.cfg.EffectiveProviderPool(prov)
+		var kept []config.ProviderAccountConfig
+		var removedSecret string
+		for _, a := range pcfg.Accounts {
+			if a.ID == id {
+				removedSecret = a.SecretKey
+				continue
+			}
+			kept = append(kept, a)
+		}
+		pcfg.Accounts = kept
+		s.cfg.SetProviderPool(prov, pcfg)
+		_, err := config.Save(s.cfg)
+		newPoolsCfg := s.cfg.EffectiveAccountPools()
+		s.mu.Unlock()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if removedSecret != "" {
+			_ = s.vault.Set(removedSecret, "")
+		}
+		pool = accountpool.Open(studioHome, newPoolsCfg)
+		_ = s.store.AddAudit("account_pool_remove", fmt.Sprintf("移除账号池节点：%s/%s", prov, id))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"message": fmt.Sprintf("已移除配置账号：%s/%s", prov, id),
+			"pools":   pool.SnapshotAll(time.Now().UTC()),
+		})
+
+	case "set_strategy":
+		strat := strings.ToLower(strings.TrimSpace(req.Strategy))
+		if strat != accountpool.StrategyPriority && strat != accountpool.StrategyRoundRobin {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "仅支持 priority 或 round_robin"})
+			return
+		}
+		targets := accountpool.AllProviders
+		if prov != "" {
+			targets = []string{prov}
+		}
+		s.mu.Lock()
+		for _, tp := range targets {
+			pcfg := s.cfg.EffectiveProviderPool(tp)
+			pcfg.Strategy = strat
+			s.cfg.SetProviderPool(tp, pcfg)
+		}
+		_, err := config.Save(s.cfg)
+		newPoolsCfg := s.cfg.EffectiveAccountPools()
+		s.mu.Unlock()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		pool = accountpool.Open(studioHome, newPoolsCfg)
+		_ = s.store.AddAudit("account_pool_strategy", fmt.Sprintf("切换切号策略：%s -> %s", strings.Join(targets, ","), strat))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"message": "已更新切号策略：" + strat,
+			"pools":   pool.SnapshotAll(time.Now().UTC()),
+		})
+
+	case "toggle_autodiscover":
+		targets := accountpool.AllProviders
+		if prov != "" {
+			targets = []string{prov}
+		}
+		s.mu.Lock()
+		for _, tp := range targets {
+			pcfg := s.cfg.EffectiveProviderPool(tp)
+			pcfg.AutoDiscover = req.AutoDiscover
+			s.cfg.SetProviderPool(tp, pcfg)
+		}
+		_, err := config.Save(s.cfg)
+		newPoolsCfg := s.cfg.EffectiveAccountPools()
+		s.mu.Unlock()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		pool = accountpool.Open(studioHome, newPoolsCfg)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"message": "已更新自动发现开关",
+			"pools":   pool.SnapshotAll(time.Now().UTC()),
+		})
+
+	case "set_enabled":
+		if prov == "" || strings.TrimSpace(req.AccountID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请指定模型类型与账号 ID"})
+			return
+		}
+		id := strings.TrimSpace(req.AccountID)
+		s.mu.Lock()
+		pcfg := s.cfg.EffectiveProviderPool(prov)
+		found := false
+		for i := range pcfg.Accounts {
+			if pcfg.Accounts[i].ID == id {
+				pcfg.Accounts[i].Enabled = req.Enabled
+				found = true
+				break
+			}
+		}
+		if !found {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "仅显式配置的账号支持启停；自动发现账号请通过目录/开关控制"})
+			return
+		}
+		s.cfg.SetProviderPool(prov, pcfg)
+		_, err := config.Save(s.cfg)
+		newPoolsCfg := s.cfg.EffectiveAccountPools()
+		s.mu.Unlock()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		pool = accountpool.Open(studioHome, newPoolsCfg)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"message": "已更新账号启用状态",
+			"pools":   pool.SnapshotAll(time.Now().UTC()),
+		})
+
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "不支持的操作"})
+	}
+}
+
 func (s *Server) handleCodexPool(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	studioHome := s.cfg.StudioHome
-	poolCfg := s.cfg.EffectiveCodexPool()
+	poolsCfg := s.cfg.EffectiveAccountPools()
+	legacyCfg := s.cfg.EffectiveCodexPool()
 	s.mu.Unlock()
-	pool := codexpool.Open(studioHome, poolCfg)
+	pool := accountpool.Open(studioHome, poolsCfg)
 
 	if r.Method == http.MethodGet {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":     true,
-			"config": poolCfg,
-			"pool":   pool.Snapshot(time.Now().UTC()),
+			"config": legacyCfg,
+			"pool":   pool.SnapshotProvider("codex", time.Now().UTC()),
 		})
 		return
 	}
@@ -279,12 +570,12 @@ func (s *Server) handleCodexPool(w http.ResponseWriter, r *http.Request) {
 		if target == "" {
 			target = "all"
 		}
-		if err := pool.ResetCooldown(target); err != nil {
+		if err := pool.ResetCooldown("codex", target); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
 		_ = s.store.AddAudit("codex_pool_reset", "手动重置 Codex 账号池冷却："+target)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已解除冷却：" + target, "pool": pool.Snapshot(time.Now().UTC())})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已解除冷却：" + target, "pool": pool.SnapshotProvider("codex", time.Now().UTC())})
 
 	case "add":
 		if strings.TrimSpace(req.Home) == "" {
@@ -292,76 +583,79 @@ func (s *Server) handleCodexPool(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.mu.Lock()
-		cp := s.cfg.EffectiveCodexPool()
+		pcfg := s.cfg.EffectiveProviderPool("codex")
 		id := strings.TrimSpace(req.AccountID)
 		if id == "" {
-			id = fmt.Sprintf("codex-%d", len(cp.Accounts)+1)
+			id = fmt.Sprintf("codex-%d", len(pcfg.Accounts)+1)
 		}
 		lbl := strings.TrimSpace(req.Label)
 		if lbl == "" {
 			lbl = id
 		}
 		updated := false
-		for i := range cp.Accounts {
-			if cp.Accounts[i].ID == id {
-				cp.Accounts[i].Label = lbl
-				cp.Accounts[i].Home = strings.TrimSpace(req.Home)
-				cp.Accounts[i].Priority = req.Priority
-				cp.Accounts[i].Enabled = true
+		for i := range pcfg.Accounts {
+			if pcfg.Accounts[i].ID == id {
+				pcfg.Accounts[i].Label = lbl
+				pcfg.Accounts[i].Home = strings.TrimSpace(req.Home)
+				pcfg.Accounts[i].Priority = req.Priority
+				pcfg.Accounts[i].Enabled = true
 				updated = true
 				break
 			}
 		}
 		if !updated {
-			cp.Accounts = append(cp.Accounts, config.CodexAccountConfig{
+			pcfg.Accounts = append(pcfg.Accounts, config.ProviderAccountConfig{
 				ID: id, Label: lbl, Home: strings.TrimSpace(req.Home), Priority: req.Priority, Enabled: true,
 			})
 		}
-		s.cfg.CodexPool = &cp
+		s.cfg.SetProviderPool("codex", pcfg)
 		_, err := config.Save(s.cfg)
+		newPoolsCfg := s.cfg.EffectiveAccountPools()
 		s.mu.Unlock()
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		pool = codexpool.Open(studioHome, cp)
+		pool = accountpool.Open(studioHome, newPoolsCfg)
 		_ = s.store.AddAudit("codex_pool_add", "保存 Codex 账号池节点："+id)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存 Codex 账号节点", "pool": pool.Snapshot(time.Now().UTC())})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存 Codex 账号节点", "pool": pool.SnapshotProvider("codex", time.Now().UTC())})
 
 	case "remove":
 		id := strings.TrimSpace(req.AccountID)
 		s.mu.Lock()
-		cp := s.cfg.EffectiveCodexPool()
-		var kept []config.CodexAccountConfig
-		for _, a := range cp.Accounts {
+		pcfg := s.cfg.EffectiveProviderPool("codex")
+		var kept []config.ProviderAccountConfig
+		for _, a := range pcfg.Accounts {
 			if a.ID != id {
 				kept = append(kept, a)
 			}
 		}
-		cp.Accounts = kept
-		s.cfg.CodexPool = &cp
+		pcfg.Accounts = kept
+		s.cfg.SetProviderPool("codex", pcfg)
 		_, err := config.Save(s.cfg)
+		newPoolsCfg := s.cfg.EffectiveAccountPools()
 		s.mu.Unlock()
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		pool = codexpool.Open(studioHome, cp)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已移除配置账号：" + id, "pool": pool.Snapshot(time.Now().UTC())})
+		pool = accountpool.Open(studioHome, newPoolsCfg)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已移除配置账号：" + id, "pool": pool.SnapshotProvider("codex", time.Now().UTC())})
 
 	case "toggle_autodiscover":
 		s.mu.Lock()
-		cp := s.cfg.EffectiveCodexPool()
-		cp.AutoDiscover = req.AutoDiscover
-		s.cfg.CodexPool = &cp
+		pcfg := s.cfg.EffectiveProviderPool("codex")
+		pcfg.AutoDiscover = req.AutoDiscover
+		s.cfg.SetProviderPool("codex", pcfg)
 		_, err := config.Save(s.cfg)
+		newPoolsCfg := s.cfg.EffectiveAccountPools()
 		s.mu.Unlock()
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		pool = codexpool.Open(studioHome, cp)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已更新自动发现开关", "pool": pool.Snapshot(time.Now().UTC())})
+		pool = accountpool.Open(studioHome, newPoolsCfg)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已更新自动发现开关", "pool": pool.SnapshotProvider("codex", time.Now().UTC())})
 
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "不支持的操作"})
@@ -535,7 +829,7 @@ func (s *Server) handleSecondReview(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	studioHome := s.cfg.StudioHome
 	defCWD := strings.TrimSpace(s.cfg.DefaultCWD)
-	poolCfg := s.cfg.EffectiveCodexPool()
+	poolsCfg := s.cfg.EffectiveAccountPools()
 	s.mu.Unlock()
 	if strings.TrimSpace(req.Repo) == "" {
 		if defCWD != "" {
@@ -551,7 +845,8 @@ func (s *Server) handleSecondReview(w http.ResponseWriter, r *http.Request) {
 		Provider:   req.Provider,
 		Force:      req.Force,
 		StudioHome: studioHome,
-		PoolCfg:    poolCfg,
+		PoolsCfg:   &poolsCfg,
+		Vault:      s.vault,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": redact.Text(err.Error()), "report": rep})

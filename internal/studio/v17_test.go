@@ -99,7 +99,7 @@ func TestV17HardeningEndpoints(t *testing.T) {
 		t.Fatalf("expected 400 when confirmed omitted, got %d", wSendNoConf.Code)
 	}
 
-	// 3. Codex pool add + get + reset.
+	// 3. Codex pool add + get + reset (legacy endpoint) + unified 4-provider /api/account-pool E2E & secrecy.
 	wCP := do(http.MethodPost, "/api/codex-pool", map[string]any{"action": "add", "account_id": "acc1", "label": "备号1", "home": filepath.Join(home, "codex-a")})
 	if wCP.Code != http.StatusOK {
 		t.Fatalf("codex pool add failed: %d %s", wCP.Code, wCP.Body.String())
@@ -107,6 +107,41 @@ func TestV17HardeningEndpoints(t *testing.T) {
 	wCPReset := do(http.MethodPost, "/api/codex-pool", map[string]any{"action": "reset", "account_id": "all"})
 	if wCPReset.Code != http.StatusOK {
 		t.Fatalf("codex pool reset failed: %d %s", wCPReset.Code, wCPReset.Body.String())
+	}
+
+	// Unified /api/account-pool: verify codex synced + add GLM key (vault-only, zero plaintext) + strategy switch + remove.
+	wAPGet := do(http.MethodGet, "/api/account-pool", nil)
+	if wAPGet.Code != http.StatusOK || !bytes.Contains(wAPGet.Body.Bytes(), []byte(`"acc1"`)) || !bytes.Contains(wAPGet.Body.Bytes(), []byte(`"glm"`)) {
+		t.Fatalf("account-pool GET failed or missing synced codex/glm: %d %s", wAPGet.Code, wAPGet.Body.String())
+	}
+	glmKey := "zhipu-super-secret-key-998877"
+	wAPAdd := do(http.MethodPost, "/api/account-pool", map[string]any{
+		"action": "add", "provider": "glm", "account_id": "glm-b2", "label": "GLM 备号2", "api_key": glmKey, "model": "glm-5.4", "launcher": "glm-2",
+	})
+	if wAPAdd.Code != http.StatusOK || bytes.Contains(wAPAdd.Body.Bytes(), []byte(glmKey)) {
+		t.Fatalf("account-pool GLM add failed or leaked key: %d %s", wAPAdd.Code, wAPAdd.Body.String())
+	}
+	cfgRaw, _ := os.ReadFile(filepath.Join(home, "config.json"))
+	if bytes.Contains(cfgRaw, []byte(glmKey)) {
+		t.Fatalf("GLM plaintext key leaked into config.json")
+	}
+	if gotKey, err := vault.Get("pool_glm_glm-b2_key"); err != nil || gotKey != glmKey {
+		t.Fatalf("expected GLM key stored in encrypted vault, got err=%v", err)
+	}
+	wAPStrat := do(http.MethodPost, "/api/account-pool", map[string]any{"action": "set_strategy", "provider": "glm", "strategy": "round_robin"})
+	if wAPStrat.Code != http.StatusOK || !bytes.Contains(wAPStrat.Body.Bytes(), []byte(`"round_robin"`)) {
+		t.Fatalf("account-pool set_strategy failed: %d %s", wAPStrat.Code, wAPStrat.Body.String())
+	}
+	wAPDis := do(http.MethodPost, "/api/account-pool", map[string]any{"action": "set_enabled", "provider": "glm", "account_id": "glm-b2", "enabled": false})
+	if wAPDis.Code != http.StatusOK || !bytes.Contains(wAPDis.Body.Bytes(), []byte(`"disabled":1`)) {
+		t.Fatalf("account-pool set_enabled failed: %d %s", wAPDis.Code, wAPDis.Body.String())
+	}
+	wAPRem := do(http.MethodPost, "/api/account-pool", map[string]any{"action": "remove", "provider": "glm", "account_id": "glm-b2"})
+	if wAPRem.Code != http.StatusOK {
+		t.Fatalf("account-pool remove failed: %d %s", wAPRem.Code, wAPRem.Body.String())
+	}
+	if gotKey, err := vault.Get("pool_glm_glm-b2_key"); err == nil && gotKey != "" {
+		t.Fatalf("expected GLM vault key deleted on account remove")
 	}
 
 	// 4. Models failover status + policy save + evaluate.
