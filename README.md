@@ -1,9 +1,12 @@
-# Persona Lark Studio (v2.0.1)
+# Persona Lark Studio (v2.0.2)
 
 > 把多模型 AI 工程团队与个人飞书消息中枢装进飞书 / Lark —— 面向 **macOS / Linux / Windows** 的纯 Go 零外部依赖本地协作中枢与双 Bot 网关（既可对接 Persona SuperAgent，也支持零 Persona 的 30MB 独立轻量模式）。
 
 ## 核心特性
 
+- **多轮不断链上下文 & 群纯确认 0 LLM 自动点 OK（v2.0.2）**：
+  - 私聊/群聊拟稿不再因中间穿插表情、卡片、语音或转发而截断历史，活跃对话窗口拓宽至 **3 小时总跨度 / 45 分钟间隔**、保留 **私聊 16 条 / 群聊 24 条**并附 `HH:MM` 时间点，自动回溯被引用原消息（本地优先 + 只读拉取 + 同会话与脱敏守卫），去掉客服套话并把历史风格样本提至 6 条。
+  - 群聊 `@我` 的纯确认/正在看/致谢短消息（如 `@我 好的 正在看`）支持 **0 LLM 自动点 OK 表情 / 极短礼貌直回 / 人工审核**三档切换（开启智能直回时默认自动点 OK，失败自动降级人工确认卡，受必审联系人、问句、红线词与多人 `@` 硬闸门保护）；同步补齐 `claude` 档位进入私聊自动直回白名单。
 - **纯 Claude Code 开箱即用（v2.0.1 · 零 GLM / 零 Persona 依赖）**：
   - 电脑里只需安装官方 `claude` CLI + `lark-cli`，无需 GLM 配置与 Persona 底座即可全链路可用：独立模式写权限审批后自动启用 `bypassPermissions`（只读锁 `plan`）并经 `stdin` 传参防注入；私聊/群 `@我` 升级五级拟稿链（内置原生 `claude` 档，零工具调用并透传 `ANTHROPIC_*` 鉴权）；`second-review` 接入 `claude` 纯文本只读二审；控制台新增 `claude 优先` 一键路由；`doctor` 与环境体检针对独立模式/单 CLI 用户不再误报红黄灯。
 - **五类内置结构化角色提示词 & Token 深度控费（v2.0.0）**：
@@ -91,7 +94,8 @@ Windows 用户解压 Release 压缩包后，直接双击 `Install-Wizard.bat` �
 
 ## 版本演进
 
-- **v2.0.1（当前版本）**：**纯 Claude Code 全链路开箱兼容** —— 补齐无 GLM / 无 Persona 场景下纯 Claude 用户的 5 处核心体验：独立轻量引擎审批后写权限（`bypassPermissions`）与 `stdin` 安全传参、私聊/群 `@我` 原生 `claude` 拟稿档位（五级链 `codex → gemini → claude → glm → qwen`）、`second-review` 接入 `claude` 零工具只读二审、控制台 `claude 优先` 一键路由预设，以及 `doctor`/环境检测适配独立模式与单 AI 引擎自动绿灯。
+- **v2.0.2（当前版本）**：**长对话不断链 + 群纯确认自动点 OK** —— 消除表情/卡片/语音导致的上下文断链，活跃对话窗口放宽至 3 小时（相邻 45 分钟）、轮数扩至私聊 16 条 / 群聊 24 条并附 `HH:MM` 时间点与被引用原消息回溯；新增群聊 `@我` 纯确认短消息确定性识别（0 LLM 调用、默认自动点 OK 表情，支持 Studio 控制台及 `/inbox ack react|reply|manual|auto` 一键切换，点表情失败自动回退人工审核卡）；修复 `claude` 档位私聊自动直回白名单遗漏。
+- **v2.0.1**：**纯 Claude Code 全链路开箱兼容** —— 补齐无 GLM / 无 Persona 场景下纯 Claude 用户的 5 处核心体验：独立轻量引擎审批后写权限（`bypassPermissions`）与 `stdin` 安全传参、私聊/群 `@我` 原生 `claude` 拟稿档位（五级链 `codex → gemini → claude → glm → qwen`）、`second-review` 接入 `claude` 零工具只读二审、控制台 `claude 优先` 一键路由预设，以及 `doctor`/环境检测适配独立模式与单 AI 引擎自动绿灯。
 - **v2.0.0**：**全能工作总控台与精细控费升级** —— 完整移植 A2A 团队协同黑板（兼容 Lark Hub Studio v1.3.1 三表防撞车）与云端知识库按角色增量同步（`kb-sync`/`/kb`/`/conflicts`）；私聊红线守卫智能直回（含必审联系人名单与纯文本回执）+ 群聊 `@我` 分层关注/静音治理；五类内置结构化角色提示词契约（安全栅门 / `/pm` / `/design` / `/dev` / `/review`）与独立模式安全红线封装；自动 `@fast` 轻量只读分流、拟稿 `medium` 降档、Codex 账号池 `stdout+stderr` 限额精准识别与阶梯冷却退避、`second-review` 全局文件全览与 240KB UTF-8 安全截断显式告警、`/triage` 防注入加固。
 - **v1.9.0**：**可靠投递与跨平台深度加固** —— 单写者 Leader 租约代际围栏（防脑裂）、紧急外发写闸门、幂等键 `PayloadHash` 冲突拦截、SHA-256 哈希链投递审计 WAL（UI/API/CLI 核验）、后台自动只读回读对账与会话尾部指纹找回无 ID 超时消息；Windows 原生 DPAPI 密钥库、Win32 JobObject 无黑窗进程树强杀、npm/WinGet/Scoop `.cmd/.exe` 自动寻路、无黑窗 `schtasks`、零依赖 WinForms 中文 GUI 安装向导、Inno Setup `.iss` 与 GitHub Actions 多平台发版 CI。
 - **v1.8.0**：**任务中途跨引擎自动续办（Task Handoff）**、**30MB 零 Persona 独立轻量引擎（Standalone Runner）**、首批 Windows 交叉编译与跨平台文件锁/磁盘水位/排空标记支持。
