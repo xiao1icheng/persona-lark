@@ -481,7 +481,8 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
       <div class="grid-2">
         <div class="card">
           <h3>四合一云效只读早晚报（含 90 分钟补跑与防重）</h3>
-          <div class="form-row"><label>启用云效未完结汇总</label><label><input type="checkbox" id="dg-yx-en"> 只读拉取本人未完结需求与缺陷（凭据存保险箱）</label></div>
+          <div class="form-row"><label>启用云效未完结汇总</label><label><input type="checkbox" id="dg-yx-en"> 拉取本人未完结需求与缺陷（凭据存保险箱）</label></div>
+          <div class="form-row"><label>需求开工自动改处理中</label><label><input type="checkbox" id="dg-yx-auto-inprog" checked> 研发任务开工时，自动将待处理云效需求单（Req）置为「处理中」</label></div>
           <div class="form-row"><label>云效组织 ID</label><input type="text" id="dg-yx-org" placeholder="organizationId"></div>
           <div class="form-row"><label>本人负责人 ID</label><input type="text" id="dg-yx-user" placeholder="assignee userId"></div>
           <div class="form-row"><label>云效 Token（仅写入）</label><input type="password" id="dg-yx-tok" placeholder="留空保持已保存密文；永不回显"></div>
@@ -1515,6 +1516,7 @@ async function loadHardeningOps() {
     const dcfg = dg.digest || {};
     const yx = dcfg.yunxiao || {};
     document.getElementById('dg-yx-en').checked = !!yx.enabled;
+    document.getElementById('dg-yx-auto-inprog').checked = yx.auto_mark_req_in_progress !== false;
     document.getElementById('dg-yx-org').value = yx.org_id || '';
     document.getElementById('dg-yx-user').value = yx.assignee_id || '';
     document.getElementById('dg-yx-tok').placeholder = dg.token_configured ? `已保存（${dg.token_preview}），留空不变` : '输入云效个人访问令牌（仅写入保险箱）';
@@ -1594,6 +1596,7 @@ document.getElementById('btn-dg-save').onclick = async () => {
         evening_time: document.getElementById('dg-even').value.trim(),
         catchup_window_min: Number(document.getElementById('dg-win').value) || 90,
         yunxiao_enabled: document.getElementById('dg-yx-en').checked,
+        yunxiao_auto_in_progress: document.getElementById('dg-yx-auto-inprog').checked,
         yunxiao_org_id: document.getElementById('dg-yx-org').value.trim(),
         yunxiao_assignee_id: document.getElementById('dg-yx-user').value.trim(),
         yunxiao_token: document.getElementById('dg-yx-tok').value.trim(),

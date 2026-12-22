@@ -92,13 +92,22 @@ type ModelRoutingConfig struct {
 	Roles               []RoleModel `json:"roles"`
 }
 
-// YunxiaoDigestConfig stores sanitized, read-only Yunxiao OpenAPI settings (token lives in Vault, never here).
+// YunxiaoDigestConfig stores sanitized Yunxiao OpenAPI settings (token lives in Vault, never here).
 type YunxiaoDigestConfig struct {
-	Enabled    bool   `json:"enabled"`
-	APIBase    string `json:"api_base,omitempty"`   // default https://openapi-rdc.aliyuncs.com
-	OrgID      string `json:"org_id,omitempty"`     // organization ID
-	AssigneeID string `json:"assignee_id,omitempty"` // owner assignee user ID
-	TokenKey   string `json:"token_key,omitempty"`  // Vault key, default "yunxiao_token"
+	Enabled               bool   `json:"enabled"`
+	APIBase               string `json:"api_base,omitempty"`                   // default https://openapi-rdc.aliyuncs.com
+	OrgID                 string `json:"org_id,omitempty"`                     // organization ID
+	AssigneeID            string `json:"assignee_id,omitempty"`                // owner assignee user ID
+	TokenKey              string `json:"token_key,omitempty"`                  // Vault key, default "yunxiao_token"
+	AutoMarkReqInProgress *bool  `json:"auto_mark_req_in_progress,omitempty"`  // nil defaults to true when Enabled
+}
+
+// EffectiveAutoMarkReqInProgress reports whether pending Yunxiao Req items auto-transition to 「处理中」 on work start.
+func (y YunxiaoDigestConfig) EffectiveAutoMarkReqInProgress() bool {
+	if y.AutoMarkReqInProgress == nil {
+		return true
+	}
+	return *y.AutoMarkReqInProgress
 }
 
 // DigestConfig governs unified 4-in-1 morning/evening/weekly digest delivery and catch-up window.

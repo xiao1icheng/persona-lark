@@ -713,6 +713,24 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 	rec.QueuePos = 0
 	execCfg := e.cfg.EffectiveExecution()
 
+	// Automatically move linked pending Yunxiao Req workitems to 「处理中」 when non-readonly implementation begins.
+	if !rec.ReadOnly {
+		roleLower := strings.ToLower(strings.TrimSpace(rec.Role))
+		if roleLower != "fast" && roleLower != "review" && roleLower != "review1" && roleLower != "review2" {
+			if fn := e.getShortcuts().OnTaskStart; fn != nil {
+				sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+				note := strings.TrimSpace(fn(sctx, rec.Title, prompt, rec.Role, rec.ReadOnly))
+				scancel()
+				if note != "" {
+					_ = e.store.AddAudit("req_auto_in_progress", fmt.Sprintf("任务 %s：%s", rec.TaskID, note))
+					rec.CurrentStep = note
+					_ = e.store.UpsertTask(rec)
+					e.patchProgress(ctx, rec, note, "")
+				}
+			}
+		}
+	}
+
 	// Pure standalone mode or Persona absent -> execute directly via lightweight standalone CLI runner (~30MB footprint).
 	if execCfg.Mode == "standalone" || (e.persona == nil && execCfg.Mode == "auto_fallback") {
 		e.runStandaloneTask(ctx, &rec, prompt, "纯独立轻装模式（免 Persona 底座）")

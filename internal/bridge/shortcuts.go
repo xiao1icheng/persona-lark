@@ -53,6 +53,8 @@ type ShortcutDeps struct {
 	SetInboxAuto     func(ctx context.Context, enabled bool) error
 	SetInboxGroupAck func(ctx context.Context, mode string) error
 	TriggerTriage    func(ctx context.Context) error
+	// OnTaskStart runs once when a non-readonly task begins execution (e.g. moving a pending Yunxiao Req to 「处理中」).
+	OnTaskStart func(ctx context.Context, title, prompt, role string, readOnly bool) string
 }
 
 // SetShortcuts installs optional handlers for /todo, /inbox, and /triage commands.

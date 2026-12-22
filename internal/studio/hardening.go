@@ -102,20 +102,21 @@ func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Action           string `json:"action"` // save | preview | send
-		Slot             string `json:"slot"`   // morning | evening | weekly
-		Confirmed        bool   `json:"confirmed"`
-		MorningTime      string `json:"morning_time"`
-		EveningTime      string `json:"evening_time"`
-		CatchupWindowMin int    `json:"catchup_window_min"`
-		Timezone         string `json:"timezone"`
-		IncludeWeekends  *bool  `json:"include_weekends"`
-		YunxiaoEnabled   *bool  `json:"yunxiao_enabled"`
-		YunxiaoAPIBase   string `json:"yunxiao_api_base"`
-		YunxiaoOrgID     string `json:"yunxiao_org_id"`
-		YunxiaoAssignee  string `json:"yunxiao_assignee_id"`
-		YunxiaoToken     string `json:"yunxiao_token"`
-		HookPath         string `json:"hook_path"`
+		Action                string `json:"action"` // save | preview | send
+		Slot                  string `json:"slot"`   // morning | evening | weekly
+		Confirmed             bool   `json:"confirmed"`
+		MorningTime           string `json:"morning_time"`
+		EveningTime           string `json:"evening_time"`
+		CatchupWindowMin      int    `json:"catchup_window_min"`
+		Timezone              string `json:"timezone"`
+		IncludeWeekends       *bool  `json:"include_weekends"`
+		YunxiaoEnabled        *bool  `json:"yunxiao_enabled"`
+		YunxiaoAutoInProgress *bool  `json:"yunxiao_auto_in_progress"`
+		YunxiaoAPIBase        string `json:"yunxiao_api_base"`
+		YunxiaoOrgID          string `json:"yunxiao_org_id"`
+		YunxiaoAssignee       string `json:"yunxiao_assignee_id"`
+		YunxiaoToken          string `json:"yunxiao_token"`
+		HookPath              string `json:"hook_path"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
@@ -155,6 +156,10 @@ func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.YunxiaoEnabled != nil {
 			d.Yunxiao.Enabled = *req.YunxiaoEnabled
+		}
+		if req.YunxiaoAutoInProgress != nil {
+			v := *req.YunxiaoAutoInProgress
+			d.Yunxiao.AutoMarkReqInProgress = &v
 		}
 		if strings.TrimSpace(req.YunxiaoAPIBase) != "" {
 			d.Yunxiao.APIBase = strings.TrimSpace(req.YunxiaoAPIBase)

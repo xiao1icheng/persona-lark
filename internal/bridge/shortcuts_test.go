@@ -289,3 +289,57 @@ func TestAutoRouteFastConservativeAndStructuredRoleContracts(t *testing.T) {
 		}
 	}
 }
+
+func TestOnTaskStartTriggersForDevSkipsReadOnlyAndFast(t *testing.T) {
+	base := &fakePersona{finalText: "done"}
+	eng, _, _, _ := newTestEngine(t, base, true)
+
+	var calledTitles []string
+	var mu sync.Mutex
+	eng.SetShortcuts(ShortcutDeps{
+		OnTaskStart: func(_ context.Context, title, prompt, role string, readOnly bool) string {
+			mu.Lock()
+			calledTitles = append(calledTitles, role+":"+title)
+			mu.Unlock()
+			return "已自动更新云效需求单状态为处理中：PROJ-101（待处理→处理中）"
+		},
+	})
+
+	for idx, msgText := range []string{
+		"/fast 查一下 PROJ-101 当前状态",
+		"/review 审查 PROJ-101 改动",
+		"/dev 开始开发 PROJ-101 结算模块",
+	} {
+		tid, err := eng.HandleMessage(t.Context(), InboundMessage{
+			EventID:      "ev_start_" + string(rune('a'+idx)),
+			MessageID:    "om_start_" + string(rune('a'+idx)),
+			ChatID:       "oc_start",
+			ChatType:     "p2p",
+			SenderOpenID: "owner_001",
+			Text:         msgText,
+		})
+		if err != nil || tid == "" {
+			t.Fatalf("HandleMessage(%q) failed: %v", msgText, err)
+		}
+	}
+	if err := eng.Drain(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calledTitles) != 1 || !strings.Contains(calledTitles[0], "dev1:") || !strings.Contains(calledTitles[0], "PROJ-101") {
+		t.Fatalf("OnTaskStart must fire strictly for non-readonly dev task, got %v", calledTitles)
+	}
+	audits := eng.store.ListAudit(20)
+	foundAudit := false
+	for _, a := range audits {
+		if a.Kind == "req_auto_in_progress" && strings.Contains(a.Message, "PROJ-101") {
+			foundAudit = true
+			break
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("expected req_auto_in_progress audit entry, got %+v", audits)
+	}
+}

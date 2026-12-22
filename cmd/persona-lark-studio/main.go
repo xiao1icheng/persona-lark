@@ -494,6 +494,55 @@ func runBridge(args []string) {
 			_, err := triage.NewRunner(cfg, st, digBot, verifier).Run(ctx, items, true)
 			return err
 		},
+		OnTaskStart: func(ctx context.Context, title, prompt, role string, readOnly bool) string {
+			if readOnly {
+				return ""
+			}
+			liveCfg := cfg
+			if latest, err := config.Load(cfg.StudioHome); err == nil && latest != nil {
+				liveCfg = latest
+			}
+			yx := liveCfg.EffectiveDigest().Yunxiao
+			if !yx.Enabled || !yx.EffectiveAutoMarkReqInProgress() || strings.TrimSpace(yx.OrgID) == "" {
+				return ""
+			}
+			tok, err := vault.Get(yx.TokenKey)
+			if err != nil || strings.TrimSpace(tok) == "" {
+				return ""
+			}
+			serials := digest.ExtractWorkitemSerials(title, prompt)
+			if len(serials) == 0 {
+				return ""
+			}
+			ycfg := digest.YunxiaoConfig{
+				APIBase:    yx.APIBase,
+				OrgID:      yx.OrgID,
+				AssigneeID: yx.AssigneeID,
+				Token:      tok,
+				Timeout:    8 * time.Second,
+			}
+			var updated []string
+			for _, sn := range serials {
+				kvKey := "yx_req_inprog:" + sn
+				if st.GetKV(kvKey) != "" {
+					continue
+				}
+				tr, err := digest.MarkReqInProgress(ctx, ycfg, sn)
+				if err != nil {
+					continue
+				}
+				if tr.Updated {
+					_ = st.SetKV(kvKey, tr.ToStatus)
+					updated = append(updated, fmt.Sprintf("%s（%s→%s）", tr.Serial, tr.FromStatus, tr.ToStatus))
+				} else if tr.Reason == "already_started_or_later" || tr.Reason == "not_req" {
+					_ = st.SetKV(kvKey, tr.Reason)
+				}
+			}
+			if len(updated) == 0 {
+				return ""
+			}
+			return "已自动更新云效需求单状态为处理中：" + strings.Join(updated, "、")
+		},
 	})
 
 	digestDeps := scheduler.DigestDeps{
