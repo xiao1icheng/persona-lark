@@ -41,6 +41,10 @@ type InboxSnapshotView struct {
 	AutoReply         bool
 	AutoReplyNotice   bool
 	AlwaysReviewCount int
+	VipWatchEnabled   bool
+	VipWatchCount     int
+	VipUrgentAfterMin int
+	VipFoldedCount    int
 }
 
 // ShortcutDeps wires optional todo, private-inbox, and on-demand triage actions into Bridge quick commands.
@@ -52,6 +56,7 @@ type ShortcutDeps struct {
 	SetInboxGroup    func(ctx context.Context, enabled bool) error
 	SetInboxAuto     func(ctx context.Context, enabled bool) error
 	SetInboxGroupAck func(ctx context.Context, mode string) error
+	SetInboxVip      func(ctx context.Context, enabled bool) error
 	TriggerTriage    func(ctx context.Context) error
 	// OnTaskStart runs once when a non-readonly task begins execution (e.g. moving a pending Yunxiao Req to 「处理中」).
 	OnTaskStart func(ctx context.Context, title, prompt, role string, readOnly bool) string
@@ -210,6 +215,7 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 
 	case lower == "/inbox" || lower == "/inbox status" || lower == "/inbox pause" || lower == "/inbox resume" ||
 		lower == "/inbox group on" || lower == "/inbox group off" || lower == "/inbox auto on" || lower == "/inbox auto off" ||
+		lower == "/inbox vip on" || lower == "/inbox vip off" ||
 		lower == "/inbox ack react" || lower == "/inbox ack reply" || lower == "/inbox ack manual" || lower == "/inbox ack auto":
 		if e.commandBot != nil {
 			switch lower {
@@ -237,6 +243,14 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 				if deps.SetInboxAuto != nil {
 					_ = deps.SetInboxAuto(ctx, false)
 				}
+			case "/inbox vip on":
+				if deps.SetInboxVip != nil {
+					_ = deps.SetInboxVip(ctx, true)
+				}
+			case "/inbox vip off":
+				if deps.SetInboxVip != nil {
+					_ = deps.SetInboxVip(ctx, false)
+				}
 			case "/inbox ack react", "/inbox ack reply", "/inbox ack manual", "/inbox ack auto":
 				if deps.SetInboxGroupAck != nil {
 					_ = deps.SetInboxGroupAck(ctx, strings.TrimPrefix(lower, "/inbox ack "))
@@ -260,6 +274,10 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 						AutoReply:         v.AutoReply,
 						AutoReplyNotice:   v.AutoReplyNotice,
 						AlwaysReviewCount: v.AlwaysReviewCount,
+						VipWatchEnabled:   v.VipWatchEnabled,
+						VipWatchCount:     v.VipWatchCount,
+						VipUrgentAfterMin: v.VipUrgentAfterMin,
+						VipFoldedCount:    v.VipFoldedCount,
 					}))
 					return true
 				}

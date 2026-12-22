@@ -1937,6 +1937,11 @@ async function loadInbox(force) {
     const ackMode = data.group_ack_mode || (data.auto_reply ? 'react' : 'manual');
     const ackLabels = { react: '点OK', reply: '极短直回', manual: '人工审' };
     if (data.group_at_me) learnParts.push((data.group_focus_mode ? '群@我(仅核心群)' : '群@我(全群)') + ' · 纯确认:' + (ackLabels[ackMode] || ackMode));
+    const vipMap = data.vip_watch_senders || {};
+    if (data.vip_watch_enabled) {
+      const urgMin = Number.isFinite(data.vip_urgent_after_min) ? data.vip_urgent_after_min : 10;
+      learnParts.push('老板雷达(盯 ' + Object.keys(vipMap).length + ' 人' + (urgMin > 0 ? ' · P0 ' + urgMin + '分加急' : '') + ')');
+    }
     if (data.auto_reply) learnParts.push('私聊智能直回已开');
     if (lr.debounce_sec > 0) learnParts.push('防抖 ' + lr.debounce_sec + 's');
     if (lr.coalesced_saved > 0) learnParts.push('合并省调用 ' + lr.coalesced_saved + ' 次');
@@ -2068,8 +2073,167 @@ async function loadInbox(force) {
         grpPicker.replaceChildren(...rows);
       } catch (e) { grpPicker.textContent = e.message; }
     };
-    ctrlBar.append(pauseBtn, grpBtn, skipAllBtn, focusModeBtn, ackBtn, autoBtn, noticeBtn, manageGrpBtn);
+    const vipToggleBtn = document.createElement('button');
+    vipToggleBtn.className = data.vip_watch_enabled ? 'btn btn-accent' : 'btn';
+    vipToggleBtn.id = 'btn-inbox-vip-watch';
+    vipToggleBtn.textContent = data.vip_watch_enabled ? '🚨 老板全群雷达：已开启' : '开启老板全群雷达';
+    vipToggleBtn.title = '静默扫描重点关注人在所有群的发言（无需 @我），识别需求不满并分级推送/超时加急';
+    vipToggleBtn.onclick = async () => {
+      vipToggleBtn.disabled = true;
+      try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'vip_watch_enabled', enabled: !data.vip_watch_enabled } })).status); }
+      catch (e) { toast(e.message); }
+      await loadInbox(true);
+    };
+    ctrlBar.append(pauseBtn, vipToggleBtn, grpBtn, skipAllBtn, focusModeBtn, ackBtn, autoBtn, noticeBtn, manageGrpBtn);
     nodes.push(ctrlBar, grpPicker);
+
+    // VIP/Boss full-group feedback radar management card
+    const vipPanel = document.createElement('div');
+    vipPanel.style.cssText = 'border:1px solid ' + (data.vip_watch_enabled ? '#dc2626' : 'var(--line)') + ';border-radius:10px;padding:10px 12px;margin:8px 0;background:var(--surface-2)';
+    const vipHeader = document.createElement('div');
+    vipHeader.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px';
+    const vipTitle = document.createElement('span');
+    vipTitle.style.cssText = 'font-weight:700;font-size:13px';
+    vipTitle.textContent = '🚨 老板全群需求与不满雷达（不拉 Bot 进群 · 未 @我 也能捕获）';
+    const vipSyncBtn = document.createElement('button');
+    vipSyncBtn.className = 'btn';
+    vipSyncBtn.style.cssText = 'padding:2px 8px;font-size:11.5px';
+    vipSyncBtn.textContent = '从必审名单同步';
+    vipSyncBtn.onclick = async () => {
+      try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'vip_sync_always_review' } })).status); }
+      catch (e) { toast(e.message); }
+      await loadInbox(true);
+    };
+    vipHeader.append(vipTitle, vipSyncBtn);
+    vipPanel.append(vipHeader);
+
+    const vipSendersRow = document.createElement('div');
+    vipSendersRow.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:4px 0;font-size:12px;color:var(--ink-2)';
+    const vipLbl = document.createElement('span');
+    vipLbl.textContent = '重点盯梢名单：';
+    vipSendersRow.append(vipLbl);
+    for (const [sid, sname] of Object.entries(vipMap)) {
+      const chip = document.createElement('button');
+      chip.className = 'btn btn-accent';
+      chip.style.cssText = 'padding:3px 9px;font-size:11.5px';
+      chip.textContent = '🚨 ' + sname + ' ✕';
+      chip.onclick = async () => {
+        try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'remove_vip_watch_sender', sender_id: sid } })).status); }
+        catch (e) { toast(e.message); }
+        await loadInbox(true);
+      };
+      vipSendersRow.append(chip);
+    }
+    const vipInput = document.createElement('input');
+    vipInput.dataset.draftEdit = 'vip_watch_sender';
+    vipInput.placeholder = '填 ou_... 或已知联系人姓名';
+    vipInput.style.cssText = 'width:190px;padding:3px 8px;font-size:12px';
+    const vipAddBtn = document.createElement('button');
+    vipAddBtn.className = 'btn';
+    vipAddBtn.style.cssText = 'padding:3px 9px;font-size:11.5px';
+    vipAddBtn.textContent = '+ 盯梢';
+    vipAddBtn.onclick = async () => {
+      const val = (vipInput.value || '').trim();
+      if (!val) return;
+      try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'vip_watch_sender', sender_id: val, name: val } })).status); }
+      catch (e) { toast(e.message); }
+      await loadInbox(true);
+    };
+    vipSendersRow.append(vipInput, vipAddBtn);
+    vipPanel.append(vipSendersRow);
+
+    const vipCfgRow = document.createElement('div');
+    vipCfgRow.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px;font-size:12px;color:var(--ink-2)';
+    const urgLbl = document.createElement('span');
+    urgLbl.textContent = 'P0 超时加急 DING：';
+    const urgSel = document.createElement('select');
+    urgSel.style.cssText = 'width:auto;padding:3px 8px;font-size:12px';
+    const curUrg = Number.isFinite(data.vip_urgent_after_min) ? data.vip_urgent_after_min : 10;
+    for (const [minVal, txt] of [[0, '关闭'], [5, '5 分钟'], [10, '10 分钟（推荐）'], [15, '15 分钟'], [30, '30 分钟']]) {
+      const opt = document.createElement('option');
+      opt.value = String(minVal);
+      opt.textContent = txt;
+      if (minVal === curUrg) opt.selected = true;
+      urgSel.append(opt);
+    }
+    urgSel.onchange = async () => {
+      try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'vip_urgent_after_min', minutes: parseInt(urgSel.value, 10) } })).status); }
+      catch (e) { toast(e.message); }
+      await loadInbox(true);
+    };
+
+    const topicInput = document.createElement('input');
+    topicInput.dataset.draftEdit = 'vip_focus_topics';
+    topicInput.value = data.vip_focus_topics || '';
+    topicInput.placeholder = '关注模块关键词（逗号分隔，提升 P0 命中）';
+    topicInput.style.cssText = 'width:230px;padding:3px 8px;font-size:12px';
+    const topicSaveBtn = document.createElement('button');
+    topicSaveBtn.className = 'btn';
+    topicSaveBtn.style.cssText = 'padding:3px 9px;font-size:11.5px';
+    topicSaveBtn.textContent = '存关键词';
+    topicSaveBtn.onclick = async () => {
+      try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'vip_focus_topics', topics: topicInput.value } })).status); }
+      catch (e) { toast(e.message); }
+      await loadInbox(true);
+    };
+
+    const botInput = document.createElement('input');
+    botInput.dataset.draftEdit = 'vip_alert_bot';
+    botInput.value = data.vip_alert_bot_profile || '';
+    botInput.placeholder = '独立雷达 Bot Profile（留空复用默认）';
+    botInput.style.cssText = 'width:210px;padding:3px 8px;font-size:12px';
+    const botSaveBtn = document.createElement('button');
+    botSaveBtn.className = 'btn';
+    botSaveBtn.style.cssText = 'padding:3px 9px;font-size:11.5px';
+    botSaveBtn.textContent = '绑定通道';
+    botSaveBtn.onclick = async () => {
+      try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'vip_alert_bot_profile', profile: botInput.value } })).status); }
+      catch (e) { toast(e.message); }
+      await loadInbox(true);
+    };
+    vipCfgRow.append(urgLbl, urgSel, topicInput, topicSaveBtn, botInput, botSaveBtn);
+    vipPanel.append(vipCfgRow);
+
+    const vipMutedEntries = Object.entries(data.vip_watch_muted_chats || {});
+    if (vipMutedEntries.length > 0) {
+      const vmRow = document.createElement('div');
+      vmRow.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px;font-size:12px;color:var(--ink-2)';
+      const vmLbl = document.createElement('span');
+      vmLbl.textContent = '已屏蔽雷达的群（点恢复）：';
+      vmRow.append(vmLbl);
+      for (const [cid, cname] of vipMutedEntries) {
+        const chip = document.createElement('button');
+        chip.className = 'btn';
+        chip.style.cssText = 'padding:2px 8px;font-size:11.5px';
+        chip.textContent = '✕ ' + cname;
+        chip.onclick = async () => {
+          try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'unmute_vip_chat', chat_id: cid } })).status); }
+          catch (e) { toast(e.message); }
+          await loadInbox(true);
+        };
+        vmRow.append(chip);
+      }
+      vipPanel.append(vmRow);
+    }
+
+    const vipFolded = data.vip_folded_recent || [];
+    if (vipFolded.length > 0) {
+      const det = document.createElement('details');
+      det.style.cssText = 'margin-top:6px;font-size:12px;color:var(--ink-2)';
+      const sum = document.createElement('summary');
+      sum.style.cursor = 'pointer';
+      sum.textContent = '近 48 小时已静默折叠的 P2 闲聊/确认（' + vipFolded.length + ' 条，点开复核防漏）';
+      det.append(sum);
+      for (const item of vipFolded.slice(0, 10)) {
+        const p = document.createElement('div');
+        p.style.cssText = 'padding:3px 0;border-bottom:1px dashed var(--line)';
+        const ts = item.folded_at ? new Date(item.folded_at).toLocaleTimeString() : '';
+        p.textContent = '[' + ts + '] ' + (item.chat_name || item.chat_id) + ' · ' + item.sender_name + '：' + item.preview + '（' + (item.reason || 'P2') + '）';
+        det.append(p);
+      }
+      vipPanel.append(det);
+    }
+    nodes.push(vipPanel);
 
     const focusChats = Object.entries(data.focus_chats || {});
     if (focusChats.length > 0) {
@@ -2197,10 +2361,25 @@ async function loadInbox(force) {
 
     for (const d of [...pending, ...snoozed, ...drafts.filter(x => x.Status !== 'pending' && x.Status !== 'investigating' && x.Status !== 'redrafting' && x.Status !== 'snoozed').slice(0, 5)]) {
       const box = document.createElement('div');
-      box.style.cssText = 'border-top:1px solid var(--line);margin-top:14px;padding-top:10px;white-space:pre-wrap;overflow-wrap:anywhere';
-      const headMeta = [d.Name + ' · ' + new Date(d.Created).toLocaleString()];
+      let boxStyle = 'border-top:1px solid var(--line);margin-top:14px;padding-top:10px;white-space:pre-wrap;overflow-wrap:anywhere';
+      if (d.IsVipRadar) {
+        const borderColor = d.VipPriority === 'P0' ? '#dc2626' : '#f59e0b';
+        boxStyle = 'border-top:1px solid var(--line);border-left:4px solid ' + borderColor + ';padding-left:10px;margin-top:14px;padding-top:10px;white-space:pre-wrap;overflow-wrap:anywhere';
+      }
+      box.style.cssText = boxStyle;
+      const headMeta = [(d.IsVipRadar ? (d.VipPriority === 'P0' ? '🚨 [老板反馈·P0] ' : '👀 [老板动态·P1] ') : '') + d.Name + ' · ' + new Date(d.Created).toLocaleString()];
       if (d.Attachments && d.Attachments.length) headMeta[0] += ' · 附件：' + d.Attachments.join(' / ');
-      for (const text of [headMeta[0], d.Preview, '仅你可见 · ' + (d.Evidence || '旧版草稿已失效'), '拟回复  ' + d.Reply]) {
+      if (d.IsVipRadar && d.VipPriority === 'P0' && d.Status === 'pending') {
+        if (d.UrgentSentAt && !String(d.UrgentSentAt).startsWith('0001-')) {
+          headMeta[0] += ' · ⚡ 已加急(' + (d.UrgentChan || 'app') + ')';
+        } else if (d.UrgentDueAt && !String(d.UrgentDueAt).startsWith('0001-')) {
+          headMeta[0] += ' · ⏱ ' + new Date(d.UrgentDueAt).toLocaleTimeString() + ' 自动加急';
+        }
+      }
+      const lines = [headMeta[0]];
+      if (d.IsVipRadar && d.VipSummary) lines.push('🎯 研判提炼：' + d.VipSummary);
+      lines.push(d.Preview, '仅你可见 · ' + (d.Evidence || '旧版草稿已失效'), '拟回复  ' + (d.Reply || '（暂无自动拟稿，可手写后点修改并发送）'));
+      for (const text of lines) {
         const line = document.createElement('p');
         line.textContent = text;
         box.append(line);
@@ -2236,6 +2415,17 @@ async function loadInbox(force) {
             catch (e) { toast(e.message); }
             await loadInbox(true);
           };
+          const isVip = !!vipMap[d.SenderID];
+          const vipBtn = document.createElement('button');
+          vipBtn.className = isVip ? 'btn btn-accent' : 'btn';
+          vipBtn.style.cssText = 'padding:3px 9px;font-size:11.5px';
+          vipBtn.textContent = isVip ? '🚨 已盯群' : '盯此人群发言';
+          vipBtn.onclick = async () => {
+            const cleanNm = (d.Name || '').replace(/^\[[^\]]+\]\s*/, '');
+            try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: isVip ? 'remove_vip_watch_sender' : 'vip_watch_sender', sender_id: d.SenderID, name: cleanNm || d.SenderID } })).status); }
+            catch (e) { toast(e.message); }
+            await loadInbox(true);
+          };
           const muteBtn = document.createElement('button');
           muteBtn.className = 'btn';
           muteBtn.style.cssText = 'padding:3px 9px;font-size:11.5px';
@@ -2245,7 +2435,7 @@ async function loadInbox(force) {
             catch (e) { toast(e.message); }
             await loadInbox(true);
           };
-          toneRow.append(tLbl, sel, arBtn, muteBtn);
+          toneRow.append(tLbl, sel, arBtn, vipBtn, muteBtn);
         }
         if (d.ChatType === 'group' && d.Chat) {
           const grpLabel = d.ChatName || d.Name;
@@ -2298,16 +2488,18 @@ async function loadInbox(force) {
 
         const row = document.createElement('div');
         row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
-        const actions = [
-          ['send', '确认发送', true],
+        const actions = [];
+        if (d.Reply) actions.push(['send', '确认发送', true]);
+        actions.push(
           ['send_edited', '修改并发送', true],
           ['redraft_short', '精简重拟', false],
           ['redraft_alt', '换档重拟', false],
           ['investigate', '转 @fast 查证', false],
           ['todo', '建待办', false],
           ['snooze_30m', '30分后提醒', false],
-          ['skip', '忽略', false],
-        ];
+          ['skip', d.IsVipRadar ? '忽略(非我负责)' : '忽略', false],
+        );
+        if (d.IsVipRadar) actions.push(['mute_vip_chat', '屏蔽此群雷达', false]);
         for (const [choice, label, primary] of actions) {
           const b = document.createElement('button');
           b.className = primary ? 'btn btn-accent' : 'btn';

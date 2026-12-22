@@ -592,7 +592,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 		}
 		return nil
 
-	case "inbox_pause", "inbox_resume", "inbox_group_on", "inbox_group_off", "inbox_auto_on", "inbox_auto_off":
+	case "inbox_pause", "inbox_resume", "inbox_group_on", "inbox_group_off", "inbox_auto_on", "inbox_auto_off", "inbox_vip_on", "inbox_vip_off":
 		deps := e.getShortcuts()
 		switch act.Kind {
 		case "inbox_pause", "inbox_resume":
@@ -610,6 +610,12 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 		case "inbox_auto_on", "inbox_auto_off":
 			if deps.SetInboxAuto != nil {
 				if err := deps.SetInboxAuto(ctx, act.Kind == "inbox_auto_on"); err != nil {
+					return err
+				}
+			}
+		case "inbox_vip_on", "inbox_vip_off":
+			if deps.SetInboxVip != nil {
+				if err := deps.SetInboxVip(ctx, act.Kind == "inbox_vip_on"); err != nil {
 					return err
 				}
 			}
@@ -632,6 +638,10 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 					AutoReply:         v.AutoReply,
 					AutoReplyNotice:   v.AutoReplyNotice,
 					AlwaysReviewCount: v.AlwaysReviewCount,
+					VipWatchEnabled:   v.VipWatchEnabled,
+					VipWatchCount:     v.VipWatchCount,
+					VipUrgentAfterMin: v.VipUrgentAfterMin,
+					VipFoldedCount:    v.VipFoldedCount,
 				}))
 			}
 		}

@@ -253,6 +253,137 @@ func buttonRow(buttons ...map[string]any) map[string]any {
 	}
 }
 
+// VipRadarCardOpts carries display fields for a VIP/boss group feedback radar Card 2.0.
+type VipRadarCardOpts struct {
+	Name        string
+	Priority    string // P0 | P1
+	Category    string // dissatisfaction | requirement | question | attachment | mention
+	Summary     string
+	Source      string
+	Reply       string
+	Evidence    string
+	Key         string
+	Status      string
+	ChatURL     string
+	UrgentNote  string
+}
+
+func vipCategoryLabel(cat string) string {
+	switch strings.ToLower(strings.TrimSpace(cat)) {
+	case "dissatisfaction":
+		return "需求/实现不满"
+	case "requirement":
+		return "需求/改动诉求"
+	case "question":
+		return "关键追问/核查"
+	case "attachment":
+		return "含截图/附件反馈"
+	case "mention":
+		return "群内直接点名"
+	default:
+		return "重点关注反馈"
+	}
+}
+
+func openURLButton(text, url, btnType string) map[string]any {
+	if btnType == "" {
+		btnType = "default"
+	}
+	return map[string]any{
+		"tag":  "button",
+		"text": map[string]any{"tag": "plain_text", "content": text},
+		"type": btnType,
+		"behaviors": []map[string]any{
+			{"type": "open_url", "default_url": url},
+		},
+	}
+}
+
+// VipRadarCard renders a high-visibility red (P0) or orange (P1) Card 2.0 for VIP/boss group messages
+// (including non-@me dissatisfaction or requirement feedback). Untrusted message content stays plain text.
+func VipRadarCard(o VipRadarCardOpts) map[string]any {
+	plain := func(s string) map[string]any {
+		return map[string]any{"tag": "div", "text": map[string]string{"tag": "plain_text", "content": s}}
+	}
+	prio := strings.ToUpper(strings.TrimSpace(o.Priority))
+	if prio != "P0" {
+		prio = "P1"
+	}
+	if o.Status != "" {
+		return baseCard("老板雷达 · "+o.Name, "grey", []map[string]any{plain(o.Status), plain(o.Reply)})
+	}
+	template := "orange"
+	title := fmt.Sprintf("👀 老板动态[P1] · %s", o.Name)
+	if prio == "P0" {
+		template = "red"
+		title = fmt.Sprintf("🚨 老板反馈[P0] · %s", o.Name)
+	}
+	summaryText := strings.TrimSpace(o.Summary)
+	if summaryText == "" {
+		summaryText = "检测到重点联系人群内发言，建议尽快查看上下文确认是否需跟进。"
+	}
+	elems := []map[string]any{
+		plain(fmt.Sprintf("🎯 研判提炼（%s · %s）\n%s", prio, vipCategoryLabel(o.Category), summaryText)),
+		plain("💬 原话摘要\n" + o.Source),
+		plain("🔎 仅你可见 · 核对依据\n" + o.Evidence),
+	}
+	if strings.TrimSpace(o.UrgentNote) != "" {
+		elems = append(elems, plain("⚡ "+strings.TrimSpace(o.UrgentNote)))
+	}
+	elems = append(elems, map[string]any{"tag": "hr"})
+	if strings.TrimSpace(o.Reply) != "" {
+		elems = append(elems,
+			plain("确认发送仅以你身份引用回复原群消息，不授权其他操作\n"+o.Reply),
+			buttonRow(
+				button("确认发送", map[string]any{"inbox": o.Key, "choice": "send"}, "primary"),
+				button("精简重拟", map[string]any{"inbox": o.Key, "choice": "redraft_short"}, "default"),
+				button("换档重拟", map[string]any{"inbox": o.Key, "choice": "redraft_alt"}, "default"),
+			),
+		)
+	} else {
+		elems = append(elems, plain("暂未自动拟定群回复，如需接话可在下方输入框手写后点「修改并发送」。"))
+	}
+	elems = append(elems, map[string]any{
+		"tag":  "form",
+		"name": "reply_edit_form",
+		"elements": []map[string]any{
+			{
+				"tag":           "input",
+				"name":          "custom_reply",
+				"required":      true,
+				"input_type":    "multiline_text",
+				"rows":          3,
+				"width":         "fill",
+				"max_length":    1000,
+				"default_value": clip(o.Reply, 1000),
+				"label":         map[string]string{"tag": "plain_text", "content": "微调或手写群内回复（可选）"},
+				"placeholder":   map[string]string{"tag": "plain_text", "content": "例如：收到，我马上排查这块逻辑，一会儿同步进展"},
+			},
+			{
+				"tag":              "button",
+				"name":             "btn_send_edited",
+				"text":             map[string]string{"tag": "plain_text", "content": "修改并发送"},
+				"type":             "primary",
+				"form_action_type": "submit",
+				"value":            map[string]any{"inbox": o.Key, "choice": "send_edited"},
+			},
+		},
+	})
+	var tail []map[string]any
+	if strings.TrimSpace(o.ChatURL) != "" {
+		tail = append(tail, openURLButton("打开原群", o.ChatURL, "default"))
+	}
+	tail = append(tail,
+		button("转 @fast 查证", map[string]any{"inbox": o.Key, "choice": "investigate"}, "default"),
+		button("建待办", map[string]any{"inbox": o.Key, "choice": "todo"}, "default"),
+		button("30分后提醒", map[string]any{"inbox": o.Key, "choice": "snooze_30m"}, "default"),
+		button("忽略(非我负责)", map[string]any{"inbox": o.Key, "choice": "skip"}, "default"),
+		button("屏蔽此群雷达", map[string]any{"inbox": o.Key, "choice": "mute_vip_chat"}, "default"),
+	)
+	elems = append(elems, buttonRow(tail...))
+	return baseCard(title, template, elems)
+}
+
 // PrivateReply renders untrusted message content as plain text only.
 func PrivateReply(name, source, reply, key, status string, evidence ...string) map[string]any {
 	plain := func(s string) map[string]any {
@@ -381,6 +512,10 @@ type InboxStatusMeta struct {
 	AutoReply         bool
 	AutoReplyNotice   bool
 	AlwaysReviewCount int
+	VipWatchEnabled   bool
+	VipWatchCount     int
+	VipUrgentAfterMin int
+	VipFoldedCount    int
 }
 
 // InboxStatusCard renders live private-inbox stats with pause/resume toggles.
@@ -439,11 +574,21 @@ func InboxStatusCardEx(m InboxStatusMeta) map[string]any {
 		autoLabel = fmt.Sprintf("已开启（红线兜底 · 必审 %d 人 · %s）", m.AlwaysReviewCount, notice)
 		autoBtn = button("关闭私聊直回", map[string]any{"action": "inbox_auto_off"}, "default")
 	}
+	vipLabel := "未开启"
+	vipBtn := button("开启老板雷达", map[string]any{"action": "inbox_vip_on"}, "default")
+	if m.VipWatchEnabled {
+		urgDesc := "不自动加急"
+		if m.VipUrgentAfterMin > 0 {
+			urgDesc = fmt.Sprintf("P0 超时 %d 分加急", m.VipUrgentAfterMin)
+		}
+		vipLabel = fmt.Sprintf("已开启（盯 %d 人 · %s · 已折叠闲聊 %d 条）", m.VipWatchCount, urgDesc, m.VipFoldedCount)
+		vipBtn = button("关闭老板雷达", map[string]any{"action": "inbox_vip_off"}, "default")
+	}
 	body := fmt.Sprintf(
-		"- **监控状态**：%s\n- **群聊 @我**：%s\n- **私聊智能直回**：%s\n- **待确认草稿**：%d 条（已延后提醒 %d 条）\n- **防抖窗口**：%ds（已合并省调用 %d 次）\n- **本地风格自学习**：已积累 **%d** 条脱敏样本 · 综合采纳率 **%.1f%%**",
-		stateLabel, groupLabel, autoLabel, m.Pending, m.Snoozed, m.DebounceSec, m.Coalesced, m.Samples, m.AdoptionPct,
+		"- **监控状态**：%s\n- **老板全群雷达**：%s\n- **群聊 @我**：%s\n- **私聊智能直回**：%s\n- **待确认草稿**：%d 条（已延后提醒 %d 条）\n- **防抖窗口**：%ds（已合并省调用 %d 次）\n- **本地风格自学习**：已积累 **%d** 条脱敏样本 · 综合采纳率 **%.1f%%**",
+		stateLabel, vipLabel, groupLabel, autoLabel, m.Pending, m.Snoozed, m.DebounceSec, m.Coalesced, m.Samples, m.AdoptionPct,
 	)
-	return baseCard("消息智能回复中枢状态", color, []map[string]any{md(body), buttonRow(toggleBtn, groupBtn, autoBtn)})
+	return baseCard("消息智能回复中枢状态", color, []map[string]any{md(body), buttonRow(toggleBtn, vipBtn, groupBtn, autoBtn)})
 }
 
 // TaskHistoryItem summarizes one recent Bridge task for Lark /history cards.
@@ -501,7 +646,7 @@ func ShortcutHelpCard() map[string]any {
 		"- `/new` — 开启干净新会话（清空上一轮上下文续聊）",
 		"- `/history [条数]` — 查看最近飞书任务记录与摘要",
 		"- `/todo`（或 `待办`）— 查看未完待办与在途任务，支持卡片点完成",
-		"- `/inbox`（`/inbox pause|resume` · `/inbox group on|off` · `/inbox auto on|off`）— 查看/切换私聊与群聊 `@我` 监控",
+		"- `/inbox`（`/inbox pause|resume` · `/inbox vip on|off` · `/inbox group on|off` · `/inbox auto on|off`）— 查看/切换老板全群雷达、私聊与群聊 `@我` 监控",
 		"- `/triage`（或 `未读分拣`）— 立即扫描未回私聊与群聊 `@我` 并推送集中拍板卡",
 		"- `/progress`（或 `进度`）— 秒查所有在途与排队任务的实时进度、心跳和子计划步数",
 		"- `/status`（或 `状态`）— 卡片化查看引擎并发、目录锁、Outbox 与待拍板状态",

@@ -109,18 +109,51 @@ func (c *CLIClient) privatePage(ctx context.Context, args ...string) ([]PrivateM
 }
 
 func (c *CLIClient) SearchPrivate(ctx context.Context, start, end time.Time) ([]PrivateMessage, error) {
-	return c.searchMessages(ctx, "p2p", false, start, end)
+	return c.searchMessages(ctx, "p2p", false, nil, start, end)
 }
 
 // SearchGroupAtMe searches group messages where someone @mentioned the current user.
 func (c *CLIClient) SearchGroupAtMe(ctx context.Context, start, end time.Time) ([]PrivateMessage, error) {
-	return c.searchMessages(ctx, "group", true, start, end)
+	return c.searchMessages(ctx, "group", true, nil, start, end)
 }
 
-func (c *CLIClient) searchMessages(ctx context.Context, chatType string, atMe bool, start, end time.Time) ([]PrivateMessage, error) {
+// SearchGroupBySenders searches all group messages sent by specific user open_ids (no @me required).
+func (c *CLIClient) SearchGroupBySenders(ctx context.Context, senderIDs []string, start, end time.Time) ([]PrivateMessage, error) {
+	var clean []string
+	seen := map[string]bool{}
+	for _, raw := range senderIDs {
+		id := strings.TrimSpace(raw)
+		if strings.HasPrefix(id, "ou_") && !seen[id] {
+			seen[id] = true
+			clean = append(clean, id)
+		}
+	}
+	if len(clean) == 0 {
+		return nil, nil
+	}
+	return c.searchMessages(ctx, "group", false, clean, start, end)
+}
+
+// ChatAppLink builds the official Lark/Feishu deep link to open a joined chat directly.
+func ChatAppLink(chatID, domain string) string {
+	cid := strings.TrimSpace(chatID)
+	if !strings.HasPrefix(cid, "oc_") {
+		return ""
+	}
+	host := "applink.larksuite.com"
+	if strings.Contains(strings.ToLower(strings.TrimSpace(domain)), "feishu") {
+		host = "applink.feishu.cn"
+	}
+	return "https://" + host + "/client/chat/open?openChatId=" + cid
+}
+
+func (c *CLIClient) searchMessages(ctx context.Context, chatType string, atMe bool, senderIDs []string, start, end time.Time) ([]PrivateMessage, error) {
 	args := []string{"im", "+messages-search", "--chat-type", chatType, "--sender-type", "user", "--page-size", "50", "--start", start.Format(time.RFC3339), "--end", end.Format(time.RFC3339)}
 	if atMe {
 		args = append(args, "--is-at-me")
+	}
+	if len(senderIDs) > 0 {
+		args = append(args, "--sender", strings.Join(senderIDs, ","))
 	}
 	var out []PrivateMessage
 	seen := map[string]bool{}

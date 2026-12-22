@@ -84,6 +84,10 @@ type LocalInboxView struct {
 	AutoReply         bool
 	AutoReplyNotice   bool
 	AlwaysReviewCount int
+	VipWatchEnabled   bool
+	VipWatchCount     int
+	VipUrgentAfterMin int
+	VipFoldedCount    int
 }
 
 // LocalRuntimeClient talks strictly to the local loopback Studio server using studio-runtime.json.
@@ -175,6 +179,10 @@ func (c *LocalRuntimeClient) InboxStatus(ctx context.Context) (LocalInboxView, b
 		AutoReply           bool              `json:"auto_reply"`
 		AutoReplyNotice     bool              `json:"auto_reply_notice"`
 		AlwaysReviewSenders map[string]string `json:"always_review_senders"`
+		VipWatchEnabled     bool              `json:"vip_watch_enabled"`
+		VipWatchSenders     map[string]string `json:"vip_watch_senders"`
+		VipUrgentAfterMin   int               `json:"vip_urgent_after_min"`
+		VipFoldedRecent     []any             `json:"vip_folded_recent"`
 		Drafts              []struct {
 			Status string `json:"status"`
 		} `json:"drafts"`
@@ -213,6 +221,10 @@ func (c *LocalRuntimeClient) InboxStatus(ctx context.Context) (LocalInboxView, b
 		AutoReply:         resp.AutoReply,
 		AutoReplyNotice:   resp.AutoReplyNotice,
 		AlwaysReviewCount: len(resp.AlwaysReviewSenders),
+		VipWatchEnabled:   resp.VipWatchEnabled,
+		VipWatchCount:     len(resp.VipWatchSenders),
+		VipUrgentAfterMin: resp.VipUrgentAfterMin,
+		VipFoldedCount:    len(resp.VipFoldedRecent),
 	}, true
 }
 
@@ -249,6 +261,16 @@ func (c *LocalRuntimeClient) SetInboxAuto(ctx context.Context, enabled bool) err
 // SetInboxGroupAckMode updates group @me pure-acknowledgement mode via the companion Studio process.
 func (c *LocalRuntimeClient) SetInboxGroupAckMode(ctx context.Context, mode string) error {
 	_, err := c.do(ctx, http.MethodPost, "/api/inbox/prefs", map[string]string{"action": "group_ack_mode", "mode": mode}, nil)
+	return err
+}
+
+// SetInboxVip toggles full-group VIP/boss feedback radar via the companion Studio process.
+func (c *LocalRuntimeClient) SetInboxVip(ctx context.Context, enabled bool) error {
+	choice := "vip_watch_off"
+	if enabled {
+		choice = "vip_watch_on"
+	}
+	_, err := c.do(ctx, http.MethodPost, "/api/inbox", map[string]string{"choice": choice}, nil)
 	return err
 }
 

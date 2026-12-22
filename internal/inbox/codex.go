@@ -416,6 +416,58 @@ func (a analyst) openAccountPool() (string, *accountpool.Pool, *secrets.Vault) {
 	return studioHome, pool, vault
 }
 
+// runRawPromptChain runs a read-only structured analysis prompt through the same multi-tier model chain
+// and multi-account failover pool used by inbox drafting. Returns raw model output, tier label, tier name, ok.
+func (a analyst) runRawPromptChain(ctx context.Context, prompt, systemPrompt string, chain []string) (rawOut, label, tierName string, ok bool) {
+	if len(chain) == 0 || strings.TrimSpace(prompt) == "" {
+		return "", "", "", false
+	}
+	ra := a
+	ra.rawMode = true
+	ra.systemPrompt = systemPrompt
+	var skipped []string
+	for _, tier := range chain {
+		if ctx.Err() != nil {
+			break
+		}
+		var res tierResult
+		switch tier {
+		case "codex":
+			res = ra.runCodexTier(ctx, prompt, false)
+		case "gemini":
+			res = ra.runGeminiTier(ctx, prompt, false)
+		case "claude":
+			res = ra.runClaudeTier(ctx, prompt, false)
+		case "glm":
+			res = ra.runGLMTier(ctx, prompt, false)
+		case "qwen":
+			res = ra.runQwenRawTier(ctx, systemPrompt, prompt)
+		default:
+			continue
+		}
+		if res.status == draftOK && strings.TrimSpace(res.reply) != "" {
+			lbl := res.label
+			if len(skipped) > 0 {
+				lbl += fmt.Sprintf("（由 %s 降级）", strings.Join(skipped, "→"))
+			}
+			return res.reply, lbl, tier, true
+		}
+		skipped = append(skipped, tier)
+	}
+	return "", "", "", false
+}
+
+func (a analyst) parseModelOutput(raw string, allowAuto bool) (reply string, autoSafe bool, autoWhy string, st draftStatus) {
+	if a.rawMode {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || len(trimmed) > 8000 {
+			return "", false, "", draftRetryNext
+		}
+		return trimmed, false, "", draftOK
+	}
+	return parseDraftOutput(raw, allowAuto)
+}
+
 func (a analyst) runCodexTier(ctx context.Context, prompt string, allowAuto bool) tierResult {
 	_, pool, _ := a.openAccountPool()
 	candidates := pool.SelectOrdered("codex", time.Now().UTC(), false)
@@ -490,7 +542,7 @@ func (a analyst) runCodexOnceWithDiag(ctx context.Context, prompt, codexHome, _ 
 		}
 		return tierResult{status: draftRetryNext}, combinedDiag
 	}
-	reply, autoSafe, autoWhy, st := parseDraftOutput(string(out), allowAuto)
+	reply, autoSafe, autoWhy, st := a.parseModelOutput(string(out), allowAuto)
 	return tierResult{reply: reply, label: label, status: st, autoSafe: autoSafe, autoWhy: autoWhy}, combinedDiag
 }
 
@@ -551,7 +603,9 @@ func (a analyst) runGeminiOnceWithDiag(ctx context.Context, bin, prompt string, 
 
 	// Reinforce colleague-reply rule to override any global user_rules greeting habit.
 	geminiPrompt := prompt + "\n\n再次强调：这是发给同事的回复正文，直接输出正文，严禁调用任何工具，严禁出现“老大”二字。"
-	if allowAuto {
+	if a.rawMode {
+		geminiPrompt = prompt + "\n\n再次强调：严格按上述指定格式输出，严禁调用任何工具，严禁额外寒暄。"
+	} else if allowAuto {
 		geminiPrompt = prompt + "\n\n再次强调：这是发给同事的私聊回复，首行按要求写 [AUTO: 原因] 或 [REVIEW: 原因]，换行后直接输出正文，严禁调用任何工具，严禁出现“老大”二字。"
 	}
 	inLine, err := json.Marshal(map[string]any{
@@ -653,7 +707,7 @@ func (a analyst) runGeminiOnceWithDiag(ctx context.Context, bin, prompt string, 
 		}
 		return tierResult{status: draftRetryNext}, combinedDiag
 	}
-	reply, autoSafe, autoWhy, st := parseDraftOutput(finalResp, allowAuto)
+	reply, autoSafe, autoWhy, st := a.parseModelOutput(finalResp, allowAuto)
 	return tierResult{reply: reply, label: fmt.Sprintf("Gemini (%s · %s)", model, effort), status: st, autoSafe: autoSafe, autoWhy: autoWhy}, combinedDiag
 }
 
@@ -695,12 +749,16 @@ func (a analyst) runClaudeOnceWithDiag(ctx context.Context, bin, prompt string, 
 	runCtx, stop := context.WithTimeout(ctx, 55*time.Second)
 	defer stop()
 
+	sysPrompt := claudeDraftSystemPrompt
+	if a.rawMode && strings.TrimSpace(a.systemPrompt) != "" {
+		sysPrompt = strings.TrimSpace(a.systemPrompt)
+	}
 	args := []string{
 		"-p",
 		"--tools", "",
 		"--strict-mcp-config",
 		"--no-session-persistence",
-		"--system-prompt", claudeDraftSystemPrompt,
+		"--system-prompt", sysPrompt,
 		"--output-format", "json",
 	}
 	if strings.TrimSpace(acc.SettingsFile) != "" {
@@ -774,7 +832,7 @@ func (a analyst) runClaudeOnceWithDiag(ctx context.Context, bin, prompt string, 
 			label = "Claude (" + usedModel + ")"
 		}
 	}
-	reply, autoSafe, autoWhy, st := parseDraftOutput(parsed.Result, allowAuto)
+	reply, autoSafe, autoWhy, st := a.parseModelOutput(parsed.Result, allowAuto)
 	return tierResult{reply: reply, label: label, status: st, autoSafe: autoSafe, autoWhy: autoWhy}, combinedDiag
 }
 
@@ -900,7 +958,7 @@ func (a analyst) runGLMOnceWithDiag(ctx context.Context, bin, prompt, settingsPa
 	if glmModel == "" {
 		return tierResult{status: draftRetryNext}, combinedDiag
 	}
-	reply, autoSafe, autoWhy, st := parseDraftOutput(parsed.Result, allowAuto)
+	reply, autoSafe, autoWhy, st := a.parseModelOutput(parsed.Result, allowAuto)
 	return tierResult{reply: reply, label: "GLM (" + glmModel + ")", status: st, autoSafe: autoSafe, autoWhy: autoWhy}, combinedDiag
 }
 
@@ -952,4 +1010,53 @@ func (a analyst) runQwenTier(ctx context.Context, payloadJSON string) tierResult
 	}
 	reply, st := validateDraftReply(raw)
 	return tierResult{reply: reply, label: "本地 Qwen", status: st}
+}
+
+func (a analyst) runQwenRawTier(ctx context.Context, systemPrompt, userPrompt string) tierResult {
+	bin, err := exec.LookPath("llama-completion")
+	if err != nil {
+		return tierResult{status: draftRetryNext}
+	}
+	modelPath := strings.TrimSpace(os.Getenv("STUDIO_INBOX_QWEN_MODEL"))
+	if modelPath == "" {
+		modelPath = filepath.Join(a.home, ".persona-lark-studio", "qwen.gguf")
+	}
+	if info, err := os.Stat(modelPath); err != nil || info.IsDir() {
+		return tierResult{status: draftRetryNext}
+	}
+
+	runCtx, stop := context.WithTimeout(ctx, 45*time.Second)
+	defer stop()
+
+	clean := strings.NewReplacer("<|im_start|>", "", "<|im_end|>", "")
+	var b strings.Builder
+	b.WriteString("<|im_start|>system\n")
+	b.WriteString(clean.Replace(systemPrompt))
+	b.WriteString("<|im_end|>\n<|im_start|>user\n")
+	b.WriteString(clean.Replace(userPrompt))
+	b.WriteString("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+
+	cmd := exec.CommandContext(runCtx, bin,
+		"-m", modelPath,
+		"-f", "/dev/stdin",
+		"--no-display-prompt",
+		"--no-conversation",
+		"--no-escape",
+		"--temp", "0.1",
+		"-n", "320",
+		"-c", "4096",
+	)
+	cmd.Stdin = strings.NewReader(b.String())
+	configureBackgroundCmd(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return tierResult{status: draftRetryNext}
+	}
+	raw := strings.TrimSpace(string(out))
+	raw = strings.TrimSpace(strings.TrimSuffix(raw, "[end of text]"))
+	raw = strings.TrimSpace(thinkBlock.ReplaceAllString(raw, ""))
+	if raw == "" || strings.Contains(raw, "<think>") || strings.Contains(raw, "</think>") {
+		return tierResult{status: draftRetryNext}
+	}
+	return tierResult{reply: raw, label: "本地 Qwen", status: draftOK}
 }

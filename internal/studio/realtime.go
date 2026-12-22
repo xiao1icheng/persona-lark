@@ -221,7 +221,7 @@ func (s *Server) handleInboxPrefs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Action     string `json:"action"` // group_at_me | group_skip_at_all | group_focus_mode | group_ack_mode | focus_chat | unfocus_chat | auto_reply | auto_reply_notice | always_review_sender | remove_always_review_sender | mute_sender | unmute_sender | mute_chat | unmute_chat | peer_tone
+		Action     string `json:"action"` // group_at_me | group_skip_at_all | group_focus_mode | group_ack_mode | focus_chat | unfocus_chat | auto_reply | auto_reply_notice | always_review_sender | remove_always_review_sender | mute_sender | unmute_sender | mute_chat | unmute_chat | peer_tone | vip_watch_enabled | vip_watch_sender | remove_vip_watch_sender | vip_sync_always_review | vip_urgent_after_min | vip_alert_bot_profile | vip_focus_topics | mute_vip_chat | unmute_vip_chat
 		Enabled    bool   `json:"enabled"`
 		SenderID   string `json:"sender_id"`
 		ChatID     string `json:"chat_id"`
@@ -229,6 +229,9 @@ func (s *Server) handleInboxPrefs(w http.ResponseWriter, r *http.Request) {
 		Preset     string `json:"preset"`
 		Mode       string `json:"mode"`
 		CustomHint string `json:"custom_hint"`
+		Minutes    int    `json:"minutes"`
+		Profile    string `json:"profile"`
+		Topics     string `json:"topics"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
@@ -317,6 +320,46 @@ func (s *Server) handleInboxPrefs(w http.ResponseWriter, r *http.Request) {
 	case "peer_tone":
 		err = s.Inbox.SetPeerTone(req.SenderID, req.Name, req.Preset, req.CustomHint)
 		msg = "已保存该联系人的专属语气配置"
+	case "vip_watch_enabled":
+		err = s.Inbox.SetVipWatchEnabled(req.Enabled)
+		if req.Enabled {
+			msg = "已开启老板全群需求与不满雷达（未 @你 也会隐身研判推送）"
+		} else {
+			msg = "已关闭老板全群雷达"
+		}
+	case "vip_watch_sender":
+		err = s.Inbox.AddVipWatchSender(req.SenderID, req.Name)
+		msg = "已加入老板全群雷达名单（同步加入必审保护）"
+	case "remove_vip_watch_sender":
+		err = s.Inbox.RemoveVipWatchSender(req.SenderID)
+		msg = "已移出老板全群雷达名单"
+	case "vip_sync_always_review":
+		var n int
+		n, err = s.Inbox.SyncVipFromAlwaysReview()
+		msg = fmt.Sprintf("已从必审名单同步（新增 %d 位）", n)
+	case "vip_urgent_after_min":
+		err = s.Inbox.SetVipUrgentAfterMin(req.Minutes)
+		if req.Minutes == 0 {
+			msg = "已关闭老板 P0 超时自动加急 DING"
+		} else {
+			msg = fmt.Sprintf("已设置老板 P0 未回复超 %d 分钟自动应用内加急 DING", req.Minutes)
+		}
+	case "vip_alert_bot_profile":
+		err = s.Inbox.SetVipAlertBotProfile(req.Profile)
+		if strings.TrimSpace(req.Profile) == "" {
+			msg = "老板雷达已恢复复用默认提醒 Bot 通道"
+		} else {
+			msg = "老板雷达已绑定独立提醒 Bot Profile：" + strings.TrimSpace(req.Profile)
+		}
+	case "vip_focus_topics":
+		err = s.Inbox.SetVipFocusTopics(req.Topics)
+		msg = "已保存重点关注业务关键词"
+	case "mute_vip_chat":
+		err = s.Inbox.MuteVipChat(req.ChatID, req.Name)
+		msg = "已将该群移出老板雷达监控（不影响常规 @我）"
+	case "unmute_vip_chat":
+		err = s.Inbox.UnmuteVipChat(req.ChatID)
+		msg = "已恢复该群的老板雷达监控"
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "不支持的偏好操作"})
 		return

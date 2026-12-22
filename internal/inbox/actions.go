@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
 )
@@ -36,6 +35,10 @@ type InboxStatusSummary struct {
 	AutoReply         bool         `json:"auto_reply"`
 	AutoReplyNotice   bool         `json:"auto_reply_notice"`
 	AlwaysReviewCount int          `json:"always_review_count"`
+	VipWatchEnabled   bool         `json:"vip_watch_enabled"`
+	VipWatchCount     int          `json:"vip_watch_count"`
+	VipUrgentAfterMin int          `json:"vip_urgent_after_min"`
+	VipFoldedCount    int          `json:"vip_folded_count"`
 }
 
 // SetPaused pauses or resumes scanning new private messages.
@@ -302,6 +305,10 @@ func (m *Monitor) StatusSummary() InboxStatusSummary {
 	autoReply := m.data.AutoReply
 	autoNotice := m.autoReplyNoticeLocked()
 	alwaysRevCnt := len(m.data.AlwaysReviewSenders)
+	vipEnabled := m.data.VipWatchEnabled
+	vipCnt := len(m.data.VipWatchSenders)
+	vipUrgentMin := m.vipUrgentAfterMinLocked()
+	vipFoldedCnt := len(m.data.VipFoldedLog)
 	pending, snoozed := 0, 0
 	for _, d := range m.data.Drafts {
 		switch d.Status {
@@ -330,6 +337,10 @@ func (m *Monitor) StatusSummary() InboxStatusSummary {
 		AutoReply:         autoReply,
 		AutoReplyNotice:   autoNotice,
 		AlwaysReviewCount: alwaysRevCnt,
+		VipWatchEnabled:   vipEnabled,
+		VipWatchCount:     vipCnt,
+		VipUrgentAfterMin: vipUrgentMin,
+		VipFoldedCount:    vipFoldedCnt,
 	}
 }
 
@@ -406,6 +417,16 @@ func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedT
 			return "", err
 		}
 		return "已关闭私聊智能直回，恢复全人工审核", nil
+	case "vip_watch_on":
+		if err := m.SetVipWatchEnabled(true); err != nil {
+			return "", err
+		}
+		return "已开启老板全群需求与不满雷达", nil
+	case "vip_watch_off":
+		if err := m.SetVipWatchEnabled(false); err != nil {
+			return "", err
+		}
+		return "已关闭老板全群雷达", nil
 	case "redraft_short", "redraft_alt":
 		return m.handleRedraft(ctx, key, choice, card)
 	case "investigate":
@@ -449,6 +470,18 @@ func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedT
 				m.data.MutedChats[d.Chat] = label
 			}
 			d.Status = "已忽略并静音此群"
+		case "mute_vip_chat":
+			if d.Chat != "" {
+				if m.data.VipWatchMutedChats == nil {
+					m.data.VipWatchMutedChats = map[string]string{}
+				}
+				label := strings.TrimSpace(d.ChatName)
+				if label == "" {
+					label = d.Name
+				}
+				m.data.VipWatchMutedChats[d.Chat] = label
+			}
+			d.Status = "已忽略并屏蔽此群老板雷达"
 		case "snooze_30m":
 			until := time.Now().Add(snoozeDuration)
 			d.Status = "snoozed"
@@ -459,12 +492,15 @@ func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedT
 			}
 			label := fmt.Sprintf("已延后提醒（预计 %s 重推）", until.Format("15:04"))
 			if d.Card != "" {
-				_ = m.cli.PatchCard(ctx, d.Card, cards.PrivateReply(d.Name, "", d.Reply, key, label))
+				_ = m.alertClient(d.AlertProfile).PatchCard(ctx, d.Card, m.renderDraftCard(d, label))
 			}
 			return label, nil
 		case "send":
-			if d.Evidence == "" || d.Reply == "" {
+			if d.Evidence == "" {
 				return "", errors.New("旧版草稿失效，未发送")
+			}
+			if strings.TrimSpace(d.Reply) == "" {
+				return "", errors.New("暂无待发草稿，请在输入框填写内容后点「修改并发送」")
 			}
 			if err := m.check(ctx); err != nil {
 				return "", err
@@ -526,7 +562,7 @@ func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedT
 			}
 		}
 		if d.Card != "" {
-			if err := m.cli.PatchCard(ctx, d.Card, cards.PrivateReply(d.Name, "", d.Reply, key, d.Status)); err != nil {
+			if err := m.alertClient(d.AlertProfile).PatchCard(ctx, d.Card, m.renderDraftCard(d, d.Status)); err != nil {
 				log.Print("私聊卡片状态更新失败")
 			}
 		}
@@ -638,7 +674,7 @@ func (m *Monitor) handleRedraft(ctx context.Context, key, choice, card string) (
 			m.data.Drafts[targetID] = cur
 			_ = m.save()
 			if cur.Card != "" {
-				_ = m.cli.PatchCard(ctx, cur.Card, cards.PrivateReply(cur.Name, "", cur.Reply, cur.Key, cur.Status))
+				_ = m.alertClient(cur.AlertProfile).PatchCard(ctx, cur.Card, m.renderDraftCard(cur, cur.Status))
 			}
 		}
 		m.mu.Unlock()
@@ -676,7 +712,7 @@ func (m *Monitor) handleRedraft(ctx context.Context, key, choice, card string) (
 		return "", saveErr
 	}
 	if cur.Card != "" {
-		_ = m.cli.PatchCard(ctx, cur.Card, cards.PrivateReply(cur.Name, cur.Preview, cur.Reply, cur.Key, "", cur.Evidence))
+		_ = m.alertClient(cur.AlertProfile).PatchCard(ctx, cur.Card, m.renderDraftCard(cur, ""))
 	}
 	return tag, nil
 }
@@ -700,7 +736,7 @@ func (m *Monitor) handleInvestigate(ctx context.Context, key, card string) (stri
 		return "", errors.New("草稿已处理或正在查证中")
 	}
 	if d.Card != "" {
-		_ = m.cli.PatchCard(ctx, d.Card, cards.PrivateReply(d.Name, "", d.Reply, d.Key, "正在由 @fast 只读查证中，完成后自动刷新本卡片…"))
+		_ = m.alertClient(d.AlertProfile).PatchCard(ctx, d.Card, m.renderDraftCard(d, "正在由 @fast 只读查证中，完成后自动刷新本卡片…"))
 	}
 	if m.syncInvestigate {
 		m.runInvestigate(ctx, targetID)
@@ -736,7 +772,7 @@ func (m *Monitor) runInvestigate(ctx context.Context, targetID string) {
 		_ = m.save()
 		m.mu.Unlock()
 		if cur.Card != "" {
-			_ = m.cli.PatchCard(ctx, cur.Card, cards.PrivateReply(cur.Name, cur.Preview, cur.Reply, cur.Key, "", cur.Evidence))
+			_ = m.alertClient(cur.AlertProfile).PatchCard(ctx, cur.Card, m.renderDraftCard(cur, ""))
 		}
 	}
 
@@ -752,7 +788,7 @@ func (m *Monitor) runInvestigate(ctx context.Context, targetID string) {
 			m.data.Drafts[targetID] = cur
 			_ = m.save()
 			if cur.Card != "" {
-				_ = m.cli.PatchCard(runCtx, cur.Card, cards.PrivateReply(cur.Name, "", cur.Reply, cur.Key, cur.Status))
+				_ = m.alertClient(cur.AlertProfile).PatchCard(runCtx, cur.Card, m.renderDraftCard(cur, cur.Status))
 			}
 			m.mu.Unlock()
 			m.style.RecordOwnerReply(cur, ownMsg)
@@ -769,7 +805,7 @@ func (m *Monitor) runInvestigate(ctx context.Context, targetID string) {
 			m.data.Drafts[targetID] = cur
 			_ = m.save()
 			if cur.Card != "" {
-				_ = m.cli.PatchCard(runCtx, cur.Card, cards.PrivateReply(cur.Name, "", cur.Reply, cur.Key, cur.Status))
+				_ = m.alertClient(cur.AlertProfile).PatchCard(runCtx, cur.Card, m.renderDraftCard(cur, cur.Status))
 			}
 		}
 		m.mu.Unlock()
@@ -812,7 +848,7 @@ func (m *Monitor) runInvestigate(ctx context.Context, targetID string) {
 	m.mu.Unlock()
 
 	if cur.Card != "" {
-		_ = m.cli.PatchCard(runCtx, cur.Card, cards.PrivateReply(cur.Name, cur.Preview, cur.Reply, cur.Key, "", cur.Evidence))
+		_ = m.alertClient(cur.AlertProfile).PatchCard(runCtx, cur.Card, m.renderDraftCard(cur, ""))
 	}
 }
 
@@ -841,7 +877,14 @@ func (m *Monitor) handleCreateTodo(ctx context.Context, key, card string) (strin
 	}
 	summary := clipRunes(d.Name+"："+firstLine, 80)
 	desc := fmt.Sprintf("来自 %s 的私聊：\n%s", d.Name, clipRunes(d.Preview, 300))
-	if d.ChatType == "group" {
+	if d.IsVipRadar {
+		head := strings.TrimSpace(d.VipSummary)
+		if head == "" {
+			head = firstLine
+		}
+		summary = clipRunes("[老板反馈] "+d.Name+"："+head, 80)
+		desc = fmt.Sprintf("来自 %s 的群聊反馈（%s）：\n研判：%s\n原话：%s", d.Name, d.VipPriority, head, clipRunes(d.Preview, 300))
+	} else if d.ChatType == "group" {
 		desc = fmt.Sprintf("来自 %s 的群聊 @我：\n%s", d.Name, clipRunes(d.Preview, 300))
 	}
 
@@ -875,7 +918,7 @@ func (m *Monitor) handleCreateTodo(ctx context.Context, key, card string) (strin
 	m.mu.Unlock()
 
 	if ok && cur.Card != "" && cur.Status == "pending" {
-		_ = m.cli.PatchCard(ctx, cur.Card, cards.PrivateReply(cur.Name, cur.Preview, cur.Reply, cur.Key, "", cur.Evidence))
+		_ = m.alertClient(cur.AlertProfile).PatchCard(ctx, cur.Card, m.renderDraftCard(cur, ""))
 	}
 	return badge, nil
 }
@@ -928,7 +971,19 @@ func (m *Monitor) wakeSnoozed(ctx context.Context, now time.Time) {
 		if !strings.HasPrefix(evidence, "【稍后提醒到期】") {
 			evidence = "【稍后提醒到期】\n" + evidence
 		}
-		newCard, err := m.cli.PrivateCard(ctx, m.data.Owner, "snooze-"+newKey, cards.PrivateReply(d.Name, d.Preview, d.Reply, newKey, "", evidence))
+		reDraft := d
+		reDraft.Key = newKey
+		reDraft.Evidence = evidence
+		reDraft.Status = "pending"
+		reDraft.SnoozeUntil = time.Time{}
+		m.mu.Lock()
+		if reDraft.IsVipRadar && reDraft.VipPriority == "P0" && reDraft.UrgentSentAt.IsZero() {
+			if uMin := m.vipUrgentAfterMinLocked(); uMin > 0 {
+				reDraft.UrgentDueAt = now.Add(time.Duration(uMin) * time.Minute)
+			}
+		}
+		m.mu.Unlock()
+		newCard, err := m.alertClient(d.AlertProfile).PrivateCard(ctx, m.data.Owner, "snooze-"+newKey, m.renderDraftCard(reDraft, ""))
 
 		m.mu.Lock()
 		if cur, ok := m.data.Drafts[d.Source]; ok && cur.Status == "snoozed" {
@@ -936,6 +991,9 @@ func (m *Monitor) wakeSnoozed(ctx context.Context, now time.Time) {
 			cur.Status = "pending"
 			cur.SnoozeUntil = time.Time{}
 			cur.Evidence = evidence
+			if !reDraft.UrgentDueAt.IsZero() {
+				cur.UrgentDueAt = reDraft.UrgentDueAt
+			}
 			if err == nil && newCard != "" {
 				cur.Card = newCard
 			}

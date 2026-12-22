@@ -116,6 +116,7 @@ func TestInlineCommandsTodoInboxHelpTriageAndCardActions(t *testing.T) {
 	paused := false
 	groupOn := false
 	autoOn := false
+	vipOn := false
 	completedID := ""
 	triageTriggered := make(chan struct{}, 1)
 	eng.SetShortcuts(ShortcutDeps{
@@ -133,6 +134,7 @@ func TestInlineCommandsTodoInboxHelpTriageAndCardActions(t *testing.T) {
 			return InboxSnapshotView{
 				Paused: paused, Pending: 2, Snoozed: 1, DebounceSec: 12, Coalesced: 5, Samples: 10, AdoptionPct: 75.0,
 				GroupAtMe: groupOn, GroupSkipAtAll: true, AutoReply: autoOn, AutoReplyNotice: true, AlwaysReviewCount: 2,
+				VipWatchEnabled: vipOn, VipWatchCount: 2, VipUrgentAfterMin: 10, VipFoldedCount: 1,
 			}, true
 		},
 		SetInboxPause: func(_ context.Context, p bool) error {
@@ -147,14 +149,18 @@ func TestInlineCommandsTodoInboxHelpTriageAndCardActions(t *testing.T) {
 			autoOn = on
 			return nil
 		},
+		SetInboxVip: func(_ context.Context, on bool) error {
+			vipOn = on
+			return nil
+		},
 		TriggerTriage: func(context.Context) error {
 			triageTriggered <- struct{}{}
 			return nil
 		},
 	})
 
-	// /help, /todo, /inbox pause, /inbox group on, /inbox auto on, /triage
-	for i, cmd := range []string{"/help", "/todo", "/inbox pause", "/inbox group on", "/inbox auto on", "/triage"} {
+	// /help, /todo, /inbox pause, /inbox group on, /inbox auto on, /inbox vip on, /triage
+	for i, cmd := range []string{"/help", "/todo", "/inbox pause", "/inbox group on", "/inbox auto on", "/inbox vip on", "/triage"} {
 		tid, err := eng.HandleMessage(t.Context(), InboundMessage{
 			EventID:      "ev_cmd_" + cmd + string(rune('0'+i)),
 			MessageID:    "om_c_" + string(rune('0'+i)),
@@ -175,6 +181,9 @@ func TestInlineCommandsTodoInboxHelpTriageAndCardActions(t *testing.T) {
 	}
 	if !autoOn {
 		t.Fatal("/inbox auto on should enable smart auto-reply")
+	}
+	if !vipOn {
+		t.Fatal("/inbox vip on should enable VIP group radar")
 	}
 	select {
 	case <-triageTriggered:
@@ -215,6 +224,11 @@ func TestInlineCommandsTodoInboxHelpTriageAndCardActions(t *testing.T) {
 		EventID: "ca_4", SenderOpenID: "owner_001", MessageID: "om_inbox_card", Kind: "inbox_auto_off",
 	}); err != nil || autoOn {
 		t.Fatalf("inbox_auto_off failed: autoOn=%v err=%v", autoOn, err)
+	}
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ca_5", SenderOpenID: "owner_001", MessageID: "om_inbox_card", Kind: "inbox_vip_off",
+	}); err != nil || vipOn {
+		t.Fatalf("inbox_vip_off failed: vipOn=%v err=%v", vipOn, err)
 	}
 }
 

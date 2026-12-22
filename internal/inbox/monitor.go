@@ -29,6 +29,14 @@ type Draft struct {
 	ChatName                                                              string    `json:",omitempty"`
 	AutoReason                                                            string    `json:",omitempty"`
 	Attachments                                                           []string  `json:",omitempty"`
+	IsVipRadar                                                            bool      `json:",omitempty"`
+	VipPriority                                                           string    `json:",omitempty"` // P0 | P1
+	VipSummary                                                            string    `json:",omitempty"`
+	VipCategory                                                           string    `json:",omitempty"`
+	UrgentDueAt                                                           time.Time `json:",omitempty"`
+	UrgentSentAt                                                          time.Time `json:",omitempty"`
+	UrgentChan                                                            string    `json:",omitempty"`
+	AlertProfile                                                          string    `json:",omitempty"`
 	Created                                                               time.Time
 	SnoozeUntil                                                           time.Time `json:",omitempty"`
 	TaskCreated                                                           string    `json:",omitempty"`
@@ -51,6 +59,14 @@ type state struct {
 	AutoReplyLog        map[string]time.Time `json:",omitempty"` // chat_id -> last auto-reply timestamp
 	MutedSenders        map[string]string    `json:",omitempty"`
 	MutedChats          map[string]string    `json:",omitempty"`
+	VipWatchEnabled     bool                 `json:",omitempty"` // full-group VIP/boss feedback radar (no @me required)
+	VipWatchSenders     map[string]string    `json:",omitempty"` // ou_open_id -> display name
+	VipWatchMutedChats  map[string]string    `json:",omitempty"` // chat_id -> group name excluded from VIP radar
+	VipUrgentAfterMin   *int                 `json:",omitempty"` // nil defaults to 10; 0 disables P0 auto-DING
+	VipAlertBotProfile  string               `json:",omitempty"` // optional dedicated alert bot lark-cli profile
+	VipFocusTopics      string               `json:",omitempty"` // optional comma-separated focus areas/modules
+	VipFolded           map[string]time.Time `json:",omitempty"` // message_id -> foldedAt (dedup P2 noise)
+	VipFoldedLog        []VipFoldedEntry     `json:",omitempty"` // recent P2 folded VIP messages (48h)
 }
 type deferredChat struct {
 	msgID     string
@@ -74,6 +90,11 @@ type Monitor struct {
 	generate        func(context.Context, []lark.PrivateMessage) proposal
 	redraft         func(context.Context, []lark.PrivateMessage, RedraftOpts) proposal
 	investigate     func(context.Context, []lark.PrivateMessage) (string, error)
+	vipTriage      func(context.Context, []lark.PrivateMessage, vipTriageOpts) vipTriageResult
+	alertMu        sync.Mutex
+	alertClients   map[string]*lark.CLIClient
+	defaultProfile string
+	alertProfileCh chan string
 	syncInvestigate bool
 }
 
@@ -144,11 +165,21 @@ func Open(ctx context.Context, home, profile string) (*Monitor, error) {
 	style := openStyleStore(resolveStylePath(home))
 	todos := openTodoStore(filepath.Join(home, "todos.json"))
 	m := &Monitor{
-		path:     filepath.Join(home, "inbox.json"),
-		cli:      lark.NewCLIClient("", profile),
-		deferred: map[string]deferredChat{},
-		style:    style,
-		todos:    todos,
+		path:           filepath.Join(home, "inbox.json"),
+		cli:            lark.NewCLIClient("", profile),
+		deferred:       map[string]deferredChat{},
+		style:          style,
+		todos:          todos,
+		alertClients:   map[string]*lark.CLIClient{},
+		defaultProfile: strings.TrimSpace(profile),
+		alertProfileCh: make(chan string, 1),
+	}
+	m.vipTriage = func(ctx context.Context, history []lark.PrivateMessage, opts vipTriageOpts) vipTriageResult {
+		peerID := ""
+		if len(history) > 0 {
+			peerID = history[0].Sender.ID
+		}
+		return triageVipGroupMessage(ctx, history, style.PromptContextForPeer(peerID), opts)
 	}
 	m.investigate = func(ctx context.Context, history []lark.PrivateMessage) (string, error) {
 		return investigateWithPersonaForOwner(ctx, history, m.data.Owner)
@@ -246,11 +277,23 @@ func Open(ctx context.Context, home, profile string) (*Monitor, error) {
 	if m.data.AutoReplyLog == nil {
 		m.data.AutoReplyLog = map[string]time.Time{}
 	}
+	if m.data.VipWatchSenders == nil {
+		m.data.VipWatchSenders = map[string]string{}
+	}
+	if m.data.VipWatchMutedChats == nil {
+		m.data.VipWatchMutedChats = map[string]string{}
+	}
+	if m.data.VipFolded == nil {
+		m.data.VipFolded = map[string]time.Time{}
+	}
 	if os.Getenv("STUDIO_INBOX_GROUP_AT_ME") == "1" {
 		m.data.GroupAtMe = true
 	}
 	if os.Getenv("STUDIO_INBOX_AUTO_REPLY") == "1" {
 		m.data.AutoReply = true
+	}
+	if os.Getenv("STUDIO_INBOX_VIP_WATCH") == "1" {
+		m.data.VipWatchEnabled = true
 	}
 	if os.Getenv("STUDIO_INBOX_SIMPLE") == "1" {
 		m.simpleSince = time.Now()
@@ -288,12 +331,9 @@ func (m *Monitor) save() error {
 }
 
 func (m *Monitor) Run(ctx context.Context) {
-	interval := 30 * time.Second
-	if !m.getSince.IsZero() {
-		interval = 10 * time.Second
-	}
 	stream := lark.EventStream{Profile: m.data.Profile, EventKey: "card.action.trigger"}
 	go stream.Run(ctx, func(ev map[string]any) { m.card(ctx, ev) })
+	go m.runAlertBotCardStream(ctx)
 	for {
 		err := m.scan(ctx, time.Now().Truncate(time.Second))
 		m.mu.Lock()
@@ -302,7 +342,15 @@ func (m *Monitor) Run(ctx context.Context) {
 			m.warning = err.Error()
 			log.Print("私聊扫描未完成，稍后重试")
 		}
+		vipActive := m.data.VipWatchEnabled && len(m.data.VipWatchSenders) > 0
 		m.mu.Unlock()
+		interval := 30 * time.Second
+		if vipActive {
+			interval = 20 * time.Second
+		}
+		if !m.getSince.IsZero() {
+			interval = 10 * time.Second
+		}
 		wait := interval
 		if m.hasDeferred() {
 			if d := debounceWindow(); d > 0 {
@@ -319,6 +367,51 @@ func (m *Monitor) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(wait):
+		}
+	}
+}
+
+// runAlertBotCardStream manages an optional secondary card.action.trigger stream whenever
+// VipAlertBotProfile is set to a dedicated 3rd bot distinct from the default inbox profile.
+func (m *Monitor) runAlertBotCardStream(ctx context.Context) {
+	var cancelCur context.CancelFunc
+	curProfile := ""
+	syncStream := func(target string) {
+		target = strings.TrimSpace(target)
+		if target == m.defaultProfile {
+			target = ""
+		}
+		if target == curProfile {
+			return
+		}
+		if cancelCur != nil {
+			cancelCur()
+			cancelCur = nil
+		}
+		curProfile = target
+		if curProfile == "" {
+			return
+		}
+		subCtx, cancel := context.WithCancel(ctx)
+		cancelCur = cancel
+		stream := lark.EventStream{Profile: curProfile, EventKey: "card.action.trigger"}
+		go stream.Run(subCtx, func(ev map[string]any) { m.card(subCtx, ev) })
+	}
+	m.mu.Lock()
+	initial := m.data.VipAlertBotProfile
+	m.mu.Unlock()
+	syncStream(initial)
+	defer func() {
+		if cancelCur != nil {
+			cancelCur()
+		}
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case next := <-m.alertProfileCh:
+			syncStream(next)
 		}
 	}
 }
@@ -342,6 +435,7 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 		return nil
 	}
 	m.wakeSnoozed(ctx, now)
+	m.checkVipUrgentEscalations(ctx, now)
 	start := m.data.Cursor.Add(-5 * time.Minute)
 	if start.Before(m.data.Start) {
 		start = m.data.Start
@@ -360,25 +454,58 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 	groupAtMe := m.data.GroupAtMe
 	skipAtAll := m.groupSkipAtAllLocked()
 	groupFocusMode := m.data.GroupFocusMode
+	vipIDs := m.vipSenderIDsLocked()
 	m.mu.Unlock()
+	seenMsgIDs := map[string]bool{}
+	for _, pm := range msgs {
+		if pm.ID != "" {
+			seenMsgIDs[pm.ID] = true
+		}
+	}
+	vipMsgIDs := map[string]bool{}
 	if groupAtMe {
 		if gmsgs, gerr := m.cli.SearchGroupAtMe(ctx, start, now); gerr == nil {
 			for _, gm := range gmsgs {
-				if skipAtAll && gm.IsAtAll(m.data.Owner) {
-					continue
-				}
-				if groupFocusMode {
-					m.mu.Lock()
-					allowed := m.isGroupAllowedRealtimeLocked(gm.Chat)
-					m.mu.Unlock()
-					if !allowed {
+				m.mu.Lock()
+				isVip := m.isVipSenderLocked(gm.Sender.ID) && !m.isVipChatMutedLocked(gm.Chat)
+				allowed := m.isGroupAllowedRealtimeLocked(gm.Chat)
+				m.mu.Unlock()
+				if isVip {
+					vipMsgIDs[gm.ID] = true
+				} else {
+					if skipAtAll && gm.IsAtAll(m.data.Owner) {
+						continue
+					}
+					if groupFocusMode && !allowed {
 						continue
 					}
 				}
-				msgs = append(msgs, gm)
+				if !seenMsgIDs[gm.ID] {
+					seenMsgIDs[gm.ID] = true
+					msgs = append(msgs, gm)
+				}
 			}
 		} else {
 			log.Print("群聊 @我 检索跳过（可能缺少群消息搜索权限或网络抖动）")
+		}
+	}
+	if len(vipIDs) > 0 {
+		if vmsgs, verr := m.cli.SearchGroupBySenders(ctx, vipIDs, start, now); verr == nil {
+			for _, vm := range vmsgs {
+				m.mu.Lock()
+				vipMuted := m.isVipChatMutedLocked(vm.Chat)
+				m.mu.Unlock()
+				if vipMuted {
+					continue
+				}
+				vipMsgIDs[vm.ID] = true
+				if !seenMsgIDs[vm.ID] {
+					seenMsgIDs[vm.ID] = true
+					msgs = append(msgs, vm)
+				}
+			}
+		} else {
+			log.Print("老板全群雷达检索跳过（可能缺少群消息搜索权限或网络抖动）")
 		}
 	}
 	chats := map[string]bool{}
@@ -389,7 +516,7 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 			d.Status = "旧版草稿失效，未发送"
 			m.data.Drafts[k] = d
 			if d.Card != "" {
-				_ = m.cli.PatchCard(ctx, d.Card, cards.PrivateReply(d.Name, "", d.Reply, d.Key, d.Status))
+				_ = m.alertClient(d.AlertProfile).PatchCard(ctx, d.Card, m.renderDraftCard(d, d.Status))
 			}
 		}
 		if d.Status == "pending" && now.Sub(d.Created) > 24*time.Hour {
@@ -405,18 +532,28 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 		}
 	}
 	for _, msg := range msgs {
-		isAllowedType := msg.Type == "p2p" || (groupAtMe && msg.Type == "group")
+		isVip := msg.Type == "group" && vipMsgIDs[msg.ID]
+		isAllowedType := msg.Type == "p2p" || (groupAtMe && msg.Type == "group") || isVip
 		if !isAllowedType || msg.Deleted || msg.Sender.Type != "user" || !strings.HasPrefix(msg.Sender.ID, "ou_") || !strings.HasPrefix(msg.ID, "om_") || !strings.HasPrefix(msg.Chat, "oc_") {
 			continue
 		}
-		if msg.Type == "group" && skipAtAll && msg.IsAtAll(m.data.Owner) {
-			continue
-		}
-		if msg.Type == "group" && groupFocusMode && !m.isGroupAllowedRealtimeLocked(msg.Chat) {
-			continue
-		}
-		if m.isMutedLocked(msg.Chat, msg.Sender.ID) {
-			continue
+		if isVip {
+			if m.isVipChatMutedLocked(msg.Chat) {
+				continue
+			}
+			if _, folded := m.data.VipFolded[msg.ID]; folded {
+				continue
+			}
+		} else {
+			if msg.Type == "group" && skipAtAll && msg.IsAtAll(m.data.Owner) {
+				continue
+			}
+			if msg.Type == "group" && groupFocusMode && !m.isGroupAllowedRealtimeLocked(msg.Chat) {
+				continue
+			}
+			if m.isMutedLocked(msg.Chat, msg.Sender.ID) {
+				continue
+			}
 		}
 		if msg.Sender.ID == m.data.Owner {
 			for _, d := range m.data.Drafts {
@@ -451,7 +588,7 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 	}
 	var issue error
 	for chat := range chats {
-		if err := m.prepareAt(ctx, chat, msgs, now); err != nil {
+		if err := m.prepareAtWithVip(ctx, chat, msgs, vipMsgIDs, now); err != nil {
 			issue = err
 		}
 	}
@@ -470,6 +607,7 @@ func (m *Monitor) scan(ctx context.Context, now time.Time) error {
 			delete(m.data.AutoReplyLog, cid)
 		}
 	}
+	m.pruneVipFoldedLocked(now)
 	m.data.Cursor = now
 	return m.save()
 }
@@ -479,6 +617,10 @@ func (m *Monitor) prepare(ctx context.Context, chat string, msgs []lark.PrivateM
 }
 
 func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.PrivateMessage, now time.Time) error {
+	return m.prepareAtWithVip(ctx, chat, msgs, nil, now)
+}
+
+func (m *Monitor) prepareAtWithVip(ctx context.Context, chat string, msgs []lark.PrivateMessage, vipMsgIDs map[string]bool, now time.Time) error {
 	chatTypeHint := "p2p"
 	for i := range msgs {
 		if msgs[i].Chat == chat && msgs[i].Type == "group" {
@@ -517,7 +659,7 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 				m.data.Drafts[id] = d
 				replied = append(replied, d)
 				if d.Card != "" {
-					_ = m.cli.PatchCard(ctx, d.Card, cards.PrivateReply(d.Name, "", d.Reply, d.Key, d.Status))
+					_ = m.alertClient(d.AlertProfile).PatchCard(ctx, d.Card, m.renderDraftCard(d, d.Status))
 				}
 			}
 		}
@@ -546,7 +688,7 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 					changed = true
 					resolved = append(resolved, ownerPair{d, ownMsg})
 					if d.Card != "" {
-						_ = m.cli.PatchCard(ctx, d.Card, cards.PrivateReply(d.Name, "", d.Reply, d.Key, d.Status))
+						_ = m.alertClient(d.AlertProfile).PatchCard(ctx, d.Card, m.renderDraftCard(d, d.Status))
 					}
 				}
 			}
@@ -564,8 +706,18 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 	skipAtAll := m.groupSkipAtAllLocked()
 	groupFocusMode := m.data.GroupFocusMode
 	mutedChat := m.isMutedLocked(chat, "")
+	vipMutedChat := m.isVipChatMutedLocked(chat)
 	m.mu.Unlock()
-	if mutedChat {
+	hasVipForChat := false
+	if !vipMutedChat && len(vipMsgIDs) > 0 {
+		for i := range msgs {
+			if msgs[i].Chat == chat && msgs[i].Type == "group" && vipMsgIDs[msgs[i].ID] {
+				hasVipForChat = true
+				break
+			}
+		}
+	}
+	if mutedChat && !hasVipForChat {
 		m.mu.Lock()
 		delete(m.deferred, chat)
 		m.mu.Unlock()
@@ -573,35 +725,62 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 	}
 	matchIdx := -1
 	var matchedMsg *lark.PrivateMessage
+	matchedVip := false
 	m.mu.Lock()
-	for idx, cand := range history {
-		if cand.Sender.ID == m.data.Owner {
-			break // owner already replied newer than any older @me in this chat
+	// Prioritize VIP group messages first so a boss's complaint is never delayed behind a colleague's @me in the same scan.
+	for _, vipPass := range []bool{true, false} {
+		if vipPass && !hasVipForChat {
+			continue
 		}
-		for i := range msgs {
-			v := &msgs[i]
-			allowedType := v.Type == "p2p" || (groupAtMe && v.Type == "group")
-			if idx > 0 && v.Type != "group" {
-				continue // P2P always requires latest message; group @me allows newer chatter by others
+		for idx, cand := range history {
+			if cand.Sender.ID == m.data.Owner {
+				break // owner already replied newer than any older message in this chat
 			}
-			if v.Type == "group" && skipAtAll && v.IsAtAll(m.data.Owner) {
-				continue
-			}
-			if v.Type == "group" && groupFocusMode && !m.isGroupAllowedRealtimeLocked(v.Chat) {
-				continue
-			}
-			if allowedType && v.Sender.Type == "user" && strings.HasPrefix(v.ID, "om_") && v.ID == cand.ID && v.Chat == chat && v.Sender.ID == cand.Sender.ID && strings.HasPrefix(v.Sender.ID, "ou_") && !v.Deleted {
-				if m.isMutedLocked(chat, cand.Sender.ID) {
+			for i := range msgs {
+				v := &msgs[i]
+				isVip := v.Type == "group" && vipMsgIDs[v.ID]
+				if vipPass != isVip {
 					continue
 				}
-				// For group chats, skip already-drafted @me messages so another colleague's @me in the same scan is not dropped.
-				if v.Type == "group" {
-					if _, already := m.data.Drafts[cand.ID]; already {
+				allowedType := v.Type == "p2p" || (groupAtMe && v.Type == "group") || isVip
+				if idx > 0 && v.Type != "group" {
+					continue // P2P always requires latest message; group allows newer chatter by others
+				}
+				if isVip {
+					if vipMutedChat {
+						continue
+					}
+					if _, folded := m.data.VipFolded[cand.ID]; folded {
+						continue
+					}
+				} else {
+					if mutedChat {
+						continue
+					}
+					if v.Type == "group" && skipAtAll && v.IsAtAll(m.data.Owner) {
+						continue
+					}
+					if v.Type == "group" && groupFocusMode && !m.isGroupAllowedRealtimeLocked(v.Chat) {
 						continue
 					}
 				}
-				matchIdx = idx
-				matchedMsg = v
+				if allowedType && v.Sender.Type == "user" && strings.HasPrefix(v.ID, "om_") && v.ID == cand.ID && v.Chat == chat && v.Sender.ID == cand.Sender.ID && strings.HasPrefix(v.Sender.ID, "ou_") && !v.Deleted {
+					if !isVip && m.isMutedLocked(chat, cand.Sender.ID) {
+						continue
+					}
+					// For group chats, skip already-drafted messages so another colleague's or VIP's message in the same scan is not dropped.
+					if v.Type == "group" {
+						if _, already := m.data.Drafts[cand.ID]; already {
+							continue
+						}
+					}
+					matchIdx = idx
+					matchedMsg = v
+					matchedVip = isVip
+					break
+				}
+			}
+			if matchedMsg != nil {
 				break
 			}
 		}
@@ -740,6 +919,125 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 		}
 	}
 	preview := burstPreview(history)
+
+	// VIP/Boss full-group radar lane: handles both non-@me dissatisfaction/feedback and @me from watched VIPs.
+	if matchedVip && chatType == "group" {
+		burst := vipBurstMessages(history)
+		burstAtts := collectBurstAttachments(burst)
+		for _, a := range burstAtts {
+			if !slices.Contains(attachments, a) {
+				attachments = append(attachments, a)
+			}
+		}
+		vipPreview := preview
+		if len(burstAtts) > 0 && !strings.Contains(vipPreview, "[") {
+			vipPreview = "[" + strings.Join(burstAtts, "/") + "]\n" + vipPreview
+		}
+		vipDisplayName := name
+		if chatName != "" {
+			vipDisplayName = fmt.Sprintf("[群·%s] %s", clipRunes(chatName, 18), name)
+		} else {
+			vipDisplayName = "[群·雷达] " + name
+		}
+		m.mu.Lock()
+		ownerID := m.data.Owner
+		focusTopics := m.defaultFocusTopicsLocked()
+		alertProf := strings.TrimSpace(m.data.VipAlertBotProfile)
+		urgentMin := m.vipUrgentAfterMinLocked()
+		m.mu.Unlock()
+		quoted := m.resolveQuotedMessage(ctx, history, ownerID)
+		triageRes := m.vipTriage(ctx, history, vipTriageOpts{
+			OwnerID:       ownerID,
+			QuotedMessage: quoted,
+			Attachments:   attachments,
+			FocusTopics:   focusTopics,
+		})
+		if triageRes.Level == "P2" {
+			m.mu.Lock()
+			m.recordVipFoldedLocked(last, vipPreview, triageRes.Summary, now)
+			for _, bm := range burst {
+				if bm.ID != "" {
+					m.data.VipFolded[bm.ID] = now
+				}
+			}
+			saveErr := m.save()
+			m.mu.Unlock()
+			return saveErr
+		}
+		if hasModelDrafter() {
+			current, e := m.cli.RecentFor(ctx, chat, "group")
+			if e != nil {
+				return e
+			}
+			if _, replied := ownerRepliedSince(Draft{ChatType: "group", Source: last.ID}, current, ownerID); replied {
+				return nil
+			}
+		}
+		if err = m.check(ctx); err != nil {
+			return err
+		}
+		nonce := make([]byte, 16)
+		if _, err = rand.Read(nonce); err != nil {
+			return err
+		}
+		d := Draft{
+			Key:          hex.EncodeToString(nonce),
+			Name:         vipDisplayName,
+			SenderID:     last.Sender.ID,
+			ChatType:     "group",
+			ChatName:     chatName,
+			Attachments:  attachments,
+			IsVipRadar:   true,
+			VipPriority:  triageRes.Level,
+			VipSummary:   triageRes.Summary,
+			VipCategory:  triageRes.Category,
+			AlertProfile: alertProf,
+			Chat:         chat,
+			Source:       last.ID,
+			Hash:         fingerprint(last),
+			Preview:      vipPreview,
+			Reply:        triageRes.Reply,
+			Evidence:     triageRes.Evidence,
+			Created:      now,
+			Status:       "pending",
+		}
+		if d.VipPriority == "P0" && urgentMin > 0 {
+			d.UrgentDueAt = now.Add(time.Duration(urgentMin) * time.Minute)
+		}
+		if d.Evidence == "" {
+			d.Evidence = "老板全群雷达研判"
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if _, exists := m.data.Drafts[last.ID]; exists {
+			return nil
+		}
+		var supersededIDs []string
+		for id, prev := range m.data.Drafts {
+			if prev.Chat == chat && prev.Status == "pending" && prev.SenderID == last.Sender.ID {
+				prev.Status = "新消息已到，草稿失效"
+				m.data.Drafts[id] = prev
+				supersededIDs = append(supersededIDs, prev.Source)
+				if prev.Card != "" {
+					_ = m.alertClient(prev.AlertProfile).PatchCard(ctx, prev.Card, m.renderDraftCard(prev, prev.Status))
+				}
+			}
+		}
+		m.data.Drafts[last.ID] = d
+		if err = m.save(); err != nil {
+			delete(m.data.Drafts, last.ID)
+			return err
+		}
+		for _, sid := range supersededIDs {
+			m.style.RecordSuperseded(sid)
+		}
+		d.Card, err = m.alertClient(alertProf).PrivateCard(ctx, ownerID, "vip-"+d.Key, m.renderDraftCard(d, ""))
+		m.data.Drafts[last.ID] = d
+		if saveErr := m.save(); saveErr != nil {
+			return saveErr
+		}
+		return err
+	}
 
 	// Fast-path for ultra-short, zero-risk group @me pure-acknowledgement/in-progress closing replies
 	// (e.g. "@肖立程 好的 正在看"): react with OK or send a fixed micro-courtesy reply with 0 LLM calls.
@@ -986,7 +1284,7 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 			m.data.Drafts[id] = prev
 			supersededIDs = append(supersededIDs, prev.Source)
 			if prev.Card != "" {
-				_ = m.cli.PatchCard(ctx, prev.Card, cards.PrivateReply(prev.Name, "", prev.Reply, prev.Key, prev.Status))
+				_ = m.alertClient(prev.AlertProfile).PatchCard(ctx, prev.Card, m.renderDraftCard(prev, prev.Status))
 			}
 		}
 	}
@@ -1033,7 +1331,7 @@ func (m *Monitor) card(ctx context.Context, ev map[string]any) {
 		return
 	}
 	switch action.Action {
-	case "inbox_pause", "inbox_resume", "inbox_group_on", "inbox_group_off", "inbox_auto_on", "inbox_auto_off":
+	case "inbox_pause", "inbox_resume", "inbox_group_on", "inbox_group_off", "inbox_auto_on", "inbox_auto_off", "inbox_vip_on", "inbox_vip_off":
 		switch action.Action {
 		case "inbox_pause", "inbox_resume":
 			_ = m.SetPaused(action.Action == "inbox_pause")
@@ -1041,6 +1339,8 @@ func (m *Monitor) card(ctx context.Context, ev map[string]any) {
 			_ = m.SetGroupAtMe(action.Action == "inbox_group_on")
 		case "inbox_auto_on", "inbox_auto_off":
 			_ = m.SetAutoReply(action.Action == "inbox_auto_on")
+		case "inbox_vip_on", "inbox_vip_off":
+			_ = m.SetVipWatchEnabled(action.Action == "inbox_vip_on")
 		}
 		s := m.StatusSummary()
 		_ = m.cli.PatchCard(ctx, id, cards.InboxStatusCardEx(cards.InboxStatusMeta{
@@ -1059,6 +1359,10 @@ func (m *Monitor) card(ctx context.Context, ev map[string]any) {
 			AutoReply:         s.AutoReply,
 			AutoReplyNotice:   s.AutoReplyNotice,
 			AlwaysReviewCount: s.AlwaysReviewCount,
+			VipWatchEnabled:   s.VipWatchEnabled,
+			VipWatchCount:     s.VipWatchCount,
+			VipUrgentAfterMin: s.VipUrgentAfterMin,
+			VipFoldedCount:    s.VipFoldedCount,
 		}))
 	case "complete_todo":
 		if action.TodoID != "" {
@@ -1211,6 +1515,23 @@ func (m *Monitor) Snapshot() any {
 	for k, v := range m.data.AlwaysReviewSenders {
 		alwaysReview[k] = v
 	}
+	vipEnabled := m.data.VipWatchEnabled
+	vipUrgentMin := m.vipUrgentAfterMinLocked()
+	vipAlertProfile := m.data.VipAlertBotProfile
+	vipFocusTopics := m.data.VipFocusTopics
+	vipSenders := make(map[string]string, len(m.data.VipWatchSenders))
+	for k, v := range m.data.VipWatchSenders {
+		vipSenders[k] = v
+	}
+	vipMutedChats := make(map[string]string, len(m.data.VipWatchMutedChats))
+	for k, v := range m.data.VipWatchMutedChats {
+		vipMutedChats[k] = v
+	}
+	vipFoldedRecent := make([]VipFoldedEntry, len(m.data.VipFoldedLog))
+	copy(vipFoldedRecent, m.data.VipFoldedLog)
+	for i, j := 0, len(vipFoldedRecent)-1; i < j; i, j = i+1, j-1 {
+		vipFoldedRecent[i], vipFoldedRecent[j] = vipFoldedRecent[j], vipFoldedRecent[i]
+	}
 	var list []Draft
 	for _, d := range m.data.Drafts {
 		list = append(list, d)
@@ -1234,6 +1555,13 @@ func (m *Monitor) Snapshot() any {
 		"always_review_senders": alwaysReview,
 		"muted_senders":         mutedSenders,
 		"muted_chats":           mutedChats,
+		"vip_watch_enabled":     vipEnabled,
+		"vip_watch_senders":     vipSenders,
+		"vip_watch_muted_chats": vipMutedChats,
+		"vip_urgent_after_min":  vipUrgentMin,
+		"vip_alert_bot_profile": vipAlertProfile,
+		"vip_focus_topics":      vipFocusTopics,
+		"vip_folded_recent":     vipFoldedRecent,
 		"peer_tones":            m.style.PeerTonesMap(),
 		"todos":                 m.todos.ListOpen(),
 		"learning":              m.style.Summary(int(debounceWindow() / time.Second)),

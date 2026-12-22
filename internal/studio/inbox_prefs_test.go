@@ -133,4 +133,34 @@ esac`
 	if !ok || v2.GroupAtMe || v2.AutoReply {
 		t.Fatalf("expected SetInboxGroup/SetInboxAuto off, got %+v", v2)
 	}
+
+	// Verify VIP radar preferences HTTP flow, validation, and IPC toggle.
+	for _, payload := range []map[string]any{
+		{"action": "vip_watch_enabled", "enabled": true},
+		{"action": "vip_urgent_after_min", "minutes": 15},
+		{"action": "vip_alert_bot_profile", "profile": "vip-bot"},
+		{"action": "vip_focus_topics", "topics": "checkout, billing"},
+		{"action": "mute_vip_chat", "chat_id": "oc_g2", "name": "日常闲聊群"},
+	} {
+		rec := doReq(http.MethodPost, "/api/inbox/prefs", payload)
+		if rec.Code != 200 {
+			t.Fatalf("vip prefs %v returned %d: %s", payload, rec.Code, rec.Body.String())
+		}
+	}
+	if badMin := doReq(http.MethodPost, "/api/inbox/prefs", map[string]any{"action": "vip_urgent_after_min", "minutes": 999}); badMin.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid vip_urgent_after_min, got %d", badMin.Code)
+	}
+	if badProf := doReq(http.MethodPost, "/api/inbox/prefs", map[string]any{"action": "vip_alert_bot_profile", "profile": "bad/profile"}); badProf.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid vip_alert_bot_profile, got %d", badProf.Code)
+	}
+	vVip, ok := cli.InboxStatus(t.Context())
+	if !ok || !vVip.VipWatchEnabled || vVip.VipWatchCount != 1 || vVip.VipUrgentAfterMin != 15 {
+		t.Fatalf("expected VIP status via IPC (auto-seeded from always_review), got ok=%v view=%+v", ok, vVip)
+	}
+	if err := cli.SetInboxVip(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	if vVipOff, ok := cli.InboxStatus(t.Context()); !ok || vVipOff.VipWatchEnabled {
+		t.Fatalf("expected SetInboxVip(false) via IPC, got ok=%v view=%+v", ok, vVipOff)
+	}
 }

@@ -1,16 +1,29 @@
 package inbox
 
 import (
+	"strings"
 	"time"
 
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
 )
 
+func parseMsgTime(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{"2006-01-02 15:04", "2006-01-02 15:04:05", time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
 func within(newer, older lark.PrivateMessage, limit time.Duration) bool {
-	const layout = "2006-01-02 15:04"
-	n, e := time.Parse(layout, newer.Created)
-	o, f := time.Parse(layout, older.Created)
-	return e == nil && f == nil && !n.Before(o) && n.Sub(o) <= limit
+	n, okN := parseMsgTime(newer.Created)
+	o, okO := parseMsgTime(older.Created)
+	return okN && okO && !n.Before(o) && n.Sub(o) <= limit
 }
 
 // conversation slices up to 12 continuous recent messages within 30 minutes, stopping at gaps or unsafe items.

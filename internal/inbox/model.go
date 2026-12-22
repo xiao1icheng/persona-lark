@@ -30,9 +30,11 @@ type RedraftOpts struct {
 }
 
 type analyst struct {
-	home  string
-	style StylePromptContext
-	opts  RedraftOpts
+	home         string
+	style        StylePromptContext
+	opts         RedraftOpts
+	rawMode      bool
+	systemPrompt string
 }
 
 var (

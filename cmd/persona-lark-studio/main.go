@@ -436,6 +436,10 @@ func runBridge(args []string) {
 					AutoReply:         s.AutoReply,
 					AutoReplyNotice:   s.AutoReplyNotice,
 					AlwaysReviewCount: s.AlwaysReviewCount,
+					VipWatchEnabled:   s.VipWatchEnabled,
+					VipWatchCount:     s.VipWatchCount,
+					VipUrgentAfterMin: s.VipUrgentAfterMin,
+					VipFoldedCount:    s.VipFoldedCount,
 				}, true
 			}
 			if v, ok := studioIPC.InboxStatus(ctx); ok {
@@ -455,6 +459,10 @@ func runBridge(args []string) {
 					AutoReply:         v.AutoReply,
 					AutoReplyNotice:   v.AutoReplyNotice,
 					AlwaysReviewCount: v.AlwaysReviewCount,
+					VipWatchEnabled:   v.VipWatchEnabled,
+					VipWatchCount:     v.VipWatchCount,
+					VipUrgentAfterMin: v.VipUrgentAfterMin,
+					VipFoldedCount:    v.VipFoldedCount,
 				}, true
 			}
 			return bridge.InboxSnapshotView{}, false
@@ -482,6 +490,12 @@ func runBridge(args []string) {
 				return bridgeInbox.SetGroupAckMode(mode)
 			}
 			return studioIPC.SetInboxGroupAckMode(ctx, mode)
+		},
+		SetInboxVip: func(ctx context.Context, enabled bool) error {
+			if bridgeInbox != nil {
+				return bridgeInbox.SetVipWatchEnabled(enabled)
+			}
+			return studioIPC.SetInboxVip(ctx, enabled)
 		},
 		TriggerTriage: func(ctx context.Context) error {
 			items := collectUnreadItems(ctx, cfg)
@@ -791,10 +805,13 @@ func collectUnreadItems(ctx context.Context, cfg *config.Config) []triage.RawInb
 // filtering out @all broadcasts, muted chats/senders, and items the owner already replied to.
 func collectPersonalUnreadAtMe(ctx context.Context, cfg *config.Config) []triage.RawInboxItem {
 	var prefs struct {
-		Profile        string            `json:"Profile"`
-		GroupSkipAtAll *bool             `json:"GroupSkipAtAll"`
-		MutedChats     map[string]string `json:"MutedChats"`
-		MutedSenders   map[string]string `json:"MutedSenders"`
+		Profile            string            `json:"Profile"`
+		GroupSkipAtAll     *bool             `json:"GroupSkipAtAll"`
+		MutedChats         map[string]string `json:"MutedChats"`
+		MutedSenders       map[string]string `json:"MutedSenders"`
+		VipWatchEnabled    bool              `json:"VipWatchEnabled"`
+		VipWatchSenders    map[string]string `json:"VipWatchSenders"`
+		VipWatchMutedChats map[string]string `json:"VipWatchMutedChats"`
 	}
 	if cfg != nil && strings.TrimSpace(cfg.StudioHome) != "" {
 		if raw, err := os.ReadFile(filepath.Join(cfg.StudioHome, "inbox.json")); err == nil {
@@ -836,6 +853,23 @@ func collectPersonalUnreadAtMe(ctx context.Context, cfg *config.Config) []triage
 	if gmsgs, gerr := cli.SearchGroupAtMe(tCtx, since, now); gerr == nil {
 		rawMsgs = append(rawMsgs, gmsgs...)
 	}
+	if prefs.VipWatchEnabled && len(prefs.VipWatchSenders) > 0 {
+		var vipIDs []string
+		for k := range prefs.VipWatchSenders {
+			if strings.HasPrefix(strings.TrimSpace(k), "ou_") {
+				vipIDs = append(vipIDs, strings.TrimSpace(k))
+			}
+		}
+		if len(vipIDs) > 0 {
+			if vmsgs, verr := cli.SearchGroupBySenders(tCtx, vipIDs, since, now); verr == nil {
+				for _, vm := range vmsgs {
+					if _, muted := prefs.VipWatchMutedChats[vm.Chat]; !muted {
+						rawMsgs = append(rawMsgs, vm)
+					}
+				}
+			}
+		}
+	}
 	if pmsgs, perr := cli.SearchPrivate(tCtx, since, now); perr == nil {
 		rawMsgs = append(rawMsgs, pmsgs...)
 	}
@@ -854,14 +888,21 @@ func collectPersonalUnreadAtMe(ctx context.Context, cfg *config.Config) []triage
 		if m.Deleted || m.Sender.Type != "user" || m.Sender.Agent || m.Sender.ID == ownerID || strings.TrimSpace(m.Content) == "" {
 			continue
 		}
-		if m.Type == "group" && skipAtAll && m.IsAtAll(ownerID) {
-			continue
-		}
-		if _, muted := prefs.MutedChats[m.Chat]; muted {
-			continue
-		}
-		if _, muted := prefs.MutedSenders[m.Sender.ID]; muted {
-			continue
+		isVip := prefs.VipWatchEnabled && m.Type == "group" && prefs.VipWatchSenders[m.Sender.ID] != ""
+		if isVip {
+			if _, muted := prefs.VipWatchMutedChats[m.Chat]; muted {
+				continue
+			}
+		} else {
+			if m.Type == "group" && skipAtAll && m.IsAtAll(ownerID) {
+				continue
+			}
+			if _, muted := prefs.MutedChats[m.Chat]; muted {
+				continue
+			}
+			if _, muted := prefs.MutedSenders[m.Sender.ID]; muted {
+				continue
+			}
 		}
 		if seenMsg[m.ID] {
 			continue
