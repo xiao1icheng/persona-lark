@@ -32,14 +32,12 @@
   - **紧急外发写闸门**：控制台一键进入只读冻结态，暂停自动外发，同时后台继续执行**只读回读对账**与**会话尾部指纹找回**（自动恢复未拿到 `message_id` 的超时消息，绝不重复发卡）。
   - **SHA-256 哈希链投递审计 WAL**：按月追加落盘 `journal/delivery-YYYY-MM.jsonl`，支持控制台与 CLI `journal --verify` 一键验伪。
 - **双 Bot 读写分轨（免公网）**：指挥 Bot 走官方长连接接任务与 Card 2.0 交互，只读日报 Bot 专责四合一早晚报、周报、未读实证分拣拍板卡与 P0 加急告警。
-- **四合一早晚报 & 云效只读整合（v1.7）**：聚合 Persona 任务、云效只读未完结单、私聊/待办与系统健康度，内置 90 分钟休眠补跑窗口、28 KB 二级压缩与 `hooks/digest` 外置钩子。
+- **四合一早晚报 & 外置只读钩子（v1.7）**：聚合 Persona 任务、外置只读工单/看板钩子、私聊/待办与系统健康度，内置 90 分钟休眠补跑窗口、28 KB 二级压缩与 `hooks/digest` 外置扩展。
 - **Codex 多账号池 + 60 分钟防抖熔断（v1.7）**：自动发现多套 Codex 账号配置并按错误类型分级冷却轮转；主模型配额触线自动降级并在 60 分钟驻留期内避免抖动回切。
 - **群消息增量归档 & 零依赖本地 BM25 知识库（v1.4 → v1.7）**：持续归档关注群消息与修订历史，自动投影至本地 Markdown 知识库供毫秒级中英文 BM25 检索；并支持零 Persona 依赖的 S/M/L 门禁异构只读代码二审（`second-review`）。
 - **全平台原生安全与零泄露硬门禁（v1.9 → v2.1）**：macOS Keychain / **Windows DPAPI** / Linux AES-256-GCM 三级密钥保护；Windows 原生 Win32 JobObject 无黑窗进程树强杀、无黑窗 `schtasks` 后台服务与零依赖 WinForms 中文 GUI 安装向导；`127.0.0.1` 随机 Session Token 守卫 + 构建期 218 文件零泄露硬门禁（`leak-check`）。
-- **A2A 团队通气协同与云端知识库同步（兼容 Lark Hub Studio v1.3.1）**：
-  - 支持增量同步飞书团队 Wiki 空间 / Docx / Drive 文件夹与本地 Markdown 目录，自动脱敏密钥/Token/JWT/本机路径并按源构建零依赖 BM25 索引，检索时实时按 `config.json` 校验角色授权并附带原文链接与过期提醒（`kb-sync` / `kb-query` / `/kb`）。
-  - 完整兼容 Lark Hub Studio v1.3.1 共享 Lark Base 三张标准表（`active_work` / `pitfalls` / `releases`）与 SHA-256 去重键、`feed_chat_id` 只读硬隔离（严禁入指挥群白名单，桥接引擎无条件丢弃通气群入站消息），支持改仓前防撞车检查（`team-collab check-conflict` / `/conflicts`）、踩坑速记与发版通告。
-- **Persona 官方侧边栏扩展（`飞书协同` v2.1.2）**：配套 `extensions/lark-studio`，直接嵌入 Persona App / Web 侧边栏，提供「消息与老板雷达」「多模型账号池」「飞书桥接与知识库」三大原生页面，并向主脑提供只读云端/本地知识检索（`larkstudio_kb_query`）与团队黑板防撞车（`larkstudio_team_feed`）MCP 工具。
+- **飞书云端知识库按角色增量同步**：支持增量同步飞书 Wiki 空间 / Docx / Drive 文件夹与本地 Markdown 目录，自动脱敏密钥/Token/JWT/本机路径并按源构建零依赖 BM25 索引，检索时实时按 `config.json` 校验角色授权并附带原文链接与过期提醒（`kb-sync` / `kb-query` / `/kb`）。
+- **Persona 官方侧边栏扩展（`飞书协同` v2.1.2）**：配套 `extensions/lark-studio`，直接嵌入 Persona App / Web 侧边栏，提供「消息与老板雷达」「多模型账号池」「飞书桥接与知识库」三大原生页面，并向主脑提供只读云端/本地知识检索（`larkstudio_kb_query`）等 MCP 工具。
 
 ## 使用前提（分享给他人前必看）
 
@@ -70,13 +68,9 @@ go build -o dist/persona-lark ./cmd/persona-lark-studio
 # 免 Persona 独立轻量模式直接执行一次任务
 ./dist/persona-lark standalone-run --prompt "检查当前仓库测试状态" --cwd . --readonly=true
 
-# 同步团队云端知识库并按角色授权检索
+# 同步云端知识库并按角色授权检索
 ./dist/persona-lark kb-sync
 ./dist/persona-lark kb-query --query "发版规范" --scope all --role main
-
-# 刷新团队协同黑板并做改仓前防撞车检查
-./dist/persona-lark team-collab feed --refresh
-./dist/persona-lark team-collab check-conflict --repo op --branch main
 
 # 执行构建期零泄露打包门禁
 ./dist/persona-lark leak-check
@@ -104,10 +98,10 @@ Windows 用户解压 Release 压缩包后，直接双击 `Install-Wizard.bat` �
 - **main（扩展 v2.1.2）**：**Persona 原生「飞书协同」体验 + 老板全群需求不满雷达 + 四模型号池** —— 扩展正式更名展示为「飞书协同」，新增 Persona 原生侧边栏「消息与老板雷达」（3 页签分离、Switch 开关行、Composer 合并单一发送按钮、真实飞书群下拉管理、首页「飞书与雷达 · 今日概况」卡片）；新增老板全群静默雷达（免拉 Bot 进群、未 `@我` 捕获、P0/P1/P2 分级、10 分钟未回复自动应用内加急 DING、独立提醒 Bot 通道槽位）；整合四模型（Gemini / Codex / Claude / GLM）多账号自动切号与 Persona `agy@<id>` 互通。
 - **v2.0.2（最新签发 Release）**：**长对话不断链 + 群纯确认自动点 OK** —— 消除表情/卡片/语音导致的上下文断链，活跃对话窗口放宽至 3 小时（相邻 45 分钟）、轮数扩至私聊 16 条 / 群聊 24 条并附 `HH:MM` 时间点与被引用原消息回溯；新增群聊 `@我` 纯确认短消息确定性识别（0 LLM 调用、默认自动点 OK 表情，支持控制台及 `/inbox ack react|reply|manual|auto` 一键切换，点表情失败自动回退人工审核卡）；修复 `claude` 档位私聊自动直回白名单遗漏。
 - **v2.0.1**：**纯 Claude Code 全链路开箱兼容** —— 补齐无 GLM / 无 Persona 场景下纯 Claude 用户的 5 处核心体验：独立轻量引擎审批后写权限（`bypassPermissions`）与 `stdin` 安全传参、私聊/群 `@我` 原生 `claude` 拟稿档位（五级链 `codex → gemini → claude → glm → qwen`）、`second-review` 接入 `claude` 零工具只读二审、控制台 `claude 优先` 一键路由预设，以及 `doctor`/环境检测适配独立模式与单 AI 引擎自动绿灯。
-- **v2.0.0**：**全能工作总控台与精细控费升级** —— 完整移植 A2A 团队协同黑板（兼容 Lark Hub Studio v1.3.1 三表防撞车）与云端知识库按角色增量同步（`kb-sync`/`/kb`/`/conflicts`）；私聊红线守卫智能直回（含必审联系人名单与纯文本回执）+ 群聊 `@我` 分层关注/静音治理；五类内置结构化角色提示词契约（安全栅门 / `/pm` / `/design` / `/dev` / `/review`）与独立模式安全红线封装；自动 `@fast` 轻量只读分流、拟稿 `medium` 降档、Codex 账号池 `stdout+stderr` 限额精准识别与阶梯冷却退避、`second-review` 全局文件全览与 240KB UTF-8 安全截断显式告警、`/triage` 防注入加固。
+- **v2.0.0**：**全能工作总控台与精细控费升级** —— 新增云端知识库按角色增量同步（`kb-sync`/`/kb`）；私聊红线守卫智能直回（含必审联系人名单与纯文本回执）+ 群聊 `@我` 分层关注/静音治理；五类内置结构化角色提示词契约（安全栅门 / `/pm` / `/design` / `/dev` / `/review`）与独立模式安全红线封装；自动 `@fast` 轻量只读分流、拟稿 `medium` 降档、Codex 账号池 `stdout+stderr` 限额精准识别与阶梯冷却退避、`second-review` 全局文件全览与 240KB UTF-8 安全截断显式告警、`/triage` 防注入加固。
 - **v1.9.0**：**可靠投递与跨平台深度加固** —— 单写者 Leader 租约代际围栏（防脑裂）、紧急外发写闸门、幂等键 `PayloadHash` 冲突拦截、SHA-256 哈希链投递审计 WAL（UI/API/CLI 核验）、后台自动只读回读对账与会话尾部指纹找回无 ID 超时消息；Windows 原生 DPAPI 密钥库、Win32 JobObject 无黑窗进程树强杀、npm/WinGet/Scoop `.cmd/.exe` 自动寻路、无黑窗 `schtasks`、零依赖 WinForms 中文 GUI 安装向导、Inno Setup `.iss` 与 GitHub Actions 多平台发版 CI。
 - **v1.8.0**：**任务中途跨引擎自动续办（Task Handoff）**、**30MB 零 Persona 独立轻量引擎（Standalone Runner）**、首批 Windows 交叉编译与跨平台文件锁/磁盘水位/排空标记支持。
-- **v1.7.0**：跨进程 `flock` + 6 态 Outbox 发后回读核验、四合一早晚报（含云效只读整合 + 90m 补跑 + 28KB 二级压缩）、Codex 多账号池自动轮转、60 分钟防抖配额熔断、群聊增量归档投影 `localkb`、零 Persona 独立异构只读代码二审（`second-review`）。
+- **v1.7.0**：跨进程 `flock` + 6 态 Outbox 发后回读核验、四合一早晚报（含外置只读工单钩子 + 90m 补跑 + 28KB 二级压缩）、Codex 多账号池自动轮转、60 分钟防抖配额熔断、群聊增量归档投影 `localkb`、零 Persona 独立异构只读代码二审（`second-review`）。
 - **v1.6.0**：飞书多模态附件下载与合并转发自动展开、群聊 `@我` 拟稿确认开关、按联系人分语气预设与一键静音名单、手机端 `/cwd` `/new` `/history` 指令、控制台 SSE 实时推送流 + 在线脱敏日志查看器。
 - **v1.5.0**：持久化可靠 Outbox 断线重试队列、Card 2.0 `DeltaCoalescer` 流式合批刷卡、P2P 休眠补捞、群聊 `@机器人` 白名单灰度、nvm/Homebrew 自动探路与炭黑/浅色双主题 UI。
 - **v1.4.0**：P0/P1 加急 DING 降级链（`phone → sms → app`）、Card 2.0 28 KB 限额、零 LLM 成本 S/M/L Diff 风险分级、保守磁盘 GC、零依赖中英文 BM25 本地检索与 `Nice=10` 节能。

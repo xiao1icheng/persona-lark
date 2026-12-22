@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>飞书协同 · Persona Lark — 老板全群雷达、飞书消息与四模型切号池</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23111318'/%3E%3Cpath d='M8.5 23V9.5C8.5 8.6 9.2 8 10 8H17.5C21 8 23.5 10.5 23.5 14C23.5 17.5 21 20 17.5 20H13' stroke='%23f7f6f2' stroke-width='2.8' stroke-linecap='round' fill='none'/%3E%3Crect x='20' y='21' width='5' height='5' rx='1.2' fill='%23d9481e'/%3E%3C/svg%3E">
-<meta name="description" content="飞书协同（Persona Lark）：9 MB 纯 Go 零依赖 Persona 原生飞书扩展与本地协作中枢（macOS / Windows / Linux），提供老板全群需求不满雷达（免拉 Bot、超时自动加急 DING）、四模型多账号自动切号、Persona 原生侧边栏管理、群纯确认 0 LLM 自动点 OK、团队防撞车黑板与 SHA-256 审计 WAL。">
+<meta name="description" content="飞书协同（Persona Lark）：9 MB 纯 Go 零依赖 Persona 原生飞书扩展与本地协作中枢（macOS / Windows / Linux），提供老板全群需求不满雷达（免拉 Bot、超时自动加急 DING）、四模型多账号自动切号、Persona 原生侧边栏管理、群纯确认 0 LLM 自动点 OK、本地 BM25 知识库与 SHA-256 审计 WAL。">
 <script>
 (() => {
   try {
@@ -478,6 +478,7 @@ code {
   gap: 18px;
 }
 .c7 { grid-column: span 7; }
+.c6 { grid-column: span 6; }
 .c5 { grid-column: span 5; }
 .c12 { grid-column: span 12; }
 .cell-idx {
@@ -597,6 +598,350 @@ code {
 .ledger-pain { font-size: 13.8px; color: var(--ink-3); }
 .ledger-fix { font-size: 14px; color: var(--ink); }
 .ledger-fix b { color: var(--signal); font-weight: 700; }
+
+/* Persona Native Workspace Preview (02) */
+.pui-shell {
+  display: grid;
+  grid-template-columns: 226px minmax(0, 1fr);
+  border: 1px solid var(--rule-strong);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--surface);
+  box-shadow: 0 12px 32px rgba(17, 19, 24, 0.06);
+}
+.pui-side {
+  background: var(--bg);
+  border-right: 1px solid var(--rule);
+  padding: 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.pui-side-head {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-3);
+  letter-spacing: 0.06em;
+  padding: 0 8px;
+}
+.pui-nav { display: flex; flex-direction: column; gap: 4px; }
+.pui-nav-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 13.2px;
+  font-weight: 600;
+  padding: 8px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 120ms, color 120ms, border-color 120ms;
+}
+.pui-nav-btn:hover { background: var(--surface); color: var(--ink); }
+.pui-nav-btn.active {
+  background: var(--surface);
+  border-color: var(--rule-strong);
+  color: var(--ink);
+  box-shadow: 0 1px 3px rgba(17, 19, 24, 0.05);
+}
+.pui-pill {
+  font-family: var(--mono);
+  font-size: 10.8px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--ink-2);
+}
+.pui-pill.danger { background: var(--signal-tint); color: var(--signal); }
+.pui-pill.ok { background: var(--ok-tint); color: var(--ok); }
+.pui-overview {
+  margin-top: auto;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 10px 11px;
+}
+.pui-overview-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink-3);
+  margin-bottom: 8px;
+}
+.pui-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.pui-ov-cell b { display: block; font-size: 14px; font-weight: 800; color: var(--ink); }
+.pui-ov-cell b.danger { color: var(--signal); }
+.pui-ov-cell b.ok { color: var(--ok); }
+.pui-ov-cell span { font-size: 11px; color: var(--ink-3); }
+
+.pui-main {
+  padding: 20px 24px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.pui-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--rule);
+  padding-bottom: 12px;
+}
+.pui-title { font-size: 17px; font-weight: 800; letter-spacing: -0.02em; }
+.pui-tabs {
+  display: inline-flex;
+  gap: 4px;
+  background: var(--surface-2);
+  padding: 3px;
+  border-radius: 7px;
+}
+.pui-tab {
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12.2px;
+  font-weight: 650;
+  padding: 5px 11px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.pui-tab.active {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.pui-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 13px;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.pui-row + .pui-row { margin-top: 8px; }
+.pui-row-left { display: flex; align-items: center; gap: 11px; min-width: 0; }
+.pui-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--rule-strong);
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--ink);
+  flex-shrink: 0;
+}
+.pui-row-text { min-width: 0; }
+.pui-row-title { font-size: 13.5px; font-weight: 700; color: var(--ink); }
+.pui-row-sub { font-size: 12.2px; color: var(--ink-2); margin-top: 2px; }
+.pui-composer {
+  border: 1px solid var(--rule-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  padding: 13px 14px;
+}
+.pui-composer-quote {
+  font-size: 12.6px;
+  color: var(--ink-2);
+  padding: 8px 10px;
+  border-left: 2px solid var(--signal);
+  background: var(--signal-tint);
+  border-radius: 0 6px 6px 0;
+  margin-bottom: 10px;
+}
+.pui-composer-box {
+  width: 100%;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--ink);
+  padding: 9px 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  margin-bottom: 10px;
+}
+.pui-composer-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pui-send {
+  background: #15803d;
+  color: #fff;
+  border: 0;
+  border-radius: 6px;
+  padding: 6px 13px;
+  font-size: 12.4px;
+  font-weight: 700;
+}
+.pui-ghost {
+  background: var(--surface-2);
+  color: var(--ink-2);
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.pui-sw-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.pui-sw {
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--rule-strong);
+  position: relative;
+  flex-shrink: 0;
+}
+.pui-sw::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: #fff;
+  transition: transform 140ms;
+}
+.pui-sw.on { background: var(--ok); }
+.pui-sw.on::after { transform: translateX(16px); }
+
+/* Architecture Pipeline (03) */
+.pipe-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+.pipe-col {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  padding: 18px 18px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pipe-step {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--signal);
+  letter-spacing: 0.06em;
+}
+.pipe-col h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+.pipe-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.pipe-list li {
+  padding-left: 13px;
+  position: relative;
+  line-height: 1.5;
+}
+.pipe-list li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--rule-strong);
+}
+.pipe-col.is-accent { border-color: var(--signal); }
+.pipe-col.is-accent .pipe-list li::before { background: var(--signal); }
+
+/* Capability Matrix Filter */
+.cap-tabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+.ctab {
+  border: 1px solid var(--rule-strong);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 12.8px;
+  font-weight: 650;
+  padding: 6px 13px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.ctab.active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--bg);
+}
+.cap-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.cap-item {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  padding: 15px 16px;
+}
+.cap-item h4 {
+  margin: 0 0 6px;
+  font-size: 14.2px;
+  font-weight: 750;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cap-item p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-2);
+  line-height: 1.55;
+}
+.cap-tag {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--ink-3);
+  white-space: nowrap;
+}
 
 /* Download Dock (03 Install) */
 .dock {
@@ -759,8 +1104,13 @@ code {
 /* Responsive */
 @media (max-width: 960px) {
   .hero-grid { grid-template-columns: 1fr; gap: 30px; }
-  .c7, .c5 { grid-column: span 12; }
+  .c7, .c6, .c5 { grid-column: span 12; }
   .bottom-trio, .prereq { grid-template-columns: 1fr; }
+  .pui-shell { grid-template-columns: 1fr; }
+  .pui-side { border-right: 0; border-bottom: 1px solid var(--rule); }
+  .pui-sw-grid { grid-template-columns: 1fr; }
+  .pipe-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cap-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .trio-item { border-left: 0; border-top: 1px solid var(--rule); padding: 14px 0 0; }
   .trio-item:first-child { border-top: 0; padding-top: 0; }
   .ledger-row { grid-template-columns: 1fr; gap: 6px; }
@@ -771,6 +1121,7 @@ code {
   .hero { padding: 30px 0 36px; }
   .sec { padding: 44px 0; }
   .spec-strip { grid-template-columns: 1fr; gap: 12px; }
+  .pipe-grid, .cap-grid { grid-template-columns: 1fr; }
   .support-grid { grid-template-columns: 1fr; }
   .qr-box { max-width: 170px; }
   .dock-body { padding: 16px; }
@@ -795,10 +1146,11 @@ code {
     </a>
 
     <nav class="nav" aria-label="主导航">
-      <a href="#highlights">核心亮点</a>
+      <a href="#highlights">核心能力</a>
+      <a href="#workspace">原生界面</a>
+      <a href="#architecture">运转链路</a>
       <a href="#scenarios">前后对比</a>
       <a href="#download">下载安装</a>
-      <a href="#open-source">开源底线</a>
     </nav>
 
     <div class="topbar-right">
@@ -855,121 +1207,235 @@ code {
     </div>
   </section>
 
-  <!-- 01 HIGHLIGHTS BENTO -->
+  <!-- 01 HIGHLIGHTS BENTO + FULL CAPABILITY MATRIX -->
   <section id="highlights" class="sec">
     <div class="wrap">
       <div class="sec-head">
         <div>
-          <div class="eyebrow"><span class="eyebrow-bar"></span> 01 / 核心亮点</div>
-          <h2>只留真正让人离不开的 5 个能力</h2>
+          <div class="eyebrow"><span class="eyebrow-bar"></span> 01 / 核心能力全景</div>
+          <h2>六大实战模块，每一条都有真实参数兜底</h2>
         </div>
-        <p class="sec-note">不堆功能清单，每一项都直击工程师日常用 AI 写代码、回飞书、抢额度的真实卡点。</p>
+        <p class="sec-note">不是概念展示，以下每项机制都已在真实日常研发与飞书高频沟通中持续运行并通过竞态单测。</p>
       </div>
 
       <div class="bento">
-        <!-- 01: 4-Model Multi-Account Auto Failover -->
-        <article class="cell c7">
+        <!-- 01: VIP Boss Radar -->
+        <article class="cell c6">
           <div>
-            <div class="cell-idx"><span>01 · MULTI-ACCOUNT FAILOVER</span><em>NEW ON MAIN</em></div>
-            <h3>四模型多账号自动切号，撞额度不掉线</h3>
+            <div class="cell-idx"><span>01 · VIP BOSS RADAR</span><em>免拉 Bot 进群</em></div>
+            <h3>老板全群需求与不满雷达，未 <code>@我</code> 也不漏</h3>
             <p>
-              统一纳管 <b>Gemini (AGY) / Codex / Claude / 智谱 GLM</b> 多账号池，原生互通 Persona <code>agy@&lt;id&gt;</code>，自动过滤未登录槽位。遇到 429 / 额度见底 / 529 过载时，<b>优先切同模型备号</b>，同族全耗尽再打包 <code>git status</code> 现场跨模型原地续办。更直接把「多模型账号池」装进了 Persona 侧边栏：选平台点一下就弹浏览器授权或密文保存 Key，0 终端命令扩容。
-            </p>
-          </div>
-          <div>
-            <div class="diagram">
-              <div class="flow-chain">
-                <span class="fnode f-cool">agy · 429 冷却 30m</span>
-                <span class="farrow">→</span>
-                <span class="fnode f-ok">agy@backup1 · 同族接力</span>
-                <span class="farrow">→</span>
-                <span class="fnode f-sig">codex · 带 git 续办</span>
-              </div>
-            </div>
-            <div class="facts" style="margin-top:12px">
-              <span><b>分错冷却</b> quota 30m / auth 60m / 529 5m</span>
-              <span><b>双策略</b> 顺序优先 · 轮询均摊</span>
-              <span><b>Persona 侧边栏</b> 一键弹浏览器登录</span>
-            </div>
-          </div>
-        </article>
-
-        <!-- 02: Zero-Persona Standalone & Pure Claude -->
-        <article class="cell c5">
-          <div>
-            <div class="cell-idx"><span>02 · DUAL ENGINE MODE</span><em>30 MB 独立跑</em></div>
-            <h3>连 Persona 协同，或零底座纯 Claude 开箱跑</h3>
-            <p>
-              两种运行模式随时切换：对接 <b>Persona Hub</b> 驱动多角色协同；或切 <b>standalone 独立轻量模式</b>，电脑里只装 <code>claude</code> / <code>codex</code> / <code>agy</code> 任意一款 CLI，无需 GLM 和 Persona 就能在飞书里派活、跑代码二审。发截图、发文档与合并转发直接喂给模型，涉及改代码或跑命令前自动在飞书弹 Card 2.0 强审批。
+              使用本人 <code>lark-cli</code> 身份每 <b>20 秒</b>静默扫描全群关键人发言，无需把机器人拉进群。自动合并连发与截图、回溯群内上下文做 <b>P0 / P1 / P2</b> 三档研判（质疑、不满、催办、截图硬保底绝不降级；纯「收到/OK」0 LLM 静默折叠留 48h 备查）。命中 P0 立刻推红卡附原群 AppLink，<b>10 分钟未回复自动应用内加急 DING</b>，并预留独立提醒 Bot 通道槽位。
             </p>
           </div>
           <div class="facts">
-            <span><b>auto_fallback</b> Persona 离线自动热降级</span>
-            <span><b>纯 Claude</b> 零 GLM / 零 Persona 全链路可用</span>
+            <span><b>0 侵入</b> 群友完全无感</span>
+            <span><b>自动加急</b> 5/10/15/30m 可调</span>
+            <span><b>群范围</b> 默认全群 + 一键屏蔽闲聊群</span>
           </div>
         </article>
 
-        <!-- 03: VIP Boss Radar & Smart Lark Inbox -->
-        <article class="cell c5">
+        <!-- 02: 4-Model Multi-Account Auto Failover -->
+        <article class="cell c6">
           <div>
-            <div class="cell-idx"><span>03 · VIP BOSS RADAR &amp; INBOX</span><em>不漏老板反馈</em></div>
-            <h3>老板全群隐身雷达、Persona 原生处理与 0 LLM 点 OK</h3>
+            <div class="cell-idx"><span>02 · MULTI-ACCOUNT FAILOVER</span><em>四平台切号池</em></div>
+            <h3>四模型多账号自动切号，撞额度原地续办</h3>
             <p>
-              <b>无需拉 Bot 进群</b>，静默扫描全群重点关注人发言：即使未 <code>@我</code>、仅表达对现有实现的不满，也会结合上下文分 <b>P0 / P1 / P2</b> 推红卡，10 分钟未回复自动应用内加急 DING。全部消息直接集成在 Persona 侧边栏「消息与老板雷达」（原生 Switch 开关、合并单一发送按钮、真实飞书群下拉筛选）；普通群聊 <code>@我</code> 纯确认则 <b>0 LLM 自动点 OK</b>。
-            </p>
-          </div>
-          <div class="facts">
-            <span><b>五级降级拟稿</b> Codex → Gemini → Claude → GLM → 本地 Qwen</span>
-            <span><b>绝不越权</b> 仅以文字回复，不代审批/不改线上</span>
-          </div>
-        </article>
-
-        <!-- 04: A2A Team Board & Zero-Dep Local BM25 KB -->
-        <article class="cell c7">
-          <div>
-            <div class="cell-idx"><span>04 · TEAM COLLAB &amp; KNOWLEDGE</span><em>防撞车</em></div>
-            <h3>A2A 团队防撞车黑板 + 零依赖毫秒级知识库</h3>
-            <p>
-              增量同步飞书团队 Wiki / Docx / Drive 与关注群消息归档，内置纯 Go 零外部依赖的中英文 <b>BM25</b> 检索索引，检索时实时按角色鉴权并自动脱敏密钥与本机路径。兼容共享 Lark Base 团队协同黑板三张标准表，多人多 AI 并发改仓前一句 <code>/conflicts</code> 自动查同分支/同模块冲突，沉淀踩坑记录与发版通告。
+              统一纳管 <b>Gemini (AGY) / Codex / Claude / 智谱 GLM</b> 多账号池，原生互通 Persona <code>agy@&lt;id&gt;</code> 并自动过滤未登录槽位。遇到 429 / 额度见底 / 529 过载时<b>按错分级冷却</b>，优先切同族备号；同族全耗尽自动打包 <code>git status / diff</code> 现场跨模型原地续办。在 Persona 侧边栏点一下就能弹浏览器授权或密文存 Key，0 终端命令扩容。
             </p>
           </div>
           <div class="diagram">
-            <div>$ persona-lark team-collab check-conflict --repo app --branch feat/wallet</div>
-            <div style="color:var(--signal);margin-top:4px">! 冲突预警：同模块 wallet-core 正在被同事修改（28 分钟前更新），建议先对齐接口</div>
+            <div class="flow-chain">
+              <span class="fnode f-cool">agy · 429 冷却 30m</span>
+              <span class="farrow">→</span>
+              <span class="fnode f-ok">agy@backup1 · 同族接力</span>
+              <span class="farrow">→</span>
+              <span class="fnode f-sig">codex · 带 git 续办</span>
+            </div>
           </div>
         </article>
 
-        <!-- 05: Production-Grade Guardrails -->
-        <article class="cell c12">
-          <div class="cell-idx"><span>05 · ENGINEERING GUARDRAILS</span><em>敢交给它兜底的底线</em></div>
-          <div class="bottom-trio">
-            <div class="trio-item">
-              <h4>双 Bot 物理读写分轨，免公网域名</h4>
-              <p>指挥 Bot 走官方长连接收发任务与审批卡；只读日报 Bot 专责四合一早晚报与未读分拣，通气群入站消息无条件丢弃。</p>
-            </div>
-            <div class="trio-item">
-              <h4>防脑裂租约 + 写闸门 + 哈希链 WAL</h4>
-              <p>单写者 Leader 租约代际围栏防多开重发；一键冻结外发写闸门同时后台回读对账；每条外发写入 SHA-256 哈希链可随时验伪。</p>
-            </div>
-            <div class="trio-item">
-              <h4>三端原生密钥库与 218 文件零泄露门禁</h4>
-              <p>macOS Keychain / Windows DPAPI / Linux AES-256-GCM 加密存凭据；发包前强制扫全仓 218 文件零泄露与全量 <code>-race</code> 竞态测试。</p>
-            </div>
+        <!-- 03: Smart Inbox & Style Learning -->
+        <article class="cell c6">
+          <div>
+            <div class="cell-idx"><span>03 · LARK INBOX COPILOT</span><em>懂分寸 · 越用越像你</em></div>
+            <h3>不断链上下文、0 LLM 点 OK 与本地风格学习</h3>
+            <p>
+              私聊连发 <b>12 秒防抖合并</b>（上限 45s，自己先回自动取消），保留 <b>3 小时 / 24 轮</b>完整对话与被引用原消息、解析图片/文档/合并转发。群聊 <code>@我</code> 发“好的/收到/正在看”支持 <b>0 LLM 自动点 OK 表情</b>；私聊可选红线守卫智能直回（必审联系人、资金/生产/权限词与附件硬拦截）。支持按人设 <b>4 种专属语气</b>，并对比「AI 原稿 vs 你改后的真实回复」本地脱敏自学习。
+            </p>
+          </div>
+          <div class="facts">
+            <span><b>五级拟稿链</b> Codex → Gemini → Claude → GLM → 本地 Qwen</span>
+            <span><b>卡片闭环</b> 发原稿 / 改字发 / 精简 / 换档 / 转 @fast / 建待办</span>
           </div>
         </article>
+
+        <!-- 04: Mobile Feishu Coding & Zero-Persona Standalone -->
+        <article class="cell c6">
+          <div>
+            <div class="cell-idx"><span>04 · MOBILE DEV &amp; STANDALONE</span><em>30 MB 独立跑</em></div>
+            <h3>手机飞书指挥写代码 &amp; 零底座独立轻量模式</h3>
+            <p>
+              手机飞书直接发需求、发截图、用 <code>/cwd</code> 切仓库、<code>/new</code> 开新会话。单行只读提问自动走硬只读 <code>@fast</code> 省 Token；涉及改代码或跑命令前必弹 <b>Card 2.0 强审批</b>。既可接 <b>Persona Hub</b> 多角色编排，也可切 <b>standalone 独立轻量模式</b>（只装 <code>claude</code> / <code>codex</code> / <code>agy</code> 任一 CLI，零 GLM 零 Persona 全链路可用），内置 <b>S/M/L 变更分级与异构只读代码二审</b>。
+            </p>
+          </div>
+          <div class="facts">
+            <span><b>auto_fallback</b> Persona 离线无缝热降级</span>
+            <span><b>second-review</b> 240KB Diff 安全截断 + 异构二审</span>
+          </div>
+        </article>
+
+        <!-- 05: Zero-Dep BM25 KB & Digest -->
+        <article class="cell c6">
+          <div>
+            <div class="cell-idx"><span>05 · KNOWLEDGE &amp; DIGEST</span><em>零外部依赖</em></div>
+            <h3>飞书文档同步 + 毫秒级 BM25 知识库 &amp; 早晚报</h3>
+            <p>
+              增量同步飞书 Wiki / Docx / Drive 文件夹与关注群消息归档，内置纯 Go 零依赖中英文 <b>BM25</b> 检索引擎，检索时按角色实时鉴权、附原文链接与过期提醒，并自动脱敏密钥与本机路径。只读日报 Bot 自动推送早晚报与未读分拣拍板卡，支持 <b>90 分钟休眠补跑</b>与外置只读钩子扩展。
+            </p>
+          </div>
+          <div class="diagram">
+            <div>$ persona-lark kb-query --query "发版回滚步骤" --scope all --role main</div>
+            <div style="color:var(--ok);margin-top:4px">[HIT 3ms] 命中《发布与回滚手册》· 角色鉴权通过 · 自动脱敏路径与凭据</div>
+          </div>
+        </article>
+
+        <!-- 06: Production-Grade Guardrails -->
+        <article class="cell c6">
+          <div>
+            <div class="cell-idx"><span>06 · ENGINEERING GUARDRAILS</span><em>生产级底线</em></div>
+            <h3>防脑裂租约、写闸门、哈希链 WAL 与密钥隔离</h3>
+            <p>
+              <b>双 Bot 物理读写分轨</b>且免公网域名；跨进程文件锁 + <b>单写者 Leader 租约代际围栏</b>防多开重发；6 态 Outbox 断线重试 + <b>一键紧急外发写闸门</b>（冻结外发同时后台只读回读对账）；每条外发追加写入 <b>SHA-256 哈希链 WAL</b> 可随时 <code>journal --verify</code> 验伪。三端原生密钥库加密凭据，构建期强制过 <b>218 文件零泄露门禁</b>。
+            </p>
+          </div>
+          <div class="facts">
+            <span><b>三端密钥库</b> Keychain / Win DPAPI / AES-256-GCM</span>
+            <span><b>跨平台</b> macOS / Win 免 UAC 向导 / Linux</span>
+          </div>
+        </article>
+      </div>
+
+      <!-- Filterable Full Capability Ledger -->
+      <div style="margin-top:34px">
+        <div class="cap-tabs" id="cap-tabs" role="tablist">
+          <button type="button" class="ctab active" data-cap="radar">老板雷达与消息（6 项）</button>
+          <button type="button" class="ctab" data-cap="models">四模型与代码编排（6 项）</button>
+          <button type="button" class="ctab" data-cap="safety">安全、审计与跨平台（6 项）</button>
+        </div>
+        <div class="cap-grid" id="cap-grid"></div>
       </div>
     </div>
   </section>
 
-  <!-- 02 SCENARIO LEDGER -->
+  <!-- 02 PERSONA NATIVE WORKSPACE PREVIEW -->
+  <section id="workspace" class="sec">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <div class="eyebrow"><span class="eyebrow-bar"></span> 02 / Persona 原生界面实景</div>
+          <h2>不用单开网页，直接融进 Persona 侧边栏与手机 App</h2>
+        </div>
+        <p class="sec-note">点击左侧导航或顶部页签，直接体验真实扩展 <code>飞书协同 v2.1.2</code> 的交互结构：处理消息、改老板雷达、管多账号池全部原生渲染。</p>
+      </div>
+
+      <div class="pui-shell">
+        <aside class="pui-side">
+          <div class="pui-side-head">PERSONA 扩展 · 飞书协同</div>
+          <div class="pui-nav" id="pui-nav">
+            <button type="button" class="pui-nav-btn active" data-page="radar">
+              <span>消息与老板雷达</span>
+              <span class="pui-pill danger">P0</span>
+            </button>
+            <button type="button" class="pui-nav-btn" data-page="pool">
+              <span>多模型账号池</span>
+              <span class="pui-pill ok">6/6</span>
+            </button>
+            <button type="button" class="pui-nav-btn" data-page="bridge">
+              <span>飞书桥接与知识库</span>
+              <span class="pui-pill">BM25</span>
+            </button>
+          </div>
+          <div class="pui-overview">
+            <div class="pui-overview-title">首页卡片 · 飞书与雷达概况</div>
+            <div class="pui-overview-grid">
+              <div class="pui-ov-cell"><b class="danger">1</b><span>老板反馈</span></div>
+              <div class="pui-ov-cell"><b>4</b><span>待确认草稿</span></div>
+              <div class="pui-ov-cell"><b class="ok">盯 2 人</b><span>老板雷达</span></div>
+              <div class="pui-ov-cell"><b>auto</b><span>模型路由</span></div>
+            </div>
+          </div>
+        </aside>
+        <div class="pui-main" id="pui-main"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 03 END-TO-END ARCHITECTURE PIPELINE -->
+  <section id="architecture" class="sec">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <div class="eyebrow"><span class="eyebrow-bar"></span> 03 / 一条消息如何流转</div>
+          <h2>四层工程闭环：该省的 0 LLM 省到底，该拦的硬闸门绝不放行</h2>
+        </div>
+        <p class="sec-note">所有决策路径确定可审计，本地优先、零公网暴露、断网断电重启可续。</p>
+      </div>
+
+      <div class="pipe-grid">
+        <div class="pipe-col">
+          <div class="pipe-step">LAYER 01 · INGEST</div>
+          <h3>多源静默接入</h3>
+          <ul class="pipe-list">
+            <li>个人私聊与群聊 <code>@我</code> 实时轮询</li>
+            <li>全群老板发言 20s 隐身扫描（免拉 Bot）</li>
+            <li>指挥 Bot 官方长连接收发手机指令</li>
+            <li>图片、文件、合并转发与引用原消息拉取</li>
+          </ul>
+        </div>
+        <div class="pipe-col is-accent">
+          <div class="pipe-step">LAYER 02 · 0-LLM GUARD</div>
+          <h3>确定性守卫与降噪</h3>
+          <ul class="pipe-list">
+            <li>12s 连发防抖合并（本人先回自动撤稿）</li>
+            <li>群纯确认 0 LLM 自动点 OK / 老板 P2 折叠</li>
+            <li>必审名单、资金/生产/权限红线词硬拦截</li>
+            <li>单行纯只读提问自动分流 <code>@fast</code> 控费</li>
+          </ul>
+        </div>
+        <div class="pipe-col">
+          <div class="pipe-step">LAYER 03 · REASONING</div>
+          <h3>多模型推理与容灾</h3>
+          <ul class="pipe-list">
+            <li>五级拟稿链 + 3 小时 / 24 轮不断链上下文</li>
+            <li>四平台号池按错冷却，同族优先 → 跨模型续办</li>
+            <li>离线 / 过载自动热切 30MB 独立轻量引擎</li>
+            <li>本地 BM25 知识库毫秒级检索 + 异构二审</li>
+          </ul>
+        </div>
+        <div class="pipe-col">
+          <div class="pipe-step">LAYER 04 · DELIVERY</div>
+          <h3>原生交付与不可篡改审计</h3>
+          <ul class="pipe-list">
+            <li>Persona 原生侧边栏单一「发送回复」直发</li>
+            <li>写操作 Card 2.0 强审批 + P0 10m 自动 DING</li>
+            <li>Leader 代际租约 + 6 态 Outbox 回读防重发</li>
+            <li>SHA-256 哈希链 WAL 验伪 + 脱敏风格自学习</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 04 SCENARIO LEDGER -->
   <section id="scenarios" class="sec">
     <div class="wrap">
       <div class="sec-head">
         <div>
-          <div class="eyebrow"><span class="eyebrow-bar"></span> 02 / 真实痛点对照</div>
+          <div class="eyebrow"><span class="eyebrow-bar"></span> 04 / 真实痛点对照</div>
           <h2>从“凑合能跑”到“每天真敢用”的差别</h2>
         </div>
-        <p class="sec-note">省掉空泛形容词，直接看五个高频现场。</p>
+        <p class="sec-note">省掉空泛形容词，直接看六个高频现场。</p>
       </div>
 
       <div class="ledger">
@@ -1012,12 +1478,12 @@ code {
     </div>
   </section>
 
-  <!-- 03 DOWNLOAD & INSTALL -->
+  <!-- 05 DOWNLOAD & INSTALL -->
   <section id="download" class="sec">
     <div class="wrap">
       <div class="sec-head">
         <div>
-          <div class="eyebrow"><span class="eyebrow-bar"></span> 03 / 下载与安装</div>
+          <div class="eyebrow"><span class="eyebrow-bar"></span> 05 / 下载与安装</div>
           <h2>选你的系统，验证校验和即刻上手</h2>
         </div>
         <p class="sec-note">Release 安装包为已签发校验版本 <code>v2.0.2</code>；想体验最新老板全群雷达、Persona 原生「飞书协同」侧边栏扩展（v2.1.2）与四模型号池，可直接切到「源码编译 main」或「Persona 侧边栏扩展」。</p>
@@ -1304,6 +1770,193 @@ document.querySelectorAll('.stab').forEach(b => {
   b.onclick = () => { activeStage = b.dataset.stage; renderStage(); };
 });
 renderStage();
+
+// 01 Filterable Capability Matrix
+const CAPS = {
+  radar: [
+    { title: '全群隐身扫描', tag: '20s 轮询', desc: '复用本人飞书身份搜索重点人发言，不拉任何机器人进群，群友完全无感。' },
+    { title: '连发合并 + 截图保底', tag: '防漏规则', desc: '自动把同一人的多条连发、图片、文件打包研判，含质疑/不满/截图绝不误折成 P2。' },
+    { title: 'P0 超时自动加急 DING', tag: '幂等锁', desc: 'P0 反馈 10 分钟未处理自动触发飞书应用内加急，30 分钟延后提醒同步顺延倒计时。' },
+    { title: '12 秒防抖 + 不断链记忆', tag: '3h / 24 轮', desc: '对方连发消息合并拟稿、本人先回复自动撤稿；自动回溯被引用原消息与多模态附件。' },
+    { title: '按人定制语气 + 风格学习', tag: '本地脱敏', desc: '支持简短直给 / 正式敬语 / 英文简洁 / 温和协作，自动对比你的真实修改越用越像你。' },
+    { title: '群聊下拉治理 & 48h 备查', tag: '一键屏蔽', desc: '直接下拉勾选真实飞书群做核心群/静音群/雷达排除；折叠的 P2 闲聊保留 48h 备查。' }
+  ],
+  models: [
+    { title: '四平台统一多账号池', tag: '4 Providers', desc: 'Gemini (AGY)、Codex、Claude、智谱 GLM 统一调度，顺序优先或轮询均摊自由切换。' },
+    { title: '按错分级冷却退避', tag: '30m/60m/5m', desc: '区分额度耗尽、鉴权失效与上游过载分别冷却，避免误杀健康备号或无限死循环。' },
+    { title: '带 git 现场跨模型续办', tag: 'Task Handoff', desc: '同族账号全耗尽或底座离线时，自动打包 git status / diff 与未完成清单无缝续跑。' },
+    { title: '五级拟稿降级链', tag: '高可用', desc: 'Codex → Gemini → Claude → GLM → 本地离线 Qwen 逐级接管，单平台波动不掉链。' },
+    { title: '30MB 零 Persona 独立跑', tag: '纯 CLI 可用', desc: '本机只要有 claude / codex / agy 任一 CLI 即可在飞书直接派活，免 GLM 免 Persona。' },
+    { title: 'S/M/L 风险分级 + 异构二审', tag: 'second-review', desc: '0 LLM 算出 Diff 风险等级并自动切换异构只读模型二审，超大 Diff UTF-8 安全截断告警。' }
+  ],
+  safety: [
+    { title: '双 Bot 物理读写隔离', tag: '免公网域名', desc: '指挥 Bot 走官方长连接接审批任务，只读日报 Bot 专责汇总与告警，无需穿透公网。' },
+    { title: '写操作 Card 2.0 强审批', tag: '绝不越权', desc: '私聊拟稿仅发纯文字；改文件、跑命令等写操作一律先弹飞书审批卡确认后才放行。' },
+    { title: 'Leader 租约 + 紧急写闸门', tag: '防脑裂', desc: '单写者租约代际围栏防多开重发；一键冻结外发写闸门同时后台只读回读找回超时消息。' },
+    { title: 'SHA-256 哈希链审计 WAL', tag: 'journal --verify', desc: '每条外发动作追加写入不可篡改哈希链日志，按月归档，随时一键校验完整性。' },
+    { title: '三端原生系统密钥库', tag: '零明文', desc: 'macOS Keychain、Windows DPAPI、Linux AES-256-GCM 隔离凭据，本机接口配随机 Token。' },
+    { title: '218 文件零泄露构建门禁', tag: 'leak-check', desc: '每次打包与发版前强制全仓扫描真实 ID、路径、私钥与 API Key，并跑全量 -race 测试。' }
+  ]
+};
+let activeCap = 'radar';
+function renderCaps() {
+  document.querySelectorAll('#cap-tabs .ctab').forEach(b => b.classList.toggle('active', b.dataset.cap === activeCap));
+  document.getElementById('cap-grid').innerHTML = CAPS[activeCap].map(it => `
+    <div class="cap-item">
+      <h4><span>${it.title}</span><span class="cap-tag">${it.tag}</span></h4>
+      <p>${it.desc}</p>
+    </div>
+  `).join('');
+}
+document.querySelectorAll('#cap-tabs .ctab').forEach(b => {
+  b.onclick = () => { activeCap = b.dataset.cap; renderCaps(); };
+});
+renderCaps();
+
+// 02 Persona Native Workspace Interactive Preview
+let puiPage = 'radar';
+let puiRadarTab = 'inbox';
+function renderPersonaUI() {
+  document.querySelectorAll('#pui-nav .pui-nav-btn').forEach(b => b.classList.toggle('active', b.dataset.page === puiPage));
+  const box = document.getElementById('pui-main');
+  if (puiPage === 'radar') {
+    const tabBar = `
+      <div class="pui-top">
+        <div class="pui-title">消息与老板雷达</div>
+        <div class="pui-tabs">
+          <button type="button" class="pui-tab ${puiRadarTab === 'inbox' ? 'active' : ''}" data-rtab="inbox">待处理 (4)</button>
+          <button type="button" class="pui-tab ${puiRadarTab === 'vip' ? 'active' : ''}" data-rtab="vip">老板雷达 (2人)</button>
+          <button type="button" class="pui-tab ${puiRadarTab === 'rules' ? 'active' : ''}" data-rtab="rules">规则与群聊</button>
+        </div>
+      </div>`;
+    let body = '';
+    if (puiRadarTab === 'inbox') {
+      body = `
+        <div>
+          <div class="pui-row">
+            <div class="pui-row-left">
+              <div class="pui-avatar">王</div>
+              <div class="pui-row-text">
+                <div class="pui-row-title">[产品研发群] 重点关注老板</div>
+                <div class="pui-row-sub">结算页筛选和导出交互太乱，明天上线前必须改顺 · 含图片 · 21:40</div>
+              </div>
+            </div>
+            <span class="pui-pill danger">P0 紧急</span>
+          </div>
+          <div class="pui-row">
+            <div class="pui-row-left">
+              <div class="pui-avatar">张</div>
+              <div class="pui-row-text">
+                <div class="pui-row-title">[发布群] 同事 @我</div>
+                <div class="pui-row-sub">明天的构建脚本能帮忙看一眼权限吗？ · 21:26</div>
+              </div>
+            </div>
+            <span class="pui-pill">群聊 @我</span>
+          </div>
+        </div>
+        <div class="pui-composer">
+          <div class="pui-composer-quote"><b>点进详情 · 原生回复框（已合并确认/改字发送）：</b>未改字自动按原稿发，改过字自动按修改稿发；底部联系人与群聊设置默认折叠不抢视线。</div>
+          <div class="pui-composer-box">收到，截图里的筛选层级和导出入口我今晚按精简版改完，明早先给您看真机效果后再发版。</div>
+          <div class="pui-composer-bar">
+            <span class="pui-send">发送回复</span>
+            <span class="pui-ghost">精简重拟</span>
+            <span class="pui-ghost">转 @fast 查证</span>
+            <span class="pui-ghost">在 Lark 打开原群 ↗</span>
+          </div>
+        </div>`;
+    } else if (puiRadarTab === 'vip') {
+      body = `
+        <div class="pui-row">
+          <div class="pui-row-text">
+            <div class="pui-row-title">开启老板全群需求与不满雷达</div>
+            <div class="pui-row-sub">每 20 秒静默扫描全群 · 无需拉 Bot 进群 · 超时 10 分钟自动应用内加急 DING</div>
+          </div>
+          <div class="pui-sw on" aria-label="已开启"></div>
+        </div>
+        <div class="pui-row">
+          <div class="pui-row-text">
+            <div class="pui-row-title">重点盯梢名单（2 人）</div>
+            <div class="pui-row-sub">支持按姓名或 open_id 增删、一键从必审名单同步，左滑即可移出</div>
+          </div>
+          <span class="pui-pill danger">盯梢中</span>
+        </div>
+        <div class="pui-row">
+          <div class="pui-row-text">
+            <div class="pui-row-title">群聊范围（默认覆盖所在全部群聊）</div>
+            <div class="pui-row-sub">直接下拉选择真实飞书群名一键排除纯闲聊群；近 48h 折叠记录默认折叠备查</div>
+          </div>
+          <span class="pui-pill ok">下拉直选</span>
+        </div>`;
+    } else {
+      body = `
+        <div class="pui-sw-grid">
+          <div class="pui-row" style="margin:0"><div class="pui-row-text"><div class="pui-row-title">消息监控总开关</div><div class="pui-row-sub">私聊 / 群 @我 / 老板雷达总控</div></div><div class="pui-sw on"></div></div>
+          <div class="pui-row" style="margin:0"><div class="pui-row-text"><div class="pui-row-title">群聊 @我 实时拟稿</div><div class="pui-row-sub">纯确认默认 0 LLM 点 OK</div></div><div class="pui-sw on"></div></div>
+          <div class="pui-row" style="margin:0"><div class="pui-row-text"><div class="pui-row-title">过滤 @所有人 广播</div><div class="pui-row-sub">跳过全员公告免打扰</div></div><div class="pui-sw on"></div></div>
+          <div class="pui-row" style="margin:0"><div class="pui-row-text"><div class="pui-row-title">私聊低风险智能直回</div><div class="pui-row-sub">必审名单与红线词硬拦截</div></div><div class="pui-sw"></div></div>
+        </div>
+        <div class="pui-row">
+          <div class="pui-row-text">
+            <div class="pui-row-title">核心群 / 静音群与必审保护名单</div>
+            <div class="pui-row-sub">与老板雷达名单分 Tab 管理不再叠放；群聊支持下拉真实群名快速设定</div>
+          </div>
+          <span class="pui-pill">规则隔离</span>
+        </div>`;
+    }
+    box.innerHTML = tabBar + body;
+    box.querySelectorAll('[data-rtab]').forEach(btn => {
+      btn.onclick = () => { puiRadarTab = btn.dataset.rtab; renderPersonaUI(); };
+    });
+    return;
+  }
+
+  if (puiPage === 'pool') {
+    box.innerHTML = `
+      <div class="pui-top">
+        <div class="pui-title">多模型账号池</div>
+        <span class="pui-pill ok">4 平台 · 6 账号健康</span>
+      </div>
+      <div>
+        <div class="pui-row">
+          <div class="pui-row-left"><div class="pui-avatar">G</div><div class="pui-row-text"><div class="pui-row-title">Gemini (AGY) · 主号 + agy@backup1</div><div class="pui-row-sub">原生互通 Persona agy-profiles · 429 自动秒切备号</div></div></div>
+          <span class="pui-pill ok">2/2 就绪</span>
+        </div>
+        <div class="pui-row">
+          <div class="pui-row-left"><div class="pui-avatar">C</div><div class="pui-row-text"><div class="pui-row-title">Codex / Claude · 多订阅号自动轮转</div><div class="pui-row-sub">点一下弹浏览器 OAuth 独立目录登录，绝不覆盖主号凭据</div></div></div>
+          <span class="pui-pill ok">3/3 就绪</span>
+        </div>
+        <div class="pui-row">
+          <div class="pui-row-left"><div class="pui-avatar">Z</div><div class="pui-row-text"><div class="pui-row-title">智谱 GLM · 密文 API Key 池</div><div class="pui-row-sub">Key 直存本地加密保险箱，仅执行瞬间落 0600 临时配置用后即删</div></div></div>
+          <span class="pui-pill ok">1/1 就绪</span>
+        </div>
+      </div>`;
+    return;
+  }
+
+  box.innerHTML = `
+    <div class="pui-top">
+      <div class="pui-title">飞书桥接与知识库</div>
+      <span class="pui-pill ok">双 Bot 在线 · Outbox 0 积压</span>
+    </div>
+    <div>
+      <div class="pui-row">
+        <div class="pui-row-left"><div class="pui-avatar">Bot</div><div class="pui-row-text"><div class="pui-row-title">双 Bot 物理读写分轨（免公网）</div><div class="pui-row-sub">指挥 Bot 长连接收审批指令 · 只读日报 Bot 专责早晚报与未读分拣</div></div></div>
+        <span class="pui-pill ok">Leader 正常</span>
+      </div>
+      <div class="pui-row">
+        <div class="pui-row-left"><div class="pui-avatar">KB</div><div class="pui-row-text"><div class="pui-row-title">飞书云端 &amp; 本地 BM25 知识库</div><div class="pui-row-sub">增量同步 Wiki / Docx / Drive 与关注群归档，按角色鉴权毫秒级检索并自动脱敏</div></div></div>
+        <span class="pui-pill">MCP 已接入</span>
+      </div>
+      <div class="pui-row">
+        <div class="pui-row-left"><div class="pui-avatar">WAL</div><div class="pui-row-text"><div class="pui-row-title">SHA-256 投递审计与紧急写闸门</div><div class="pui-row-sub">所有外发落盘哈希链可验伪；异常时一键切只读冻结并自动回读对账</div></div></div>
+        <span class="pui-pill">可验伪</span>
+      </div>
+    </div>`;
+}
+document.querySelectorAll('#pui-nav .pui-nav-btn').forEach(b => {
+  b.onclick = () => { puiPage = b.dataset.page; renderPersonaUI(); };
+});
+renderPersonaUI();
 
 // Platform Download Switcher (Verified v2.0.2 Release SHA-256 + latest main source / extension)
 const PLATS = {
