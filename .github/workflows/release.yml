@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v1.9.0)"
+        description: "Release version tag (e.g. v2.0.0)"
         required: true
-        default: "v1.9.0"
+        default: "v2.0.0"
 
 permissions:
   contents: write
@@ -38,7 +38,7 @@ jobs:
         include:
           - os: macos-14
             arch: arm64
-          - os: macos-13
+          - os: macos-14
             arch: amd64
     runs-on: ${{ matrix.os }}
     steps:
@@ -50,14 +50,16 @@ jobs:
         env:
           VERSION: ${{ inputs.version || github.ref_name }}
           ARCH: ${{ matrix.arch }}
-        run: bash packaging/build-macos.sh
+        run: |
+          bash packaging/build-macos.sh
+          mv dist/SHA256SUMS-macos.txt "dist/SHA256SUMS-macos-${ARCH}.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}
           path: |
             dist/PersonaLarkStudio-*-macos-*.dmg
             dist/persona-lark-studio-darwin-*
-            dist/SHA256SUMS-macos.txt
+            dist/SHA256SUMS-macos-*.txt
 
   build-linux:
     needs: verify

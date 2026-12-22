@@ -1,10 +1,17 @@
-# Persona Lark Studio (v1.9.0)
+# Persona Lark Studio (v2.0.0)
 
-> 把多模型 AI 团队装进飞书 / Lark —— 面向 **macOS / Linux / Windows** 的纯 Go 零外部依赖本地协作中枢与双 Bot 网关（既可对接 Persona SuperAgent，也支持零 Persona 的 30MB 独立轻量模式）。
+> 把多模型 AI 工程团队与个人飞书消息中枢装进飞书 / Lark —— 面向 **macOS / Linux / Windows** 的纯 Go 零外部依赖本地协作中枢与双 Bot 网关（既可对接 Persona SuperAgent，也支持零 Persona 的 30MB 独立轻量模式）。
 
 ## 核心特性
 
-- **双运行模式 & 任务中途自动续办（v1.8）**：
+- **五类内置结构化角色提示词 & Token 深度控费（v2.0.0）**：
+  - 内置统一提示词契约库（`internal/prompts`），覆盖**安全栅门（含独立兜底模式自动红线注入与 `/triage` 防注入）、产品逻辑梳理（`/pm` 六维度 + `Given/When/Then`）、UI 设计与真截图 ≥90% 还原度走查（`/design`）、S/M/L 分级技术实现（`/dev`）、红队对抗审查与返工核销闭环（`/review`）**。
+  - **自动 `@fast` 轻量分流**：单行、纯只读、无写意图的短查询自动分流至硬只读 `@fast` 并收窄至 `observer` 最小知识库，不再背负重型主脑上下文；含写/改代码/需求/设计/审批意图则严格保底回落 `main`。
+  - **拟稿降档与 Codex 池限额精准退避**：默认拟稿档位降至 `medium`（Codex `gpt-6.3-astra · medium` → `gemini-4-neon-medium` → GLM → 本地离线 Qwen），失败诊断合并捕获 `stderr + stdout + 超时`，连续失败按阶梯冷却退避（`1m→5m→15m→30m` / `30m→60m→120m`），并给 `claude -p` 子进程注入 `CLAUDE_HOOK_JUDGE_MODE=true` 避免触发外部 Stop Hook 死循环；`second-review` 附带全局变更文件全览并对超 240KB Diff 做 UTF-8 安全截断显式告警。
+- **私聊智能直回 & 群聊 `@我` 分层静音治理（v2.0.0）**：
+  - 群聊 `@我` 支持防误判发件人、忽略 `@所有人`、按群设置「只跟进关注群 / 静音免打扰群」分级治理。
+  - 个人私聊新增**红线守卫智能直回**：经硬红线门禁（必审老板/重要联系人名单、敏感/资金/生产/权限关键词、附件过滤）+ 模型二次分级 `[AUTO]/[REVIEW]` 双向放行后，低风险日常对话可自动回复并附纯文本回执，高风险与必审联系人一律拦截弹强确认卡。
+- **双运行模式 & 任务中途自动续办（v1.8 → v2.0）**：
   - `standalone` 独立轻量模式（约 30MB，零 Persona 依赖）：直接驱动本机 `codex`（支持多账号池自动轮转）/ `agy` / `claude` / `codebuddy` CLI 完成研发与问答，写操作带飞书 Card 2.0 强审批。
   - `auto_fallback` 自动容灾模式：优先连 Persona Hub 多角色并行编排，Persona 离线/超载时自动接力切回独立轻量引擎，支持任务中途跨引擎无缝交接续办（Handoff）。
 - **防脑裂可靠投递 + 写闸门 + 不可篡改审计 WAL（v1.7 → v1.9）**：
@@ -16,7 +23,7 @@
 - **四合一早晚报 & 云效只读整合（v1.7）**：聚合 Persona 任务、云效只读未完结单、私聊/待办与系统健康度，内置 90 分钟休眠补跑窗口、28 KB 二级压缩与 `hooks/digest` 外置钩子。
 - **Codex 多账号池 + 60 分钟防抖熔断（v1.7）**：自动发现多套 Codex 账号配置并按错误类型分级冷却轮转；主模型配额触线自动降级并在 60 分钟驻留期内避免抖动回切。
 - **群消息增量归档 & 零依赖本地 BM25 知识库（v1.4 → v1.7）**：持续归档关注群消息与修订历史，自动投影至本地 Markdown 知识库供毫秒级中英文 BM25 检索；并支持零 Persona 依赖的 S/M/L 门禁异构只读代码二审（`second-review`）。
-- **全平台原生安全与零泄露硬门禁（v1.9）**：macOS Keychain / **Windows DPAPI** / Linux AES-256-GCM 三级密钥保护；Windows 原生 Win32 JobObject 无黑窗进程树强杀、无黑窗 `schtasks` 后台服务与零依赖 WinForms 中文 GUI 安装向导；`127.0.0.1` 随机 Session Token 守卫 + 构建期近 200 文件零泄露硬门禁（`leak-check`）。
+- **全平台原生安全与零泄露硬门禁（v1.9 → v2.0）**：macOS Keychain / **Windows DPAPI** / Linux AES-256-GCM 三级密钥保护；Windows 原生 Win32 JobObject 无黑窗进程树强杀、无黑窗 `schtasks` 后台服务与零依赖 WinForms 中文 GUI 安装向导；`127.0.0.1` 随机 Session Token 守卫 + 构建期 207 文件零泄露硬门禁（`leak-check`）。
 - **A2A 团队通气协同与云端知识库同步（兼容 Lark Hub Studio v1.3.1）**：
   - 支持增量同步飞书团队 Wiki 空间 / Docx / Drive 文件夹与本地 Markdown 目录，自动脱敏密钥/Token/JWT/本机路径并按源构建零依赖 BM25 索引，检索时实时按 `config.json` 校验角色授权并附带原文链接与过期提醒（`kb-sync` / `kb-query` / `/kb`）。
   - 完整兼容 Lark Hub Studio v1.3.1 共享 Lark Base 三张标准表（`active_work` / `pitfalls` / `releases`）与 SHA-256 去重键、`feed_chat_id` 只读硬隔离（严禁入指挥群白名单，桥接引擎无条件丢弃通气群入站消息），支持改仓前防撞车检查（`team-collab check-conflict` / `/conflicts`）、踩坑速记与发版通告。
@@ -82,7 +89,8 @@ Windows 用户解压 Release 压缩包后，直接双击 `Install-Wizard.bat` �
 
 ## 版本演进
 
-- **v1.9.0（当前版本）**：**可靠投递与跨平台深度加固** —— 单写者 Leader 租约代际围栏（防脑裂）、紧急外发写闸门、幂等键 `PayloadHash` 冲突拦截、SHA-256 哈希链投递审计 WAL（UI/API/CLI 核验）、后台自动只读回读对账与会话尾部指纹找回无 ID 超时消息；Windows 原生 DPAPI 密钥库、Win32 JobObject 无黑窗进程树强杀、npm/WinGet/Scoop `.cmd/.exe` 自动寻路、无黑窗 `schtasks`、零依赖 WinForms 中文 GUI 安装向导、Inno Setup `.iss` 与 GitHub Actions 多平台发版 CI。
+- **v2.0.0（当前版本）**：**全能工作总控台与精细控费升级** —— 完整移植 A2A 团队协同黑板（兼容 Lark Hub Studio v1.3.1 三表防撞车）与云端知识库按角色增量同步（`kb-sync`/`/kb`/`/conflicts`）；私聊红线守卫智能直回（含必审联系人名单与纯文本回执）+ 群聊 `@我` 分层关注/静音治理；五类内置结构化角色提示词契约（安全栅门 / `/pm` / `/design` / `/dev` / `/review`）与独立模式安全红线封装；自动 `@fast` 轻量只读分流、拟稿 `medium` 降档、Codex 账号池 `stdout+stderr` 限额精准识别与阶梯冷却退避、`second-review` 全局文件全览与 240KB UTF-8 安全截断显式告警、`/triage` 防注入加固。
+- **v1.9.0**：**可靠投递与跨平台深度加固** —— 单写者 Leader 租约代际围栏（防脑裂）、紧急外发写闸门、幂等键 `PayloadHash` 冲突拦截、SHA-256 哈希链投递审计 WAL（UI/API/CLI 核验）、后台自动只读回读对账与会话尾部指纹找回无 ID 超时消息；Windows 原生 DPAPI 密钥库、Win32 JobObject 无黑窗进程树强杀、npm/WinGet/Scoop `.cmd/.exe` 自动寻路、无黑窗 `schtasks`、零依赖 WinForms 中文 GUI 安装向导、Inno Setup `.iss` 与 GitHub Actions 多平台发版 CI。
 - **v1.8.0**：**任务中途跨引擎自动续办（Task Handoff）**、**30MB 零 Persona 独立轻量引擎（Standalone Runner）**、首批 Windows 交叉编译与跨平台文件锁/磁盘水位/排空标记支持。
 - **v1.7.0**：跨进程 `flock` + 6 态 Outbox 发后回读核验、四合一早晚报（含云效只读整合 + 90m 补跑 + 28KB 二级压缩）、Codex 多账号池自动轮转、60 分钟防抖配额熔断、群聊增量归档投影 `localkb`、零 Persona 独立异构只读代码二审（`second-review`）。
 - **v1.6.0**：飞书多模态附件下载与合并转发自动展开、群聊 `@我` 拟稿确认开关、按联系人分语气预设与一键静音名单、手机端 `/cwd` `/new` `/history` 指令、控制台 SSE 实时推送流 + 在线脱敏日志查看器。
@@ -104,6 +112,7 @@ STUDIO_INBOX_DEBOUNCE_SEC=12 \
 
 - **连发防抖合并（`STUDIO_INBOX_DEBOUNCE_SEC=12`）**：同一私聊对方连续发多条消息时等待静默窗口后再合并拟稿（最长等待上限 45 秒防饿死）；若静默期内本人已回复则直接取消拟稿。
 - **本地脱敏风格自学习**：持续统计采纳率并在本人直接回复后对比「AI 原稿 vs 本人真实回复」，经 11 类隐私/凭证/线上变更/Prompt 注入过滤后写入本机 `~/.persona-lark-studio/style_memory.json`（权限 0600，绝不进仓库）。
-- **四级自动降级拟稿（`STUDIO_INBOX_DRAFTER=auto`）**：按 **Codex → Gemini (`agy`) → GLM (`claude -p`) → 本地 Qwen (`llama-completion` 离线兜底)** 顺序自动降级；全档位禁用工具调用与联网，上游明确输出 `SKIP` 时立即终止交由人工处理。
+- **四级自动降级拟稿（`STUDIO_INBOX_DRAFTER=auto`）**：按 **Codex（默认 `gpt-6.3-astra · medium`，支持 `STUDIO_INBOX_CODEX_EFFORT` 覆盖）→ Gemini（默认 `gemini-4-neon-medium · medium`）→ GLM (`claude -p`，自动注入 `CLAUDE_HOOK_JUDGE_MODE=true`) → 本地 Qwen (`llama-completion` 离线兜底)** 顺序自动降级；全档位禁用工具调用与联网，上游明确输出 `SKIP` 时立即终止交由人工处理。
+- **红线守卫智能直回（可选开启）**：私聊经硬红线门禁（必审老板/重要联系人名单、敏感/资金/权限/生产词、附件检查）+ 模型二次分级 `[AUTO]/[REVIEW]` 双向放行后可自动直回并发送纯文本回执；群聊 `@我` 支持按群关注/静音分层治理且永远坚持强确认不自动直发。
 - **外置只读取证插件**：默认探测 `~/.persona-lark-studio/hooks/evidence`（JSON stdin/stdout），零侵入接入内部工单/数据只读核验，示例见 `templates/evidence-hook.example.sh`。
 - **强确认底线**：确认发送仅以本人身份回复文字，不执行派活、审批或线上变更；本机 `inbox.json` 权限 0600，停止进程即停止监控。

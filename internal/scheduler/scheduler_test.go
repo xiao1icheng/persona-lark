@@ -12,12 +12,17 @@ import (
 )
 
 func TestSchedulerDailyDeduplicationAndWeeklyTrigger(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		loc = time.FixedZone("CST", 8*3600)
+	}
 	tmp := t.TempDir()
 	cfg := config.Default(tmp)
 	cfg.Triage.MorningTime = "09:00"
 	cfg.Triage.EveningTime = "20:00"
 	cfg.Triage.WeeklyDay = "Friday"
 	cfg.Backup.Schedule = "03:30"
+	cfg.Digest.Timezone = "Asia/Shanghai"
 
 	st, err := store.Open(filepath.Join(tmp, "state.json"))
 	if err != nil {
@@ -33,7 +38,7 @@ func TestSchedulerDailyDeduplicationAndWeeklyTrigger(t *testing.T) {
 	})
 
 	// Friday 09:00 ticked twice -> morning runs strictly once
-	friMorning := time.Date(2026, 12, 18, 9, 0, 10, 0, time.Local)
+	friMorning := time.Date(2026, 12, 18, 9, 0, 10, 0, loc)
 	s.nowFn = func() time.Time { return friMorning }
 	s.Tick(context.Background())
 	s.Tick(context.Background())
@@ -43,7 +48,7 @@ func TestSchedulerDailyDeduplicationAndWeeklyTrigger(t *testing.T) {
 	}
 
 	// Friday 20:00 -> triggers both evening and weekly digests once
-	friEvening := time.Date(2026, 12, 18, 20, 0, 5, 0, time.Local)
+	friEvening := time.Date(2026, 12, 18, 20, 0, 5, 0, loc)
 	s.nowFn = func() time.Time { return friEvening }
 	s.Tick(context.Background())
 	s.Tick(context.Background())
@@ -53,9 +58,9 @@ func TestSchedulerDailyDeduplicationAndWeeklyTrigger(t *testing.T) {
 	}
 
 	// Saturday 03:30 -> triggers PG backup once; 04:00 -> triggers CLI update once
-	s.nowFn = func() time.Time { return time.Date(2026, 12, 19, 3, 30, 0, 0, time.Local) }
+	s.nowFn = func() time.Time { return time.Date(2026, 12, 19, 3, 30, 0, 0, loc) }
 	s.Tick(context.Background())
-	s.nowFn = func() time.Time { return time.Date(2026, 12, 19, 4, 0, 0, 0, time.Local) }
+	s.nowFn = func() time.Time { return time.Date(2026, 12, 19, 4, 0, 0, 0, loc) }
 	s.Tick(context.Background())
 	time.Sleep(50 * time.Millisecond)
 	if bk.Load() != 1 || cli.Load() != 1 {
