@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -268,7 +269,7 @@ type page struct {
 	Open string `json:"open,omitempty"`
 }
 
-func (a *app) home(_ context.Context, r *ext.UIRequest) (*wire.View, error) {
+func (a *app) home(ctx context.Context, r *ext.UIRequest) (*wire.View, error) {
 	var s page
 	if err := r.DecodeState(&s); err != nil {
 		return nil, err
@@ -349,6 +350,7 @@ func (a *app) home(_ context.Context, r *ext.UIRequest) (*wire.View, error) {
 				Items: kbRows,
 			},
 			a.teamSection(cfg, met),
+			a.opsSection(ctx, r),
 		},
 	}
 
@@ -377,14 +379,195 @@ func (a *app) detail(r *ext.UIRequest, s page, cfg studioConfig) (*wire.View, er
 	return &wire.View{Title: "未找到", Sections: []wire.Section{{Items: []wire.Component{{Type: wire.ComponentEmpty, Title: "该知识源已移除"}}}}}, nil
 }
 
-func (a *app) homeAction(_ context.Context, r *ext.UIRequest) (*wire.ActionResult, error) {
+func (a *app) opsSection(ctx context.Context, r *ext.UIRequest) wire.Section {
+	var wgResp struct {
+		OK        bool `json:"ok"`
+		WriteGate struct {
+			Open   bool   `json:"open"`
+			Reason string `json:"reason"`
+		} `json:"write_gate"`
+		OutboxMetrics struct {
+			Pending int `json:"pending"`
+			Unknown int `json:"unknown"`
+			Dead    int `json:"dead"`
+		} `json:"outbox_metrics"`
+	}
+	wgOpen := true
+	wgOnline := a.callStudioAPI(ctx, http.MethodGet, "/api/outbox/write-gate", nil, &wgResp) == nil && wgResp.OK
+	if wgOnline {
+		wgOpen = wgResp.WriteGate.Open
+	}
+
+	items := []wire.Component{}
+	if wgOnline {
+		if r.UIVersion >= 6 {
+			sub := "开启：允许正常自动外发；关闭：立即冻结外发并后台只读回读对账"
+			if !wgOpen {
+				sub = "当前处于只读冻结态（原因：" + nonEmpty(wgResp.WriteGate.Reason, "手动冻结") + "）"
+			}
+			items = append(items, wire.Component{
+				Type:      wire.ComponentRow,
+				Key:       "sw_ops_write_gate",
+				Title:     "紧急外发写闸门（放行开关）",
+				Subtitle:  sub,
+				Icon:      "shield",
+				IconColor: rowIconColor(r, wire.ColorGreen),
+				Control: &wire.RowControl{
+					Kind:   wire.RowControlKindSwitch,
+					Name:   "ops_write_gate",
+					On:     wgOpen,
+					Action: wire.Action{ID: "ops_toggle_write_gate"},
+				},
+			})
+		} else {
+			lbl := "冻结紧急外发写闸门"
+			if !wgOpen {
+				lbl = "恢复外发写闸门"
+			}
+			items = append(items, wire.Component{Type: wire.ComponentButton, Title: lbl, Action: &wire.Action{ID: "ops_toggle_write_gate"}})
+		}
+	}
+	items = append(items,
+		wire.Component{
+			Type:     wire.ComponentRow,
+			Key:      "ops_kb_sync",
+			Title:    "立即同步飞书云端知识库",
+			Subtitle: "增量拉取 Wiki / Docx / Drive 并重建本地 BM25 索引",
+			Icon:     "refresh",
+			Action:   &wire.Action{ID: "ops_kb_sync"},
+		},
+		wire.Component{
+			Type:     wire.ComponentRow,
+			Key:      "ops_wal_verify",
+			Title:    "校验 SHA-256 投递审计链",
+			Subtitle: "离线核对全部外发 WAL 哈希链完整性，防篡改",
+			Icon:     "check",
+			Action:   &wire.Action{ID: "ops_wal_verify"},
+		},
+		wire.Component{
+			Type:     wire.ComponentRow,
+			Key:      "ops_doctor",
+			Title:    "运行 8 项系统健康体检",
+			Subtitle: "检查本机 CLI、双 Bot、队列与磁盘健康状态",
+			Icon:     "gauge",
+			Action:   &wire.Action{ID: "ops_doctor"},
+		},
+		wire.Component{
+			Type:     wire.ComponentRow,
+			Key:      "ops_digest_preview",
+			Title:    "立即生成今日早晚报摘要",
+			Subtitle: "只读汇总当前任务、待确认草稿与账号池水位（不外发）",
+			Icon:     "doc",
+			Action:   &wire.Action{ID: "ops_digest_preview"},
+		},
+	)
+	if wgOnline && (wgResp.OutboxMetrics.Pending > 0 || wgResp.OutboxMetrics.Unknown > 0 || wgResp.OutboxMetrics.Dead > 0) {
+		items = append(items, wire.Component{
+			Type:      wire.ComponentRow,
+			Key:       "ops_outbox_warn",
+			Title:     "Outbox 存在异常待处理消息",
+			Subtitle:  fmt.Sprintf("pending=%d · unknown=%d · dead=%d", wgResp.OutboxMetrics.Pending, wgResp.OutboxMetrics.Unknown, wgResp.OutboxMetrics.Dead),
+			Icon:      "warning",
+			IconColor: rowIconColor(r, wire.ColorAmber),
+			Badge:     &wire.Badge{Text: "需关注", Tone: wire.ToneCaution},
+		})
+	}
+	return wire.Section{
+		Title:  "运维自救与快捷操作",
+		Icon:   sectionIcon(r, "shield"),
+		Footer: "常用维护操作已直接收拢至此，无需切回独立控制台或终端。",
+		Items:  items,
+	}
+}
+
+func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult, error) {
 	var s page
 	_ = r.DecodeState(&s)
+	renderWithToast := func(toast string) (*wire.ActionResult, error) {
+		r.State = ext.EncodeState(s)
+		v, err := a.home(ctx, r)
+		if err != nil {
+			return nil, err
+		}
+		return &wire.ActionResult{Toast: toast, View: v}, nil
+	}
 	switch r.Action {
 	case "search":
 		s.Q, s.Open = strings.TrimSpace(r.Values["q"]), ""
 	case "back":
 		s.Open = ""
+	case "ops_toggle_write_gate":
+		var cur struct {
+			WriteGate struct {
+				Open bool `json:"open"`
+			} `json:"write_gate"`
+		}
+		_ = a.callStudioAPI(ctx, http.MethodGet, "/api/outbox/write-gate", nil, &cur)
+		wantOpen := switchTarget(r.Values, "ops_write_gate", !cur.WriteGate.Open)
+		var resp struct{ Message string `json:"message"` }
+		if err := a.callStudioAPI(ctx, http.MethodPost, "/api/outbox/write-gate", map[string]any{"open": wantOpen, "reason": "persona_sidebar_toggle"}, &resp); err != nil {
+			return renderWithToast("切换写闸门失败：" + err.Error())
+		}
+		return renderWithToast(nonEmpty(resp.Message, "已更新外发写闸门状态"))
+	case "ops_kb_sync":
+		var resp struct {
+			OK      bool   `json:"ok"`
+			Message string `json:"message"`
+			Synced  int    `json:"synced"`
+		}
+		if err := a.callStudioAPI(ctx, http.MethodPost, "/api/kb/sync", map[string]any{}, &resp); err != nil {
+			return renderWithToast("云端知识库同步失败：" + err.Error())
+		}
+		return renderWithToast(nonEmpty(resp.Message, fmt.Sprintf("云端知识库同步完成（共 %d 篇）", resp.Synced)))
+	case "ops_wal_verify":
+		var resp struct {
+			Verify struct {
+				Valid   bool `json:"valid"`
+				Checked int  `json:"checked"`
+				Files   int  `json:"files"`
+			} `json:"verify"`
+		}
+		if err := a.callStudioAPI(ctx, http.MethodGet, "/api/outbox/journal?verify=1&limit=1", nil, &resp); err != nil {
+			return renderWithToast("校验审计链失败：" + err.Error())
+		}
+		if resp.Verify.Valid {
+			return renderWithToast(fmt.Sprintf("SHA-256 审计链完整有效（核验 %d 条 / %d 个文件）", resp.Verify.Checked, resp.Verify.Files))
+		}
+		return renderWithToast("警告：审计链校验未通过，请立刻检查投递日志")
+	case "ops_doctor":
+		var resp struct {
+			OK     bool `json:"ok"`
+			Checks []struct {
+				Status string `json:"status"`
+			} `json:"checks"`
+		}
+		if err := a.callStudioAPI(ctx, http.MethodGet, "/api/doctor", nil, &resp); err != nil {
+			return renderWithToast("系统体检失败：" + err.Error())
+		}
+		passN, warnN, failN := 0, 0, 0
+		for _, c := range resp.Checks {
+			switch strings.ToLower(c.Status) {
+			case "ok", "pass":
+				passN++
+			case "warn", "warning":
+				warnN++
+			default:
+				failN++
+			}
+		}
+		return renderWithToast(fmt.Sprintf("系统体检完成：通过 %d · 警告 %d · 异常 %d", passN, warnN, failN))
+	case "ops_digest_preview":
+		var resp struct {
+			OK     bool `json:"ok"`
+			Result struct {
+				Title   string `json:"title"`
+				Summary string `json:"summary"`
+			} `json:"result"`
+		}
+		if err := a.callStudioAPI(ctx, http.MethodPost, "/api/digest", map[string]any{"action": "preview", "slot": "morning"}, &resp); err != nil {
+			return renderWithToast("生成早晚报预览失败：" + err.Error())
+		}
+		return renderWithToast(nonEmpty(clipRunes(resp.Result.Summary, 90), "已生成今日早晚报只读预览"))
 	}
 	r.State = ext.EncodeState(s)
 	return nil, nil
@@ -483,7 +666,7 @@ func (a *app) mcpNamespace(_ context.Context, method string, raw json.RawMessage
 			}
 		}
 		tcEnabled := cfg.TeamCollab != nil && cfg.TeamCollab.Enabled && cfg.TeamCollab.BaseAppToken != ""
-		text := fmt.Sprintf("飞书协同（lark-studio v2.1.2）状态：configured=%v, routing_mode=%s, pending_drafts=%d, vip_watch_enabled=%v, vip_pending=%d, group_at_me=%v, outbox_pending=%d, knowledge_sources=%d, cloud_kb_docs=%d, local_kb_chunks=%d, team_collab_enabled=%v, pending_decisions=%d, total_tasks=%d",
+		text := fmt.Sprintf("飞书协同（lark-studio v2.2.0）状态：configured=%v, routing_mode=%s, pending_drafts=%d, vip_watch_enabled=%v, vip_pending=%d, group_at_me=%v, outbox_pending=%d, knowledge_sources=%d, cloud_kb_docs=%d, local_kb_chunks=%d, team_collab_enabled=%v, pending_decisions=%d, total_tasks=%d",
 			configured, cfg.Models.Mode, met.PendingDrafts, met.VipWatchEnabled, met.VipPending, met.GroupAtMe, met.OutboxPending, len(cfg.Knowledge), met.CloudKBDocs, met.LocalKBChunks, tcEnabled, pending, len(st.Tasks))
 		return wire.MCPToolCallResult{Text: text}, nil
 

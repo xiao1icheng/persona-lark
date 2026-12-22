@@ -41,6 +41,8 @@ type Draft struct {
 	SnoozeUntil                                                           time.Time `json:",omitempty"`
 	TaskCreated                                                           string    `json:",omitempty"`
 	TierOffset                                                            int       `json:",omitempty"`
+	QuietDeferred                                                         bool      `json:",omitempty"`
+	DispatchedSession                                                     string    `json:",omitempty"`
 }
 type state struct {
 	Owner, Profile      string
@@ -67,6 +69,10 @@ type state struct {
 	VipFocusTopics      string               `json:",omitempty"` // optional comma-separated focus areas/modules
 	VipFolded           map[string]time.Time `json:",omitempty"` // message_id -> foldedAt (dedup P2 noise)
 	VipFoldedLog        []VipFoldedEntry     `json:",omitempty"` // recent P2 folded VIP messages (48h)
+	QuietHoursEnabled   bool                 `json:",omitempty"` // quiet hours: suppress non-P0 Lark cards
+	QuietStart          string               `json:",omitempty"` // HH:MM (default 22:30)
+	QuietEnd            string               `json:",omitempty"` // HH:MM (default 08:30)
+	QuietWeekends       bool                 `json:",omitempty"` // all-day quiet on Sat/Sun
 }
 type deferredChat struct {
 	msgID     string
@@ -1031,6 +1037,12 @@ func (m *Monitor) prepareAtWithVip(ctx context.Context, chat string, msgs []lark
 		for _, sid := range supersededIDs {
 			m.style.RecordSuperseded(sid)
 		}
+		if m.isQuietNowLocked(now) && !ShouldPenetrateQuietHours(d) {
+			d.QuietDeferred = true
+			d.Evidence = strings.TrimSpace(d.Evidence + "\n· 免打扰时段静默暂存（未弹飞书卡片，可在 Persona 待处理查看）")
+			m.data.Drafts[last.ID] = d
+			return m.save()
+		}
 		d.Card, err = m.alertClient(alertProf).PrivateCard(ctx, ownerID, "vip-"+d.Key, m.renderDraftCard(d, ""))
 		m.data.Drafts[last.ID] = d
 		if saveErr := m.save(); saveErr != nil {
@@ -1296,6 +1308,12 @@ func (m *Monitor) prepareAtWithVip(ctx context.Context, chat string, msgs []lark
 	for _, sid := range supersededIDs {
 		m.style.RecordSuperseded(sid)
 	}
+	if m.isQuietNowLocked(now) && !ShouldPenetrateQuietHours(d) {
+		d.QuietDeferred = true
+		d.Evidence = strings.TrimSpace(d.Evidence + "\n· 免打扰时段静默暂存（未弹飞书卡片，可在 Persona 待处理查看）")
+		m.data.Drafts[last.ID] = d
+		return m.save()
+	}
 	d.Card, err = m.cli.PrivateCard(ctx, m.data.Owner, "card-"+d.Key, cards.PrivateReply(displayName, preview, d.Reply, d.Key, cardStatus, d.Evidence))
 	m.data.Drafts[last.ID] = d
 	if saveErr := m.save(); saveErr != nil {
@@ -1532,8 +1550,14 @@ func (m *Monitor) Snapshot() any {
 	for i, j := 0, len(vipFoldedRecent)-1; i < j; i, j = i+1, j-1 {
 		vipFoldedRecent[i], vipFoldedRecent[j] = vipFoldedRecent[j], vipFoldedRecent[i]
 	}
+	quietEnabled, quietStart, quietEnd, quietWeekends := m.quietWindowLocked()
+	quietActiveNow := m.isQuietNowLocked(time.Now())
+	quietDeferredCount := 0
 	var list []Draft
 	for _, d := range m.data.Drafts {
+		if d.QuietDeferred && d.Status == "pending" {
+			quietDeferredCount++
+		}
 		list = append(list, d)
 	}
 	warning := m.warning
@@ -1562,6 +1586,12 @@ func (m *Monitor) Snapshot() any {
 		"vip_alert_bot_profile": vipAlertProfile,
 		"vip_focus_topics":      vipFocusTopics,
 		"vip_folded_recent":     vipFoldedRecent,
+		"quiet_hours_enabled":   quietEnabled,
+		"quiet_start":           quietStart,
+		"quiet_end":             quietEnd,
+		"quiet_weekends":        quietWeekends,
+		"quiet_active_now":      quietActiveNow,
+		"quiet_deferred_count":  quietDeferredCount,
 		"peer_tones":            m.style.PeerTonesMap(),
 		"todos":                 m.todos.ListOpen(),
 		"learning":              m.style.Summary(int(debounceWindow() / time.Second)),

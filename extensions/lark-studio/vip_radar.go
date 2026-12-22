@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,32 +23,36 @@ type vipRadarState struct {
 	OpenDraft  string `json:"open_draft,omitempty"`  // draft Key for detail view
 	OpenSender string `json:"open_sender,omitempty"` // sender_id for VIP detail/remove
 	OpenChat   string `json:"open_chat,omitempty"`   // kind:chat_id for muted/focus chat detail
+	ContactQ   string `json:"contact_q,omitempty"`   // VIP contact search keyword
+	ARContactQ string `json:"ar_contact_q,omitempty"` // Always-review contact search keyword
 }
 
 type studioDraft struct {
-	Key          string   `json:"Key"`
-	Chat         string   `json:"Chat"`
-	Source       string   `json:"Source"`
-	Name         string   `json:"Name"`
-	Preview      string   `json:"Preview"`
-	Reply        string   `json:"Reply"`
-	Card         string   `json:"Card"`
-	Status       string   `json:"Status"`
-	Evidence     string   `json:"Evidence"`
-	SenderID     string   `json:"SenderID"`
-	ChatType     string   `json:"ChatType"`
-	ChatName     string   `json:"ChatName"`
-	Attachments  []string `json:"Attachments"`
-	IsVipRadar   bool     `json:"IsVipRadar"`
-	VipPriority  string   `json:"VipPriority"`
-	VipSummary   string   `json:"VipSummary"`
-	VipCategory  string   `json:"VipCategory"`
-	UrgentDueAt  string   `json:"UrgentDueAt"`
-	UrgentSentAt string   `json:"UrgentSentAt"`
-	UrgentChan   string   `json:"UrgentChan"`
-	Created      string   `json:"Created"`
-	SnoozeUntil  string   `json:"SnoozeUntil"`
-	TaskCreated  string   `json:"TaskCreated"`
+	Key               string   `json:"Key"`
+	Chat              string   `json:"Chat"`
+	Source            string   `json:"Source"`
+	Name              string   `json:"Name"`
+	Preview           string   `json:"Preview"`
+	Reply             string   `json:"Reply"`
+	Card              string   `json:"Card"`
+	Status            string   `json:"Status"`
+	Evidence          string   `json:"Evidence"`
+	SenderID          string   `json:"SenderID"`
+	ChatType          string   `json:"ChatType"`
+	ChatName          string   `json:"ChatName"`
+	Attachments       []string `json:"Attachments"`
+	IsVipRadar        bool     `json:"IsVipRadar"`
+	VipPriority       string   `json:"VipPriority"`
+	VipSummary        string   `json:"VipSummary"`
+	VipCategory       string   `json:"VipCategory"`
+	UrgentDueAt       string   `json:"UrgentDueAt"`
+	UrgentSentAt      string   `json:"UrgentSentAt"`
+	UrgentChan        string   `json:"UrgentChan"`
+	Created           string   `json:"Created"`
+	SnoozeUntil       string   `json:"SnoozeUntil"`
+	TaskCreated       string   `json:"TaskCreated"`
+	QuietDeferred     bool     `json:"QuietDeferred"`
+	DispatchedSession string   `json:"DispatchedSession"`
 }
 
 type studioVipFolded struct {
@@ -94,6 +99,12 @@ type studioInboxResponse struct {
 	VipAlertBotProfile  string                    `json:"vip_alert_bot_profile"`
 	VipFocusTopics      string                    `json:"vip_focus_topics"`
 	VipFoldedRecent     []studioVipFolded         `json:"vip_folded_recent"`
+	QuietHoursEnabled   bool                      `json:"quiet_hours_enabled"`
+	QuietStart          string                    `json:"quiet_start"`
+	QuietEnd            string                    `json:"quiet_end"`
+	QuietWeekends       bool                      `json:"quiet_weekends"`
+	QuietActiveNow      bool                      `json:"quiet_active_now"`
+	QuietDeferredCount  int                       `json:"quiet_deferred_count"`
 	PeerTones           map[string]studioPeerTone `json:"peer_tones"`
 	Todos               []studioTodoItem          `json:"todos"`
 	Drafts              []studioDraft             `json:"drafts"`
@@ -111,6 +122,36 @@ type studioChatsResponse struct {
 		ChatID string `json:"chat_id"`
 		Name   string `json:"name"`
 	} `json:"chats"`
+}
+
+type studioContactsResponse struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error"`
+	Users []struct {
+		OpenID          string `json:"open_id"`
+		Name            string `json:"name"`
+		Department      string `json:"department"`
+		EnterpriseEmail string `json:"enterprise_email"`
+		HasChatted      bool   `json:"has_chatted"`
+		Source          string `json:"source"`
+	} `json:"users"`
+}
+
+type studioStylesResponse struct {
+	OK       bool `json:"ok"`
+	Examples []struct {
+		SourceID   string `json:"source_id"`
+		Incoming   string `json:"incoming"`
+		AIDraft    string `json:"ai_draft"`
+		OwnerReply string `json:"owner_reply"`
+		Outcome    string `json:"outcome"`
+		At         string `json:"at"`
+	} `json:"examples"`
+	CustomRules []string `json:"custom_rules"`
+	Summary     struct {
+		ExamplesCount   int     `json:"examples_count"`
+		AdoptionRatePct float64 `json:"adoption_rate_pct"`
+	} `json:"summary"`
 }
 
 func normalizeRadarTab(t string) string {
@@ -372,6 +413,23 @@ func (a *app) buildInboxListSections(r *ext.UIRequest, s vipRadarState, inb stud
 			Action: &wire.Action{ID: "switch_filter", Submit: true},
 		},
 	}
+	if inb.QuietActiveNow {
+		qStart := nonEmpty(inb.QuietStart, "22:30")
+		qEnd := nonEmpty(inb.QuietEnd, "08:30")
+		sub := fmt.Sprintf("时段 %s–%s · 普通消息静默暂存，仅老板 P0 与故障词穿透提醒", qStart, qEnd)
+		if inb.QuietDeferredCount > 0 {
+			sub += fmt.Sprintf("（已暂存 %d 条）", inb.QuietDeferredCount)
+		}
+		topItems = append(topItems, wire.Component{
+			Type:      wire.ComponentRow,
+			Key:       "inbox_quiet_banner",
+			Title:     "免打扰时段生效中",
+			Subtitle:  sub,
+			Icon:      "moon",
+			IconColor: rowIconColor(r, wire.ColorIndigo),
+			Badge:     &wire.Badge{Text: "免打扰", Tone: wire.ToneNeutral},
+		})
+	}
 	if strings.TrimSpace(inb.Warning) != "" {
 		topItems = append(topItems, wire.Component{
 			Type:      wire.ComponentRow,
@@ -420,6 +478,12 @@ func (a *app) buildInboxListSections(r *ext.UIRequest, s vipRadarState, inb stud
 		subParts := []string{clipRunes(bodyLine, 72)}
 		if len(d.Attachments) > 0 {
 			subParts = append(subParts, "含"+strings.Join(d.Attachments, "/"))
+		}
+		if d.QuietDeferred && d.Card == "" {
+			subParts = append(subParts, "免打扰暂存")
+		}
+		if d.DispatchedSession != "" {
+			subParts = append(subParts, "已转排查")
 		}
 		if t := shortClock(d.Created); t != "" {
 			subParts = append(subParts, t)
@@ -598,6 +662,9 @@ func (a *app) vipDraftDetailView(r *ext.UIRequest, s vipRadarState, inb studioIn
 	if target.TaskCreated != "" {
 		facts = append(facts, wire.Fact{Label: "待办", Value: "已创建", Icon: "check"})
 	}
+	if target.DispatchedSession != "" {
+		facts = append(facts, wire.Fact{Label: "总管排查", Value: "会话 " + clipRunes(target.DispatchedSession, 24), Icon: "robot"})
+	}
 
 	displayName := nonEmpty(target.Name, nonEmpty(target.ChatName, "未知会话"))
 	headItems := []wire.Component{}
@@ -688,6 +755,15 @@ func (a *app) vipDraftDetailView(r *ext.UIRequest, s vipRadarState, inb studioIn
 		})
 
 		moreItems := []wire.Component{
+			{
+				Type:      wire.ComponentRow,
+				Key:       "act_dispatch_persona",
+				Title:     "转 Persona 总管开工排查",
+				Subtitle:  "带原话、摘要与附件自动拉起新会话，先只读定位根因再汇报",
+				Icon:      "robot",
+				IconColor: rowIconColor(r, wire.ColorBlue),
+				Action:    &wire.Action{ID: "draft_dispatch_persona", Confirm: "将此条消息的原话与摘要发给 Persona 总管新建会话排查？"},
+			},
 			{
 				Type:     wire.ComponentRow,
 				Key:      "act_redraft_alt",
@@ -953,13 +1029,56 @@ func (a *app) buildVipConfigSections(ctx context.Context, r *ext.UIRequest, s vi
 		wire.Component{
 			Type:        wire.ComponentField,
 			Name:        "new_vip_sender",
-			Label:       "新增重点关注人",
+			Label:       "新增重点关注人（按姓名/邮箱搜通讯录，或直填 ou_...）",
 			Kind:        wire.FieldKindText,
-			Placeholder: "输入 ou_ 开头的 open_id 或已知联系人姓名",
+			Value:       clipRunes(s.ContactQ, 80),
+			Placeholder: "输入姓名/邮箱后点「搜通讯录」，或填 ou_... 点「直接添加」",
 		},
-		wire.Component{Type: wire.ComponentButton, Title: "添加盯梢", Action: &wire.Action{ID: "add_vip_sender", Submit: true}},
+		wire.Component{Type: wire.ComponentButton, Title: "搜通讯录选人", Action: &wire.Action{ID: "search_vip_contact", Submit: true}},
+		wire.Component{Type: wire.ComponentButton, Title: "直接添加盯梢", Action: &wire.Action{ID: "add_vip_sender", Submit: true}},
 		wire.Component{Type: wire.ComponentButton, Title: "从必审名单一键同步", Action: &wire.Action{ID: "sync_vip_always_review"}},
 	)
+	if strings.TrimSpace(s.ContactQ) != "" {
+		var cResp studioContactsResponse
+		_ = a.callStudioAPI(ctx, http.MethodGet, "/api/inbox/contacts?q="+url.QueryEscape(s.ContactQ), nil, &cResp)
+		addedCand := 0
+		for i, u := range cResp.Users {
+			if i >= 8 || !strings.HasPrefix(u.OpenID, "ou_") {
+				continue
+			}
+			if _, exists := inb.VipWatchSenders[u.OpenID]; exists {
+				continue
+			}
+			addedCand++
+			subParts := []string{maskOpenID(u.OpenID)}
+			if u.Department != "" {
+				subParts = append(subParts, clipRunes(u.Department, 32))
+			} else if u.EnterpriseEmail != "" {
+				subParts = append(subParts, clipRunes(u.EnterpriseEmail, 36))
+			}
+			badge := &wire.Badge{Text: "点击加入", Tone: wire.TonePositive}
+			if u.HasChatted {
+				badge = &wire.Badge{Text: "聊过 · 加入", Tone: wire.TonePositive}
+			}
+			uname := nonEmpty(u.Name, maskOpenID(u.OpenID))
+			senderItems = append(senderItems, wire.Component{
+				Type:     wire.ComponentRow,
+				Key:      "vip_pick:" + u.OpenID,
+				Title:    uname,
+				Subtitle: strings.Join(subParts, " · "),
+				Avatar:   initialsAvatar(uname),
+				Badge:    badge,
+				Action:   &wire.Action{ID: "pick_vip_sender:" + u.OpenID + "|" + clipRunes(uname, 40)},
+			})
+		}
+		if addedCand == 0 {
+			senderItems = append(senderItems, wire.Component{
+				Type:  wire.ComponentText,
+				Style: wire.TextStyleSecondary,
+				Text:  fmt.Sprintf("未找到可添加的「%s」候选人（或已在盯梢名单中）。", s.ContactQ),
+			})
+		}
+	}
 	sections = append(sections, wire.Section{Title: fmt.Sprintf("重点盯梢名单（%d 人）", len(senderKeys)), Icon: sectionIcon(r, "person"), Items: senderItems})
 
 	// 3. Excluded group chats (with live Lark group picker!)
@@ -1194,9 +1313,183 @@ func (a *app) buildRulesSections(ctx context.Context, r *ext.UIRequest, s vipRad
 		arItems = append(arItems, row)
 	}
 	arItems = append(arItems,
-		wire.Component{Type: wire.ComponentField, Name: "new_ar_sender", Label: "新增必审联系人（绝不自动直回）", Kind: wire.FieldKindText, Placeholder: "输入姓名或 ou_..."},
-		wire.Component{Type: wire.ComponentButton, Title: "添加必审", Action: &wire.Action{ID: "add_ar_sender", Submit: true}},
+		wire.Component{
+			Type:        wire.ComponentField,
+			Name:        "new_ar_sender",
+			Label:       "新增必审联系人（搜姓名/邮箱或填 ou_...）",
+			Kind:        wire.FieldKindText,
+			Value:       clipRunes(s.ARContactQ, 80),
+			Placeholder: "输入姓名/邮箱点「搜通讯录」，或直填 ou_...",
+		},
+		wire.Component{Type: wire.ComponentButton, Title: "搜通讯录选必审", Action: &wire.Action{ID: "search_ar_contact", Submit: true}},
+		wire.Component{Type: wire.ComponentButton, Title: "直接添加必审", Action: &wire.Action{ID: "add_ar_sender", Submit: true}},
 	)
+	if strings.TrimSpace(s.ARContactQ) != "" {
+		var cResp studioContactsResponse
+		_ = a.callStudioAPI(ctx, http.MethodGet, "/api/inbox/contacts?q="+url.QueryEscape(s.ARContactQ), nil, &cResp)
+		addedAR := 0
+		for i, u := range cResp.Users {
+			if i >= 6 || !strings.HasPrefix(u.OpenID, "ou_") {
+				continue
+			}
+			if _, exists := inb.AlwaysReviewSenders[u.OpenID]; exists {
+				continue
+			}
+			addedAR++
+			uname := nonEmpty(u.Name, maskOpenID(u.OpenID))
+			sub := maskOpenID(u.OpenID)
+			if u.Department != "" {
+				sub += " · " + clipRunes(u.Department, 30)
+			}
+			arItems = append(arItems, wire.Component{
+				Type:     wire.ComponentRow,
+				Key:      "ar_pick:" + u.OpenID,
+				Title:    uname,
+				Subtitle: sub,
+				Avatar:   initialsAvatar(uname),
+				Badge:    &wire.Badge{Text: "加入必审", Tone: wire.ToneCaution},
+				Action:   &wire.Action{ID: "pick_ar_sender:" + u.OpenID + "|" + clipRunes(uname, 40)},
+			})
+		}
+		if addedAR == 0 {
+			arItems = append(arItems, wire.Component{
+				Type:  wire.ComponentText,
+				Style: wire.TextStyleSecondary,
+				Text:  fmt.Sprintf("未找到可添加的「%s」必审候选人。", s.ARContactQ),
+			})
+		}
+	}
+
+	// Quiet Hours section (only P0 VIP & critical incidents penetrate!)
+	qStart := nonEmpty(inb.QuietStart, "22:30")
+	qEnd := nonEmpty(inb.QuietEnd, "08:30")
+	timeKind := wire.FieldKindText
+	if r.UIVersion >= 6 {
+		timeKind = wire.FieldKindTime
+	}
+	var quietItems []wire.Component
+	if r.UIVersion >= 6 {
+		quietItems = append(quietItems,
+			wire.Component{
+				Type:     wire.ComponentRow,
+				Key:      "sw_quiet_enabled",
+				Title:    "开启夜间 / 休息免打扰",
+				Subtitle: "时段内普通消息静默暂存不弹飞书卡，仅老板 P0 与故障词穿透",
+				Icon:     "moon",
+				Control: &wire.RowControl{
+					Kind:   wire.RowControlKindSwitch,
+					Name:   "quiet_enabled",
+					On:     inb.QuietHoursEnabled,
+					Action: wire.Action{ID: "toggle_quiet_enabled"},
+				},
+			},
+			wire.Component{
+				Type:     wire.ComponentRow,
+				Key:      "sw_quiet_weekends",
+				Title:    "周末全天免打扰",
+				Subtitle: "周六/周日全天静默普通消息（仍保留老板 P0 穿透）",
+				Icon:     "calendar",
+				Control: &wire.RowControl{
+					Kind:   wire.RowControlKindSwitch,
+					Name:   "quiet_weekends",
+					On:     inb.QuietWeekends,
+					Action: wire.Action{ID: "toggle_quiet_weekends"},
+				},
+			},
+		)
+	} else {
+		qlbl := "开启免打扰时段"
+		if inb.QuietHoursEnabled {
+			qlbl = "关闭免打扰时段"
+		}
+		quietItems = append(quietItems, wire.Component{Type: wire.ComponentButton, Title: qlbl, Action: &wire.Action{ID: "toggle_quiet_enabled"}})
+	}
+	quietItems = append(quietItems,
+		wire.Component{Type: wire.ComponentField, Name: "quiet_start", Label: "免打扰开始时间（24 小时制）", Kind: timeKind, Value: qStart, Placeholder: "22:30"},
+		wire.Component{Type: wire.ComponentField, Name: "quiet_end", Label: "免打扰结束时间（24 小时制）", Kind: timeKind, Value: qEnd, Placeholder: "08:30"},
+		wire.Component{Type: wire.ComponentButton, Title: "保存免打扰时段", Action: &wire.Action{ID: "save_quiet_hours", Submit: true}},
+	)
+
+	// Local Style Self-Learning Manager (collapsible on v18!)
+	var stylesResp studioStylesResponse
+	_ = a.callStudioAPI(ctx, http.MethodGet, "/api/inbox/styles", nil, &stylesResp)
+	styleItems := []wire.Component{}
+	for idx, rule := range stylesResp.CustomRules {
+		row := wire.Component{
+			Type:     wire.ComponentRow,
+			Key:      fmt.Sprintf("style_rule:%d", idx),
+			Title:    nonEmpty(rule, "自定义规则"),
+			Subtitle: "永久生效的自定义回复语气规则",
+			Icon:     "tag",
+			Badge:    &wire.Badge{Text: "自定义规则", Tone: wire.TonePositive},
+			Action:   &wire.Action{ID: fmt.Sprintf("delete_style_rule:%d", idx), Confirm: "确认删除该条风格规则？"},
+		}
+		styleItems = append(styleItems, row)
+	}
+	for i, ex := range stylesResp.Examples {
+		if i >= 12 {
+			break
+		}
+		title := clipRunes(nonEmpty(ex.OwnerReply, "(空)"), 56)
+		sub := "对方：" + clipRunes(nonEmpty(ex.Incoming, "…"), 42)
+		if ex.AIDraft != "" {
+			sub += " · 原稿：" + clipRunes(ex.AIDraft, 36)
+		}
+		row := wire.Component{
+			Type:     wire.ComponentRow,
+			Key:      "style_ex:" + nonEmpty(ex.SourceID, strconv.Itoa(i)),
+			Title:    title,
+			Subtitle: sub,
+			Icon:     "edit",
+			Badge:    &wire.Badge{Text: "学习样本", Tone: wire.ToneNeutral},
+			Action:   &wire.Action{ID: "delete_style_example:" + ex.SourceID, Confirm: "删除这条风格样本后，后续拟稿不再参考它，确认删除？"},
+		}
+		if r.UIVersion >= 6 && ex.SourceID != "" {
+			row.Actions = []wire.RowAction{{
+				Title:  "删除坏样本",
+				Role:   wire.ButtonRoleDestructive,
+				Swipe:  true,
+				Action: wire.Action{ID: "delete_style_example:" + ex.SourceID, Confirm: "确认删除这条风格样本？"},
+			}}
+		}
+		styleItems = append(styleItems, row)
+	}
+	if len(stylesResp.Examples) == 0 && len(stylesResp.CustomRules) == 0 {
+		styleItems = append(styleItems, wire.Component{
+			Type:     wire.ComponentEmpty,
+			Title:    "暂无已学习的风格样本",
+			Subtitle: "当你在卡片或此处微调回复并发送后，系统会自动脱敏学习你的语气习惯。",
+			Icon:     "edit",
+		})
+	}
+	styleItems = append(styleItems,
+		wire.Component{
+			Type:        wire.ComponentField,
+			Name:        "new_style_rule",
+			Label:       "新增自定义回复风格规则（最多 6 条）",
+			Kind:        wire.FieldKindText,
+			Placeholder: "例如：回复不超过两句话，少用感叹号，直接给结论",
+		},
+		wire.Component{Type: wire.ComponentButton, Title: "添加风格规则", Action: &wire.Action{ID: "add_style_rule", Submit: true}},
+	)
+	if len(stylesResp.Examples) > 0 {
+		styleItems = append(styleItems, wire.Component{
+			Type:   wire.ComponentButton,
+			Title:  "清空全部学习样本",
+			Role:   wire.ButtonRoleDestructive,
+			Action: &wire.Action{ID: "clear_style_examples", Confirm: "确认清空全部本地风格学习样本（自定义规则保留）？"},
+		})
+	}
+	styleSec := wire.Section{
+		Title:  fmt.Sprintf("本地风格自学习（%d 样本 · %d 规则）", len(stylesResp.Examples), len(stylesResp.CustomRules)),
+		Icon:   sectionIcon(r, "edit"),
+		Footer: fmt.Sprintf("当前综合采纳率 %.1f%%；点击或左滑任意学歪的样本即可删除。", stylesResp.Summary.AdoptionRatePct),
+		Items:  styleItems,
+	}
+	if r.UIVersion >= 18 {
+		styleSec.Collapsible = wire.SectionFoldFlagTrue
+		styleSec.Collapsed = wire.SectionFoldFlagTrue
+	}
 
 	swSec := wire.Section{Title: "开关与自动化规则", Icon: sectionIcon(r, "settings"), Items: swItems}
 	if r.UIVersion >= 8 {
@@ -1204,9 +1497,11 @@ func (a *app) buildRulesSections(ctx context.Context, r *ext.UIRequest, s vipRad
 	}
 	return []wire.Section{
 		swSec,
+		{Title: "免打扰时段（Quiet Hours）", Icon: sectionIcon(r, "moon"), Footer: "跨午夜（如 22:30 → 08:30）自动生效；仅老板 P0 与生产异常词穿透提醒。", Items: quietItems},
 		{Title: "群纯确认策略", Icon: sectionIcon(r, "check"), Items: ackItems},
 		{Title: "核心群与静音群", Icon: sectionIcon(r, "chat"), Items: groupItems},
 		{Title: fmt.Sprintf("必审联系人保护名单（%d 人）", len(arKeys)), Icon: sectionIcon(r, "lock"), Items: arItems},
+		styleSec,
 	}
 }
 
@@ -1693,6 +1988,122 @@ func (a *app) vipRadarAction(ctx context.Context, r *ext.UIRequest) (*wire.Actio
 			return renderToast("添加失败：" + err.Error())
 		}
 		return renderToast(msg)
+
+	case r.Action == "draft_dispatch_persona":
+		var resp struct {
+			OK        bool   `json:"ok"`
+			SessionID string `json:"session_id"`
+			Status    string `json:"status"`
+			Error     string `json:"error"`
+		}
+		if err := a.callStudioAPI(ctx, http.MethodPost, "/api/inbox/dispatch", map[string]any{"key": s.OpenDraft}, &resp); err != nil {
+			return renderToast("转交总管失败：" + err.Error())
+		}
+		return renderToast(nonEmpty(resp.Status, "已转交 Persona 总管开工排查"))
+
+	case r.Action == "search_vip_contact":
+		q := strings.TrimSpace(r.Values["new_vip_sender"])
+		if q == "" {
+			return renderToast("请先输入要搜索的联系人姓名或邮箱")
+		}
+		s.ContactQ = q
+		return renderToast("正在展示「" + q + "」的通讯录候选")
+
+	case strings.HasPrefix(r.Action, "pick_vip_sender:"):
+		raw := strings.TrimPrefix(r.Action, "pick_vip_sender:")
+		sid, sname, _ := strings.Cut(raw, "|")
+		msg, err := postPref(map[string]any{"action": "vip_watch_sender", "sender_id": strings.TrimSpace(sid), "name": strings.TrimSpace(sname)})
+		if err != nil {
+			return renderToast("加入盯梢失败：" + err.Error())
+		}
+		s.ContactQ = ""
+		return renderToast(msg)
+
+	case r.Action == "search_ar_contact":
+		q := strings.TrimSpace(r.Values["new_ar_sender"])
+		if q == "" {
+			return renderToast("请先输入要搜索的联系人姓名或邮箱")
+		}
+		s.ARContactQ = q
+		return renderToast("正在展示「" + q + "」的通讯录候选")
+
+	case strings.HasPrefix(r.Action, "pick_ar_sender:"):
+		raw := strings.TrimPrefix(r.Action, "pick_ar_sender:")
+		sid, sname, _ := strings.Cut(raw, "|")
+		msg, err := postPref(map[string]any{"action": "always_review_sender", "sender_id": strings.TrimSpace(sid), "name": strings.TrimSpace(sname)})
+		if err != nil {
+			return renderToast("加入必审失败：" + err.Error())
+		}
+		s.ARContactQ = ""
+		return renderToast(msg)
+
+	case r.Action == "toggle_quiet_enabled", r.Action == "toggle_quiet_weekends", r.Action == "save_quiet_hours":
+		inb, err := loadLive()
+		if err != nil {
+			return renderToast("读取免打扰状态失败：" + err.Error())
+		}
+		enabled := inb.QuietHoursEnabled
+		weekends := inb.QuietWeekends
+		startStr := nonEmpty(inb.QuietStart, "22:30")
+		endStr := nonEmpty(inb.QuietEnd, "08:30")
+		switch r.Action {
+		case "toggle_quiet_enabled":
+			enabled = switchTarget(r.Values, "quiet_enabled", !inb.QuietHoursEnabled)
+		case "toggle_quiet_weekends":
+			weekends = switchTarget(r.Values, "quiet_weekends", !inb.QuietWeekends)
+		case "save_quiet_hours":
+			if v := strings.TrimSpace(r.Values["quiet_start"]); v != "" {
+				startStr = v
+			}
+			if v := strings.TrimSpace(r.Values["quiet_end"]); v != "" {
+				endStr = v
+			}
+		}
+		msg, err := postPref(map[string]any{
+			"action":   "quiet_hours",
+			"enabled":  enabled,
+			"start":    startStr,
+			"end":      endStr,
+			"weekends": weekends,
+		})
+		if err != nil {
+			return renderToast("保存免打扰失败：" + err.Error())
+		}
+		return renderToast(msg)
+
+	case strings.HasPrefix(r.Action, "delete_style_example:"):
+		sid := strings.TrimPrefix(r.Action, "delete_style_example:")
+		var resp struct{ Status string `json:"status"` }
+		if err := a.callStudioAPI(ctx, http.MethodPost, "/api/inbox/styles", map[string]any{"action": "delete_example", "source_id": sid}, &resp); err != nil {
+			return renderToast("删除样本失败：" + err.Error())
+		}
+		return renderToast(nonEmpty(resp.Status, "已删除风格样本"))
+
+	case r.Action == "clear_style_examples":
+		var resp struct{ Status string `json:"status"` }
+		if err := a.callStudioAPI(ctx, http.MethodPost, "/api/inbox/styles", map[string]any{"action": "clear_examples"}, &resp); err != nil {
+			return renderToast("清空样本失败：" + err.Error())
+		}
+		return renderToast(nonEmpty(resp.Status, "已清空全部学习样本"))
+
+	case r.Action == "add_style_rule":
+		rule := strings.TrimSpace(r.Values["new_style_rule"])
+		if rule == "" {
+			return renderToast("请输入自定义风格规则")
+		}
+		var resp struct{ Status string `json:"status"` }
+		if err := a.callStudioAPI(ctx, http.MethodPost, "/api/inbox/styles", map[string]any{"action": "add_rule", "rule": rule}, &resp); err != nil {
+			return renderToast("添加规则失败：" + err.Error())
+		}
+		return renderToast(nonEmpty(resp.Status, "已添加自定义风格规则"))
+
+	case strings.HasPrefix(r.Action, "delete_style_rule:"):
+		idx, _ := strconv.Atoi(strings.TrimPrefix(r.Action, "delete_style_rule:"))
+		var resp struct{ Status string `json:"status"` }
+		if err := a.callStudioAPI(ctx, http.MethodPost, "/api/inbox/styles", map[string]any{"action": "delete_rule", "index": idx}, &resp); err != nil {
+			return renderToast("删除规则失败：" + err.Error())
+		}
+		return renderToast(nonEmpty(resp.Status, "已删除风格规则"))
 
 	case strings.HasPrefix(r.Action, "remove_ar_sender:"):
 		sid := strings.TrimPrefix(r.Action, "remove_ar_sender:")

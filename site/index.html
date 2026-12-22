@@ -1229,9 +1229,9 @@ code {
             </p>
           </div>
           <div class="facts">
-            <span><b>0 侵入</b> 群友完全无感</span>
-            <span><b>自动加急</b> 5/10/15/30m 可调</span>
-            <span><b>群范围</b> 默认全群 + 一键屏蔽闲聊群</span>
+            <span><b>0 侵入</b> 群友无感 · 同群已解自动消警</span>
+            <span><b>闭环行动</b> 通讯录搜人 · 一键转总管排查</span>
+            <span><b>免打扰穿透</b> 夜间/周末仅 P0 与故障提醒</span>
           </div>
         </article>
 
@@ -1336,7 +1336,7 @@ code {
           <div class="eyebrow"><span class="eyebrow-bar"></span> 02 / Persona 原生界面实景</div>
           <h2>不用单开网页，直接融进 Persona 侧边栏与手机 App</h2>
         </div>
-        <p class="sec-note">点击左侧导航或顶部页签，直接体验真实扩展 <code>飞书协同 v2.1.2</code> 的交互结构：处理消息、改老板雷达、管多账号池全部原生渲染。</p>
+        <p class="sec-note">点击左侧导航或顶部页签，直接体验真实扩展 <code>飞书协同 v2.2.0</code> 的交互结构：老板雷达、通讯录搜人、转总管排查、免打扰、风格管理与运维自救全部原生渲染。</p>
       </div>
 
       <div class="pui-shell">
@@ -1486,7 +1486,7 @@ code {
           <div class="eyebrow"><span class="eyebrow-bar"></span> 05 / 下载与安装</div>
           <h2>选你的系统，验证校验和即刻上手</h2>
         </div>
-        <p class="sec-note">Release 安装包为已签发校验版本 <code>v2.0.2</code>；想体验最新老板全群雷达、Persona 原生「飞书协同」侧边栏扩展（v2.1.2）与四模型号池，可直接切到「源码编译 main」或「Persona 侧边栏扩展」。</p>
+        <p class="sec-note">Release 安装包为已签发校验版本 <code>v2.0.2</code>；想体验最新老板全群雷达、Persona 原生「飞书协同」侧边栏扩展（v2.2.0）与四模型号池，可直接切到「源码编译 main」或「Persona 侧边栏扩展」。</p>
       </div>
 
       <div class="dock">
@@ -1699,7 +1699,7 @@ function renderStage() {
   }
 
   if (activeStage === 'sidebar') {
-    sid.textContent = 'ext 2.1.2';
+    sid.textContent = 'ext 2.2.0';
     const counts = { gemini: 2 + (sidebarMode === 'gemini' ? sidebarExtra : 0), codex: 2 + (sidebarMode === 'codex' ? sidebarExtra : 0), claude: 1 + (sidebarMode === 'claude' ? sidebarExtra : 0), glm: 1 + (sidebarMode === 'glm' ? sidebarExtra : 0) };
     const hint = sidebarExtra > 0
       ? `<div><span class="ok">[DONE]</span> 已自动创建 <code>backup${sidebarExtra + 1}</code> 并完成授权入池（无需手敲任何终端命令）。</div>`
@@ -2001,16 +2001,16 @@ const PLATS = {
     sha: 'SHA-256: eda425d8647bf3ce937527f8f74d452a6c894656a7d25949dcb24dca3831db0f'
   },
   ext: {
-    title: 'Persona 官方侧边栏扩展「飞书协同」v2.1.2（extensions/lark-studio）',
-    sub: '在 Persona 左边栏新增「消息与老板雷达」（原生 Switch 开关、单一发送按钮、真实飞书群下拉筛选）、「多模型账号池」与「飞书桥接与知识库」；通过 personad extension test 官检',
+    title: 'Persona 官方侧边栏扩展「飞书协同」v2.2.0（extensions/lark-studio）',
+    sub: '在 Persona 左边栏新增「消息与老板雷达」（自动消警、通讯录搜人、一键转总管、免打扰与风格样本管理）、「多模型账号池」与「飞书桥接与知识库」（含一键运维自救）；通过 personad extension test 官检',
     href: `${REPO}/tree/main/extensions/lark-studio`,
     btn: '查看扩展目录',
     cmd: 'cd extensions/lark-studio && go build -o bin/lark-studio-darwin-arm64 . && ~/.persona/bin/personad extension install dir:$(pwd) --yes',
     sha: '纯本地运行 · 不修改 Persona 本体 · Persona 升级零冲突'
   },
   source: {
-    title: '从 main 分支直接编译最新版（含老板全群雷达 + 四模型自动切号 + Persona 侧边栏「飞书协同」）',
-    sub: '纯 Go 标准库零外部依赖，10 秒编译完成；完整包含老板全群需求不满雷达、Persona 原生「飞书协同」v2.1.2 扩展与四平台多账号号池',
+    title: '从 main 分支直接编译最新版（含老板全群雷达 + 免打扰 + 四模型切号 + Persona「飞书协同」v2.2.0）',
+    sub: '纯 Go 标准库零外部依赖，10 秒编译完成；完整包含老板全群雷达自动消警、通讯录搜人、免打扰时段、风格样本管理与四平台多账号号池',
     href: REPO,
     btn: '前往 GitHub main',
     cmd: `git clone ${REPO}.git && cd persona-lark && CGO_ENABLED=0 go build -trimpath -o persona-lark ./cmd/persona-lark-studio`,

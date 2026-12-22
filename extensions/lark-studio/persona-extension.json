@@ -2,8 +2,8 @@
   "manifest_version": 1,
   "id": "lark-studio",
   "name": "飞书协同",
-  "version": "2.1.2",
-  "description": "在 Persona App 与 Web 侧边栏直接处理飞书私聊/群@我与老板全群需求不满雷达（原生 Switch 开关与名单管理）、管理四模型多账号自动切号池，查看 Lark 双 Bot 桥接状态、A2A 团队协同黑板与云端/本地知识库。",
+  "version": "2.2.0",
+  "description": "在 Persona App 与 Web 侧边栏直接处理飞书私聊/群@我与老板全群需求不满雷达（含自动消警、通讯录搜人、一键转总管排查、免打扰时段与风格样本管理）、管理四模型多账号自动切号池，查看双 Bot 桥接、云端/本地知识库与一键运维自救。",
   "engines": {
     "extension_protocol": 1,
     "plugin_protocol": 1

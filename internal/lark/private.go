@@ -202,6 +202,74 @@ func (c *CLIClient) RecentFor(ctx context.Context, chat, chatType string) ([]Pri
 	return c.RecentN(ctx, chat, 24)
 }
 
+// UserSearchHit represents one user returned by `lark-cli contact +search-user --as user`
+// or resolved from local known inbox contacts.
+type UserSearchHit struct {
+	OpenID          string `json:"open_id"`
+	Name            string `json:"name"`
+	Department      string `json:"department,omitempty"`
+	EnterpriseEmail string `json:"enterprise_email,omitempty"`
+	HasChatted      bool   `json:"has_chatted,omitempty"`
+	Source          string `json:"source,omitempty"` // lark | local
+}
+
+// SearchUsers searches tenant/contact users by keyword using user identity (`contact +search-user`).
+func (c *CLIClient) SearchUsers(ctx context.Context, query string, pageSize int) ([]UserSearchHit, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, errors.New("缺少搜索关键词")
+	}
+	if len([]rune(q)) > 50 {
+		q = string([]rune(q)[:50])
+	}
+	if pageSize <= 0 {
+		pageSize = 12
+	}
+	if pageSize > 30 {
+		pageSize = 30
+	}
+	r, err := c.runJSON(ctx, "", "contact", "+search-user", "--as", "user", "--query", q, "--page-size", strconv.Itoa(pageSize))
+	if err != nil {
+		return nil, err
+	}
+	data, _ := r["data"].(map[string]any)
+	raw, _ := json.Marshal(data["users"])
+	var rows []struct {
+		OpenID          string `json:"open_id"`
+		LocalizedName   string `json:"localized_name"`
+		Name            string `json:"name"`
+		Department      string `json:"department"`
+		EnterpriseEmail string `json:"enterprise_email"`
+		HasChatted      bool   `json:"has_chatted"`
+	}
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return nil, err
+	}
+	out := make([]UserSearchHit, 0, len(rows))
+	for _, u := range rows {
+		oid := strings.TrimSpace(u.OpenID)
+		if !strings.HasPrefix(oid, "ou_") {
+			continue
+		}
+		name := strings.TrimSpace(u.LocalizedName)
+		if name == "" {
+			name = strings.TrimSpace(u.Name)
+		}
+		if name == "" {
+			name = oid
+		}
+		out = append(out, UserSearchHit{
+			OpenID:          oid,
+			Name:            name,
+			Department:      strings.TrimSpace(u.Department),
+			EnterpriseEmail: strings.TrimSpace(u.EnterpriseEmail),
+			HasChatted:      u.HasChatted,
+			Source:          "lark",
+		})
+	}
+	return out, nil
+}
+
 // ListUserGroups lists group chats the authorized user belongs to (up to pageSize, max 100).
 func (c *CLIClient) ListUserGroups(ctx context.Context, pageSize int) ([]ChatItem, error) {
 	if pageSize <= 0 {

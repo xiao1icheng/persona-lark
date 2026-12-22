@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -71,6 +72,12 @@ var (
 	vipDissatisfactionRe = regexp.MustCompile(`(?i)不满意|不太满意|不行|不对|不对劲|有问题|太慢|很慢|好慢|卡顿|太卡|太绕|太复杂|麻烦|不好用|难用|体验差|体验不好|怪怪的|奇怪|乱了|错位|没生效|不生效|还是旧的|还是这样|没改|漏了|缺了|少了|多了|不一致|不一样|不符合|报错|失败|异常|打不开|点不动|看不到|显示错|显示不对|乱码|别扭|逻辑不对|算错了|不准|有偏差|返工|重做|重改|再改|改回去|调一下|优化一下|为什么还是|怎么还是|怎么又|不是说|之前说|上次说|怎么这么|太丑|不直观|看不懂|not working|doesn't work|does not work|broken|wrong|too slow|slow|confusing|ugly|mismatch|still old|didn't change|missing|incorrect|bad ux|poor ux|redo|rework|unhappy|dissatisfied|disappointed|issue|bug|error|fix this|change this`)
 	vipRequirementRe     = regexp.MustCompile(`(?i)需求|功能|加上|补上|补一下|增加|新增|改成|改为|调整|支持一下|排查|查一下|看下|看一下|确认下|跟进|处理|解决|上线|发版|今天|明天|尽快|抓紧|紧急|优先|麻烦看|谁看下|谁处理|怎么解决|asap|urgent|priority|feature|requirement|need to|please check|look into|follow up|can we|should be`)
 	vipQuestionRe        = regexp.MustCompile(`(?i)[?？]|吗|呢|为什么|怎么|为何|啥时候|什么时候|谁负责|有没有|是不是|能不能|能否|how |why |what |when |who |where `)
+	// Strict closing phrases from the watched boss themselves confirming resolution in-group.
+	vipBossResolvedClauseRe = regexp.MustCompile(`(?i)^(好了|已经好了|解决了|已解决|没问题了|没有问题了|没问题|可以了|已处理|搞定了|正常了|ok了|ok啦|ok|行了|没事了|不用管了|算了不用了|谢谢|辛苦|辛苦了|resolved|fixed|all good|looks good|lgtm|never ?mind|nvm|sorted|thanks|thank you)$`)
+	vipBossResolvedCoreRe   = regexp.MustCompile(`(?i)^(好了|已经好了|解决了|已解决|没问题了|没有问题了|可以了|已处理|搞定了|正常了|ok了|ok啦|行了|没事了|不用管了|算了不用了|resolved|fixed|all good|looks good|lgtm|never ?mind|nvm|sorted)$`)
+	// Substantive resolution/ownership cues from another human colleague in the same group.
+	vipPeerHandledRe  = regexp.MustCompile(`(?i)(已修复|已解决|已处理|已发版|已上线|已更新|已改好|修好了|改好了|刚修完|刚发完|已经修|已经改|我来处理|我来跟进|我来看|我先查|我查一下|我看下|我已处理|这边已|已经在修|马上修|fixed|resolved|handled|i'?m on it|on it|taking a look|will fix|deployed)`)
+	vipPeerNegativeRe = regexp.MustCompile(`(?i)(还是不行|还没好|没解决|搞不定|需要.*看|请问|谁来|求助|help|still broken|not fixed)`)
 )
 
 // vipBurstMessages gathers up to 6 consecutive messages sent by the VIP within 2 minutes
@@ -750,6 +757,130 @@ func (m *Monitor) pruneVipFoldedLocked(now time.Time) {
 	}
 }
 
+var vipResolvedEmojiRe = regexp.MustCompile(`[👍👌🙏👏🎉✅😊😄]+`)
+
+func isBossResolvedAck(stripped string) bool {
+	s := strings.TrimSpace(vipResolvedEmojiRe.ReplaceAllString(stripped, " "))
+	if s == "" || len([]rune(s)) > 28 {
+		return false
+	}
+	if vipDissatisfactionRe.MatchString(s) || vipQuestionRe.MatchString(s) || incident.MatchString(s) {
+		return false
+	}
+	parts := ackClauseSepRe.Split(s, -1)
+	valid := 0
+	hasCore := false
+	for _, p := range parts {
+		tok := strings.TrimSpace(p)
+		if tok == "" {
+			continue
+		}
+		valid++
+		if valid > 3 || !vipBossResolvedClauseRe.MatchString(tok) {
+			return false
+		}
+		if vipBossResolvedCoreRe.MatchString(tok) {
+			hasCore = true
+		}
+	}
+	return valid > 0 && hasCore
+}
+
+// detectGroupResolution checks chronological group messages strictly after a pending VIP P0 draft
+// to eliminate false auto-DING escalations when:
+//  1. The watched boss themselves later confirms resolution ("好了 / 解决了 / 没问题了"), OR
+//  2. Another human colleague clearly takes ownership or resolves it ("已修复 / 我来处理 / 回复该消息")
+//     AND the boss has NOT posted any subsequent unresolved complaint/question afterward.
+//
+// Fail-closed: ambiguous chatter, pure "+1"/emoji, or any subsequent boss dissatisfaction keeps P0 active.
+func detectGroupResolution(d Draft, recent []lark.PrivateMessage, ownerID string) (statusText, evidenceNote string, resolved bool) {
+	if !d.IsVipRadar || d.ChatType != "group" || len(recent) == 0 {
+		return "", "", false
+	}
+	ordered := make([]lark.PrivateMessage, len(recent))
+	copy(ordered, recent)
+	slices.Reverse(ordered)
+
+	startIdx := -1
+	for i, msg := range ordered {
+		if d.Source != "" && msg.ID == d.Source {
+			startIdx = i + 1
+			break
+		}
+	}
+	if startIdx < 0 {
+		startIdx = len(ordered)
+		for i, msg := range ordered {
+			if msg.Created != "" {
+				if mt, ok := parseMsgTime(msg.Created); ok && !d.Created.IsZero() && mt.After(d.Created) {
+					startIdx = i
+					break
+				}
+			}
+		}
+	}
+	if startIdx >= len(ordered) {
+		return "", "", false
+	}
+
+	var peerResolvedMsg *lark.PrivateMessage
+	bossConfirmed := false
+	bossConfirmText := ""
+	for i := startIdx; i < len(ordered); i++ {
+		msg := ordered[i]
+		if msg.Deleted || msg.Sender.Agent || msg.Sender.Type != "user" {
+			continue
+		}
+		if ownerID != "" && msg.Sender.ID == ownerID {
+			continue
+		}
+		txt := strings.TrimSpace(msg.Content)
+		if txt == "" {
+			continue
+		}
+		if d.SenderID != "" && msg.Sender.ID == d.SenderID {
+			stripped := strings.TrimSpace(mentionKeyRe.ReplaceAllString(txt, " "))
+			if isBossResolvedAck(stripped) {
+				bossConfirmed = true
+				bossConfirmText = clipRunes(stripped, 60)
+			} else {
+				// Any further substantive message/question/complaint from the boss invalidates earlier peer resolution!
+				bossConfirmed = false
+				peerResolvedMsg = nil
+			}
+			continue
+		}
+		if msg.Kind != "text" && msg.Kind != "post" {
+			continue
+		}
+		if vipPeerNegativeRe.MatchString(txt) {
+			continue
+		}
+		if (strings.Contains(txt, "？") || strings.Contains(txt, "?")) && !vipPeerHandledRe.MatchString(txt) {
+			continue
+		}
+		directedToBoss := (d.Source != "" && msg.ReplyTo == d.Source) || (d.SenderID != "" && msg.MentionsUser(d.SenderID))
+		if vipPeerHandledRe.MatchString(txt) && (directedToBoss || len([]rune(txt)) >= 4) {
+			cp := msg
+			peerResolvedMsg = &cp
+		}
+	}
+
+	if bossConfirmed {
+		return "老板已在群内确认解决，已取消加急", "自动消警：老板后续确认「" + bossConfirmText + "」", true
+	}
+	if peerResolvedMsg != nil {
+		pname := strings.TrimSpace(peerResolvedMsg.Sender.Name)
+		if pname == "" {
+			pname = "群内同事"
+		}
+		snippet := clipRunes(strings.ReplaceAll(strings.TrimSpace(peerResolvedMsg.Content), "\n", " "), 80)
+		return fmt.Sprintf("群内同事（%s）已跟进，已取消加急", clipRunes(pname, 16)),
+			fmt.Sprintf("自动消警：%s 已回应「%s」，且老板未继续追问", pname, snippet), true
+	}
+	return "", "", false
+}
+
 // checkVipUrgentEscalations fires a single idempotent Lark app-urgent DING for any pending P0 VIP
 // radar card whose deadline has passed without an owner reply or card resolution.
 func (m *Monitor) checkVipUrgentEscalations(ctx context.Context, now time.Time) {
@@ -792,6 +923,23 @@ func (m *Monitor) checkVipUrgentEscalations(ctx context.Context, now time.Time) 
 				m.mu.Lock()
 				if cur, ok := m.data.Drafts[d.Source]; ok && cur.Status == "pending" {
 					cur.Status = "原消息已撤回，已取消加急"
+					m.data.Drafts[d.Source] = cur
+					_ = m.save()
+					if cur.Card != "" {
+						_ = m.alertClient(cur.AlertProfile).PatchCard(ctx, cur.Card, m.renderDraftCard(cur, cur.Status))
+					}
+				}
+				m.mu.Unlock()
+				continue
+			}
+			// Auto-dismiss false DING when boss confirms resolution or a human peer takes ownership in-group.
+			if resStatus, resNote, ok := detectGroupResolution(d, recent, m.data.Owner); ok {
+				m.mu.Lock()
+				if cur, exists := m.data.Drafts[d.Source]; exists && cur.Status == "pending" {
+					cur.Status = resStatus
+					if resNote != "" {
+						cur.Evidence = strings.TrimSpace(cur.Evidence + "\n· " + resNote)
+					}
 					m.data.Drafts[d.Source] = cur
 					_ = m.save()
 					if cur.Card != "" {
@@ -1040,4 +1188,119 @@ func (m *Monitor) UnmuteVipChat(chatID string) error {
 	defer m.mu.Unlock()
 	delete(m.data.VipWatchMutedChats, strings.TrimSpace(chatID))
 	return m.save()
+}
+
+// GetDraftByKey returns a copy of a draft by its action Key.
+func (m *Monitor) GetDraftByKey(key string) (Draft, bool) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return Draft{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, d := range m.data.Drafts {
+		if d.Key == key {
+			return d, true
+		}
+	}
+	return Draft{}, false
+}
+
+// RecordDispatchedSession records the Persona session launched from a draft for traceability.
+func (m *Monitor) RecordDispatchedSession(key, sessionID string) error {
+	key = strings.TrimSpace(key)
+	sessionID = strings.TrimSpace(sessionID)
+	if key == "" || sessionID == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, d := range m.data.Drafts {
+		if d.Key == key {
+			d.DispatchedSession = sessionID
+			d.Evidence = strings.TrimSpace(d.Evidence + "\n· 已转 Persona 总管排查（会话 " + sessionID + "）")
+			m.data.Drafts[id] = d
+			return m.save()
+		}
+	}
+	return nil
+}
+
+// SearchContacts searches Lark enterprise contacts via user identity (`contact +search-user`)
+// and merges matching local known contacts, deduped by open_id.
+func (m *Monitor) SearchContacts(ctx context.Context, query string) ([]lark.UserSearchHit, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, errors.New("请输入要搜索的姓名或邮箱关键词")
+	}
+	qLower := strings.ToLower(q)
+	seen := map[string]lark.UserSearchHit{}
+
+	var liveErr error
+	if m.cli != nil {
+		sctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		hits, err := m.cli.SearchUsers(sctx, q, 12)
+		cancel()
+		if err != nil {
+			liveErr = err
+		} else {
+			for _, h := range hits {
+				seen[h.OpenID] = h
+			}
+		}
+	}
+
+	m.mu.Lock()
+	addLocal := func(oid, name string) {
+		oid = strings.TrimSpace(oid)
+		name = strings.TrimSpace(name)
+		if !strings.HasPrefix(oid, "ou_") {
+			return
+		}
+		if idx := strings.LastIndex(name, "] "); idx >= 0 {
+			name = strings.TrimSpace(name[idx+2:])
+		}
+		if name == "" {
+			name = oid
+		}
+		if !strings.Contains(strings.ToLower(name), qLower) && !strings.Contains(strings.ToLower(oid), qLower) {
+			return
+		}
+		if _, ok := seen[oid]; !ok {
+			seen[oid] = lark.UserSearchHit{
+				OpenID:     oid,
+				Name:       name,
+				HasChatted: true,
+				Source:     "local",
+			}
+		}
+	}
+	for k, v := range m.data.VipWatchSenders {
+		addLocal(k, v)
+	}
+	for k, v := range m.data.AlwaysReviewSenders {
+		addLocal(k, v)
+	}
+	for _, d := range m.data.Drafts {
+		addLocal(d.SenderID, d.Name)
+	}
+	m.mu.Unlock()
+
+	out := make([]lark.UserSearchHit, 0, len(seen))
+	for _, h := range seen {
+		out = append(out, h)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].HasChatted != out[j].HasChatted {
+			return out[i].HasChatted
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].OpenID < out[j].OpenID
+	})
+	if len(out) == 0 && liveErr != nil {
+		return nil, liveErr
+	}
+	return out, nil
 }

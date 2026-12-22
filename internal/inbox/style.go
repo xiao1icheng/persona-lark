@@ -602,3 +602,129 @@ func (s *styleStore) Summary(debounceSec int) StyleSummary {
 		UpdatedAt:        s.data.UpdatedAt,
 	}
 }
+
+// StyleSnapshot exposes sanitized learned examples and custom rules for Persona UI management.
+type StyleSnapshot struct {
+	Examples    []StyleExample `json:"examples"`
+	CustomRules []string       `json:"custom_rules"`
+	Summary     StyleSummary   `json:"summary"`
+}
+
+func (s *styleStore) ListSnapshot(debounceSec int) StyleSnapshot {
+	if s == nil {
+		return StyleSnapshot{Summary: StyleSummary{DebounceSec: debounceSec}}
+	}
+	sum := s.Summary(debounceSec)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exs := make([]StyleExample, len(s.data.Examples))
+	copy(exs, s.data.Examples)
+	// Return newest first for easier review & cleanup.
+	for i, j := 0, len(exs)-1; i < j; i, j = i+1, j-1 {
+		exs[i], exs[j] = exs[j], exs[i]
+	}
+	rules := make([]string, len(s.data.CustomRules))
+	copy(rules, s.data.CustomRules)
+	return StyleSnapshot{Examples: exs, CustomRules: rules, Summary: sum}
+}
+
+func (s *styleStore) DeleteExample(sourceID string) (bool, error) {
+	if s == nil {
+		return false, nil
+	}
+	id := strings.TrimSpace(sourceID)
+	if id == "" {
+		return false, fmt.Errorf("缺少样本标识")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	found := false
+	kept := make([]StyleExample, 0, len(s.data.Examples))
+	for _, ex := range s.data.Examples {
+		if ex.SourceID == id && !found {
+			found = true
+			continue
+		}
+		kept = append(kept, ex)
+	}
+	if !found {
+		return false, nil
+	}
+	s.data.Examples = kept
+	s.data.UpdatedAt = time.Now().UTC()
+	return true, s.saveLocked()
+}
+
+func (s *styleStore) ClearExamples() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.Examples = nil
+	s.data.UpdatedAt = time.Now().UTC()
+	return s.saveLocked()
+}
+
+func (s *styleStore) AddCustomRule(rule string) error {
+	if s == nil {
+		return nil
+	}
+	clean := strings.TrimSpace(whitespaceRun.ReplaceAllString(rule, " "))
+	if clean == "" {
+		return fmt.Errorf("风格规则不能为空")
+	}
+	if len([]rune(clean)) > 80 {
+		clean = string([]rune(clean)[:80])
+	}
+	if promptInjectRe.MatchString(clean) {
+		return fmt.Errorf("规则包含不安全指令关键词，已拦截")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, existing := range s.data.CustomRules {
+		if strings.EqualFold(strings.TrimSpace(existing), clean) {
+			return nil
+		}
+	}
+	if len(s.data.CustomRules) >= maxCustomRules {
+		return fmt.Errorf("最多保留 %d 条自定义风格规则，请先删除旧规则", maxCustomRules)
+	}
+	s.data.CustomRules = append(s.data.CustomRules, clean)
+	s.data.UpdatedAt = time.Now().UTC()
+	return s.saveLocked()
+}
+
+func (s *styleStore) DeleteCustomRule(index int) (bool, error) {
+	if s == nil {
+		return false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if index < 0 || index >= len(s.data.CustomRules) {
+		return false, nil
+	}
+	s.data.CustomRules = append(s.data.CustomRules[:index], s.data.CustomRules[index+1:]...)
+	s.data.UpdatedAt = time.Now().UTC()
+	return true, s.saveLocked()
+}
+
+func (m *Monitor) StyleMemorySnapshot() StyleSnapshot {
+	return m.style.ListSnapshot(int(debounceWindow() / time.Second))
+}
+
+func (m *Monitor) DeleteStyleExample(sourceID string) (bool, error) {
+	return m.style.DeleteExample(sourceID)
+}
+
+func (m *Monitor) ClearStyleExamples() error {
+	return m.style.ClearExamples()
+}
+
+func (m *Monitor) AddStyleRule(rule string) error {
+	return m.style.AddCustomRule(rule)
+}
+
+func (m *Monitor) DeleteStyleRule(index int) (bool, error) {
+	return m.style.DeleteCustomRule(index)
+}

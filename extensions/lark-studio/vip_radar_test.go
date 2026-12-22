@@ -629,6 +629,194 @@ func TestTodayOverviewCardReflectsVipRadar(t *testing.T) {
 	}
 }
 
+func TestV22NewExtensionFeaturesAllVersions(t *testing.T) {
+	var mu sync.Mutex
+	var hitPaths []string
+	wgOpen := true
+	quietOn := true
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Studio-Token") != "tok-v22" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		hitPaths = append(hitPaths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/api/inbox":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"quiet_hours_enabled":   quietOn,
+				"quiet_start":           "22:30",
+				"quiet_end":             "08:30",
+				"quiet_weekends":        true,
+				"quiet_active_now":      quietOn,
+				"quiet_deferred_count":  2,
+				"vip_watch_enabled":     true,
+				"vip_watch_senders":     map[string]string{"ou_demo_boss1": "Boss Alpha"},
+				"always_review_senders": map[string]string{"ou_demo_boss1": "Boss Alpha"},
+				"drafts": []map[string]any{
+					{
+						"Key": "d_p0", "Chat": "oc_grp1", "ChatType": "group", "ChatName": "核心群",
+						"Source": "om_1", "SenderID": "ou_demo_boss1", "Name": "[群·核心群] Boss Alpha",
+						"Preview": "按钮交互需要调整", "Reply": "收到，今晚改顺。", "Status": "pending",
+						"IsVipRadar": true, "VipPriority": "P0", "VipSummary": "按钮交互反馈",
+						"QuietDeferred": true, "DispatchedSession": "sess-101",
+					},
+				},
+			})
+		case "/api/inbox/prefs":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["action"] == "quiet_hours" {
+				if b, ok := body["enabled"].(bool); ok {
+					quietOn = b
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "status": "已保存：" + strVal(body["action"])})
+		case "/api/inbox/contacts":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"users": []map[string]any{
+					{"open_id": "ou_demo_new1", "name": "Alice Product", "department": "Product", "has_chatted": true},
+					{"open_id": "ou_demo_new2", "name": "Alice Ops", "enterprise_email": "alice@example.com", "has_chatted": false},
+				},
+			})
+		case "/api/inbox/dispatch":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "session_id": "sess-202", "status": "已转交 Persona 总管排查（会话 sess-202）"})
+		case "/api/inbox/styles":
+			if r.Method == http.MethodPost {
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "status": "已更新风格记忆"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":           true,
+				"custom_rules": []string{"回复不超过两句话"},
+				"examples": []map[string]any{
+					{"source_id": "om_ex1", "incoming": "明天上线吗", "ai_draft": "您好，明天会按计划上线", "owner_reply": "是的，明早发", "outcome": "sent_edited"},
+				},
+				"summary": map[string]any{"examples_count": 1, "adoption_rate_pct": 68.5},
+			})
+		case "/api/inbox/chats":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "chats": []any{}})
+		case "/api/outbox/write-gate":
+			if r.Method == http.MethodPost {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if b, ok := body["open"].(bool); ok {
+					wgOpen = b
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "message": "已切换写闸门"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":             true,
+				"write_gate":     map[string]any{"open": wgOpen, "reason": "manual"},
+				"outbox_metrics": map[string]any{"pending": 1, "unknown": 0, "dead": 0},
+			})
+		case "/api/kb/sync":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "synced": 12, "message": "云端知识库同步完成（12 篇）"})
+		case "/api/outbox/journal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "verify": map[string]any{"valid": true, "checked": 42, "files": 1}})
+		case "/api/doctor":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "checks": []map[string]any{{"status": "ok"}, {"status": "warn"}}})
+		case "/api/digest":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"title": "每日早报", "summary": "一切正常，1 条待办"}})
+		}
+	}))
+	defer srv.Close()
+
+	a := &app{name: "飞书协同", studioHome: t.TempDir(), studioURL: srv.URL, studioToken: "tok-v22"}
+	ctx := context.Background()
+
+	// 1. Validate all views across UIVersion 2, 6, 18 (with active Quiet banner, Contact search results, Style samples, Ops panel)
+	for _, ver := range []int{2, 6, 18} {
+		for _, st := range []vipRadarState{
+			{Tab: "inbox", Filter: "all"},
+			{Tab: "inbox", OpenDraft: "d_p0"},
+			{Tab: "vip", ContactQ: "Alice"},
+			{Tab: "rules", ARContactQ: "Alice"},
+		} {
+			req := &ext.UIRequest{}
+			req.UIVersion = ver
+			req.State = ext.EncodeState(st)
+			v, err := a.vipRadarView(ctx, req)
+			if err != nil {
+				t.Fatalf("v=%d st=%+v err=%v", ver, st, err)
+			}
+			if err := wire.CheckView(v); err != nil {
+				t.Fatalf("v=%d st=%+v CheckView err=%v", ver, st, err)
+			}
+		}
+		// Bridge & KB page with Ops Self-Rescue panel
+		reqHome := &ext.UIRequest{}
+		reqHome.UIVersion = ver
+		hv, err := a.home(ctx, reqHome)
+		if err != nil || wire.CheckView(hv) != nil {
+			t.Fatalf("v=%d home() err=%v check=%v", ver, err, wire.CheckView(hv))
+		}
+	}
+
+	// 2. Exercise every new v2.2 action
+	req := &ext.UIRequest{}
+	req.UIVersion = 18
+	req.State = ext.EncodeState(vipRadarState{Tab: "inbox", OpenDraft: "d_p0"})
+	req.Action = "draft_dispatch_persona"
+	res, err := a.vipRadarAction(ctx, req)
+	if err != nil || res == nil || !strings.Contains(res.Toast, "sess-202") || wire.CheckView(res.View) != nil {
+		t.Fatalf("draft_dispatch_persona failed: res=%+v err=%v", res, err)
+	}
+
+	for _, tc := range []struct {
+		st   vipRadarState
+		act  string
+		vals map[string]string
+	}{
+		{vipRadarState{Tab: "vip"}, "search_vip_contact", map[string]string{"new_vip_sender": "Alice"}},
+		{vipRadarState{Tab: "vip", ContactQ: "Alice"}, "pick_vip_sender:ou_demo_new1|Alice Product", nil},
+		{vipRadarState{Tab: "rules"}, "search_ar_contact", map[string]string{"new_ar_sender": "Alice"}},
+		{vipRadarState{Tab: "rules", ARContactQ: "Alice"}, "pick_ar_sender:ou_demo_new2|Alice Ops", nil},
+		{vipRadarState{Tab: "rules"}, "toggle_quiet_enabled", map[string]string{"quiet_enabled": "false"}},
+		{vipRadarState{Tab: "rules"}, "toggle_quiet_weekends", map[string]string{"quiet_weekends": "true"}},
+		{vipRadarState{Tab: "rules"}, "save_quiet_hours", map[string]string{"quiet_start": "23:00", "quiet_end": "08:00"}},
+		{vipRadarState{Tab: "rules"}, "delete_style_example:om_ex1", nil},
+		{vipRadarState{Tab: "rules"}, "add_style_rule", map[string]string{"new_style_rule": "直接给结论"}},
+		{vipRadarState{Tab: "rules"}, "delete_style_rule:0", nil},
+		{vipRadarState{Tab: "rules"}, "clear_style_examples", nil},
+	} {
+		req.State = ext.EncodeState(tc.st)
+		req.Action = tc.act
+		req.Values = tc.vals
+		r2, err := a.vipRadarAction(ctx, req)
+		if err != nil || r2 == nil || r2.View == nil || wire.CheckView(r2.View) != nil {
+			t.Fatalf("v22 action %s failed: err=%v res=%+v", tc.act, err, r2)
+		}
+	}
+
+	// 3. Exercise every new Ops Self-Rescue action in homeAction()
+	for _, tc := range []struct {
+		act  string
+		vals map[string]string
+		want string
+	}{
+		{"ops_toggle_write_gate", map[string]string{"ops_write_gate": "false"}, "写闸门"},
+		{"ops_kb_sync", nil, "同步完成"},
+		{"ops_wal_verify", nil, "完整有效"},
+		{"ops_doctor", nil, "通过 1"},
+		{"ops_digest_preview", nil, "一切正常"},
+	} {
+		hreq := &ext.UIRequest{}
+		hreq.UIVersion = 18
+		hreq.Action = tc.act
+		hreq.Values = tc.vals
+		r3, err := a.homeAction(ctx, hreq)
+		if err != nil || r3 == nil || !strings.Contains(r3.Toast, tc.want) || wire.CheckView(r3.View) != nil {
+			t.Fatalf("ops action %s failed: err=%v res=%+v", tc.act, err, r3)
+		}
+	}
+}
+
 func TestVipRadarLiveReadOnlyCheckView(t *testing.T) {
 	if os.Getenv("STUDIO_LIVE_VERIFY") != "1" {
 		t.Skip("set STUDIO_LIVE_VERIFY=1 to run read-only live CheckView audit against local Studio")

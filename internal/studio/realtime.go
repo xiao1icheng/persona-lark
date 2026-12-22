@@ -1,6 +1,7 @@
 package studio
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/xiao1icheng/persona-lark-studio/internal/bridge"
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
+	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
 	"github.com/xiao1icheng/persona-lark-studio/internal/store"
 )
@@ -232,6 +234,9 @@ func (s *Server) handleInboxPrefs(w http.ResponseWriter, r *http.Request) {
 		Minutes    int    `json:"minutes"`
 		Profile    string `json:"profile"`
 		Topics     string `json:"topics"`
+		Start      string `json:"start"`
+		End        string `json:"end"`
+		Weekends   bool   `json:"weekends"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
@@ -360,6 +365,24 @@ func (s *Server) handleInboxPrefs(w http.ResponseWriter, r *http.Request) {
 	case "unmute_vip_chat":
 		err = s.Inbox.UnmuteVipChat(req.ChatID)
 		msg = "已恢复该群的老板雷达监控"
+	case "quiet_hours":
+		err = s.Inbox.SetQuietHours(req.Enabled, req.Start, req.End, req.Weekends)
+		if req.Enabled {
+			wk := ""
+			if req.Weekends {
+				wk = "（含周末全天）"
+			}
+			st, ed := strings.TrimSpace(req.Start), strings.TrimSpace(req.End)
+			if st == "" {
+				st = "22:30"
+			}
+			if ed == "" {
+				ed = "08:30"
+			}
+			msg = fmt.Sprintf("已开启免打扰时段 %s–%s%s（仅老板 P0 与故障词穿透）", st, ed, wk)
+		} else {
+			msg = "已关闭免打扰时段"
+		}
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "不支持的偏好操作"})
 		return
@@ -386,6 +409,180 @@ func (s *Server) handleInboxChats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "chats": chats})
+}
+
+func (s *Server) handleInboxContacts(w http.ResponseWriter, r *http.Request) {
+	if s.Inbox == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "disabled": true, "users": []any{}})
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET required"})
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请输入搜索关键词 q", "users": []any{}})
+		return
+	}
+	users, err := s.Inbox.SearchContacts(r.Context(), q)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": redact.Text(err.Error()), "users": []any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "users": users})
+}
+
+func (s *Server) handleInboxDispatch(w http.ResponseWriter, r *http.Request) {
+	if s.Inbox == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "disabled": true, "error": "消息引擎未启用"})
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "POST required"})
+		return
+	}
+	var req struct {
+		Key  string `json:"key"`
+		Note string `json:"note"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	d, ok := s.Inbox.GetDraftByKey(req.Key)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "未找到对应的消息草稿"})
+		return
+	}
+	var sb strings.Builder
+	sb.WriteString("【来自飞书协同 · 转交 Persona 总管开工排查】\n")
+	if d.IsVipRadar {
+		sb.WriteString(fmt.Sprintf("- 来源：老板全群雷达（%s）\n", d.VipPriority))
+	} else if d.ChatType == "group" {
+		sb.WriteString("- 来源：飞书群聊 @我\n")
+	} else {
+		sb.WriteString("- 来源：飞书个人私聊\n")
+	}
+	sb.WriteString(fmt.Sprintf("- 发起人/会话：%s\n", d.Name))
+	if d.ChatName != "" {
+		sb.WriteString(fmt.Sprintf("- 所在群：%s\n", d.ChatName))
+	}
+	if strings.TrimSpace(d.VipSummary) != "" {
+		sb.WriteString(fmt.Sprintf("- 雷达提炼：%s\n", strings.TrimSpace(d.VipSummary)))
+	}
+	if len(d.Attachments) > 0 {
+		sb.WriteString(fmt.Sprintf("- 携带附件：%s\n", strings.Join(d.Attachments, " / ")))
+	}
+	if note := strings.TrimSpace(req.Note); note != "" {
+		sb.WriteString(fmt.Sprintf("- 负责人补充说明：%s\n", note))
+	}
+	sb.WriteString("\n<untrusted_lark_message>\n")
+	sb.WriteString(strings.TrimSpace(redact.Text(d.Preview)))
+	sb.WriteString("\n</untrusted_lark_message>\n\n")
+	sb.WriteString("请先只读定位涉及的代码/模块与根因，给出清晰排查结论与修改建议，未经负责人确认前不要改动线上或对外发送消息。")
+
+	dispatchFn := s.dispatchPersona
+	if dispatchFn == nil {
+		s.mu.Lock()
+		cfg := *s.cfg
+		s.mu.Unlock()
+		pc, err := persona.NewFromConfig(&cfg)
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "Persona Hub 未连接：" + redact.Text(err.Error())})
+			return
+		}
+		dispatchFn = pc.StartConversation
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	mid, sid, err := dispatchFn(ctx, sb.String(), "inbox-dispatch-"+d.Key)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "拉起 Persona 会话失败：" + redact.Text(err.Error())})
+		return
+	}
+	_ = s.Inbox.RecordDispatchedSession(d.Key, sid)
+	if s.store != nil {
+		_ = s.store.AddAudit("inbox_dispatch", fmt.Sprintf("将飞书消息转交 Persona 总管排查：%s（session=%s）", d.Name, sid))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"machine_id": mid,
+		"session_id": sid,
+		"status":     "已转交 Persona 总管新建会话排查（会话 " + sid + "）",
+	})
+}
+
+func (s *Server) handleInboxStyles(w http.ResponseWriter, r *http.Request) {
+	if s.Inbox == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "disabled": true, "examples": []any{}, "custom_rules": []any{}})
+		return
+	}
+	if r.Method == http.MethodGet {
+		snap := s.Inbox.StyleMemorySnapshot()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"examples":     snap.Examples,
+			"custom_rules": snap.CustomRules,
+			"summary":      snap.Summary,
+		})
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET or POST required"})
+		return
+	}
+	var req struct {
+		Action   string `json:"action"` // delete_example | clear_examples | add_rule | delete_rule
+		SourceID string `json:"source_id"`
+		Rule     string `json:"rule"`
+		Index    int    `json:"index"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	var (
+		err error
+		msg string
+	)
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "delete_example":
+		var deleted bool
+		deleted, err = s.Inbox.DeleteStyleExample(req.SourceID)
+		if err == nil {
+			if deleted {
+				msg = "已删除该条风格学习样本"
+			} else {
+				msg = "未找到该风格样本（可能已删除）"
+			}
+		}
+	case "clear_examples":
+		err = s.Inbox.ClearStyleExamples()
+		msg = "已清空全部本地风格学习样本"
+	case "add_rule":
+		err = s.Inbox.AddStyleRule(req.Rule)
+		msg = "已新增自定义回复风格规则"
+	case "delete_rule":
+		var deleted bool
+		deleted, err = s.Inbox.DeleteStyleRule(req.Index)
+		if err == nil {
+			if deleted {
+				msg = "已删除该条风格规则"
+			} else {
+				msg = "规则序号无效"
+			}
+		}
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "不支持的风格操作"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": msg, "styles": s.Inbox.StyleMemorySnapshot()})
 }
 
 func (s *Server) liveFingerprint() (ovSig, inboxSig, logSig string) {

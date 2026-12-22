@@ -64,9 +64,10 @@ type Server struct {
 	cliMgr       *cliupd.Manager
 	sessionToken string
 	binPath      string
-	presetsDir   string
-	simQuotaPct  int // < 0 means use real Persona quota windows (never fake)
-	oauthMgr     *oauthLoginManager
+	presetsDir      string
+	simQuotaPct     int // < 0 means use real Persona quota windows (never fake)
+	oauthMgr        *oauthLoginManager
+	dispatchPersona func(ctx context.Context, prompt, clientMsgID string) (machineID, sessionID string, err error)
 }
 
 // NewServer initializes the local Studio control center server.
@@ -110,6 +111,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/inbox", s.authed(s.handleInbox))
 	mux.HandleFunc("/api/inbox/prefs", s.authed(s.handleInboxPrefs))
 	mux.HandleFunc("/api/inbox/chats", s.authed(s.handleInboxChats))
+	mux.HandleFunc("/api/inbox/contacts", s.authed(s.handleInboxContacts))
+	mux.HandleFunc("/api/inbox/dispatch", s.authed(s.handleInboxDispatch))
+	mux.HandleFunc("/api/inbox/styles", s.authed(s.handleInboxStyles))
 	mux.HandleFunc("/api/todos", s.authed(s.handleTodos))
 	mux.HandleFunc("/api/diff-tier", s.authed(s.handleDiffTier))
 	mux.HandleFunc("/api/second-review", s.authed(s.handleSecondReview))
