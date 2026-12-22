@@ -1,8 +1,8 @@
 {
   "manifest_version": 1,
   "id": "lark-studio",
-  "name": "Lark Studio 中枢",
-  "version": "2.1.1",
+  "name": "飞书协同",
+  "version": "2.1.2",
   "description": "在 Persona App 与 Web 侧边栏直接处理飞书私聊/群@我与老板全群需求不满雷达（原生 Switch 开关与名单管理）、管理四模型多账号自动切号池，查看 Lark 双 Bot 桥接状态、A2A 团队协同黑板与云端/本地知识库。",
   "engines": {
     "extension_protocol": 1,
@@ -32,13 +32,13 @@
       },
       {
         "id": "lark-studio",
-        "title": "Lark Studio 中枢",
+        "title": "飞书桥接与知识库",
         "placement": "nav_page",
         "icon": "list"
       },
       {
         "id": "lark-studio-today",
-        "title": "Lark Studio · 状态概况",
+        "title": "飞书与雷达 · 今日概况",
         "placement": "overview_card",
         "opens": "vip-radar"
       }
@@ -150,8 +150,8 @@
     "properties": {
       "studio_home": {
         "type": "string",
-        "title": "Studio 数据目录",
-        "description": "Persona Lark Studio 配置与状态目录，默认 ~/.persona-lark-studio",
+        "title": "本地数据目录",
+        "description": "飞书协同本地配置与状态目录，默认 ~/.persona-lark-studio",
         "default": "~/.persona-lark-studio"
       }
     }

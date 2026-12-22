@@ -102,7 +102,7 @@ func TestAccountPoolPersonaPageFlows(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	a := &app{name: "Lark Studio 中枢", studioURL: srv.URL, studioToken: "tok-test-123"}
+	a := &app{name: "飞书协同", studioURL: srv.URL, studioToken: "tok-test-123"}
 	ctx := context.Background()
 
 	// 1. Render main view & verify viewcheck compliance
@@ -188,7 +188,7 @@ func TestAccountPoolPersonaPageFlows(t *testing.T) {
 	mu.Unlock()
 
 	// 6. Offline Studio graceful degradation must still pass wire.CheckView
-	offline := &app{name: "Lark Studio 中枢", studioHome: t.TempDir()}
+	offline := &app{name: "飞书协同", studioHome: t.TempDir()}
 	ov, err := offline.accountPoolView(ctx, &ext.UIRequest{})
 	if err != nil {
 		t.Fatal(err)

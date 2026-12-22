@@ -327,7 +327,7 @@ func (a *app) home(_ context.Context, r *ext.UIRequest) (*wire.View, error) {
 	botSummary = fmt.Sprintf("%s · 待拍板 %d · 累计任务 %d", botSummary, pendingDecisions, len(st.Tasks))
 
 	v := &wire.View{
-		Title: a.name,
+		Title: "飞书桥接与知识库",
 		State: ext.EncodeState(s),
 		Sections: []wire.Section{
 			{
@@ -483,7 +483,7 @@ func (a *app) mcpNamespace(_ context.Context, method string, raw json.RawMessage
 			}
 		}
 		tcEnabled := cfg.TeamCollab != nil && cfg.TeamCollab.Enabled && cfg.TeamCollab.BaseAppToken != ""
-		text := fmt.Sprintf("Persona Lark Studio v2.1.1 状态：configured=%v, routing_mode=%s, pending_drafts=%d, vip_watch_enabled=%v, vip_pending=%d, group_at_me=%v, outbox_pending=%d, knowledge_sources=%d, cloud_kb_docs=%d, local_kb_chunks=%d, team_collab_enabled=%v, pending_decisions=%d, total_tasks=%d",
+		text := fmt.Sprintf("飞书协同（lark-studio v2.1.2）状态：configured=%v, routing_mode=%s, pending_drafts=%d, vip_watch_enabled=%v, vip_pending=%d, group_at_me=%v, outbox_pending=%d, knowledge_sources=%d, cloud_kb_docs=%d, local_kb_chunks=%d, team_collab_enabled=%v, pending_decisions=%d, total_tasks=%d",
 			configured, cfg.Models.Mode, met.PendingDrafts, met.VipWatchEnabled, met.VipPending, met.GroupAtMe, met.OutboxPending, len(cfg.Knowledge), met.CloudKBDocs, met.LocalKBChunks, tcEnabled, pending, len(st.Tasks))
 		return wire.MCPToolCallResult{Text: text}, nil
 

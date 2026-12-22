@@ -280,7 +280,7 @@ func TestVipRadarPersonaPageAllViewsAndVersions(t *testing.T) {
 	srv, _, _, _, _ := newMockVipInboxServer(t)
 	defer srv.Close()
 
-	a := &app{name: "Lark Studio 中枢", studioHome: t.TempDir(), studioURL: srv.URL, studioToken: "tok-vip-test"}
+	a := &app{name: "飞书协同", studioHome: t.TempDir(), studioURL: srv.URL, studioToken: "tok-vip-test"}
 	ctx := context.Background()
 
 	versions := []int{2, 4, 6, 8, 18}
@@ -399,7 +399,7 @@ func TestVipRadarPersonaPageAllViewsAndVersions(t *testing.T) {
 	}
 
 	// 6. Offline Studio graceful degradation
-	offline := &app{name: "Lark Studio 中枢", studioHome: t.TempDir()}
+	offline := &app{name: "飞书协同", studioHome: t.TempDir()}
 	ov, err := offline.vipRadarView(ctx, &ext.UIRequest{})
 	if err != nil || wire.CheckView(ov) != nil {
 		t.Fatalf("offline vipRadarView err=%v check=%v", err, wire.CheckView(ov))
@@ -410,7 +410,7 @@ func TestVipRadarPersonaPageActions(t *testing.T) {
 	srv, inboxPosts, prefPosts, todoPosts, mu := newMockVipInboxServer(t)
 	defer srv.Close()
 
-	a := &app{name: "Lark Studio 中枢", studioHome: t.TempDir(), studioURL: srv.URL, studioToken: "tok-vip-test"}
+	a := &app{name: "飞书协同", studioHome: t.TempDir(), studioURL: srv.URL, studioToken: "tok-vip-test"}
 	ctx := context.Background()
 
 	// 1. Merged single send button: unmodified reply -> choice "send", edited -> "send_edited", empty -> rejected
@@ -615,7 +615,7 @@ func TestTodayOverviewCardReflectsVipRadar(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tmp, "inbox.json"), []byte(inboxJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	a := &app{name: "Lark Studio 中枢", studioHome: tmp}
+	a := &app{name: "飞书协同", studioHome: tmp}
 	v, err := a.today(context.Background(), &ext.UIRequest{})
 	if err != nil {
 		t.Fatal(err)
@@ -633,7 +633,7 @@ func TestVipRadarLiveReadOnlyCheckView(t *testing.T) {
 	if os.Getenv("STUDIO_LIVE_VERIFY") != "1" {
 		t.Skip("set STUDIO_LIVE_VERIFY=1 to run read-only live CheckView audit against local Studio")
 	}
-	a := &app{name: "Lark Studio 中枢", studioHome: "~/.persona-lark-studio"}
+	a := &app{name: "飞书协同", studioHome: "~/.persona-lark-studio"}
 	ctx := context.Background()
 
 	// 1. Overview card

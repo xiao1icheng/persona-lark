@@ -32,7 +32,7 @@ func TestReadsStudioConfigAndSearchesKB(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a := &app{name: "Lark Studio 中枢", studioHome: tmp}
+	a := &app{name: "飞书协同", studioHome: tmp}
 	ctx := context.Background()
 	r := &ext.UIRequest{}
 	r.UIVersion, r.Action, r.Values = 3, "search", map[string]string{"q": "排障"}
@@ -136,7 +136,7 @@ func TestCloudKBQueryRoleEnforcementAndTeamFeedMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a := &app{name: "Lark Studio 中枢", studioHome: tmp}
+	a := &app{name: "飞书协同", studioHome: tmp}
 	ctx := context.Background()
 
 	// 1. Authorized role hits cloud KB with URL + untrusted notice
