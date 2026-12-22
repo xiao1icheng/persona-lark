@@ -1185,7 +1185,7 @@ code {
             <span>零依赖 · 免公网域名 · MIT</span>
           </div>
           <div class="spec-item">
-            <b>218 文件门禁</b>
+            <b>219 文件门禁</b>
             <span>构建期零泄露 + 哈希链审计</span>
           </div>
         </div>
@@ -1306,7 +1306,7 @@ code {
             <div class="cell-idx"><span>06 · ENGINEERING GUARDRAILS</span><em>生产级底线</em></div>
             <h3>防脑裂租约、写闸门、哈希链 WAL 与密钥隔离</h3>
             <p>
-              <b>双 Bot 物理读写分轨</b>且免公网域名；跨进程文件锁 + <b>单写者 Leader 租约代际围栏</b>防多开重发；6 态 Outbox 断线重试 + <b>一键紧急外发写闸门</b>（冻结外发同时后台只读回读对账）；每条外发追加写入 <b>SHA-256 哈希链 WAL</b> 可随时 <code>journal --verify</code> 验伪。三端原生密钥库加密凭据，构建期强制过 <b>218 文件零泄露门禁</b>。
+              <b>双 Bot 物理读写分轨</b>且免公网域名；跨进程文件锁 + <b>单写者 Leader 租约代际围栏</b>防多开重发；6 态 Outbox 断线重试 + <b>Persona 一键运维自救</b>（紧急外发写闸门、知识库同步、8 项健康体检与 <b>SHA-256 哈希链 WAL</b> 验伪）。三端原生密钥库加密凭据，构建期强制过 <b>219 文件零泄露门禁</b>。
             </p>
           </div>
           <div class="facts">
@@ -1398,9 +1398,9 @@ code {
           <h3>确定性守卫与降噪</h3>
           <ul class="pipe-list">
             <li>12s 连发防抖合并（本人先回自动撤稿）</li>
-            <li>群纯确认 0 LLM 自动点 OK / 老板 P2 折叠</li>
-            <li>必审名单、资金/生产/权限红线词硬拦截</li>
-            <li>单行纯只读提问自动分流 <code>@fast</code> 控费</li>
+            <li>群纯确认 0 LLM 点 OK / 同群已答自动消警</li>
+            <li>夜间与周末免打扰（仅老板 P0 与故障穿透）</li>
+            <li>必审名单、红线词硬拦截 + 只读分流 <code>@fast</code></li>
           </ul>
         </div>
         <div class="pipe-col">
@@ -1417,10 +1417,10 @@ code {
           <div class="pipe-step">LAYER 04 · DELIVERY</div>
           <h3>原生交付与不可篡改审计</h3>
           <ul class="pipe-list">
-            <li>Persona 原生侧边栏单一「发送回复」直发</li>
+            <li>Persona 侧边栏单一「发送回复」与转总管排查</li>
             <li>写操作 Card 2.0 强审批 + P0 10m 自动 DING</li>
-            <li>Leader 代际租约 + 6 态 Outbox 回读防重发</li>
-            <li>SHA-256 哈希链 WAL 验伪 + 脱敏风格自学习</li>
+            <li>Leader 代际租约 + 侧边栏一键写闸门 / 运维自救</li>
+            <li>SHA-256 哈希链 WAL 验伪 + 风格样本可视治理</li>
           </ul>
         </div>
       </div>
@@ -1447,7 +1447,7 @@ code {
         <div class="ledger-row">
           <div class="ledger-topic">老板在群里未 <code>@我</code> 提不满或需求</div>
           <div class="ledger-pain">消息被群聊刷走完全没看到，或必须拉显眼机器人进群才听得到。</div>
-          <div class="ledger-fix"><b>隐身全群雷达</b>自动合并连发与截图、分 P0/P1 推红卡，10 分钟未回复自动应用内加急 DING，在 Persona 侧边栏一键直回。</div>
+          <div class="ledger-fix"><b>隐身全群雷达</b>自动合并连发与截图、分 P0/P1 推红卡，同群已解决自动消警，10 分钟未回自动应用内 DING，支持一键转 Persona 总管排查或在侧边栏直回。</div>
         </div>
         <div class="ledger-row">
           <div class="ledger-topic">长任务跑一半撞 429 / 额度 0%</div>
@@ -1565,7 +1565,7 @@ code {
 <footer class="footer">
   <div class="wrap footer-in">
     <span>飞书协同 · Persona Lark · Pure Go Zero-Dependency · MIT License</span>
-    <span>macOS / Windows / Linux · Local-First · 218-File Zero-Leak Gate</span>
+    <span>macOS / Windows / Linux · Local-First · 219-File Zero-Leak Gate</span>
   </div>
 </footer>
 
@@ -1633,8 +1633,8 @@ function renderStage() {
     const logHTML = isP2
       ? `<div><span class="ok">[0-LLM FOLD]</span> 命中纯确认过滤规则 → 不消耗模型额度，记入 48h 备查</div>`
       : isDing
-      ? `<div><span class="sig">[DING SENT]</span> urgent_app 已送达 · 幂等锁防重发 · 支持 30m 延后顺延倒计时</div>`
-      : `<div><span class="sig">[P0 RADAR]</span> 无 @我 仍精准捕获 · 10 分钟后未处理将自动应用内加急 DING</div>`;
+      ? `<div><span class="sig">[DING SENT]</span> urgent_app 已送达 · 同群老板确认或同事已处理自动消警，追问即复警</div>`
+      : `<div><span class="sig">[P0 RADAR]</span> 无 @我 仍精准捕获 · 10m 未回自动 DING · 支持一键转 Persona 总管排查</div>`;
     body.innerHTML = `
       <div>
         <div class="lark-msg">
@@ -1774,12 +1774,12 @@ renderStage();
 // 01 Filterable Capability Matrix
 const CAPS = {
   radar: [
-    { title: '全群隐身扫描', tag: '20s 轮询', desc: '复用本人飞书身份搜索重点人发言，不拉任何机器人进群，群友完全无感。' },
-    { title: '连发合并 + 截图保底', tag: '防漏规则', desc: '自动把同一人的多条连发、图片、文件打包研判，含质疑/不满/截图绝不误折成 P2。' },
-    { title: 'P0 超时自动加急 DING', tag: '幂等锁', desc: 'P0 反馈 10 分钟未处理自动触发飞书应用内加急，30 分钟延后提醒同步顺延倒计时。' },
-    { title: '12 秒防抖 + 不断链记忆', tag: '3h / 24 轮', desc: '对方连发消息合并拟稿、本人先回复自动撤稿；自动回溯被引用原消息与多模态附件。' },
-    { title: '按人定制语气 + 风格学习', tag: '本地脱敏', desc: '支持简短直给 / 正式敬语 / 英文简洁 / 温和协作，自动对比你的真实修改越用越像你。' },
-    { title: '群聊下拉治理 & 48h 备查', tag: '一键屏蔽', desc: '直接下拉勾选真实飞书群做核心群/静音群/雷达排除；折叠的 P2 闲聊保留 48h 备查。' }
+    { title: '全群隐身扫描 + 通讯录搜人', tag: '20s 轮询', desc: '复用本人飞书身份扫描重点人发言，不拉 Bot 进群；侧边栏支持按姓名/邮箱直搜通讯录一键加人。' },
+    { title: '连发合并 + 同群已答自动消警', tag: '防漏减噪', desc: '合并连发与截图并保底不满/催办不降级；同群老板确认解决或同事已接手自动消警，追问即复警。' },
+    { title: 'P0 加急 DING + 一键转总管', tag: '闭环排查', desc: 'P0 反馈 10 分钟未回自动应用内加急 DING；草稿详情可一键转 Persona 总管隔离上下文自动排查。' },
+    { title: '夜间 / 周末免打扰时段', tag: '仅 P0 穿透', desc: '自定义夜间起止时间与周末免打扰，普通消息静默暂存不弹窗，仅老板 P0 与线上故障词穿透提醒。' },
+    { title: '专属语气 + 风格样本可视治理', tag: '防注入', desc: '4 种专属语气 + 脱敏对比你的真实改稿自学习；支持在侧边栏删除误学样本、清空或新增 6 条永久规则。' },
+    { title: '12s 防抖合并 & 群聊下拉治理', tag: '3h / 24 轮', desc: '私聊连发 12s 防抖、回溯引用与多模态附件；下拉勾选真实飞书群设核心/静音/排除，P2 保留 48h 备查。' }
   ],
   models: [
     { title: '四平台统一多账号池', tag: '4 Providers', desc: 'Gemini (AGY)、Codex、Claude、智谱 GLM 统一调度，顺序优先或轮询均摊自由切换。' },
@@ -1792,10 +1792,10 @@ const CAPS = {
   safety: [
     { title: '双 Bot 物理读写隔离', tag: '免公网域名', desc: '指挥 Bot 走官方长连接接审批任务，只读日报 Bot 专责汇总与告警，无需穿透公网。' },
     { title: '写操作 Card 2.0 强审批', tag: '绝不越权', desc: '私聊拟稿仅发纯文字；改文件、跑命令等写操作一律先弹飞书审批卡确认后才放行。' },
-    { title: 'Leader 租约 + 紧急写闸门', tag: '防脑裂', desc: '单写者租约代际围栏防多开重发；一键冻结外发写闸门同时后台只读回读找回超时消息。' },
-    { title: 'SHA-256 哈希链审计 WAL', tag: 'journal --verify', desc: '每条外发动作追加写入不可篡改哈希链日志，按月归档，随时一键校验完整性。' },
+    { title: 'Persona 一键运维自救', tag: '免开终端', desc: '在侧边栏直接切换紧急写闸门、同步知识库、SHA-256 审计验伪、8 项健康体检与早晚报预览。' },
+    { title: 'Leader 租约 + SHA-256 WAL', tag: '防脑裂', desc: '单写者租约代际围栏防多开重发；每条外发写入不可篡改哈希链日志，按月归档随时验伪。' },
     { title: '三端原生系统密钥库', tag: '零明文', desc: 'macOS Keychain、Windows DPAPI、Linux AES-256-GCM 隔离凭据，本机接口配随机 Token。' },
-    { title: '218 文件零泄露构建门禁', tag: 'leak-check', desc: '每次打包与发版前强制全仓扫描真实 ID、路径、私钥与 API Key，并跑全量 -race 测试。' }
+    { title: '219 文件零泄露构建门禁', tag: 'leak-check', desc: '每次打包与发版前强制全仓扫描真实 ID、路径、私钥与 API Key，并跑全量 -race 测试与扩展官检。' }
   ]
 };
 let activeCap = 'radar';
@@ -1855,12 +1855,12 @@ function renderPersonaUI() {
           </div>
         </div>
         <div class="pui-composer">
-          <div class="pui-composer-quote"><b>点进详情 · 原生回复框（已合并确认/改字发送）：</b>未改字自动按原稿发，改过字自动按修改稿发；底部联系人与群聊设置默认折叠不抢视线。</div>
+          <div class="pui-composer-quote"><b>点进详情 · 原生回复框（v2.2.0）：</b>单一「发送回复」自动区分原稿/改稿；需要真查代码或排障时点「转总管开工排查」，自动隔离外部消息并拉起 Persona 会话。</div>
           <div class="pui-composer-box">收到，截图里的筛选层级和导出入口我今晚按精简版改完，明早先给您看真机效果后再发版。</div>
           <div class="pui-composer-bar">
             <span class="pui-send">发送回复</span>
+            <span class="pui-ghost">转总管开工排查</span>
             <span class="pui-ghost">精简重拟</span>
-            <span class="pui-ghost">转 @fast 查证</span>
             <span class="pui-ghost">在 Lark 打开原群 ↗</span>
           </div>
         </div>`;
@@ -1869,16 +1869,16 @@ function renderPersonaUI() {
         <div class="pui-row">
           <div class="pui-row-text">
             <div class="pui-row-title">开启老板全群需求与不满雷达</div>
-            <div class="pui-row-sub">每 20 秒静默扫描全群 · 无需拉 Bot 进群 · 超时 10 分钟自动应用内加急 DING</div>
+            <div class="pui-row-sub">每 20 秒静默扫描全群 · 无需拉 Bot · 同群已解决自动消警 · 10 分钟未回自动 DING</div>
           </div>
           <div class="pui-sw on" aria-label="已开启"></div>
         </div>
         <div class="pui-row">
           <div class="pui-row-text">
             <div class="pui-row-title">重点盯梢名单（2 人）</div>
-            <div class="pui-row-sub">支持按姓名或 open_id 增删、一键从必审名单同步，左滑即可移出</div>
+            <div class="pui-row-sub">按姓名/邮箱实搜企业通讯录一键点选加入（无需手查 open_id），左滑移出</div>
           </div>
-          <span class="pui-pill danger">盯梢中</span>
+          <span class="pui-pill danger">搜人直选</span>
         </div>
         <div class="pui-row">
           <div class="pui-row-text">
@@ -1892,15 +1892,22 @@ function renderPersonaUI() {
         <div class="pui-sw-grid">
           <div class="pui-row" style="margin:0"><div class="pui-row-text"><div class="pui-row-title">消息监控总开关</div><div class="pui-row-sub">私聊 / 群 @我 / 老板雷达总控</div></div><div class="pui-sw on"></div></div>
           <div class="pui-row" style="margin:0"><div class="pui-row-text"><div class="pui-row-title">群聊 @我 实时拟稿</div><div class="pui-row-sub">纯确认默认 0 LLM 点 OK</div></div><div class="pui-sw on"></div></div>
-          <div class="pui-row" style="margin:0"><div class="pui-row-text"><div class="pui-row-title">过滤 @所有人 广播</div><div class="pui-row-sub">跳过全员公告免打扰</div></div><div class="pui-sw on"></div></div>
+          <div class="pui-row" style="margin:0"><div class="pui-row-text"><div class="pui-row-title">夜间 / 周末免打扰时段</div><div class="pui-row-sub">22:00–08:30 · 仅老板 P0 穿透</div></div><div class="pui-sw on"></div></div>
           <div class="pui-row" style="margin:0"><div class="pui-row-text"><div class="pui-row-title">私聊低风险智能直回</div><div class="pui-row-sub">必审名单与红线词硬拦截</div></div><div class="pui-sw"></div></div>
         </div>
         <div class="pui-row">
           <div class="pui-row-text">
             <div class="pui-row-title">核心群 / 静音群与必审保护名单</div>
-            <div class="pui-row-sub">与老板雷达名单分 Tab 管理不再叠放；群聊支持下拉真实群名快速设定</div>
+            <div class="pui-row-sub">通讯录搜人直选必审联系人，下拉真实飞书群名快速设定核心群与静音群</div>
           </div>
           <span class="pui-pill">规则隔离</span>
+        </div>
+        <div class="pui-row">
+          <div class="pui-row-text">
+            <div class="pui-row-title">本地风格自学习与永久规则</div>
+            <div class="pui-row-sub">可逐条删除误学坏样本、一键清空重学，或维护最多 6 条永久回复偏好（防注入校验）</div>
+          </div>
+          <span class="pui-pill ok">可视治理</span>
         </div>`;
     }
     box.innerHTML = tabBar + body;
@@ -1948,8 +1955,17 @@ function renderPersonaUI() {
         <span class="pui-pill">MCP 已接入</span>
       </div>
       <div class="pui-row">
-        <div class="pui-row-left"><div class="pui-avatar">WAL</div><div class="pui-row-text"><div class="pui-row-title">SHA-256 投递审计与紧急写闸门</div><div class="pui-row-sub">所有外发落盘哈希链可验伪；异常时一键切只读冻结并自动回读对账</div></div></div>
-        <span class="pui-pill">可验伪</span>
+        <div class="pui-row-left"><div class="pui-avatar">OPS</div><div class="pui-row-text"><div class="pui-row-title">紧急外发写闸门（当前放行）</div><div class="pui-row-sub">异常时一键拨关冻结外发，后台继续只读回读对账防超时漏发</div></div></div>
+        <div class="pui-sw on" aria-label="写闸门放行"></div>
+      </div>
+      <div class="pui-composer" style="margin-top:8px">
+        <div class="pui-composer-quote"><b>一键运维自救（v2.2.0 免开终端）：</b>所有日常排查与验伪动作直接集成在 Persona 页面内。</div>
+        <div class="pui-composer-bar">
+          <span class="pui-ghost">同步知识库</span>
+          <span class="pui-ghost">SHA-256 审计验伪</span>
+          <span class="pui-ghost">8 项健康体检</span>
+          <span class="pui-ghost">预览今日早晚报</span>
+        </div>
       </div>
     </div>`;
 }
