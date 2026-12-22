@@ -139,10 +139,13 @@ type studioState struct {
 }
 
 type studioInbox struct {
-	Paused    bool `json:"Paused"`
-	GroupAtMe bool `json:"GroupAtMe"`
-	Drafts    map[string]struct {
-		Status string `json:"Status"`
+	Paused          bool              `json:"Paused"`
+	GroupAtMe       bool              `json:"GroupAtMe"`
+	VipWatchEnabled bool              `json:"VipWatchEnabled"`
+	VipWatchSenders map[string]string `json:"VipWatchSenders"`
+	Drafts          map[string]struct {
+		Status     string `json:"Status"`
+		IsVipRadar bool   `json:"IsVipRadar"`
 	} `json:"Drafts"`
 }
 
@@ -160,16 +163,19 @@ type localKBIndex struct {
 }
 
 type studioMetrics struct {
-	PendingDrafts  int
-	OutboxPending  int
-	LocalKBChunks  int
-	CloudKBDocs    int
-	GroupAtMe      bool
-	InboxPaused    bool
-	IndexedChunks  []localKBChunk
-	KBManifest     kbCacheManifest
-	TeamFeed       teamFeedCache
-	HasTeamFeed    bool
+	PendingDrafts   int
+	VipPending      int
+	VipWatchEnabled bool
+	VipWatchCount   int
+	OutboxPending   int
+	LocalKBChunks   int
+	CloudKBDocs     int
+	GroupAtMe       bool
+	InboxPaused     bool
+	IndexedChunks   []localKBChunk
+	KBManifest      kbCacheManifest
+	TeamFeed        teamFeedCache
+	HasTeamFeed     bool
 }
 
 func (a *app) init(_ context.Context, in *ext.Init, _ *ext.Hub) (map[string]any, error) {
@@ -219,9 +225,14 @@ func (a *app) loadData() (studioConfig, studioState, studioMetrics, bool) {
 		if json.Unmarshal(rawInb, &inb) == nil {
 			met.GroupAtMe = inb.GroupAtMe
 			met.InboxPaused = inb.Paused
+			met.VipWatchEnabled = inb.VipWatchEnabled
+			met.VipWatchCount = len(inb.VipWatchSenders)
 			for _, d := range inb.Drafts {
 				if d.Status == "pending" || d.Status == "redrafting" || d.Status == "investigating" {
 					met.PendingDrafts++
+					if d.IsVipRadar {
+						met.VipPending++
+					}
 				}
 			}
 		}
@@ -380,22 +391,26 @@ func (a *app) homeAction(_ context.Context, r *ext.UIRequest) (*wire.ActionResul
 }
 
 func (a *app) today(_ context.Context, _ *ext.UIRequest) (*wire.View, error) {
-	cfg, st, met, _ := a.loadData()
-	pending := 0
-	for _, it := range st.TriageItems {
-		if it.Category == "decision" && !it.Executed {
-			pending++
-		}
+	cfg, _, met, _ := a.loadData()
+	vipTone := wire.ToneNeutral
+	if met.VipPending > 0 {
+		vipTone = wire.ToneDanger
+	}
+	radarText := "关闭"
+	radarTone := wire.ToneNeutral
+	if met.VipWatchEnabled {
+		radarText = fmt.Sprintf("盯 %d 人", met.VipWatchCount)
+		radarTone = wire.TonePositive
 	}
 	return &wire.View{
 		Sections: []wire.Section{{
 			Items: []wire.Component{{
 				Type: wire.ComponentStatGrid,
 				Stats: []wire.Stat{
+					{Label: "老板反馈", Value: fmt.Sprint(met.VipPending), Tone: vipTone},
 					{Label: "待确认草稿", Value: fmt.Sprint(met.PendingDrafts)},
-					{Label: "Outbox 待重发", Value: fmt.Sprint(met.OutboxPending)},
-					{Label: "待拍板/切片", Value: fmt.Sprintf("%d / %d", pending, met.LocalKBChunks)},
-					{Label: "模型路由", Value: cfg.Models.Mode},
+					{Label: "老板雷达", Value: radarText, Tone: radarTone},
+					{Label: "模型路由", Value: nonEmpty(cfg.Models.Mode, "auto")},
 				},
 			}},
 		}},
@@ -468,8 +483,8 @@ func (a *app) mcpNamespace(_ context.Context, method string, raw json.RawMessage
 			}
 		}
 		tcEnabled := cfg.TeamCollab != nil && cfg.TeamCollab.Enabled && cfg.TeamCollab.BaseAppToken != ""
-		text := fmt.Sprintf("Persona Lark Studio v1.10.0 状态：configured=%v, routing_mode=%s, pending_drafts=%d, group_at_me=%v, outbox_pending=%d, knowledge_sources=%d, cloud_kb_docs=%d, local_kb_chunks=%d, team_collab_enabled=%v, pending_decisions=%d, total_tasks=%d",
-			configured, cfg.Models.Mode, met.PendingDrafts, met.GroupAtMe, met.OutboxPending, len(cfg.Knowledge), met.CloudKBDocs, met.LocalKBChunks, tcEnabled, pending, len(st.Tasks))
+		text := fmt.Sprintf("Persona Lark Studio v2.1.1 状态：configured=%v, routing_mode=%s, pending_drafts=%d, vip_watch_enabled=%v, vip_pending=%d, group_at_me=%v, outbox_pending=%d, knowledge_sources=%d, cloud_kb_docs=%d, local_kb_chunks=%d, team_collab_enabled=%v, pending_decisions=%d, total_tasks=%d",
+			configured, cfg.Models.Mode, met.PendingDrafts, met.VipWatchEnabled, met.VipPending, met.GroupAtMe, met.OutboxPending, len(cfg.Knowledge), met.CloudKBDocs, met.LocalKBChunks, tcEnabled, pending, len(st.Tasks))
 		return wire.MCPToolCallResult{Text: text}, nil
 
 	case "larkstudio_kb_query":

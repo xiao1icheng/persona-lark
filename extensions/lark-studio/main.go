@@ -22,6 +22,7 @@ func program() ext.Program {
 		Manifest: manifest,
 		Init:     a.init,
 		UI: map[string]ext.Page{
+			"vip-radar":         {Render: a.vipRadarView, Action: a.vipRadarAction},
 			"account-pool":      {Render: a.accountPoolView, Action: a.accountPoolAction},
 			"lark-studio":       {Render: a.home, Action: a.homeAction},
 			"lark-studio-today": {Render: a.today},
