@@ -1,8 +1,8 @@
-# Persona Lark Studio 工程架构说明
+# 飞书协同（Persona Lark）工程架构说明
 
 ## 1. 设计理念
 
-Persona Lark Studio 是基于 **Persona SuperAgent** 与 **飞书 / Lark 官方长连接** 打造的轻量级一键部署中枢与双 Bot 协作网关：
+飞书协同（Persona Lark）是基于 **Persona Hub** 与 **飞书 / Lark 官方长连接** 打造的轻量级本地协作中枢与双 Bot 网关（为兼容存量配置与无缝升级，底层目录与扩展 ID 沿用 `persona-lark-studio` / `lark-studio`）：
 
 - **不套壳降智**：直接编排本机 Persona Hub 与官方原生 CLI（`claude` / `codex` / `agy` / `codebuddy` / `lark-cli` / `agent-browser`），保持原汁原味的仓库感知、工作树隔离与内置工具能力。
 - **飞书即入口，零公网暴露**：指挥 Bot 通过官方长连接接入，无需域名、公网 IP 或内网穿透；控制中枢仅监听 `127.0.0.1` 并要求随机 Session Token 与 Host 校验。

@@ -1,6 +1,6 @@
 # 四模型多账号自动切号指南（Codex / Claude / Gemini / GLM）
 
-Persona Lark Studio 内置统一四模型多账号号池（`account-pool`），覆盖 **收件拟稿（Inbox）**、**独立轻量执行器（Standalone）**、**跨模型交叉二审（Second Review）**，并在 **飞书桥接（Bridge）** 侧与 Persona Hub 原生多 launcher 联动：遇到配额耗尽、鉴权失败或上游不可用时，**优先切同模型备用账号**，同模型全部冷却/耗尽后再跨模型降级。
+飞书协同（Persona Lark）内置统一四模型多账号号池（`account-pool`），覆盖 **收件拟稿（Inbox）**、**独立轻量执行器（Standalone）**、**跨模型交叉二审（Second Review）**，并在 **飞书桥接（Bridge）** 侧与 Persona Hub 原生多 launcher 联动：遇到配额耗尽、鉴权失败或上游不可用时，**优先切同模型备用账号**，同模型全部冷却/耗尽后再跨模型降级。
 
 ---
 

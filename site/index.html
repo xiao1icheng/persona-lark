@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>飞书协同（persona-lark-studio）— 把老板雷达、飞书消息与四模型切号池装进 Persona</title>
+<title>飞书协同 · Persona Lark — 老板全群雷达、飞书消息与四模型切号池</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23111318'/%3E%3Cpath d='M8.5 23V9.5C8.5 8.6 9.2 8 10 8H17.5C21 8 23.5 10.5 23.5 14C23.5 17.5 21 20 17.5 20H13' stroke='%23f7f6f2' stroke-width='2.8' stroke-linecap='round' fill='none'/%3E%3Crect x='20' y='21' width='5' height='5' rx='1.2' fill='%23d9481e'/%3E%3C/svg%3E">
-<meta name="description" content="9 MB 纯 Go 零依赖 Persona 原生飞书协同扩展与本地协作中枢（macOS / Windows / Linux）：老板全群需求不满雷达（免拉 Bot、超时自动加急 DING）、四模型多账号自动切号（Gemini / Codex / Claude / GLM）、Persona 原生侧边栏管理、群纯确认 0 LLM 自动点 OK、团队防撞车黑板与 SHA-256 审计 WAL。">
+<meta name="description" content="飞书协同（Persona Lark）：9 MB 纯 Go 零依赖 Persona 原生飞书扩展与本地协作中枢（macOS / Windows / Linux），提供老板全群需求不满雷达（免拉 Bot、超时自动加急 DING）、四模型多账号自动切号、Persona 原生侧边栏管理、群纯确认 0 LLM 自动点 OK、团队防撞车黑板与 SHA-256 审计 WAL。">
 <script>
 (() => {
   try {
@@ -791,7 +791,7 @@ code {
           <rect x="20" y="21" width="5.5" height="5.5" rx="1.2" fill="#d9481e"/>
         </svg>
       </span>
-      <span>飞书协同 · persona-lark-studio</span>
+      <span>飞书协同 · Persona Lark</span>
     </a>
 
     <nav class="nav" aria-label="主导航">
@@ -803,7 +803,7 @@ code {
 
     <div class="topbar-right">
       <button type="button" class="btn btn-sm" id="btn-theme" aria-label="切换浅色或深色主题">深色</button>
-      <a id="nav-gh" href="https://github.com/xiao1icheng/persona-lark-studio" target="_blank" rel="noopener" class="btn btn-sm">GitHub</a>
+      <a id="nav-gh" href="https://github.com/xiao1icheng/persona-lark" target="_blank" rel="noopener" class="btn btn-sm">GitHub</a>
       <a href="#download" class="btn btn-primary btn-sm">下载</a>
     </div>
   </div>
@@ -821,7 +821,7 @@ code {
         </p>
         <div class="hero-actions">
           <a href="#download" class="btn btn-primary">下载 macOS / Win / Linux</a>
-          <a id="hero-gh" href="https://github.com/xiao1icheng/persona-lark-studio" target="_blank" rel="noopener" class="btn">查看源码与文档</a>
+          <a id="hero-gh" href="https://github.com/xiao1icheng/persona-lark" target="_blank" rel="noopener" class="btn">查看源码与文档</a>
         </div>
         <div class="spec-strip">
           <div class="spec-item">
@@ -843,11 +843,12 @@ code {
       <div class="stage" aria-label="真实核心机制交互演示">
         <div class="stage-top">
           <div class="stage-tabs" role="tablist">
-            <button type="button" class="stab active" data-stage="failover">切号池</button>
-            <button type="button" class="stab" data-stage="sidebar">侧边栏加号</button>
+            <button type="button" class="stab active" data-stage="radar">老板雷达</button>
+            <button type="button" class="stab" data-stage="failover">切号池</button>
+            <button type="button" class="stab" data-stage="sidebar">侧边栏</button>
             <button type="button" class="stab" data-stage="lark">点 OK / 审批</button>
           </div>
-          <span class="stage-id" id="stage-id">account-pool</span>
+          <span class="stage-id" id="stage-id">vip-radar</span>
         </div>
         <div class="stage-body" id="stage-body"></div>
       </div>
@@ -933,7 +934,7 @@ code {
             </p>
           </div>
           <div class="diagram">
-            <div>$ persona-lark-studio team-collab check-conflict --repo app --branch feat/wallet</div>
+            <div>$ persona-lark team-collab check-conflict --repo app --branch feat/wallet</div>
             <div style="color:var(--signal);margin-top:4px">! 冲突预警：同模块 wallet-core 正在被同事修改（28 分钟前更新），建议先对齐接口</div>
           </div>
         </article>
@@ -975,7 +976,7 @@ code {
         <div class="ledger-row ledger-head">
           <div>高频场景</div>
           <div>常见工具怎么翻车</div>
-          <div>飞书协同（persona-lark-studio）怎么接住</div>
+          <div>飞书协同（Persona Lark）怎么接住</div>
         </div>
         <div class="ledger-row">
           <div class="ledger-topic">老板在群里未 <code>@我</code> 提不满或需求</div>
@@ -1036,12 +1037,12 @@ code {
         <div class="dock-body">
           <div class="dock-head">
             <div>
-              <div class="dock-title" id="dl-title">PersonaLarkStudio-v2.0.2-macos-arm64.dmg</div>
+              <div class="dock-title" id="dl-title">macOS Apple Silicon 安装镜像 (v2.0.2)</div>
               <div class="dock-sub" id="dl-sub">macOS 13+ · 4.2 MB 镜像 · 拖拽安装，原地覆盖升级保留全部配置、草稿与审计 WAL</div>
             </div>
             <div class="dock-actions">
-              <a id="dl-primary" href="https://github.com/xiao1icheng/persona-lark-studio/releases/download/v2.0.2/PersonaLarkStudio-v2.0.2-macos-arm64.dmg" target="_blank" rel="noopener" class="btn btn-signal">下载 macOS .dmg (v2.0.2)</a>
-              <a id="dl-release" href="https://github.com/xiao1icheng/persona-lark-studio/releases/tag/v2.0.2" target="_blank" rel="noopener" class="btn btn-stage">全部 Release</a>
+              <a id="dl-primary" href="https://github.com/xiao1icheng/persona-lark/releases/download/v2.0.2/PersonaLarkStudio-v2.0.2-macos-arm64.dmg" target="_blank" rel="noopener" class="btn btn-signal">下载 macOS .dmg (v2.0.2)</a>
+              <a id="dl-release" href="https://github.com/xiao1icheng/persona-lark/releases/tag/v2.0.2" target="_blank" rel="noopener" class="btn btn-stage">全部 Release</a>
             </div>
           </div>
 
@@ -1085,9 +1086,9 @@ code {
             坚持四条底线：原地升级不丢数据、个人凭据只进系统密钥库、绝不私自外发敏感动作、每次发包必过零泄露门禁与竞态测试。如果这套工具每天帮你省下了切号和回消息的时间，欢迎来 GitHub 点个 Star 或提 Issue 一起打磨。
           </p>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <a id="gh-repo-link" href="https://github.com/xiao1icheng/persona-lark-studio" target="_blank" rel="noopener" class="btn btn-primary btn-sm">Star GitHub 仓库</a>
-            <a id="gh-doc-link" href="https://github.com/xiao1icheng/persona-lark-studio/blob/main/docs/MULTI_ACCOUNT_FAILOVER.md" target="_blank" rel="noopener" class="btn btn-sm">多账号切号文档</a>
-            <a id="gh-issues-link" href="https://github.com/xiao1icheng/persona-lark-studio/issues" target="_blank" rel="noopener" class="btn btn-sm">提建议 / Issue</a>
+            <a id="gh-repo-link" href="https://github.com/xiao1icheng/persona-lark" target="_blank" rel="noopener" class="btn btn-primary btn-sm">Star GitHub 仓库</a>
+            <a id="gh-doc-link" href="https://github.com/xiao1icheng/persona-lark/blob/main/docs/MULTI_ACCOUNT_FAILOVER.md" target="_blank" rel="noopener" class="btn btn-sm">多账号切号文档</a>
+            <a id="gh-issues-link" href="https://github.com/xiao1icheng/persona-lark/issues" target="_blank" rel="noopener" class="btn btn-sm">提建议 / Issue</a>
           </div>
         </div>
       </div>
@@ -1097,18 +1098,18 @@ code {
 
 <footer class="footer">
   <div class="wrap footer-in">
-    <span>飞书协同（persona-lark-studio）· Pure Go Zero-Dependency · MIT License</span>
+    <span>飞书协同 · Persona Lark · Pure Go Zero-Dependency · MIT License</span>
     <span>macOS / Windows / Linux · Local-First · 218-File Zero-Leak Gate</span>
   </div>
 </footer>
 
 <script>
 const VERSION = 'v2.0.2';
-const REPO_FALLBACK = 'https://github.com/xiao1icheng/persona-lark-studio';
+const REPO_FALLBACK = 'https://github.com/xiao1icheng/persona-lark';
 function resolveRepo() {
   const host = location.hostname || '';
   const m = host.match(/^([a-z0-9-]+)\.github\.io$/i);
-  const seg = (location.pathname || '').split('/').filter(Boolean)[0] || 'persona-lark-studio';
+  const seg = (location.pathname || '').split('/').filter(Boolean)[0] || 'persona-lark';
   return m ? `https://github.com/${m[1]}/${seg}` : REPO_FALLBACK;
 }
 const REPO = resolveRepo();
@@ -1137,8 +1138,9 @@ btnTheme.onclick = () => {
   syncThemeLabel();
 };
 
-// Interactive Hero Stage (3 real product flows)
-let activeStage = 'failover';
+// Interactive Hero Stage (4 real product flows)
+let activeStage = 'radar';
+let radarCase = 'p0'; // 'p0' | 'ding' | 'p2'
 let failoverStep = 0; // 0: primary agy active | 1: agy 429 -> agy@backup1 | 2: all gemini cooling -> codex handoff
 let sidebarExtra = 0;
 let sidebarMode = 'gemini';
@@ -1148,6 +1150,47 @@ function renderStage() {
   const body = document.getElementById('stage-body');
   const sid = document.getElementById('stage-id');
   document.querySelectorAll('.stab').forEach(b => b.classList.toggle('active', b.dataset.stage === activeStage));
+
+  if (activeStage === 'radar') {
+    sid.textContent = 'vip-radar';
+    const isP0 = radarCase === 'p0';
+    const isDing = radarCase === 'ding';
+    const isP2 = radarCase === 'p2';
+    const msgText = isP2
+      ? '收到，辛苦了 👍'
+      : '这个结算页的筛选和导出交互还是太乱了，明天上线前必须先改顺（附 1 张截图 · 未 @你）';
+    const cardHTML = isP2
+      ? `<div class="lark-reply"><b>P2 静默折叠（0 LLM）</b> · 判定为纯确认/寒暄短消息，不弹窗打扰，自动记入 48 小时备查折叠列表。</div>`
+      : isDing
+      ? `<div class="lark-reply is-gate"><b>P0 超时 10 分钟自动加急 DING</b> · 检测到仍未回复，已自动触发飞书应用内加急提醒，并保留 Persona 侧边栏「发送回复」一键直回。</div>`
+      : `<div class="lark-reply is-gate"><b>P0 老板反馈红卡（免拉 Bot 进群）</b> · 隐身扫描命中关注人，自动合并连发与截图、拉取上下文拟稿，附直达原群 AppLink。</div>`;
+    const logHTML = isP2
+      ? `<div><span class="ok">[0-LLM FOLD]</span> 命中纯确认过滤规则 → 不消耗模型额度，记入 48h 备查</div>`
+      : isDing
+      ? `<div><span class="sig">[DING SENT]</span> urgent_app 已送达 · 幂等锁防重发 · 支持 30m 延后顺延倒计时</div>`
+      : `<div><span class="sig">[P0 RADAR]</span> 无 @我 仍精准捕获 · 10 分钟后未处理将自动应用内加急 DING</div>`;
+    body.innerHTML = `
+      <div>
+        <div class="lark-msg">
+          <div class="lark-who"><span>产品研发群 · 重点关注老板（隐身扫描）</span><span class="tag ${isP2 ? 'tag-dim' : 'tag-sig'}">${isP2 ? 'P2 折叠' : (isDing ? '已加急 DING' : 'P0 紧急')}</span></div>
+          <div>${msgText}</div>
+          ${cardHTML}
+        </div>
+      </div>
+      <div class="stage-log">${logHTML}</div>
+      <div class="stage-foot">
+        <div class="stage-controls">
+          <button type="button" class="sbtn ${isP0 ? 'sbtn-sig' : ''}" id="rd-p0">未 @我 提不满 → P0</button>
+          <button type="button" class="sbtn ${isDing ? 'sbtn-sig' : ''}" id="rd-ding">10m 未回 → DING</button>
+          <button type="button" class="sbtn ${isP2 ? 'sbtn-sig' : ''}" id="rd-p2">纯确认 → 折叠</button>
+        </div>
+        <span class="mono" style="font-size:11px;color:var(--stage-dim)">Persona 侧边栏直回</span>
+      </div>`;
+    document.getElementById('rd-p0').onclick = () => { radarCase = 'p0'; renderStage(); };
+    document.getElementById('rd-ding').onclick = () => { radarCase = 'ding'; renderStage(); };
+    document.getElementById('rd-p2').onclick = () => { radarCase = 'p2'; renderStage(); };
+    return;
+  }
 
   if (activeStage === 'failover') {
     sid.textContent = 'auto_fallback';
@@ -1265,7 +1308,7 @@ renderStage();
 // Platform Download Switcher (Verified v2.0.2 Release SHA-256 + latest main source / extension)
 const PLATS = {
   macos: {
-    title: `PersonaLarkStudio-${VERSION}-macos-arm64.dmg`,
+    title: `macOS Apple Silicon 安装镜像 (${VERSION})`,
     sub: 'macOS 13+ Apple Silicon（4.2 MB 镜像 / ~9 MB 单二进制）· 原地覆盖升级保留全部配置、草稿与审计 WAL',
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-macos-arm64.dmg`,
     btn: `下载 macOS .dmg (${VERSION})`,
@@ -1273,7 +1316,7 @@ const PLATS = {
     sha: 'SHA-256: 16379a6d4e2ee60067dff43c71e8b5d56b546902ae160c29cfdc8bf0d18408f3'
   },
   'win-amd64': {
-    title: `PersonaLarkStudio-${VERSION}-windows-amd64.zip`,
+    title: `Windows x64 绿色安装包 (${VERSION})`,
     sub: 'Windows 10/11 x64（4.2 MB · 免管理员 UAC）· 解压双击 Install-Wizard.bat 启动中文图形向导与无黑窗后台服务',
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-windows-amd64.zip`,
     btn: `下载 Windows x64 (${VERSION})`,
@@ -1281,7 +1324,7 @@ const PLATS = {
     sha: 'SHA-256: b21c58e5817a49a84d329b692bb3ae60e0512bec84370be2adadb39eb6af44da'
   },
   'win-arm64': {
-    title: `PersonaLarkStudio-${VERSION}-windows-arm64.zip`,
+    title: `Windows ARM64 绿色安装包 (${VERSION})`,
     sub: 'Windows 11 ARM64（3.8 MB · 适配 Snapdragon / Parallels ARM）· 内含免 UAC 中文 GUI 向导与独立轻量模式',
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-windows-arm64.zip`,
     btn: `下载 Windows ARM64 (${VERSION})`,
@@ -1289,7 +1332,7 @@ const PLATS = {
     sha: 'SHA-256: adc07c9e872c362a655f07954ad3ad3d2a62f2b725dff1f1881a14aabe667020'
   },
   'linux-amd64': {
-    title: `PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz`,
+    title: `Linux x86_64 静态二进制 (${VERSION})`,
     sub: 'Linux x86_64 静态裁剪二进制（4.0 MB）· 内含 install.sh 与 systemd --user 引导',
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz`,
     btn: `下载 Linux amd64 (${VERSION})`,
@@ -1297,7 +1340,7 @@ const PLATS = {
     sha: 'SHA-256: 53e7c5fa6909f6e6d0981f825522033a881aa2a80b5345c495d1b2cfabd7acd2'
   },
   'linux-arm64': {
-    title: `PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz`,
+    title: `Linux ARM64 静态二进制 (${VERSION})`,
     sub: 'Linux ARM64 静态裁剪二进制（3.6 MB）· 适配树莓派 / ARM 云主机 / OrbStack',
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz`,
     btn: `下载 Linux arm64 (${VERSION})`,
@@ -1317,7 +1360,7 @@ const PLATS = {
     sub: '纯 Go 标准库零外部依赖，10 秒编译完成；完整包含老板全群需求不满雷达、Persona 原生「飞书协同」v2.1.2 扩展与四平台多账号号池',
     href: REPO,
     btn: '前往 GitHub main',
-    cmd: `git clone ${REPO}.git && cd persona-lark-studio && CGO_ENABLED=0 go build -trimpath -o persona-lark-studio ./cmd/persona-lark-studio`,
+    cmd: `git clone ${REPO}.git && cd persona-lark && CGO_ENABLED=0 go build -trimpath -o persona-lark ./cmd/persona-lark-studio`,
     sha: '需要 Go 1.22+ · 内置 leak-check 与全量 -race 测试'
   }
 };

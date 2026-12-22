@@ -1,6 +1,6 @@
-# 飞书协同（persona-lark-studio）
+# 飞书协同 · Persona Lark
 
-> **Persona 原生飞书协同扩展 & 本地纯 Go AI 协作中枢** —— 原生嵌入 Persona Hub（Web / 手机 App）侧边栏，一站式搞定**老板全群需求不满雷达、个人私聊/群 `@我` 智能拟稿、四模型多账号自动切号池、双 Bot 读写分轨与团队知识库**；同时支持零 Persona 依赖的 30 MB 独立轻量模式（macOS / Linux / Windows · MIT 开源）。
+> **Persona 原生飞书协同扩展 & 本地纯 Go AI 协作中枢**（GitHub: [`xiao1icheng/persona-lark`](https://github.com/xiao1icheng/persona-lark) · 官网: [xiao1icheng.github.io/persona-lark](https://xiao1icheng.github.io/persona-lark/)）—— 原生嵌入 Persona Hub（Web / 手机 App）侧边栏，一站式搞定**老板全群需求不满雷达、个人私聊/群 `@我` 智能拟稿、四模型多账号自动切号池、双 Bot 读写分轨与团队知识库**；同时支持零 Persona 依赖的 30 MB 独立轻量模式（macOS / Linux / Windows · MIT 开源）。
 
 ## 核心特性
 
@@ -53,33 +53,33 @@
 
 ```bash
 # 编译单二进制（纯 Go 标准库，零外部依赖）
-go build -o dist/persona-lark-studio ./cmd/persona-lark-studio
+go build -o dist/persona-lark ./cmd/persona-lark-studio
 
-# 启动可视化控制中枢（自动打开浏览器，仅监听 127.0.0.1）
-./dist/persona-lark-studio studio
+# 启动本地后台服务（仅监听 127.0.0.1，供 Persona 侧边栏扩展连接）
+./dist/persona-lark studio
 
 # 运行 8 项端到端健康体检
-./dist/persona-lark-studio doctor
+./dist/persona-lark doctor
 
 # 运行双 Bot 桥接引擎（带 Leader 租约与自动回读对账）
-./dist/persona-lark-studio bridge
+./dist/persona-lark bridge
 
 # 查询并核验投递审计 WAL（SHA-256 哈希链）
-./dist/persona-lark-studio journal --verify
+./dist/persona-lark journal --verify
 
 # 免 Persona 独立轻量模式直接执行一次任务
-./dist/persona-lark-studio standalone-run --prompt "检查当前仓库测试状态" --cwd . --readonly=true
+./dist/persona-lark standalone-run --prompt "检查当前仓库测试状态" --cwd . --readonly=true
 
 # 同步团队云端知识库并按角色授权检索
-./dist/persona-lark-studio kb-sync
-./dist/persona-lark-studio kb-query --query "发版规范" --scope all --role main
+./dist/persona-lark kb-sync
+./dist/persona-lark kb-query --query "发版规范" --scope all --role main
 
 # 刷新团队协同黑板并做改仓前防撞车检查
-./dist/persona-lark-studio team-collab feed --refresh
-./dist/persona-lark-studio team-collab check-conflict --repo op --branch main
+./dist/persona-lark team-collab feed --refresh
+./dist/persona-lark team-collab check-conflict --repo op --branch main
 
 # 执行构建期零泄露打包门禁
-./dist/persona-lark-studio leak-check
+./dist/persona-lark leak-check
 ```
 
 Windows 用户解压 Release 压缩包后，直接双击 `Install-Wizard.bat` 启动原生中文图形安装向导（免管理员 UAC，支持一键注册无黑窗开机后台服务）。
@@ -122,7 +122,7 @@ STUDIO_INBOX_PROFILE='<profile>' \
 STUDIO_INBOX_DRAFTER=auto \
 STUDIO_INBOX_SIMPLE=1 \
 STUDIO_INBOX_DEBOUNCE_SEC=12 \
-./dist/persona-lark-studio studio
+./dist/persona-lark studio
 ```
 
 - **连发防抖合并（`STUDIO_INBOX_DEBOUNCE_SEC=12`）**：同一私聊对方连续发多条消息时等待静默窗口后再合并拟稿（最长等待上限 45 秒防饿死）；若静默期内本人已回复则直接取消拟稿。
