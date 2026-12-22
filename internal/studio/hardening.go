@@ -507,8 +507,45 @@ func (s *Server) handleAccountPool(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !found {
+			personaURL := s.cfg.PersonaURL
+			personaHome := s.cfg.PersonaHome
 			s.mu.Unlock()
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "仅显式配置的账号支持启停；自动发现账号请通过目录/开关控制"})
+			// Support toggling Persona native agy@<id> profiles directly from UI / Persona sidebar.
+			if prov == "gemini" {
+				snap := pool.SnapshotProvider("gemini", time.Now().UTC())
+				for _, acc := range snap.Accounts {
+					if acc.ID == id && strings.HasPrefix(strings.ToLower(acc.Launcher), "agy@") {
+						profID := acc.Launcher[4:]
+						if tok, err := persona.ResolveHubToken(personaHome); err == nil && tok != "" {
+							if pc, err := persona.NewClient(personaURL, tok); err == nil {
+								pctx, pcancel := context.WithTimeout(r.Context(), 8*time.Second)
+								info, aErr := pc.Assistant(pctx)
+								var pErr error
+								if aErr == nil && info != nil && info.MachineID != "" {
+									pErr = pc.SetAgyProfileEnabled(pctx, info.MachineID, profID, req.Enabled)
+								} else if aErr != nil {
+									pErr = aErr
+								} else {
+									pErr = errors.New("未获取到 Persona 本机标识")
+								}
+								pcancel()
+								if pErr != nil {
+									writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "同步 Persona 备号启停失败：" + redact.Text(pErr.Error())})
+									return
+								}
+								_ = s.store.AddAudit("account_pool_toggle", fmt.Sprintf("切换 Persona Gemini 备号 %s -> enabled=%v", acc.Launcher, req.Enabled))
+								writeJSON(w, http.StatusOK, map[string]any{
+									"ok":      true,
+									"message": fmt.Sprintf("已更新 %s 启用状态", acc.Label),
+									"pools":   pool.SnapshotAll(time.Now().UTC()),
+								})
+								return
+							}
+						}
+					}
+				}
+			}
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "仅显式配置的账号或 Persona 备号支持启停"})
 			return
 		}
 		s.cfg.SetProviderPool(prov, pcfg)
@@ -526,6 +563,76 @@ func (s *Server) handleAccountPool(w http.ResponseWriter, r *http.Request) {
 			"pools":   pool.SnapshotAll(time.Now().UTC()),
 		})
 
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "不支持的操作"})
+	}
+}
+
+func (s *Server) handleAccountPoolOAuth(w http.ResponseWriter, r *http.Request) {
+	if s.oauthMgr == nil {
+		s.oauthMgr = newOAuthLoginManager()
+	}
+	if r.Method == http.MethodGet {
+		jobs, latest := s.oauthMgr.Status()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"jobs":   jobs,
+			"latest": latest,
+		})
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET or POST required"})
+		return
+	}
+	var req struct {
+		Action    string `json:"action"` // start | cancel
+		Provider  string `json:"provider"`
+		Alias     string `json:"alias"`
+		Label     string `json:"label"`
+		NoBrowser bool   `json:"no_browser"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
+		return
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "" {
+		action = "start"
+	}
+	switch action {
+	case "start":
+		s.mu.Lock()
+		pURL := s.cfg.PersonaURL
+		pHome := s.cfg.PersonaHome
+		sHome := s.cfg.StudioHome
+		s.mu.Unlock()
+		job, err := s.oauthMgr.Start(oauthStartRequest{
+			Provider:    req.Provider,
+			Alias:       req.Alias,
+			Label:       req.Label,
+			NoBrowser:   req.NoBrowser,
+			PersonaURL:  pURL,
+			PersonaHome: pHome,
+			StudioHome:  sHome,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		_ = s.store.AddAudit("account_pool_oauth_start", fmt.Sprintf("发起 %s 备号浏览器登录：%s", job.Provider, job.Alias))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"job":     job,
+			"message": job.Message,
+		})
+	case "cancel":
+		job := s.oauthMgr.Cancel(req.Provider)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"job":     job,
+			"message": "已取消进行中的登录流程",
+		})
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "不支持的操作"})
 	}

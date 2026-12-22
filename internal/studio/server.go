@@ -66,6 +66,7 @@ type Server struct {
 	binPath      string
 	presetsDir   string
 	simQuotaPct  int // < 0 means use real Persona quota windows (never fake)
+	oauthMgr     *oauthLoginManager
 }
 
 // NewServer initializes the local Studio control center server.
@@ -84,6 +85,7 @@ func NewServer(version string, cfg *config.Config, vault *secrets.Vault, st *sto
 		binPath:      binPath,
 		presetsDir:   presetsDir,
 		simQuotaPct:  -1,
+		oauthMgr:     newOAuthLoginManager(),
 	}, nil
 }
 
@@ -113,6 +115,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/second-review", s.authed(s.handleSecondReview))
 	mux.HandleFunc("/api/digest", s.authed(s.handleDigest))
 	mux.HandleFunc("/api/account-pool", s.authed(s.handleAccountPool))
+	mux.HandleFunc("/api/account-pool/oauth", s.authed(s.handleAccountPoolOAuth))
 	mux.HandleFunc("/api/codex-pool", s.authed(s.handleCodexPool))
 	mux.HandleFunc("/api/models/failover", s.authed(s.handleModelsFailover))
 	mux.HandleFunc("/api/execution", s.authed(s.handleExecution))
@@ -188,6 +191,9 @@ func (s *Server) ListenAndServe(ctx context.Context, port int) (string, error) {
 	_ = WriteRuntimeInfo(s.cfg.StudioHome, "http://"+actualAddr, s.sessionToken)
 	go func() {
 		<-ctx.Done()
+		if s.oauthMgr != nil {
+			s.oauthMgr.Close()
+		}
 		RemoveRuntimeInfo(s.cfg.StudioHome)
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

@@ -17,6 +17,13 @@ Persona Lark Studio 内置统一四模型多账号号池（`account-pool`），�
 
 ## 2. 如何添加与登录各模型备用账号
 
+### 推荐方式：可视化一键加号（无需敲终端命令）
+- **Persona App 侧边栏 →「多模型账号池」**（通过 `extensions/lark-studio` 扩展提供）或 **Studio 控制台（`http://127.0.0.1:18770`）→ 运维加固页**：
+  - **Gemini (AGY) / Codex / Claude 订阅号**：选择平台、填可选备注名（留空自动编号 `backup2`、`backup3`…），点「一键添加并登录」，后台自动建隔离目录并拉起浏览器完成 OAuth 授权（同步展示官方 `https://` 兜底链接，支持随时取消）。
+  - **智谱 GLM / Claude API Key**：选对应 Key 模式并粘贴密钥，直接密文写入本地加密保险箱立即生效。
+
+### 命令行备用方式
+
 ### Codex 备号
 ```bash
 CODEX_HOME="$HOME/.codex-second" codex login

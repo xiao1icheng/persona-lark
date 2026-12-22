@@ -177,6 +177,7 @@ func TestSecondReviewSurfacesTruncationWarningAndFileManifest(t *testing.T) {
 }
 
 func TestSecondReviewPureClaudeRealCLIRunnerAndAutoFailover(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	repo := initTempGitRepo(t)
 	studioHome := t.TempDir()
 	if err := os.WriteFile(filepath.Join(repo, "payment", "wallet.go"), []byte("package payment\nfunc Deduct(a int) int { return a - 999 }\n"), 0o644); err != nil {

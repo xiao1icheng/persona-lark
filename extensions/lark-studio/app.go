@@ -15,8 +15,10 @@ import (
 )
 
 type app struct {
-	name       string
-	studioHome string
+	name        string
+	studioHome  string
+	studioURL   string // optional override for tests
+	studioToken string // optional override for tests
 }
 
 type kbEntry struct {

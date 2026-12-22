@@ -168,6 +168,7 @@ func (p *blockingPersona) DismissTaskPlan(_ context.Context, _ string) error { r
 func newMonitorTestEngine(t *testing.T, bot *monitorFakeBot, p PersonaAPI) (*Engine, *store.Store, *config.Config) {
 	t.Helper()
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
 	st, err := store.Open(filepath.Join(dir, "state.json"))
 	if err != nil {
 		t.Fatal(err)

@@ -462,12 +462,28 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
             </select>
             <button class="btn" id="btn-pool-strategy-save">应用策略</button>
           </div>
+          <div style="margin-top:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg-2)">
+            <div style="font-size:12px;font-weight:600;margin-bottom:6px">🚀 一键添加备号（无需敲终端命令）</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+              <select id="ap-quick-mode" style="width:auto;min-width:210px">
+                <option value="gemini_oauth">Gemini (AGY) · 弹浏览器登录（自动互通 Persona）</option>
+                <option value="codex_oauth">Codex · 弹浏览器登录</option>
+                <option value="claude_oauth">Claude · 弹浏览器登录</option>
+                <option value="glm_key">智谱 GLM · 填 API Key（加密入保险箱）</option>
+                <option value="claude_key">Claude · 填 API Key（加密入保险箱）</option>
+              </select>
+              <input type="text" id="ap-quick-label" placeholder="备注名（可选，留空自动编号）" style="flex:1;min-width:150px">
+              <input type="password" id="ap-quick-key" placeholder="粘贴 API Key（仅密文保存，永不回显）" style="flex:1;min-width:190px;display:none">
+              <button class="btn btn-dark" id="btn-ap-quick-go">一键新增并登录</button>
+            </div>
+            <div id="ap-oauth-banner" style="display:none;margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--surface);border:1px solid var(--line);font-size:12px"></div>
+          </div>
           <table style="margin-top:8px">
             <thead><tr><th>模型 / 账号</th><th>状态</th><th>成功/失败</th><th>操作</th></tr></thead>
             <tbody id="account-pool-tbody"><tr><td colspan="4" style="color:var(--ink-3)">加载中…</td></tr></tbody>
           </table>
           <details style="margin-top:10px">
-            <summary style="cursor:pointer;font-size:12px;color:var(--ink-2)">+ 添加新账号节点（目录 / 配置文件 / 加密 API Key / Persona Launcher）</summary>
+            <summary style="cursor:pointer;font-size:12px;color:var(--ink-2)">高级：手动绑定目录 / settings.json / 自定义 Persona Launcher</summary>
             <div style="margin-top:8px;display:grid;grid-template-columns:1fr 1fr;gap:6px">
               <select id="ap-prov">
                 <option value="codex">Codex (CODEX_HOME 目录)</option>
@@ -1548,6 +1564,7 @@ function renderAccountPoolTable() {
         <td class="mono">${a.successes || 0} / ${a.failures || 0}</td>
         <td style="white-space:nowrap">
           <button class="btn" onclick="resetPoolAccount('${esc(a.provider)}','${esc(a.id)}')">解冷却</button>
+          ${(!a.auto_discovered || (a.provider === 'gemini' && (a.launcher || '').startsWith('agy@'))) ? `<button class="btn" onclick="togglePoolAccount('${esc(a.provider)}','${esc(a.id)}',${!a.enabled})">${a.enabled ? '停用' : '启用'}</button>` : ''}
           ${a.auto_discovered ? '' : `<button class="btn" onclick="removePoolAccount('${esc(a.provider)}','${esc(a.id)}')">删</button>`}
         </td>
       </tr>`).join('')
@@ -1573,6 +1590,7 @@ async function loadHardeningOps() {
     ]);
     latestPoolsData = ap.pools || {};
     renderAccountPoolTable();
+    pollOAuthStatus();
 
     const st = fo.state || {};
     const fp = document.getElementById('fo-pill');
@@ -1637,6 +1655,89 @@ window.resetPoolAccount = async function(provider, id) {
     loadHardeningOps();
   } catch (e) { toast(e.message); }
 };
+window.togglePoolAccount = async function(provider, id, enabled) {
+  try {
+    const r = await api('/api/account-pool', { method: 'POST', body: { action: 'set_enabled', provider, account_id: id, enabled: !!enabled } });
+    toast(r.message);
+    loadHardeningOps();
+  } catch (e) { toast(e.message); }
+};
+let oauthPollTimer = null;
+function syncQuickAddFields() {
+  const mode = document.getElementById('ap-quick-mode').value;
+  const isKey = mode === 'glm_key' || mode === 'claude_key';
+  document.getElementById('ap-quick-key').style.display = isKey ? '' : 'none';
+  document.getElementById('btn-ap-quick-go').textContent = isKey ? '保存并生效' : '一键新增并登录';
+}
+document.getElementById('ap-quick-mode').onchange = syncQuickAddFields;
+syncQuickAddFields();
+
+function renderOAuthBanner(job) {
+  const el = document.getElementById('ap-oauth-banner');
+  if (!job || !job.status) { el.style.display = 'none'; return; }
+  el.style.display = 'block';
+  const badge = job.status === 'running' ? '<span class="pill pill-warn">等待浏览器授权</span>'
+    : (job.status === 'done' ? '<span class="pill pill-ok">登录成功</span>' : '<span class="pill">已结束</span>');
+  const linkHTML = (job.auth_url && job.auth_url.startsWith('https://')) ? ` <a href="${esc(job.auth_url)}" target="_blank" rel="noopener" style="margin-left:6px">打开授权链接 ↗</a>` : '';
+  const codeHTML = job.device_code ? ` <span class="mono" style="margin-left:6px">授权码：${esc(job.device_code)}</span>` : '';
+  const cancelBtn = job.status === 'running' ? ` <button class="btn" style="margin-left:8px" onclick="cancelOAuthLogin('${esc(job.provider)}')">取消</button>` : '';
+  const hintHTML = (job.status !== 'done' && job.command_hint) ? `<div class="mono" style="margin-top:4px;font-size:11px;color:var(--ink-3)">备用终端命令：${esc(job.command_hint)}</div>` : '';
+  el.innerHTML = `${badge} <span style="margin-left:6px">${esc(job.message || '')}</span>${linkHTML}${codeHTML}${cancelBtn}${hintHTML}`;
+}
+
+async function pollOAuthStatus() {
+  try {
+    const r = await api('/api/account-pool/oauth');
+    const job = r.latest || ((r.jobs || [])[0]);
+    renderOAuthBanner(job);
+    const wasPolling = !!oauthPollTimer;
+    if (job && job.status === 'running') {
+      if (!oauthPollTimer) oauthPollTimer = setInterval(pollOAuthStatus, 2000);
+    } else {
+      if (oauthPollTimer) { clearInterval(oauthPollTimer); oauthPollTimer = null; }
+      if (wasPolling && job && job.status === 'done') { loadHardeningOps(); }
+    }
+  } catch (_) {}
+}
+
+window.cancelOAuthLogin = async function(provider) {
+  try {
+    const r = await api('/api/account-pool/oauth', { method: 'POST', body: { action: 'cancel', provider: provider || '' } });
+    toast(r.message || '已取消');
+    pollOAuthStatus();
+  } catch (e) { toast(e.message); }
+};
+
+document.getElementById('btn-ap-quick-go').onclick = async () => {
+  const mode = document.getElementById('ap-quick-mode').value;
+  const label = document.getElementById('ap-quick-label').value.trim();
+  const apiKey = document.getElementById('ap-quick-key').value.trim();
+  try {
+    if (mode === 'glm_key' || mode === 'claude_key') {
+      if (!apiKey) { toast('请先粘贴 API Key'); return; }
+      const prov = mode === 'glm_key' ? 'glm' : 'claude';
+      const r = await api('/api/account-pool', {
+        method: 'POST',
+        body: { action: 'add', provider: prov, label: label || '', api_key: apiKey, priority: 10 }
+      });
+      document.getElementById('ap-quick-key').value = '';
+      document.getElementById('ap-quick-label').value = '';
+      toast(r.message || '已保存账号节点');
+      loadHardeningOps();
+      return;
+    }
+    const prov = mode.replace('_oauth', '');
+    const r = await api('/api/account-pool/oauth', {
+      method: 'POST',
+      body: { action: 'start', provider: prov, label }
+    });
+    document.getElementById('ap-quick-label').value = '';
+    renderOAuthBanner(r.job);
+    toast(r.message || '已拉起浏览器登录');
+    pollOAuthStatus();
+  } catch (e) { toast(e.message); }
+};
+
 window.removePoolAccount = async function(provider, id) {
   if (!confirm(`确认移除 ${provider}/${id} 配置节点？（关联加密密钥将同步删除）`)) return;
   try {

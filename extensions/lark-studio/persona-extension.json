@@ -2,8 +2,8 @@
   "manifest_version": 1,
   "id": "lark-studio",
   "name": "Lark Studio 中枢",
-  "version": "2.0.2",
-  "description": "在 Persona App 与 Web 侧边栏直接查看 Lark 双 Bot 桥接状态、A2A 团队协同黑板、私聊/群@我待确认草稿、Outbox 投递队列、云端/本地知识库，并向主脑暴露只读知识检索与团队防撞车 MCP 工具。",
+  "version": "2.0.3",
+  "description": "在 Persona App 与 Web 侧边栏直接管理四模型多账号自动切号池（Gemini/Codex/Claude 一键浏览器登录、GLM/Claude 密文 API Key），查看 Lark 双 Bot 桥接状态、A2A 团队协同黑板、私聊/群@我待确认草稿、Outbox 投递队列与云端/本地知识库。",
   "engines": {
     "extension_protocol": 1,
     "plugin_protocol": 1
@@ -18,6 +18,12 @@
   },
   "contributes": {
     "ui": [
+      {
+        "id": "account-pool",
+        "title": "多模型账号池",
+        "placement": "nav_page",
+        "icon": "plug"
+      },
       {
         "id": "lark-studio",
         "title": "Lark Studio 中枢",

@@ -579,6 +579,62 @@ func (c *Client) ListAgyProfiles(ctx context.Context, machineID string) ([]AgyPr
 	return out.Profiles, nil
 }
 
+// CreateAgyProfile registers a new Antigravity backup profile slot (agy@<id>) on machineID.
+func (c *Client) CreateAgyProfile(ctx context.Context, machineID, id, displayName string) (*AgyProfileInfo, error) {
+	if strings.TrimSpace(machineID) == "" || strings.TrimSpace(id) == "" {
+		return nil, errors.New("machine_id and profile id are required")
+	}
+	body := map[string]any{
+		"id":           strings.TrimSpace(id),
+		"display_name": strings.TrimSpace(displayName),
+	}
+	path := fmt.Sprintf("/api/v1/machines/%s/agy-profiles", url.PathEscape(machineID))
+	var resp struct {
+		Profile AgyProfileInfo `json:"profile"`
+	}
+	_, err := c.doJSON(ctx, http.MethodPost, path, body, &resp)
+	if err != nil {
+		return nil, err
+	}
+	return &resp.Profile, nil
+}
+
+// SetAgyProfileEnabled toggles an Antigravity profile's enabled flag on machineID.
+func (c *Client) SetAgyProfileEnabled(ctx context.Context, machineID, id string, enabled bool) error {
+	if strings.TrimSpace(machineID) == "" || strings.TrimSpace(id) == "" {
+		return errors.New("machine_id and profile id are required")
+	}
+	body := map[string]any{
+		"id":      strings.TrimSpace(id),
+		"enabled": enabled,
+	}
+	path := fmt.Sprintf("/api/v1/machines/%s/agy-profiles", url.PathEscape(machineID))
+	_, err := c.doJSON(ctx, http.MethodPatch, path, body, nil)
+	return err
+}
+
+// EnsureAgyPoolAutoFallback upgrades Persona's pool_mode from explicit -> auto_fallback without overwriting pooled.
+func (c *Client) EnsureAgyPoolAutoFallback(ctx context.Context, machineID string) error {
+	if strings.TrimSpace(machineID) == "" {
+		return nil
+	}
+	path := fmt.Sprintf("/api/v1/machines/%s/agy-profiles", url.PathEscape(machineID))
+	var cur struct {
+		PoolMode string `json:"pool_mode"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, path, nil, &cur); err != nil {
+		return err
+	}
+	if cur.PoolMode != "" && cur.PoolMode != "explicit" {
+		return nil
+	}
+	_, err := c.doJSON(ctx, http.MethodPatch, path, map[string]any{
+		"pool_mode":            "auto_fallback",
+		"confirm_non_isolated": true,
+	}, nil)
+	return err
+}
+
 // GetUsageAccounts fetches per-account quota windows from GET /api/v1/usage/windows.
 func (c *Client) GetUsageAccounts(ctx context.Context) ([]UsageAccount, error) {
 	var out struct {
