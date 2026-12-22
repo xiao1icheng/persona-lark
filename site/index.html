@@ -1466,7 +1466,7 @@ footer { padding: 36px 0 52px; text-align: center; color: var(--ink-3); font-siz
         <code id="dl-cmd">shasum -a 256 PersonaLarkStudio-v2.0.2-macos-arm64.dmg</code>
         <button class="btn btn-sm btn-ghost-dark" id="btn-copy" type="button">复制命令</button>
       </div>
-      <div class="mono" style="margin-top:10px;font-size:11.5px;color:var(--obs-dim);word-break:break-all" id="dl-sha">SHA-256: 见 GitHub Release v2.0.2 SHA256SUMS.txt</div>
+      <div class="mono" style="margin-top:10px;font-size:11.5px;color:var(--obs-dim);word-break:break-all" id="dl-sha">SHA-256: 16379a6d4e2ee60067dff43c71e8b5d56b546902ae160c29cfdc8bf0d18408f3</div>
 
       <div class="dl-notes">
         <div><b>上手前提① · 飞书应用</b>自备飞书开放平台自建应用（开启长连接即可，免公网域名与反向代理）。</div>
@@ -2177,11 +2177,11 @@ showNode('cmdbot');
 const PLATS = {
   macos: {
     title: `PersonaLarkStudio-${VERSION}-macos-arm64.dmg`,
-    sub: 'macOS 13+ (Apple Silicon · 4.2 MB 镜像 / 9.0 MB 单二进制) · 原地覆盖升级保留全部配置、草稿与审计 WAL',
+    sub: 'macOS 13+ (Apple Silicon · 4.2 MB 镜像 / 9.1 MB 单二进制) · 原地覆盖升级保留全部配置、草稿与审计 WAL',
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-macos-arm64.dmg`,
     btn: `下载 macOS .dmg (${VERSION})`,
     cmd: `shasum -a 256 PersonaLarkStudio-${VERSION}-macos-arm64.dmg`,
-    sha: 'SHA-256: 见 GitHub Release v2.0.2 SHA256SUMS.txt'
+    sha: 'SHA-256: 16379a6d4e2ee60067dff43c71e8b5d56b546902ae160c29cfdc8bf0d18408f3'
   },
   'win-amd64': {
     title: `PersonaLarkStudio-${VERSION}-windows-amd64.zip`,
@@ -2189,7 +2189,7 @@ const PLATS = {
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-windows-amd64.zip`,
     btn: `下载 Windows x64 (${VERSION})`,
     cmd: `certutil -hashfile PersonaLarkStudio-${VERSION}-windows-amd64.zip SHA256`,
-    sha: 'SHA-256: 见 GitHub Release v2.0.2 SHA256SUMS.txt'
+    sha: 'SHA-256: b21c58e5817a49a84d329b692bb3ae60e0512bec84370be2adadb39eb6af44da'
   },
   'win-arm64': {
     title: `PersonaLarkStudio-${VERSION}-windows-arm64.zip`,
@@ -2197,7 +2197,7 @@ const PLATS = {
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-windows-arm64.zip`,
     btn: `下载 Windows ARM64 (${VERSION})`,
     cmd: `certutil -hashfile PersonaLarkStudio-${VERSION}-windows-arm64.zip SHA256`,
-    sha: 'SHA-256: 见 GitHub Release v2.0.2 SHA256SUMS.txt'
+    sha: 'SHA-256: adc07c9e872c362a655f07954ad3ad3d2a62f2b725dff1f1881a14aabe667020'
   },
   'linux-amd64': {
     title: `PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz`,
@@ -2205,7 +2205,7 @@ const PLATS = {
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz`,
     btn: `下载 Linux amd64 (${VERSION})`,
     cmd: `tar -xzf PersonaLarkStudio-${VERSION}-linux-amd64.tar.gz && cd PersonaLarkStudio-${VERSION}-linux-amd64 && ./install.sh`,
-    sha: 'SHA-256: 见 GitHub Release v2.0.2 SHA256SUMS.txt'
+    sha: 'SHA-256: 53e7c5fa6909f6e6d0981f825522033a881aa2a80b5345c495d1b2cfabd7acd2'
   },
   'linux-arm64': {
     title: `PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz`,
@@ -2213,7 +2213,7 @@ const PLATS = {
     href: `${REL_DL}/PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz`,
     btn: `下载 Linux arm64 (${VERSION})`,
     cmd: `tar -xzf PersonaLarkStudio-${VERSION}-linux-arm64.tar.gz && cd PersonaLarkStudio-${VERSION}-linux-arm64 && ./install.sh`,
-    sha: 'SHA-256: 见 GitHub Release v2.0.2 SHA256SUMS.txt'
+    sha: 'SHA-256: eda425d8647bf3ce937527f8f74d452a6c894656a7d25949dcb24dca3831db0f'
   },
   ext: {
     title: 'Persona 官方侧边栏扩展 v2.0.2（extensions/lark-studio）',
