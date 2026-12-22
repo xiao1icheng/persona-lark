@@ -221,12 +221,13 @@ func (s *Server) handleInboxPrefs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Action     string `json:"action"` // group_at_me | group_skip_at_all | group_focus_mode | focus_chat | unfocus_chat | auto_reply | auto_reply_notice | always_review_sender | remove_always_review_sender | mute_sender | unmute_sender | mute_chat | unmute_chat | peer_tone
+		Action     string `json:"action"` // group_at_me | group_skip_at_all | group_focus_mode | group_ack_mode | focus_chat | unfocus_chat | auto_reply | auto_reply_notice | always_review_sender | remove_always_review_sender | mute_sender | unmute_sender | mute_chat | unmute_chat | peer_tone
 		Enabled    bool   `json:"enabled"`
 		SenderID   string `json:"sender_id"`
 		ChatID     string `json:"chat_id"`
 		Name       string `json:"name"`
 		Preset     string `json:"preset"`
+		Mode       string `json:"mode"`
 		CustomHint string `json:"custom_hint"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
@@ -258,6 +259,22 @@ func (s *Server) handleInboxPrefs(w http.ResponseWriter, r *http.Request) {
 			msg = "已切为仅核心群实时弹卡（其余群走定时/手动 /triage 汇总）"
 		} else {
 			msg = "已切为全部未静音群实时弹卡"
+		}
+	case "group_ack_mode":
+		modeVal := strings.TrimSpace(req.Mode)
+		if modeVal == "" {
+			modeVal = strings.TrimSpace(req.Preset)
+		}
+		err = s.Inbox.SetGroupAckMode(modeVal)
+		switch strings.ToLower(modeVal) {
+		case "react":
+			msg = "群聊纯确认已切换为：自动点 OK 表情（0 LLM 调用、不刷群聊）"
+		case "reply":
+			msg = "群聊纯确认已切换为：极短礼貌直回（0 LLM 调用，如「好，辛苦了」）"
+		case "manual":
+			msg = "群聊纯确认已切换为：全部人工审核确认"
+		default:
+			msg = "群聊纯确认已恢复跟随自动直回开关（开启时自动点 OK，关闭时人工审）"
 		}
 	case "focus_chat":
 		err = s.Inbox.AddFocusChat(req.ChatID, req.Name)

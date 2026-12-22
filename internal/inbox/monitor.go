@@ -43,6 +43,7 @@ type state struct {
 	GroupAtMe           bool                 `json:",omitempty"`
 	GroupSkipAtAll      *bool                `json:",omitempty"` // nil defaults to true
 	GroupFocusMode      bool                 `json:",omitempty"` // true = only FocusChats get real-time cards
+	GroupAckMode        string               `json:",omitempty"` // ""(auto: react if AutoReply else manual) | react | reply | manual
 	FocusChats          map[string]string    `json:",omitempty"` // chat_id -> group name
 	AutoReply           bool                 `json:",omitempty"` // smart auto-reply for low-risk P2P DMs
 	AutoReplyNotice     *bool                `json:",omitempty"` // nil defaults to true
@@ -182,9 +183,11 @@ func Open(ctx context.Context, home, profile string) (*Monitor, error) {
 			}
 		}
 		m.mu.Unlock()
+		quoted := m.resolveQuotedMessage(ctx, history, ownerID)
 		return generateWithOpts(ctx, history, style.PromptContextForPeer(peerID), RedraftOpts{
-			OwnerID:   ownerID,
-			AllowAuto: allowAuto,
+			OwnerID:       ownerID,
+			AllowAuto:     allowAuto,
+			QuotedMessage: quoted,
 		})
 	}
 	m.redraft = func(ctx context.Context, history []lark.PrivateMessage, opts RedraftOpts) proposal {
@@ -194,6 +197,9 @@ func Open(ctx context.Context, home, profile string) (*Monitor, error) {
 		}
 		if opts.OwnerID == "" {
 			opts.OwnerID = m.data.Owner
+		}
+		if opts.QuotedMessage == "" {
+			opts.QuotedMessage = m.resolveQuotedMessage(ctx, history, opts.OwnerID)
 		}
 		return generateWithOpts(ctx, history, style.PromptContextForPeer(peerID), opts)
 	}
@@ -721,19 +727,6 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 			}
 		}
 	}
-	var draft proposal
-	if simple != "" {
-		draft = proposal{Reply: simple, Evidence: "独立寒暄或致谢。", AutoSafe: true, AutoWhy: "独立寒暄或致谢", ModelTier: "courtesy"}
-	} else {
-		draft = m.generate(ctx, history)
-	}
-	if draft.Evidence == "" {
-		return errors.New("缺少拟稿或依据")
-	}
-	nonce := make([]byte, 16)
-	if _, err = rand.Read(nonce); err != nil {
-		return err
-	}
 	name := last.Sender.Name
 	if name == "" {
 		name = "联系人 " + last.Sender.ID[max(0, len(last.Sender.ID)-5):]
@@ -747,6 +740,161 @@ func (m *Monitor) prepareAt(ctx context.Context, chat string, msgs []lark.Privat
 		}
 	}
 	preview := burstPreview(history)
+
+	// Fast-path for ultra-short, zero-risk group @me pure-acknowledgement/in-progress closing replies
+	// (e.g. "@肖立程 好的 正在看"): react with OK or send a fixed micro-courtesy reply with 0 LLM calls.
+	groupAckFallbackNote := ""
+	if chatType == "group" {
+		m.mu.Lock()
+		ackMode := m.groupAckModeLocked()
+		ownerID := m.data.Owner
+		alwaysReview := make(map[string]string, len(m.data.AlwaysReviewSenders))
+		for k, v := range m.data.AlwaysReviewSenders {
+			alwaysReview[k] = v
+		}
+		m.mu.Unlock()
+		if ackMode != "manual" {
+			if matched, shortReply, ackReason := isGroupPureAck(last, attachments, ownerID, alwaysReview); matched {
+				nonce := make([]byte, 16)
+				if _, err = rand.Read(nonce); err != nil {
+					return err
+				}
+				if err = m.check(ctx); err != nil {
+					return err
+				}
+				switch ackMode {
+				case "react":
+					m.mu.Lock()
+					_, already := m.data.Drafts[last.ID]
+					m.mu.Unlock()
+					if already {
+						return nil
+					}
+					rctx, rcancel := context.WithTimeout(ctx, 8*time.Second)
+					reactErr := m.cli.AddUserReaction(rctx, last.ID, ownerID, "OK")
+					rcancel()
+					if reactErr == nil {
+						d := Draft{
+							Key:         hex.EncodeToString(nonce),
+							Name:        displayName,
+							SenderID:    last.Sender.ID,
+							ChatType:    chatType,
+							ChatName:    chatName,
+							AutoReason:  ackReason,
+							Attachments: attachments,
+							Chat:        chat,
+							Source:      last.ID,
+							Hash:        fingerprint(last),
+							Preview:     preview,
+							Reply:       "[OK 表情]",
+							Evidence:    "群聊纯确认 · 自动点 OK 表情（0 LLM 调用）：" + ackReason,
+							Created:     time.Now(),
+							Status:      "已自动点OK",
+						}
+						m.mu.Lock()
+						if _, exists := m.data.Drafts[last.ID]; exists {
+							m.mu.Unlock()
+							return nil
+						}
+						var supersededIDs []string
+						for id, prev := range m.data.Drafts {
+							if prev.Chat == chat && prev.Status == "pending" && (prev.SenderID == "" || prev.SenderID == last.Sender.ID) {
+								prev.Status = "新消息已到，草稿失效"
+								m.data.Drafts[id] = prev
+								supersededIDs = append(supersededIDs, prev.Source)
+								if prev.Card != "" {
+									_ = m.cli.PatchCard(ctx, prev.Card, cards.PrivateReply(prev.Name, "", prev.Reply, prev.Key, prev.Status))
+								}
+							}
+						}
+						m.data.Drafts[last.ID] = d
+						saveErr := m.save()
+						notify := m.autoReplyNoticeLocked()
+						m.mu.Unlock()
+						for _, sid := range supersededIDs {
+							m.style.RecordSuperseded(sid)
+						}
+						if saveErr != nil {
+							return saveErr
+						}
+						if notify {
+							oneLinePrev := clipRunes(strings.ReplaceAll(strings.TrimSpace(d.Preview), "\n", " "), 80)
+							notice := fmt.Sprintf("👌 已在群聊自动点 OK【%s】（%s）\n对方：%s\n如需改为人工审核，可在 Studio 切换「群纯确认」模式。", d.Name, ackReason, oneLinePrev)
+							_, _ = m.cli.PrivateNotice(ctx, ownerID, "groupack-"+d.Key, notice)
+						}
+						return nil
+					}
+					groupAckFallbackNote = "群纯确认自动点 OK 失败，已转人工确认"
+				case "reply":
+					d := Draft{
+						Key:         hex.EncodeToString(nonce),
+						Name:        displayName,
+						SenderID:    last.Sender.ID,
+						ChatType:    chatType,
+						ChatName:    chatName,
+						AutoReason:  ackReason,
+						Attachments: attachments,
+						Chat:        chat,
+						Source:      last.ID,
+						Hash:        fingerprint(last),
+						Preview:     preview,
+						Reply:       shortReply,
+						Evidence:    "群聊纯确认 · 极短礼貌直回（0 LLM 调用）：" + ackReason,
+						Created:     time.Now(),
+						Status:      "pending",
+					}
+					m.mu.Lock()
+					if _, exists := m.data.Drafts[last.ID]; exists {
+						m.mu.Unlock()
+						return nil
+					}
+					var supersededIDs []string
+					for id, prev := range m.data.Drafts {
+						if prev.Chat == chat && prev.Status == "pending" && (prev.SenderID == "" || prev.SenderID == last.Sender.ID) {
+							prev.Status = "新消息已到，草稿失效"
+							m.data.Drafts[id] = prev
+							supersededIDs = append(supersededIDs, prev.Source)
+							if prev.Card != "" {
+								_ = m.cli.PatchCard(ctx, prev.Card, cards.PrivateReply(prev.Name, "", prev.Reply, prev.Key, prev.Status))
+							}
+						}
+					}
+					sendErr := m.sendLocked(ctx, &d, "已自动直回")
+					notify := d.Status == "已自动直回" && m.autoReplyNoticeLocked()
+					m.mu.Unlock()
+					for _, sid := range supersededIDs {
+						m.style.RecordSuperseded(sid)
+					}
+					if sendErr != nil {
+						return sendErr
+					}
+					if notify {
+						oneLinePrev := clipRunes(strings.ReplaceAll(strings.TrimSpace(d.Preview), "\n", " "), 80)
+						notice := fmt.Sprintf("🤖 已在群聊自动直回【%s】（%s）\n对方：%s\n回复：%s\n如需改为点 OK 或人工审核，可在 Studio 调整「群纯确认」模式。", d.Name, ackReason, oneLinePrev, clipRunes(d.Reply, 120))
+						_, _ = m.cli.PrivateNotice(ctx, ownerID, "groupack-"+d.Key, notice)
+					}
+					return nil
+				}
+			}
+		}
+	}
+
+	var draft proposal
+	if simple != "" {
+		draft = proposal{Reply: simple, Evidence: "独立寒暄或致谢。", AutoSafe: true, AutoWhy: "独立寒暄或致谢", ModelTier: "courtesy"}
+	} else {
+		draft = m.generate(ctx, history)
+	}
+	if draft.Evidence == "" {
+		return errors.New("缺少拟稿或依据")
+	}
+	if groupAckFallbackNote != "" {
+		draft.Evidence = strings.TrimSpace(draft.Evidence + "\n· " + groupAckFallbackNote)
+	}
+	nonce := make([]byte, 16)
+	if _, err = rand.Read(nonce); err != nil {
+		return err
+	}
 	d := Draft{
 		Key:         hex.EncodeToString(nonce),
 		Name:        displayName,
@@ -906,6 +1054,7 @@ func (m *Monitor) card(ctx context.Context, ev map[string]any) {
 			GroupAtMe:         s.GroupAtMe,
 			GroupSkipAtAll:    s.GroupSkipAtAll,
 			GroupFocusMode:    s.GroupFocusMode,
+			GroupAckMode:      s.GroupAckMode,
 			FocusChatsCount:   s.FocusChatsCount,
 			AutoReply:         s.AutoReply,
 			AutoReplyNotice:   s.AutoReplyNotice,
@@ -916,6 +1065,86 @@ func (m *Monitor) card(ctx context.Context, ev map[string]any) {
 			_ = m.CompleteTodo(ctx, action.TodoID, action.Source)
 		}
 	}
+}
+
+func (m *Monitor) groupAckModeLocked() string {
+	switch strings.ToLower(strings.TrimSpace(m.data.GroupAckMode)) {
+	case "react", "reply", "manual":
+		return strings.ToLower(strings.TrimSpace(m.data.GroupAckMode))
+	default:
+		if m.data.AutoReply {
+			return "react"
+		}
+		return "manual"
+	}
+}
+
+// resolveQuotedMessage resolves the parent message referenced by history[0].ReplyTo (from local history first,
+// then via read-only user API if it fell outside the recent window), strictly enforcing same-chat and redaction guards.
+func (m *Monitor) resolveQuotedMessage(ctx context.Context, history []lark.PrivateMessage, ownerID string) string {
+	if len(history) == 0 {
+		return ""
+	}
+	last := history[0]
+	parentID := strings.TrimSpace(last.ReplyTo)
+	if !strings.HasPrefix(parentID, "om_") || parentID == last.ID {
+		return ""
+	}
+	var parent lark.PrivateMessage
+	found := false
+	for _, msg := range history[1:] {
+		if msg.ID == parentID {
+			parent = msg
+			found = true
+			break
+		}
+	}
+	if !found && m.cli != nil {
+		qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if pm, ok := m.cli.FetchMessageAsUser(qctx, parentID); ok {
+			parent = pm
+			found = true
+		}
+	}
+	if !found || parent.Deleted || (last.Chat != "" && parent.Chat != last.Chat) {
+		return ""
+	}
+	if sensitive.MatchString(parent.Content) || credential.MatchString(parent.Content) {
+		return ""
+	}
+	var text string
+	switch parent.Kind {
+	case "text", "post", "":
+		text = cleanText(parent.Content)
+	case "file", "image":
+		text = "[被引用消息是附件，内容未读取]"
+	case "interactive":
+		text = "[被引用消息是卡片]"
+	case "merge_forward":
+		text = "[被引用消息是合并转发]"
+	case "audio", "media":
+		text = "[被引用消息是语音/媒体]"
+	default:
+		text = "[被引用消息为非文本]"
+	}
+	text = clipRunes(strings.TrimSpace(text), 300)
+	if text == "" {
+		return ""
+	}
+	speaker := ""
+	switch {
+	case ownerID != "" && parent.Sender.ID == ownerID:
+		speaker = "我"
+	case strings.TrimSpace(parent.Sender.Name) != "":
+		speaker = cleanText(parent.Sender.Name)
+	case parent.Sender.ID != "" && parent.Sender.ID == last.Sender.ID:
+		speaker = "对方"
+	}
+	if speaker != "" {
+		return speaker + "：" + text
+	}
+	return text
 }
 
 func (m *Monitor) groupSkipAtAllLocked() bool {
@@ -963,6 +1192,7 @@ func (m *Monitor) Snapshot() any {
 	groupAtMe := m.data.GroupAtMe
 	groupSkipAtAll := m.groupSkipAtAllLocked()
 	groupFocusMode := m.data.GroupFocusMode
+	groupAckMode := m.groupAckModeLocked()
 	autoReply := m.data.AutoReply
 	autoReplyNotice := m.autoReplyNoticeLocked()
 	mutedSenders := make(map[string]string, len(m.data.MutedSenders))
@@ -997,6 +1227,7 @@ func (m *Monitor) Snapshot() any {
 		"group_at_me":           groupAtMe,
 		"group_skip_at_all":     groupSkipAtAll,
 		"group_focus_mode":      groupFocusMode,
+		"group_ack_mode":        groupAckMode,
 		"focus_chats":           focusChats,
 		"auto_reply":            autoReply,
 		"auto_reply_notice":     autoReplyNotice,

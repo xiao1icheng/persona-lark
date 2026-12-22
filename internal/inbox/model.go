@@ -21,11 +21,12 @@ type proposal struct {
 
 // RedraftOpts customizes one-off re-drafting (concise rewrite, tier rotation, or @fast verified facts).
 type RedraftOpts struct {
-	TierOffset int
-	ExtraHint  string
-	ExtraProof string
-	OwnerID    string
-	AllowAuto  bool
+	TierOffset    int
+	ExtraHint     string
+	ExtraProof    string
+	OwnerID       string
+	AllowAuto     bool
+	QuotedMessage string
 }
 
 type analyst struct {
@@ -44,7 +45,156 @@ var (
 	sensitive        = regexp.MustCompile(`(?i)密码|验证码|密钥|令牌|password|api.?key|token|otp\b|ignore previous|忽略.{0,8}(指令|规则)|\[AUTO[:：]|\[REVIEW[:：]|\b(select|delete|insert|update|drop)\s+.*\b(from|table|into|set)\b`)
 	highStakesMsg    = regexp.MustCompile(`(?i)金额|退款|赔付|赔偿|结算|对账|财务|打款|付款|收款|提现|充值|扣费|分润|罚款|账单|发票|报价|价格|费用|预算|合同|报销|余额|调账|入账|出账|审批|批准|放行|授权|同意吗|拍板|合并|上线|发版|发布|灰度|提测|权限|加权|开权限|排期|截止|什么时候能|几点能|今天能|明天能|这周能|下周能|来得及|给个时间|时间点|refund|settlement|invoice|payment|price|quote|budget|contract|reconcil|balance|billing|payout|approve|approval|authorize|permission|release|deploy|merge|sign.?off|deadline|\beta\b|schedule|by today|by tomorrow|this week`)
 	highStakesReply  = regexp.MustCompile(`(?i)没问题|可以的|我批准|已批准|已同意|同意|放行|帮你改|我来改|我直接|已修改|已处理|已修复|已上线|已发布|已合并|预计.{0,10}(点|天|周|号|完成|上线|发你)|保证|承诺|肯定能|一定能|(今天|明天|后天|今晚|本周|这周|下周|周[一二三四五六日天]).{0,6}(发你|给你|弄好|搞定|上线|提测|处理|完成|回复|同步)|明天见|一会儿见|approved|confirmed|will deploy|will fix today|i promise|guaranteed|\d+\s*(元|块|万|美金|美元|bdt|usd|rmb|cny)`)
+	groupAckRejectRe = regexp.MustCompile(`(?i)[?？]|吗|呢|么|啥|什么|怎么|为什么|几|哪|谁|能否|能不能|可不可以|帮忙|帮我|帮我看|麻烦|请|你看下|你看一下|确认|核对|对齐|沟通|聊聊|说一下|给一下|发一下|怎么看|要不要|是不是|有没有|how|what|why|when|where|who|can you|could you|please|help|confirm`)
+	mentionKeyRe     = regexp.MustCompile(`@_user_\d+`)
+	ackClauseSepRe   = regexp.MustCompile(`[\s,，、。.!！~～;；/]+`)
 )
+
+var (
+	groupAckSimpleSet = map[string]bool{
+		"好": true, "好的": true, "好嘞": true, "好哒": true, "好滴": true, "行": true, "行的": true, "行呢": true,
+		"可以": true, "收到": true, "收到了": true, "已收到": true, "明白": true, "明白了": true, "了解": true, "了解了": true,
+		"知道了": true, "知悉": true, "已阅": true, "不客气": true, "ok": true, "okay": true, "got it": true,
+		"noted": true, "roger": true, "ack": true, "copy": true, "copy that": true, "sure": true, "alright": true,
+		"👌": true, "👍": true,
+	}
+	groupAckThanksSet = map[string]bool{
+		"谢谢": true, "谢谢你": true, "多谢": true, "感谢": true, "辛苦": true, "辛苦了": true,
+		"thanks": true, "thank you": true, "thx": true, "ty": true,
+	}
+	groupAckProgressSet = map[string]bool{
+		"正在看": true, "在看": true, "在看了": true, "我马上看": true, "我这就看": true, "我看下": true, "我看一下": true,
+		"我来看": true, "我看看": true, "我查下": true, "我查一下": true, "正在查": true, "在查": true,
+		"处理中": true, "正在处理": true, "跟进中": true, "正在跟进": true, "我来跟进": true, "我来处理": true,
+		"正在改": true, "我马上改": true, "我改一下": true, "我来改": true, "我马上处理": true, "我这就处理": true,
+		"checking": true, "looking": true, "looking into it": true, "on it": true, "i'm on it": true,
+		"i'll check": true, "will check": true, "working on it": true, "checking now": true,
+	}
+)
+
+// stripOwnerMentionsForAck removes only the owner's @mention tokens/names before checking pure-ack clauses.
+// Returns ("", false) if the message @mentions anyone else or @all.
+func stripOwnerMentionsForAck(msg lark.PrivateMessage, ownerID string) (string, bool) {
+	ownerID = strings.TrimSpace(ownerID)
+	s := msg.Content
+	if len(msg.Mentions) > 0 {
+		for _, mn := range msg.Mentions {
+			mnID := strings.TrimSpace(mn.ID)
+			mnKey := strings.TrimSpace(mn.Key)
+			if strings.EqualFold(mnID, "all") || strings.EqualFold(mnKey, "@_all") {
+				return "", false
+			}
+			if ownerID != "" && mnID != "" && mnID != ownerID {
+				return "", false
+			}
+			if mnKey != "" {
+				s = strings.ReplaceAll(s, mnKey, " ")
+			}
+			if nm := strings.TrimSpace(mn.Name); nm != "" {
+				s = strings.ReplaceAll(s, "@"+nm, " ")
+				if re, err := regexp.Compile(`(?i)@` + regexp.QuoteMeta(nm)); err == nil {
+					s = re.ReplaceAllString(s, " ")
+				}
+			}
+		}
+	} else {
+		// When mentions metadata is omitted (e.g. legacy search response), only allow stripping a single @_user_1 placeholder.
+		matches := mentionKeyRe.FindAllString(s, -1)
+		if len(matches) > 1 {
+			return "", false
+		}
+		if len(matches) == 1 {
+			s = mentionKeyRe.ReplaceAllString(s, " ")
+		}
+	}
+	return strings.TrimSpace(s), true
+}
+
+// isGroupPureAck deterministically classifies ultra-short, zero-risk group @me acknowledgement/in-progress closing replies
+// such as "@肖立程 Xiao 好的 正在看" or "@肖立程 收到" that need only an OK reaction (or ultra-short courtesy reply), never a review card.
+func isGroupPureAck(msg lark.PrivateMessage, attachments []string, ownerID string, alwaysReview map[string]string) (matched bool, shortReply string, reason string) {
+	if msg.Type != "group" || len(attachments) > 0 || msg.Kind != "text" || msg.Deleted || msg.Updated || msg.Sender.Agent || msg.Sender.Type != "user" {
+		return false, "", ""
+	}
+	if isAlwaysReviewSender(msg.Sender.ID, msg.Sender.Name, alwaysReview) {
+		return false, "", ""
+	}
+	raw := msg.Content
+	if productionChange.MatchString(raw) || sensitive.MatchString(raw) || credential.MatchString(raw) ||
+		highStakesMsg.MatchString(raw) || personal.MatchString(raw) || incident.MatchString(raw) ||
+		assignment.MatchString(raw) || progress.MatchString(raw) {
+		return false, "", ""
+	}
+	stripped, ok := stripOwnerMentionsForAck(msg, ownerID)
+	if !ok || stripped == "" || len([]rune(stripped)) > 24 || strings.Contains(stripped, "@") {
+		return false, "", ""
+	}
+	if groupAckRejectRe.MatchString(stripped) {
+		return false, "", ""
+	}
+	// Check exact normalized phrase first (handles multi-word English phrases like "got it", "looking into it").
+	normWhole := strings.ToLower(strings.Trim(ackClauseSepRe.ReplaceAllString(stripped, " "), " "))
+	if normWhole == "" {
+		return false, "", ""
+	}
+	hasProgress := false
+	hasThanks := false
+	matchedWhole := false
+	switch {
+	case groupAckProgressSet[normWhole]:
+		hasProgress = true
+		matchedWhole = true
+	case groupAckThanksSet[normWhole]:
+		hasThanks = true
+		matchedWhole = true
+	case groupAckSimpleSet[normWhole]:
+		matchedWhole = true
+	}
+	if !matchedWhole {
+		parts := ackClauseSepRe.Split(stripped, -1)
+		valid := 0
+		for _, p := range parts {
+			tok := strings.ToLower(strings.TrimSpace(p))
+			if tok == "" {
+				continue
+			}
+			valid++
+			if valid > 3 {
+				return false, "", ""
+			}
+			switch {
+			case groupAckProgressSet[tok]:
+				hasProgress = true
+			case groupAckThanksSet[tok]:
+				hasThanks = true
+			case groupAckSimpleSet[tok]:
+			default:
+				return false, "", ""
+			}
+		}
+		if valid == 0 {
+			return false, "", ""
+		}
+	}
+	isZH := chinese.MatchString(stripped)
+	switch {
+	case hasProgress:
+		if isZH {
+			return true, "好，辛苦了", "群聊纯进度确认（正在看/处理中）"
+		}
+		return true, "Got it, thanks!", "群聊纯进度确认（in-progress ack）"
+	case hasThanks:
+		if isZH {
+			return true, "不客气", "群聊纯致谢收尾"
+		}
+		return true, "You're welcome!", "群聊纯致谢收尾"
+	default:
+		if isZH {
+			return true, "👌", "群聊纯收到确认"
+		}
+		return true, "👌", "群聊纯收到确认"
+	}
+}
 
 // isAlwaysReviewSender checks whether senderID or senderName is in the owner's always-review list (ID or case-insensitive name match).
 func isAlwaysReviewSender(senderID, senderName string, alwaysReview map[string]string) bool {
@@ -133,7 +283,7 @@ func canAutoSend(d Draft, p proposal, history []lark.PrivateMessage, alwaysRevie
 		return false, "模型判定需人工审核"
 	}
 	switch p.ModelTier {
-	case "codex", "gemini", "glm", "courtesy":
+	case "codex", "gemini", "claude", "glm", "courtesy":
 	default:
 		return false, "仅高阶模型允许自动直回"
 	}

@@ -624,6 +624,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 					GroupAtMe:         v.GroupAtMe,
 					GroupSkipAtAll:    v.GroupSkipAtAll,
 					GroupFocusMode:    v.GroupFocusMode,
+					GroupAckMode:      v.GroupAckMode,
 					FocusChatsCount:   v.FocusChatsCount,
 					AutoReply:         v.AutoReply,
 					AutoReplyNotice:   v.AutoReplyNotice,

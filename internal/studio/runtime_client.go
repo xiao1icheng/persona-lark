@@ -79,6 +79,7 @@ type LocalInboxView struct {
 	GroupAtMe         bool
 	GroupSkipAtAll    bool
 	GroupFocusMode    bool
+	GroupAckMode      string
 	FocusChatsCount   int
 	AutoReply         bool
 	AutoReplyNotice   bool
@@ -169,6 +170,7 @@ func (c *LocalRuntimeClient) InboxStatus(ctx context.Context) (LocalInboxView, b
 		GroupAtMe           bool              `json:"group_at_me"`
 		GroupSkipAtAll      bool              `json:"group_skip_at_all"`
 		GroupFocusMode      bool              `json:"group_focus_mode"`
+		GroupAckMode        string            `json:"group_ack_mode"`
 		FocusChats          map[string]string `json:"focus_chats"`
 		AutoReply           bool              `json:"auto_reply"`
 		AutoReplyNotice     bool              `json:"auto_reply_notice"`
@@ -206,6 +208,7 @@ func (c *LocalRuntimeClient) InboxStatus(ctx context.Context) (LocalInboxView, b
 		GroupAtMe:         resp.GroupAtMe,
 		GroupSkipAtAll:    resp.GroupSkipAtAll,
 		GroupFocusMode:    resp.GroupFocusMode,
+		GroupAckMode:      resp.GroupAckMode,
 		FocusChatsCount:   len(resp.FocusChats),
 		AutoReply:         resp.AutoReply,
 		AutoReplyNotice:   resp.AutoReplyNotice,
@@ -240,6 +243,12 @@ func (c *LocalRuntimeClient) SetInboxAuto(ctx context.Context, enabled bool) err
 		choice = "auto_reply_on"
 	}
 	_, err := c.do(ctx, http.MethodPost, "/api/inbox", map[string]string{"choice": choice}, nil)
+	return err
+}
+
+// SetInboxGroupAckMode updates group @me pure-acknowledgement mode via the companion Studio process.
+func (c *LocalRuntimeClient) SetInboxGroupAckMode(ctx context.Context, mode string) error {
+	_, err := c.do(ctx, http.MethodPost, "/api/inbox/prefs", map[string]string{"action": "group_ack_mode", "mode": mode}, nil)
 	return err
 }
 

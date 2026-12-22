@@ -19,7 +19,7 @@ const (
 	styleMemoryVersion = 1
 	maxStyleExamples   = 40
 	maxSeenEntries     = 500
-	maxPromptExamples  = 4
+	maxPromptExamples  = 6
 	maxCustomRules     = 6
 )
 

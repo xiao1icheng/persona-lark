@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
 )
@@ -430,6 +431,74 @@ printf '{"is_error":false,"result":"老大，收到！","modelUsage":{"claude-so
 		p := generate(t.Context(), request("在吗"))
 		if p.Reply != "" {
 			t.Fatalf("forbidden greeting must be blocked, got %+v", p)
+		}
+	})
+}
+
+func TestContextWindowContinuityNonTextAndQuotedMessage(t *testing.T) {
+	t.Run("active_multi_turn_over_30m_and_non_text_do_not_break_chain", func(t *testing.T) {
+		dir := mockDraftCLI(t, "echo '好，按前面定的字段来。'")
+		// Active 2-hour thread with 20m gaps + sticker + interactive card + audio in the middle.
+		// Older versions broke at 30m and at the first sticker/card.
+		h := []lark.PrivateMessage{
+			{ID: "om_6", Chat: "oc_1", Type: "p2p", Kind: "text", Content: "那我按这个字段联调了", Created: "2026-12-22 11:00"},
+			{ID: "om_5", Chat: "oc_1", Type: "p2p", Kind: "sticker", Content: `{"file_key":"img_sticker"}`, Created: "2026-12-22 10:45"},
+			{ID: "om_4", Chat: "oc_1", Type: "p2p", Kind: "text", Content: "对，保留 batch_id", Created: "2026-12-22 10:30"},
+			{ID: "om_3", Chat: "oc_1", Type: "p2p", Kind: "interactive", Content: `{"title":"card"}`, Created: "2026-12-22 10:10"},
+			{ID: "om_2", Chat: "oc_1", Type: "p2p", Kind: "text", Content: "最早我们约定了回调字段", Created: "2026-12-22 09:50"},
+			{ID: "om_1", Chat: "oc_1", Type: "p2p", Kind: "text", Content: "昨天太远的话题", Created: "2026-12-22 07:00"}, // >3h span -> excluded
+		}
+		h[2].Sender.ID = "ou_owner"
+		p := generateWithOpts(t.Context(), h, StylePromptContext{}, RedraftOpts{
+			OwnerID:       "ou_owner",
+			QuotedMessage: "我：batch_id 必填，不要省略",
+		})
+		if p.Reply == "" {
+			t.Fatalf("expected non-empty reply, got %+v", p)
+		}
+		b, _ := os.ReadFile(dir + "/input")
+		inp := string(b)
+		for _, want := range []string{"最早我们约定了回调字段", "[表情]", "[卡片消息]", "09:50", "11:00", "引用原消息", "batch_id 必填"} {
+			if !strings.Contains(inp, want) {
+				t.Fatalf("expected model input to contain %q, got:\n%s", want, inp)
+			}
+		}
+		if strings.Contains(inp, "昨天太远的话题") {
+			t.Fatalf("message older than 3h span must be excluded, got:\n%s", inp)
+		}
+	})
+
+	t.Run("group_retains_up_to_24_turns", func(t *testing.T) {
+		dir := mockDraftCLI(t, "echo '收到，我看完回群里。'")
+		h := make([]lark.PrivateMessage, 0, 26)
+		base := time.Date(2026, 12, 22, 11, 0, 0, 0, time.UTC)
+		for i := 0; i < 26; i++ {
+			ts := base.Add(-time.Duration(i) * time.Minute).Format("2006-01-02 15:04")
+			m := lark.PrivateMessage{
+				ID:      "om_g_" + string(rune('a'+i)),
+				Chat:    "oc_grp",
+				Type:    "group",
+				Kind:    "text",
+				Content: "第" + string(rune('A'+i)) + "条群讨论消息",
+				Created: ts,
+			}
+			m.Sender.ID = "ou_u1"
+			m.Sender.Name = "同事"
+			h = append(h, m)
+		}
+		p := generateWithOpts(t.Context(), h, StylePromptContext{}, RedraftOpts{OwnerID: "ou_owner"})
+		if p.Reply == "" {
+			t.Fatalf("expected reply, got %+v", p)
+		}
+		b, _ := os.ReadFile(dir + "/input")
+		inp := string(b)
+		// Turn index 17 ('R') is well beyond the old 12-turn cap and within the new 24-turn group cap.
+		if !strings.Contains(inp, "第R条群讨论消息") || !strings.Contains(inp, "第X条群讨论消息") {
+			t.Fatalf("expected group history to retain 24 turns, got:\n%s", inp)
+		}
+		// Turn index 24 ('Y') and 25 ('Z') exceed 24 turns and must be truncated.
+		if strings.Contains(inp, "第Y条群讨论消息") {
+			t.Fatalf("expected group history capped at 24 turns, got:\n%s", inp)
 		}
 	})
 }

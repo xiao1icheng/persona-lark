@@ -56,6 +56,7 @@ esac`
 		{"action": "group_at_me", "enabled": true},
 		{"action": "group_skip_at_all", "enabled": true},
 		{"action": "group_focus_mode", "enabled": true},
+		{"action": "group_ack_mode", "mode": "reply"},
 		{"action": "focus_chat", "chat_id": "oc_g1", "name": "核心项目群"},
 		{"action": "auto_reply", "enabled": true},
 		{"action": "auto_reply_notice", "enabled": true},
@@ -76,8 +77,13 @@ esac`
 	if err := json.Unmarshal(snapRec.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if snap["group_at_me"] != true || snap["group_focus_mode"] != true || snap["auto_reply"] != true || snap["auto_reply_notice"] != true {
+	if snap["group_at_me"] != true || snap["group_focus_mode"] != true || snap["group_ack_mode"] != "reply" || snap["auto_reply"] != true || snap["auto_reply_notice"] != true {
 		t.Fatalf("unexpected inbox snapshot: %+v", snap)
+	}
+	// Adversarial: invalid group_ack_mode returns 400
+	badRec := doReq(http.MethodPost, "/api/inbox/prefs", map[string]any{"action": "group_ack_mode", "mode": "yolo"})
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid group_ack_mode, got %d: %s", badRec.Code, badRec.Body.String())
 	}
 	ar, _ := snap["always_review_senders"].(map[string]any)
 	if ar["ou_boss1"] != "Boss One" {
@@ -108,8 +114,14 @@ esac`
 	}
 	cli := NewLocalRuntimeClient(home)
 	v, ok := cli.InboxStatus(t.Context())
-	if !ok || !v.GroupAtMe || !v.AutoReply || !v.GroupFocusMode || v.FocusChatsCount != 1 || v.AlwaysReviewCount != 1 {
+	if !ok || !v.GroupAtMe || !v.AutoReply || !v.GroupFocusMode || v.GroupAckMode != "reply" || v.FocusChatsCount != 1 || v.AlwaysReviewCount != 1 {
 		t.Fatalf("LocalRuntimeClient InboxStatus mismatch: ok=%v view=%+v", ok, v)
+	}
+	if err := cli.SetInboxGroupAckMode(t.Context(), "react"); err != nil {
+		t.Fatal(err)
+	}
+	if vAck, ok := cli.InboxStatus(t.Context()); !ok || vAck.GroupAckMode != "react" {
+		t.Fatalf("expected GroupAckMode=react via IPC, got ok=%v view=%+v", ok, vAck)
 	}
 	if err := cli.SetInboxAuto(t.Context(), false); err != nil {
 		t.Fatal(err)

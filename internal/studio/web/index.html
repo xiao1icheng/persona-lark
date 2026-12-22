@@ -1724,7 +1724,9 @@ async function loadInbox(force) {
     const lr = data.learning || {};
     const learnParts = [];
     if (data.paused) learnParts.push('监控已暂停');
-    if (data.group_at_me) learnParts.push(data.group_focus_mode ? '群@我(仅核心群)' : '群@我(全群)');
+    const ackMode = data.group_ack_mode || (data.auto_reply ? 'react' : 'manual');
+    const ackLabels = { react: '点OK', reply: '极短直回', manual: '人工审' };
+    if (data.group_at_me) learnParts.push((data.group_focus_mode ? '群@我(仅核心群)' : '群@我(全群)') + ' · 纯确认:' + (ackLabels[ackMode] || ackMode));
     if (data.auto_reply) learnParts.push('私聊智能直回已开');
     if (lr.debounce_sec > 0) learnParts.push('防抖 ' + lr.debounce_sec + 's');
     if (lr.coalesced_saved > 0) learnParts.push('合并省调用 ' + lr.coalesced_saved + ' 次');
@@ -1771,6 +1773,19 @@ async function loadInbox(force) {
     focusModeBtn.onclick = async () => {
       focusModeBtn.disabled = true;
       try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'group_focus_mode', enabled: !data.group_focus_mode } })).status); }
+      catch (e) { toast(e.message); }
+      await loadInbox(true);
+    };
+    const ackBtn = document.createElement('button');
+    ackBtn.className = ackMode !== 'manual' ? 'btn btn-accent' : 'btn';
+    ackBtn.id = 'btn-inbox-group-ack';
+    ackBtn.textContent = '群纯确认：' + (ackLabels[ackMode] || '点OK');
+    ackBtn.title = '群聊 @我 纯确认短消息（如「好的 正在看」「收到」）处理方式：点OK -> 极短直回 -> 人工审';
+    ackBtn.onclick = async () => {
+      ackBtn.disabled = true;
+      const order = ['react', 'reply', 'manual'];
+      const next = order[(order.indexOf(ackMode) + 1) % order.length];
+      try { toast((await api('/api/inbox/prefs', { method: 'POST', body: { action: 'group_ack_mode', mode: next } })).status); }
       catch (e) { toast(e.message); }
       await loadInbox(true);
     };
@@ -1843,7 +1858,7 @@ async function loadInbox(force) {
         grpPicker.replaceChildren(...rows);
       } catch (e) { grpPicker.textContent = e.message; }
     };
-    ctrlBar.append(pauseBtn, grpBtn, skipAllBtn, focusModeBtn, autoBtn, noticeBtn, manageGrpBtn);
+    ctrlBar.append(pauseBtn, grpBtn, skipAllBtn, focusModeBtn, ackBtn, autoBtn, noticeBtn, manageGrpBtn);
     nodes.push(ctrlBar, grpPicker);
 
     const focusChats = Object.entries(data.focus_chats || {});

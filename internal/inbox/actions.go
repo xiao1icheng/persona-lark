@@ -31,6 +31,7 @@ type InboxStatusSummary struct {
 	GroupAtMe         bool         `json:"group_at_me"`
 	GroupSkipAtAll    bool         `json:"group_skip_at_all"`
 	GroupFocusMode    bool         `json:"group_focus_mode"`
+	GroupAckMode      string       `json:"group_ack_mode"`
 	FocusChatsCount   int          `json:"focus_chats_count"`
 	AutoReply         bool         `json:"auto_reply"`
 	AutoReplyNotice   bool         `json:"auto_reply_notice"`
@@ -67,6 +68,24 @@ func (m *Monitor) SetGroupFocusMode(enabled bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.data.GroupFocusMode = enabled
+	return m.save()
+}
+
+// SetGroupAckMode configures how ultra-short group @me pure-acknowledgement replies are handled:
+// "react" (auto OK emoji, 0 LLM), "reply" (fixed micro-courtesy reply, 0 LLM), "manual" (always review card),
+// or ""/"auto" (react when AutoReply is enabled, manual otherwise).
+func (m *Monitor) SetGroupAckMode(mode string) error {
+	norm := strings.ToLower(strings.TrimSpace(mode))
+	switch norm {
+	case "", "auto":
+		norm = ""
+	case "react", "reply", "manual":
+	default:
+		return errors.New("不支持的群纯确认模式（仅支持 react / reply / manual / auto）")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.data.GroupAckMode = norm
 	return m.save()
 }
 
@@ -278,6 +297,7 @@ func (m *Monitor) StatusSummary() InboxStatusSummary {
 	groupAtMe := m.data.GroupAtMe
 	groupSkipAtAll := m.groupSkipAtAllLocked()
 	groupFocusMode := m.data.GroupFocusMode
+	groupAckMode := m.groupAckModeLocked()
 	focusCnt := len(m.data.FocusChats)
 	autoReply := m.data.AutoReply
 	autoNotice := m.autoReplyNoticeLocked()
@@ -305,6 +325,7 @@ func (m *Monitor) StatusSummary() InboxStatusSummary {
 		GroupAtMe:         groupAtMe,
 		GroupSkipAtAll:    groupSkipAtAll,
 		GroupFocusMode:    groupFocusMode,
+		GroupAckMode:      groupAckMode,
 		FocusChatsCount:   focusCnt,
 		AutoReply:         autoReply,
 		AutoReplyNotice:   autoNotice,

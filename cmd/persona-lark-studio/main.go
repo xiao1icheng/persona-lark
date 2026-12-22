@@ -427,6 +427,7 @@ func runBridge(args []string) {
 					GroupAtMe:         s.GroupAtMe,
 					GroupSkipAtAll:    s.GroupSkipAtAll,
 					GroupFocusMode:    s.GroupFocusMode,
+					GroupAckMode:      s.GroupAckMode,
 					FocusChatsCount:   s.FocusChatsCount,
 					AutoReply:         s.AutoReply,
 					AutoReplyNotice:   s.AutoReplyNotice,
@@ -445,6 +446,7 @@ func runBridge(args []string) {
 					GroupAtMe:         v.GroupAtMe,
 					GroupSkipAtAll:    v.GroupSkipAtAll,
 					GroupFocusMode:    v.GroupFocusMode,
+					GroupAckMode:      v.GroupAckMode,
 					FocusChatsCount:   v.FocusChatsCount,
 					AutoReply:         v.AutoReply,
 					AutoReplyNotice:   v.AutoReplyNotice,
@@ -470,6 +472,12 @@ func runBridge(args []string) {
 				return bridgeInbox.SetAutoReply(enabled)
 			}
 			return studioIPC.SetInboxAuto(ctx, enabled)
+		},
+		SetInboxGroupAck: func(ctx context.Context, mode string) error {
+			if bridgeInbox != nil {
+				return bridgeInbox.SetGroupAckMode(mode)
+			}
+			return studioIPC.SetInboxGroupAckMode(ctx, mode)
 		},
 		TriggerTriage: func(ctx context.Context) error {
 			items := collectUnreadItems(ctx, cfg)

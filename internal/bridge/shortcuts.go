@@ -36,6 +36,7 @@ type InboxSnapshotView struct {
 	GroupAtMe         bool
 	GroupSkipAtAll    bool
 	GroupFocusMode    bool
+	GroupAckMode      string
 	FocusChatsCount   int
 	AutoReply         bool
 	AutoReplyNotice   bool
@@ -44,13 +45,14 @@ type InboxSnapshotView struct {
 
 // ShortcutDeps wires optional todo, private-inbox, and on-demand triage actions into Bridge quick commands.
 type ShortcutDeps struct {
-	ListTodos     func(ctx context.Context) ([]cards.TodoCardItem, string)
-	CompleteTodo  func(ctx context.Context, id, source string) error
-	InboxStatus   func(ctx context.Context) (InboxSnapshotView, bool)
-	SetInboxPause func(ctx context.Context, paused bool) error
-	SetInboxGroup func(ctx context.Context, enabled bool) error
-	SetInboxAuto  func(ctx context.Context, enabled bool) error
-	TriggerTriage func(ctx context.Context) error
+	ListTodos        func(ctx context.Context) ([]cards.TodoCardItem, string)
+	CompleteTodo     func(ctx context.Context, id, source string) error
+	InboxStatus      func(ctx context.Context) (InboxSnapshotView, bool)
+	SetInboxPause    func(ctx context.Context, paused bool) error
+	SetInboxGroup    func(ctx context.Context, enabled bool) error
+	SetInboxAuto     func(ctx context.Context, enabled bool) error
+	SetInboxGroupAck func(ctx context.Context, mode string) error
+	TriggerTriage    func(ctx context.Context) error
 }
 
 // SetShortcuts installs optional handlers for /todo, /inbox, and /triage commands.
@@ -205,7 +207,8 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 		return true
 
 	case lower == "/inbox" || lower == "/inbox status" || lower == "/inbox pause" || lower == "/inbox resume" ||
-		lower == "/inbox group on" || lower == "/inbox group off" || lower == "/inbox auto on" || lower == "/inbox auto off":
+		lower == "/inbox group on" || lower == "/inbox group off" || lower == "/inbox auto on" || lower == "/inbox auto off" ||
+		lower == "/inbox ack react" || lower == "/inbox ack reply" || lower == "/inbox ack manual" || lower == "/inbox ack auto":
 		if e.commandBot != nil {
 			switch lower {
 			case "/inbox pause":
@@ -232,6 +235,10 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 				if deps.SetInboxAuto != nil {
 					_ = deps.SetInboxAuto(ctx, false)
 				}
+			case "/inbox ack react", "/inbox ack reply", "/inbox ack manual", "/inbox ack auto":
+				if deps.SetInboxGroupAck != nil {
+					_ = deps.SetInboxGroupAck(ctx, strings.TrimPrefix(lower, "/inbox ack "))
+				}
 			}
 			if deps.InboxStatus != nil {
 				if v, ok := deps.InboxStatus(ctx); ok {
@@ -246,6 +253,7 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 						GroupAtMe:         v.GroupAtMe,
 						GroupSkipAtAll:    v.GroupSkipAtAll,
 						GroupFocusMode:    v.GroupFocusMode,
+						GroupAckMode:      v.GroupAckMode,
 						FocusChatsCount:   v.FocusChatsCount,
 						AutoReply:         v.AutoReply,
 						AutoReplyNotice:   v.AutoReplyNotice,

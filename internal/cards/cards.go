@@ -376,6 +376,7 @@ type InboxStatusMeta struct {
 	GroupAtMe         bool
 	GroupSkipAtAll    bool
 	GroupFocusMode    bool
+	GroupAckMode      string
 	FocusChatsCount   int
 	AutoReply         bool
 	AutoReplyNotice   bool
@@ -416,7 +417,16 @@ func InboxStatusCardEx(m InboxStatusMeta) map[string]any {
 		if m.GroupSkipAtAll {
 			atAll = "过滤@所有人"
 		}
-		groupLabel = fmt.Sprintf("已开启（%s · %s）", scope, atAll)
+		ackDesc := ""
+		switch m.GroupAckMode {
+		case "react":
+			ackDesc = " · 纯确认点OK"
+		case "reply":
+			ackDesc = " · 纯确认极短直回"
+		case "manual":
+			ackDesc = " · 纯确认人工审"
+		}
+		groupLabel = fmt.Sprintf("已开启（%s · %s%s）", scope, atAll, ackDesc)
 		groupBtn = button("关闭群聊@我", map[string]any{"action": "inbox_group_off"}, "default")
 	}
 	autoLabel := "未开启（全人工确认）"

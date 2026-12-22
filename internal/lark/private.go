@@ -161,12 +161,12 @@ func (c *CLIClient) RecentN(ctx context.Context, chat string, pageSize int) ([]P
 	return ms, nil
 }
 
-// RecentFor fetches a wider history window (40) for busy group chats and 12 for P2P chats.
+// RecentFor fetches a wider history window (40 for busy group chats, 24 for P2P chats).
 func (c *CLIClient) RecentFor(ctx context.Context, chat, chatType string) ([]PrivateMessage, error) {
 	if chatType == "group" {
 		return c.RecentN(ctx, chat, 40)
 	}
-	return c.RecentN(ctx, chat, 12)
+	return c.RecentN(ctx, chat, 24)
 }
 
 // ListUserGroups lists group chats the authorized user belongs to (up to pageSize, max 100).
