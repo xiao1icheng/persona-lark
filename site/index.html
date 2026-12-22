@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Persona Lark Studio — 把多模型 AI 团队与四平台切号池装进飞书</title>
+<title>飞书协同（persona-lark-studio）— 把老板雷达、飞书消息与四模型切号池装进 Persona</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23111318'/%3E%3Cpath d='M8.5 23V9.5C8.5 8.6 9.2 8 10 8H17.5C21 8 23.5 10.5 23.5 14C23.5 17.5 21 20 17.5 20H13' stroke='%23f7f6f2' stroke-width='2.8' stroke-linecap='round' fill='none'/%3E%3Crect x='20' y='21' width='5' height='5' rx='1.2' fill='%23d9481e'/%3E%3C/svg%3E">
-<meta name="description" content="9 MB 纯 Go 零依赖本地飞书 / Lark AI 工程中枢（macOS / Windows / Linux）：四模型多账号自动切号（Gemini / Codex / Claude / GLM）、Persona 侧边栏一键加号、零 Persona 30 MB 独立轻量运行、群纯确认 0 LLM 自动点 OK、团队防撞车黑板与 SHA-256 审计 WAL。">
+<meta name="description" content="9 MB 纯 Go 零依赖 Persona 原生飞书协同扩展与本地协作中枢（macOS / Windows / Linux）：老板全群需求不满雷达（免拉 Bot、超时自动加急 DING）、四模型多账号自动切号（Gemini / Codex / Claude / GLM）、Persona 原生侧边栏管理、群纯确认 0 LLM 自动点 OK、团队防撞车黑板与 SHA-256 审计 WAL。">
 <script>
 (() => {
   try {
@@ -791,7 +791,7 @@ code {
           <rect x="20" y="21" width="5.5" height="5.5" rx="1.2" fill="#d9481e"/>
         </svg>
       </span>
-      <span>Persona Lark Studio</span>
+      <span>飞书协同 · persona-lark-studio</span>
     </a>
 
     <nav class="nav" aria-label="主导航">
@@ -815,9 +815,9 @@ code {
     <div class="wrap hero-grid">
       <div>
         <div class="eyebrow"><span class="eyebrow-bar"></span> LOCAL-FIRST AI WORKSPACE FOR LARK / FEISHU</div>
-        <h1>把多模型 AI 团队，<br>直接装进飞书。</h1>
+        <h1>把飞书协同与 AI 团队，<br>原生装进 Persona。</h1>
         <p class="hero-lead">
-          一个 9 MB 纯 Go 单二进制本地中枢。手机飞书一句话派任务、群聊 <code>@我</code> 自动拟稿或 0 LLM 点 OK；<b>四模型多账号池撞限流自动切备号、带 git 现场跨模型续办</b>，密钥与数据永不出本机。
+          9 MB 纯 Go 单二进制本地中枢 + Persona 原生侧边栏扩展「飞书协同」。<b>免拉 Bot 进群静默捕获老板全群需求与不满（P0 超时自动加急 DING）</b>、群聊 <code>@我</code> 自动拟稿或 0 LLM 点 OK、<b>四模型多账号池撞限流自动切备号</b>，密钥与数据永不出本机。
         </p>
         <div class="hero-actions">
           <a href="#download" class="btn btn-primary">下载 macOS / Win / Linux</a>
@@ -833,7 +833,7 @@ code {
             <span>零依赖 · 免公网域名 · MIT</span>
           </div>
           <div class="spec-item">
-            <b>216 文件门禁</b>
+            <b>218 文件门禁</b>
             <span>构建期零泄露 + 哈希链审计</span>
           </div>
         </div>
@@ -908,13 +908,13 @@ code {
           </div>
         </article>
 
-        <!-- 03: Smart Lark Inbox & 0-LLM OK -->
+        <!-- 03: VIP Boss Radar & Smart Lark Inbox -->
         <article class="cell c5">
           <div>
-            <div class="cell-idx"><span>03 · LARK INBOX COPILOT</span><em>懂分寸</em></div>
-            <h3>不断链上下文、群纯确认 0 LLM 自动点 OK</h3>
+            <div class="cell-idx"><span>03 · VIP BOSS RADAR &amp; INBOX</span><em>不漏老板反馈</em></div>
+            <h3>老板全群隐身雷达、Persona 原生处理与 0 LLM 点 OK</h3>
             <p>
-              私聊连发自动 <b>12 秒防抖合并</b>，保留 <b>3 小时 / 24 轮</b>完整历史并回溯被引用原消息，不再被表情或卡片截断。群聊 <code>@我</code> 发“好的 / 收到 / 正在看”时，确定性识别并 <b>0 LLM 自动点 OK 表情</b>；私聊可选红线守卫智能直回——老板、资金、生产、权限词与附件一律硬拦截弹确认卡，同时本地脱敏学习你的说话风格。
+              <b>无需拉 Bot 进群</b>，静默扫描全群重点关注人发言：即使未 <code>@我</code>、仅表达对现有实现的不满，也会结合上下文分 <b>P0 / P1 / P2</b> 推红卡，10 分钟未回复自动应用内加急 DING。全部消息直接集成在 Persona 侧边栏「消息与老板雷达」（原生 Switch 开关、合并单一发送按钮、真实飞书群下拉筛选）；普通群聊 <code>@我</code> 纯确认则 <b>0 LLM 自动点 OK</b>。
             </p>
           </div>
           <div class="facts">
@@ -951,8 +951,8 @@ code {
               <p>单写者 Leader 租约代际围栏防多开重发；一键冻结外发写闸门同时后台回读对账；每条外发写入 SHA-256 哈希链可随时验伪。</p>
             </div>
             <div class="trio-item">
-              <h4>三端原生密钥库与 216 文件零泄露门禁</h4>
-              <p>macOS Keychain / Windows DPAPI / Linux AES-256-GCM 加密存凭据；发包前强制扫全仓 216 文件零泄露与全量 <code>-race</code> 竞态测试。</p>
+              <h4>三端原生密钥库与 218 文件零泄露门禁</h4>
+              <p>macOS Keychain / Windows DPAPI / Linux AES-256-GCM 加密存凭据；发包前强制扫全仓 218 文件零泄露与全量 <code>-race</code> 竞态测试。</p>
             </div>
           </div>
         </article>
@@ -975,7 +975,12 @@ code {
         <div class="ledger-row ledger-head">
           <div>高频场景</div>
           <div>常见工具怎么翻车</div>
-          <div>Persona Lark Studio 怎么接住</div>
+          <div>飞书协同（persona-lark-studio）怎么接住</div>
+        </div>
+        <div class="ledger-row">
+          <div class="ledger-topic">老板在群里未 <code>@我</code> 提不满或需求</div>
+          <div class="ledger-pain">消息被群聊刷走完全没看到，或必须拉显眼机器人进群才听得到。</div>
+          <div class="ledger-fix"><b>隐身全群雷达</b>自动合并连发与截图、分 P0/P1 推红卡，10 分钟未回复自动应用内加急 DING，在 Persona 侧边栏一键直回。</div>
         </div>
         <div class="ledger-row">
           <div class="ledger-topic">长任务跑一半撞 429 / 额度 0%</div>
@@ -1014,7 +1019,7 @@ code {
           <div class="eyebrow"><span class="eyebrow-bar"></span> 03 / 下载与安装</div>
           <h2>选你的系统，验证校验和即刻上手</h2>
         </div>
-        <p class="sec-note">Release 安装包为已签发校验版本 <code>v2.0.2</code>；想体验最新四模型号池与 Persona 侧边栏一键加号，可直接切到「源码编译 main」或「Persona 侧边栏扩展」。</p>
+        <p class="sec-note">Release 安装包为已签发校验版本 <code>v2.0.2</code>；想体验最新老板全群雷达、Persona 原生「飞书协同」侧边栏扩展（v2.1.2）与四模型号池，可直接切到「源码编译 main」或「Persona 侧边栏扩展」。</p>
       </div>
 
       <div class="dock">
@@ -1024,8 +1029,8 @@ code {
           <button type="button" class="dtab" data-plat="win-arm64">Windows ARM64</button>
           <button type="button" class="dtab" data-plat="linux-amd64">Linux amd64</button>
           <button type="button" class="dtab" data-plat="linux-arm64">Linux arm64</button>
-          <button type="button" class="dtab" data-plat="ext">Persona 侧边栏扩展</button>
-          <button type="button" class="dtab" data-plat="source">源码编译 main（含四模型号池）</button>
+          <button type="button" class="dtab" data-plat="ext">Persona 侧边栏扩展「飞书协同」</button>
+          <button type="button" class="dtab" data-plat="source">源码编译 main（含老板雷达 + 四模型号池）</button>
         </div>
 
         <div class="dock-body">
@@ -1092,8 +1097,8 @@ code {
 
 <footer class="footer">
   <div class="wrap footer-in">
-    <span>Persona Lark Studio · Pure Go Zero-Dependency · MIT License</span>
-    <span>macOS / Windows / Linux · Local-First · 216-File Zero-Leak Gate</span>
+    <span>飞书协同（persona-lark-studio）· Pure Go Zero-Dependency · MIT License</span>
+    <span>macOS / Windows / Linux · Local-First · 218-File Zero-Leak Gate</span>
   </div>
 </footer>
 
@@ -1185,7 +1190,7 @@ function renderStage() {
   }
 
   if (activeStage === 'sidebar') {
-    sid.textContent = 'ext 2.0.3';
+    sid.textContent = 'ext 2.1.2';
     const counts = { gemini: 2 + (sidebarMode === 'gemini' ? sidebarExtra : 0), codex: 2 + (sidebarMode === 'codex' ? sidebarExtra : 0), claude: 1 + (sidebarMode === 'claude' ? sidebarExtra : 0), glm: 1 + (sidebarMode === 'glm' ? sidebarExtra : 0) };
     const hint = sidebarExtra > 0
       ? `<div><span class="ok">[DONE]</span> 已自动创建 <code>backup${sidebarExtra + 1}</code> 并完成授权入池（无需手敲任何终端命令）。</div>`
@@ -1300,16 +1305,16 @@ const PLATS = {
     sha: 'SHA-256: eda425d8647bf3ce937527f8f74d452a6c894656a7d25949dcb24dca3831db0f'
   },
   ext: {
-    title: 'Persona 官方侧边栏扩展 v2.0.3（extensions/lark-studio）',
-    sub: '在 Persona 左边栏新增「多模型账号池」（四平台一键浏览器登录 / 密文 Key）与「Lark Studio 中枢」；通过 personad extension test 官检',
+    title: 'Persona 官方侧边栏扩展「飞书协同」v2.1.2（extensions/lark-studio）',
+    sub: '在 Persona 左边栏新增「消息与老板雷达」（原生 Switch 开关、单一发送按钮、真实飞书群下拉筛选）、「多模型账号池」与「飞书桥接与知识库」；通过 personad extension test 官检',
     href: `${REPO}/tree/main/extensions/lark-studio`,
     btn: '查看扩展目录',
     cmd: 'cd extensions/lark-studio && go build -o bin/lark-studio-darwin-arm64 . && ~/.persona/bin/personad extension install dir:$(pwd) --yes',
     sha: '纯本地运行 · 不修改 Persona 本体 · Persona 升级零冲突'
   },
   source: {
-    title: '从 main 分支直接编译最新版（含四模型自动切号 + Persona 侧边栏一键加号）',
-    sub: '纯 Go 标准库零外部依赖，10 秒编译完成；完整包含最新四平台多账号号池、Persona agy@<id> 互通与一键浏览器登录 API',
+    title: '从 main 分支直接编译最新版（含老板全群雷达 + 四模型自动切号 + Persona 侧边栏「飞书协同」）',
+    sub: '纯 Go 标准库零外部依赖，10 秒编译完成；完整包含老板全群需求不满雷达、Persona 原生「飞书协同」v2.1.2 扩展与四平台多账号号池',
     href: REPO,
     btn: '前往 GitHub main',
     cmd: `git clone ${REPO}.git && cd persona-lark-studio && CGO_ENABLED=0 go build -trimpath -o persona-lark-studio ./cmd/persona-lark-studio`,
