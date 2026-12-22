@@ -91,6 +91,14 @@ func ProbeProviders() []ProviderStatus {
 	return out
 }
 
+// IsAPIError identifies provider errors returned as plain assistant output, even on exit code zero.
+func IsAPIError(text string) bool {
+	// The live agy stream uses a warning icon before its transcript becomes "API Error:".
+	msg := strings.TrimSpace(strings.TrimLeft(strings.ToLower(strings.TrimSpace(text)), "⚠️"))
+	return strings.HasPrefix(msg, "api error:") || strings.HasPrefix(msg, "individual quota reached.") ||
+		msg == "individual quota reached" || strings.HasPrefix(msg, "resource_exhausted: individual quota reached")
+}
+
 // Run executes req across the configured provider chain with multi-account Codex rotation and live streaming chunks.
 func (r *Runner) Run(ctx context.Context, req RunRequest, onChunk func(string), onStep func(string)) (RunResult, error) {
 	started := time.Now()
@@ -108,9 +116,16 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, onChunk func(string), 
 	if len(providers) == 0 {
 		providers = []string{"codex", "agy", "claude", "codebuddy"}
 	}
-	execFn := r.ExecFn
-	if execFn == nil {
-		execFn = defaultExecCLI
+	runCLI := r.ExecFn
+	if runCLI == nil {
+		runCLI = defaultExecCLI
+	}
+	execFn := func(provider, home string) (string, error) {
+		out, err := runCLI(runCtx, provider, home, req, onChunk)
+		if err == nil && IsAPIError(out) {
+			return "", errors.New(redact.Text(out))
+		}
+		return out, err
 	}
 
 	pool := codexpool.OpenWithUserHome(r.StudioHome, r.UserHome, r.PoolCfg)
@@ -131,7 +146,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, onChunk func(string), 
 				if onStep != nil {
 					onStep("独立轻量引擎运行中：codex (default)")
 				}
-				out, err := execFn(runCtx, "codex", "", req, onChunk)
+				out, err := execFn("codex", "")
 				if err == nil && strings.TrimSpace(out) != "" {
 					return RunResult{
 						ProviderUsed: "codex",
@@ -153,7 +168,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, onChunk func(string), 
 				if onStep != nil {
 					onStep(fmt.Sprintf("独立轻量引擎运行中：codex / %s", acc.ID))
 				}
-				out, err := execFn(runCtx, "codex", acc.Home, req, onChunk)
+				out, err := execFn("codex", acc.Home)
 				if err == nil && strings.TrimSpace(out) != "" {
 					_ = pool.RecordSuccess(acc.ID, time.Now().UTC())
 					return RunResult{
@@ -176,7 +191,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest, onChunk func(string), 
 		if onStep != nil {
 			onStep("独立轻量引擎运行中：" + prov)
 		}
-		out, err := execFn(runCtx, prov, "", req, onChunk)
+		out, err := execFn(prov, "")
 		if err == nil && strings.TrimSpace(out) != "" {
 			return RunResult{
 				ProviderUsed: prov,

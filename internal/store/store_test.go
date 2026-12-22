@@ -10,6 +10,25 @@ import (
 	"time"
 )
 
+func TestThreadFollowsNewestHandoffSession(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for _, rec := range []TaskRecord{
+		{TaskID: "new", RootMessageID: "thread", PersonaSessionID: "backup", CreatedAt: now},
+		{TaskID: "old", RootMessageID: "thread", PersonaSessionID: "primary", CreatedAt: now.Add(-time.Minute)},
+	} {
+		if err := s.UpsertTask(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rec, ok := s.FindTaskByRootMessage("thread"); !ok || rec.PersonaSessionID != "backup" {
+		t.Fatalf("expected latest session, got %+v", rec)
+	}
+}
+
 func TestStoreCrossInstanceFlockNoLostUpdates(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "state.json")

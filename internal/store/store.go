@@ -316,16 +316,15 @@ func (s *Store) GetTask(taskID string) (TaskRecord, bool) {
 	return t, ok
 }
 
-// FindTaskByRootMessage locates a thread's task by Lark root_message_id.
+// FindTaskByRootMessage follows the newest task, including a session switched during handoff.
 func (s *Store) FindTaskByRootMessage(rootID string) (TaskRecord, bool) {
 	var found TaskRecord
 	var ok bool
 	s.withReadLock(func() {
 		for _, t := range s.data.Tasks {
-			if t.RootMessageID == rootID {
+			if t.RootMessageID == rootID && (!ok || t.CreatedAt.After(found.CreatedAt)) {
 				found = t
 				ok = true
-				return
 			}
 		}
 	})

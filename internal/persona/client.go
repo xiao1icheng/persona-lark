@@ -36,6 +36,7 @@ type AssistantInfo struct {
 
 // SessionSummary describes a Persona session from GET /api/v1/sessions.
 type SessionSummary struct {
+	Launcher            string `json:"launcher"`
 	SessionID           string `json:"session_id"`
 	ID                  string `json:"id"`
 	MachineID           string `json:"machine_id"`

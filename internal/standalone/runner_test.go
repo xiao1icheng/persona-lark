@@ -87,6 +87,24 @@ func TestStandaloneRunnerCodexPoolRotationAndProviderFailover(t *testing.T) {
 	}
 }
 
+func TestQuotaDiagnosticOnSuccessfulExit(t *testing.T) {
+	tmp := t.TempDir()
+	r := Runner{StudioHome: tmp, UserHome: tmp, ExecFn: func(_ context.Context, provider, _ string, _ RunRequest, _ func(string)) (string, error) {
+		if provider == "agy" {
+			return "API Error: Individual quota reached.", nil
+		}
+		return "Previous failure was API Error: Individual quota reached.", nil
+	}}
+	req := RunRequest{Prompt: "check", Providers: []string{"agy"}}
+	if _, err := r.Run(t.Context(), req, nil, nil); err == nil || !strings.Contains(err.Error(), "Individual quota reached") {
+		t.Fatalf("quota diagnostic should fail: %v", err)
+	}
+	req.Providers = append(req.Providers, "claude")
+	if result, err := r.Run(t.Context(), req, nil, nil); err != nil || !result.FallbackUsed || result.ProviderUsed != "claude" {
+		t.Fatalf("expected successful alternate provider, got %+v, %v", result, err)
+	}
+}
+
 func TestHasWriteIntent(t *testing.T) {
 	for _, ro := range []string{
 		"帮我查一下今天的订单汇总和报错原因",

@@ -487,12 +487,15 @@ func (e *Engine) handleTeamConflictsCommand(ctx context.Context, msg InboundMess
 	_, _ = e.commandBot.SendText(ctx, msg.ChatID, strings.Join(lines, "\n"))
 }
 
-func (e *Engine) startPersonaForRole(ctx context.Context, fullPrompt, clientMsgID, roleHandle string) (string, string, error) {
+func (e *Engine) startPersonaForRole(ctx context.Context, fullPrompt, clientMsgID, roleHandle string, failedLaunchers map[string]bool) (string, string, error) {
 	if roleHandle != "" {
 		if tp, ok := e.persona.(TieredPersonaAPI); ok {
 			var opts persona.ConversationOptions
 			if l, m, eff, found := tp.ResolveRoleExecution(ctx, roleHandle); found {
 				opts = persona.ConversationOptions{Launcher: l, Model: m, Effort: eff}
+			}
+			if len(failedLaunchers) > 0 && (opts.Launcher == "" || failedLaunchers[opts.Launcher]) {
+				return "", "", fmt.Errorf("no available alternate launcher for @%s", roleHandle)
 			}
 			return tp.StartConversationWithOptions(ctx, fullPrompt, clientMsgID, opts)
 		}
