@@ -2,6 +2,8 @@
 package prompts
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -66,5 +68,89 @@ func TestSecondReviewAndTriageSecurityPrefixes(t *testing.T) {
 		if !strings.Contains(TriageSecurityPrefix, want) {
 			t.Fatalf("TriageSecurityPrefix missing %q", want)
 		}
+	}
+}
+
+func TestMidFlightSteerDirectivesAndSkillSingleSourceOfTruth(t *testing.T) {
+	for _, want := range []string{"agents_list", "agent_interrupt", "agent_send", "worktree", "ask_user", "严禁打扰无关任务"} {
+		if !strings.Contains(MidFlightSteerPolicy, want) {
+			t.Fatalf("MidFlightSteerPolicy missing %q", want)
+		}
+	}
+	for _, want := range []string{"agent_interrupt", "agent_send", "worktree", "ask_user"} {
+		if !strings.Contains(SingleTaskSteerPrefix, want) {
+			t.Fatalf("SingleTaskSteerPrefix missing %q", want)
+		}
+	}
+	for _, want := range []string{"<in_flight_tasks>", "agents_list", "agent_interrupt", "agent_send", "conversation_send", "ask_user"} {
+		if !strings.Contains(MultiTaskSteerDirective, want) {
+			t.Fatalf("MultiTaskSteerDirective missing %q", want)
+		}
+	}
+
+	// Enforce byte-for-byte parity between embedded Go constant and Persona extension skill file.
+	extSkillPath := filepath.Join("..", "..", "extensions", "lark-studio", "skills", PersonaSteerSkillName, "SKILL.md")
+	raw, err := os.ReadFile(extSkillPath)
+	if err != nil {
+		t.Fatalf("read extension skill file %s: %v", extSkillPath, err)
+	}
+	if string(raw) != PersonaSteerSkillMarkdown {
+		t.Fatalf("extension SKILL.md drifted from prompts.PersonaSteerSkillMarkdown")
+	}
+}
+
+func TestEnsurePersonaSteerSkillLifecycleAndSafety(t *testing.T) {
+	// 1. Non-existent Persona home must not create directories.
+	missingHome := filepath.Join(t.TempDir(), "no-persona-here")
+	updated, path, err := EnsurePersonaSteerSkill(missingHome)
+	if err != nil || updated || path != "" {
+		t.Fatalf("expected no-op for missing persona home, got updated=%v path=%q err=%v", updated, path, err)
+	}
+	if _, statErr := os.Stat(missingHome); !os.IsNotExist(statErr) {
+		t.Fatalf("must not create missing persona home directory")
+	}
+
+	// 2. Existing Persona home installs SKILL.md without touching CLAUDE.md.
+	pHome := t.TempDir()
+	assistantDir := filepath.Join(pHome, "assistant")
+	if err := os.MkdirAll(assistantDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudeMD := filepath.Join(assistantDir, "CLAUDE.md")
+	if err := os.WriteFile(claudeMD, []byte("managed by persona"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	updated, path, err = EnsurePersonaSteerSkill(pHome)
+	if err != nil || !updated {
+		t.Fatalf("expected initial install, got updated=%v path=%q err=%v", updated, path, err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != PersonaSteerSkillMarkdown {
+		t.Fatalf("installed skill content mismatch: err=%v", err)
+	}
+	if cRaw, _ := os.ReadFile(claudeMD); string(cRaw) != "managed by persona" {
+		t.Fatalf("EnsurePersonaSteerSkill must never modify assistant/CLAUDE.md")
+	}
+
+	// 3. Second call is idempotent no-op.
+	updated2, _, err := EnsurePersonaSteerSkill(pHome)
+	if err != nil || updated2 {
+		t.Fatalf("expected idempotent no-op, got updated=%v err=%v", updated2, err)
+	}
+
+	// 4. Respects Persona extension ownership marker (.persona-extension-skills).
+	extMarker := filepath.Join(pHome, "assistant", ".claude", "skills", ".persona-extension-skills")
+	if err := os.WriteFile(extMarker, []byte("mid-flight-steer=lark-studio abcdef0123456789"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("extension-managed-version"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	updated3, _, err := EnsurePersonaSteerSkill(pHome)
+	if err != nil || updated3 {
+		t.Fatalf("expected yield to extension-managed skill, got updated=%v err=%v", updated3, err)
+	}
+	if gotAfter, _ := os.ReadFile(path); string(gotAfter) != "extension-managed-version" {
+		t.Fatalf("must not overwrite extension-managed skill")
 	}
 }

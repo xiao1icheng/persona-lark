@@ -119,6 +119,8 @@ func ProgressCard(title, status, current, body, taskID string, elapsed time.Dura
 		statusLabel, color = "出错了", "red"
 	case "stopped", "drained":
 		statusLabel, color = "已安全停止", "grey"
+	case "steered":
+		statusLabel, color = "已转入纠偏", "turquoise"
 	case "interrupted":
 		statusLabel, color = "已中断（重启收口）", "orange"
 	}
@@ -642,6 +644,8 @@ func ShortcutHelpCard() map[string]any {
 		"- `/review <范围>` — 硬只读红队审查",
 		"",
 		"**会话与工作区控制（免占并发槽、秒回卡片）**",
+		"- `/steer <改动内容>`（别名 `/纠偏` / `/改向`）— 免排队中途纠偏：自动归因到受影响的在途任务（如只调整 B、C，不动 A、D），立即中断掉头止损",
+		"- `/steer <任务ID> <新指令>` — 定向中断并调整指定在途任务（排队中任务则原地无损更新并置顶 P0）",
 		"- `/cwd` 或 `/cwd <别名或路径>` — 查看或切换本聊天默认工作目录",
 		"- `/new` — 开启干净新会话（清空上一轮上下文续聊）",
 		"- `/history [条数]` — 查看最近飞书任务记录与摘要",

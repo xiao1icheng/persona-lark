@@ -33,6 +33,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/localkb"
 	"github.com/xiao1icheng/persona-lark-studio/internal/models"
 	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
+	"github.com/xiao1icheng/persona-lark-studio/internal/prompts"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
 	"github.com/xiao1icheng/persona-lark-studio/internal/scheduler"
 	"github.com/xiao1icheng/persona-lark-studio/internal/secondreview"
@@ -45,7 +46,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
 )
 
-var Version = "v2.4.2"
+var Version = "v2.4.3"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -212,6 +213,7 @@ func handleNoArgLaunch() {
 	}
 	// Standalone bare .exe fallback: start silent background daemons so closing this window never stops services.
 	cfg, _, _ := loadCore("")
+	_, _, _ = prompts.EnsurePersonaSteerSkill(cfg.PersonaHome)
 	binPath, _ := os.Executable()
 	ctx := context.Background()
 	_, sErr := service.InstallStudio(ctx, binPath, cfg.StudioHome, strings.TrimSpace(os.Getenv("STUDIO_INBOX_PROFILE")))
@@ -252,6 +254,7 @@ func runStudio(args []string) {
 	_ = fs.Parse(args)
 
 	cfg, vault, st := loadCore(*home)
+	_, _, _ = prompts.EnsurePersonaSteerSkill(cfg.PersonaHome)
 	binPath, _ := os.Executable()
 	pDir := *presetsDir
 	if pDir == "" {
@@ -286,6 +289,7 @@ func runBridge(args []string) {
 	_ = fs.Parse(args)
 
 	cfg, vault, st := loadCore(*home)
+	_, _, _ = prompts.EnsurePersonaSteerSkill(cfg.PersonaHome)
 	execCfg := cfg.EffectiveExecution()
 	var pc *persona.Client
 	if execCfg.Mode != "standalone" {
@@ -1740,6 +1744,7 @@ func runService(args []string) {
 
 	switch action {
 	case "install":
+		_, _, _ = prompts.EnsurePersonaSteerSkill(cfg.PersonaHome)
 		binPath, _ := os.Executable()
 		p, err := service.Install(context.Background(), binPath, cfg.StudioHome)
 		if err != nil {

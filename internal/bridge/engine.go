@@ -140,9 +140,10 @@ type Engine struct {
 	draining             atomic.Bool
 	queuePaused          atomic.Bool
 	maxQueueSize         atomic.Int64
-	lastConfigMod        atomic.Int64
-	leaderEpoch          atomic.Int64
-	wg                   sync.WaitGroup
+	lastConfigMod           atomic.Int64
+	leaderEpoch             atomic.Int64
+	activeSteerCoordinators atomic.Int64
+	wg                      sync.WaitGroup
 	mu                   sync.Mutex
 	sessionLocks         map[string]*sync.Mutex
 	cwdLocks             map[string]chan struct{}
@@ -153,6 +154,7 @@ type Engine struct {
 	taskHoldingSlot      map[string]bool
 	taskMeta             map[string]*taskRuntimeMeta
 	cancels              map[string]context.CancelFunc
+	steeredTasks         map[string]bool
 	pendingQ             map[string]*pendingQuestion
 	shortcuts            ShortcutDeps
 	pendingInboundCheck  func(msgID string) bool
@@ -182,6 +184,7 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 		taskHoldingSlot: map[string]bool{},
 		taskMeta:        map[string]*taskRuntimeMeta{},
 		cancels:         map[string]context.CancelFunc{},
+		steeredTasks:    map[string]bool{},
 		pendingQ:        map[string]*pendingQuestion{},
 	}
 	if st != nil {
@@ -575,6 +578,36 @@ func (e *Engine) HandleMessageBatch(ctx context.Context, msgs []InboundMessage) 
 		}
 	}
 
+	// Mid-flight steering fast-lane:
+	//   1) Explicit /steer (/纠偏 /改向) command
+	//   2) Direct reply inside a running/waiting task thread with a redirect/amend cue
+	//   3) Standalone message referencing active in-flight tasks with a steer cue (bypasses full slotPool)
+	threadTarget, hasThreadTarget := existingTask, hasExistingTask
+	if hasExistingTask {
+		if activeInThread, ok := e.findSteerableThreadTask(rootID, primaryReplyTo); ok {
+			threadTarget, hasThreadTarget = activeInThread, true
+		}
+	}
+	if _, _, isSteerCmd := parseSteerCommand(text); isSteerCmd {
+		return e.handleExplicitSteer(ctx, first, replyTargetMsgID, hasThreadTarget, threadTarget, text, rawUserText)
+	}
+	_, _, isRoleCmd := parseRoleCommand(text)
+	if hasThreadTarget && !resetPending && !isRoleCmd &&
+		(threadTarget.Status == "running" || threadTarget.Status == "waiting") &&
+		!e.hasPendingQuestionForTask(threadTarget.TaskID) &&
+		HasSteerCue(rawUserText) && !IsProgressQueryOnly(rawUserText) {
+		return e.steerSingleTask(ctx, threadTarget, text, rawUserText, first, replyTargetMsgID, "线程回复中途纠偏")
+	}
+	if !hasExistingTask && !isRoleCmd && !ShouldAutoRouteFast(rawUserText) {
+		active := e.listInFlightSteerableTasks()
+		if len(active) > 0 && hasRunningOrWaitingTask(active) && ShouldAutoMultiTaskSteer(rawUserText, active) {
+			if target, exact := findUniqueExplicitTaskID(rawUserText, active); exact {
+				return e.steerSingleTask(ctx, target, text, rawUserText, first, replyTargetMsgID, "自然语言定向中途纠偏")
+			}
+			return e.launchMultiTaskSteerCoordinator(ctx, first, replyTargetMsgID, text, rawUserText, active, false)
+		}
+	}
+
 	roleSpec, roleRest, hasRole := parseRoleCommand(text)
 	titleSrc := rawUserText
 	if hasRole {
@@ -919,6 +952,9 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 	//   4. dispatchReadyTasks() (immediately promotes next queued task before wg hits 0)
 	//   5. wg.Done()
 	defer e.wg.Done()
+	if rec.Role == "steer" && rec.SteerFastLane {
+		defer e.activeSteerCoordinators.Add(-1)
+	}
 	defer func() {
 		if !e.draining.Load() {
 			e.dispatchReadyTasks()
@@ -984,6 +1020,9 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 	turnTimeout := time.Duration(e.cfg.TurnTimeoutS) * time.Second
 	if turnTimeout <= 0 {
 		turnTimeout = 30 * time.Minute
+	}
+	if rec.Role == "steer" && rec.SteerFastLane && turnTimeout > steerCoordinatorMaxTimeout {
+		turnTimeout = steerCoordinatorMaxTimeout
 	}
 	ctx, cancel := context.WithTimeout(waitCtx, turnTimeout)
 	e.mu.Lock()
@@ -1078,6 +1117,9 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 			rec.PersonaMachineID, rec.PersonaSessionID, err = e.startPersonaForRole(ctx, fullPrompt, clientMsgID, roleHandle, nil)
 		}
 	} else {
+		if rec.SteerFastLane {
+			e.waitSessionInterruptSettle(ctx, rec.PersonaMachineID, rec.PersonaSessionID)
+		}
 		// Do not mistake a previous turn's quota error for this follow-up's result.
 		if prev, prevErr := e.persona.GetLatestTurnItems(ctx, rec.PersonaMachineID, rec.PersonaSessionID); prevErr == nil && prev != nil {
 			lastSeq = prev.ToSeq
@@ -1089,6 +1131,9 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 		err = e.persona.SendMessage(ctx, rec.PersonaMachineID, rec.PersonaSessionID, prompt, clientMsgID)
 	}
 	if err != nil {
+		if e.isTaskSteered(rec.TaskID) {
+			return
+		}
 		// Automatic hot-fallback to standalone CLI runner when Persona Hub is unreachable/overloaded.
 		isQuota, qReason := IsRecoverableQuotaOrProviderError("error", "", err)
 		if e.standaloneRunner() != nil && execCfg.Mode == "auto_fallback" && (IsPersonaUnavailableError(err) || isQuota) {
@@ -1106,6 +1151,9 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 		rec.LastSummary = redact.Text(err.Error())
 		_ = e.store.UpsertTask(rec)
 		e.deliverFinalCard(ctx, rec, rec.LastSummary)
+		return
+	}
+	if e.isTaskSteered(rec.TaskID) {
 		return
 	}
 	_ = e.store.UpsertTask(rec)
@@ -1131,7 +1179,10 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 
 	for {
 		if ctx.Err() != nil {
-			if latest, ok := e.store.GetTask(rec.TaskID); ok && latest.Status == "stopped" {
+			if e.isTaskSteered(rec.TaskID) {
+				return
+			}
+			if latest, ok := e.store.GetTask(rec.TaskID); ok && (latest.Status == "stopped" || latest.Status == "steered") {
 				return
 			}
 			rec.Status = "error"
@@ -1354,6 +1405,9 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 				}
 				rec.LastSummary = redact.Text(lastText)
 				_ = e.store.AddAudit("task_done", fmt.Sprintf("完成任务 %s (%s)", rec.TaskID, rec.Title))
+			}
+			if e.isTaskSteered(rec.TaskID) {
+				return
 			}
 			e.deliverFinalCardWithNotify(ctx, rec, rec.LastSummary, hadInteraction)
 			_ = e.store.UpsertTask(rec)
@@ -1677,6 +1731,10 @@ func (e *Engine) buildInitialPrompt(cwd, userPrompt string) string {
 }
 
 func (e *Engine) buildInitialPromptForRole(cwd, userPrompt, role string) string {
+	// Multi-task steer coordinator already carries its dedicated minimal directive + <in_flight_tasks>.
+	if strings.EqualFold(strings.TrimSpace(role), "steer") {
+		return userPrompt
+	}
 	var sb strings.Builder
 	if strings.TrimSpace(cwd) != "" {
 		if info, err := os.Stat(cwd); err == nil && info.IsDir() {
@@ -1687,8 +1745,16 @@ func (e *Engine) buildInitialPromptForRole(cwd, userPrompt, role string) string 
 	} else {
 		sb.WriteString(fmt.Sprintf("[飞书任务]\n%s\n", e.cfg.PromptTemplate))
 	}
+	roleLower := strings.ToLower(strings.TrimSpace(role))
+	if (roleLower == "" || roleLower == "main") &&
+		!strings.Contains(userPrompt, "【中途纠偏指令") &&
+		!strings.Contains(userPrompt, "【多任务中途纠偏调度指令") {
+		sb.WriteString("\n")
+		sb.WriteString(prompts.MidFlightSteerPolicy)
+		sb.WriteString("\n")
+	}
 	kbRole := "main"
-	switch strings.ToLower(strings.TrimSpace(role)) {
+	switch roleLower {
 	case "fast", "review1", "review2", "observer":
 		kbRole = "observer"
 	}

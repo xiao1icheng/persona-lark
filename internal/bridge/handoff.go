@@ -463,7 +463,10 @@ func (e *Engine) runStandaloneTask(ctx context.Context, rec *store.TaskRecord, p
 	_ = streamer.Flush()
 
 	if err != nil {
-		if latest, ok := e.store.GetTask(rec.TaskID); ok && latest.Status == "stopped" {
+		if e.isTaskSteered(rec.TaskID) {
+			return
+		}
+		if latest, ok := e.store.GetTask(rec.TaskID); ok && (latest.Status == "stopped" || latest.Status == "steered") {
 			return
 		}
 		rec.Status = "error"

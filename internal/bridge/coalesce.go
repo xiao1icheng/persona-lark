@@ -472,6 +472,7 @@ func isInlineCommandText(text string) bool {
 	}
 	switch {
 	case lower == "状态" || lower == "/status",
+		lower == "/steer" || strings.HasPrefix(lower, "/steer ") || lower == "/纠偏" || strings.HasPrefix(lower, "/纠偏 ") || lower == "/改向" || strings.HasPrefix(lower, "/改向 "),
 		lower == "/queue" || strings.HasPrefix(lower, "/queue ") || lower == "队列" || lower == "看板" || lower == "/backlog" || strings.HasPrefix(lower, "/backlog "),
 		lower == "/progress" || lower == "进度" || lower == "任务进度" || lower == "/workers",
 		lower == "/new" || lower == "新会话",

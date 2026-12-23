@@ -16,6 +16,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/doctor"
 	"github.com/xiao1icheng/persona-lark-studio/internal/envcheck"
 	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
+	"github.com/xiao1icheng/persona-lark-studio/internal/prompts"
 	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
 	"github.com/xiao1icheng/persona-lark-studio/internal/service"
 )
@@ -222,6 +223,11 @@ func runInitWithIO(ctx context.Context, args []string, in io.Reader, out io.Writ
 	}
 	_ = st.AddAudit("cli_init", "通过命令行 init 向导完成飞书机器人初始化")
 	fmt.Fprintf(out, "  ✓ 配置已保存至 %s（密钥已加密入库）\n", next.StudioHome)
+	if updated, sp, sErr := prompts.EnsurePersonaSteerSkill(next.PersonaHome); sErr == nil && sp != "" {
+		if updated {
+			fmt.Fprintf(out, "  ✓ 已自动写入 SuperAgent 并行任务中途纠偏技能：%s\n", sp)
+		}
+	}
 
 	if !*skipCLISync {
 		if cmdSecret != "" {

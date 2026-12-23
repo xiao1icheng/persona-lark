@@ -282,6 +282,7 @@ func (e *Engine) finishTaskTracking(taskID string) {
 	delete(e.inFlightCWD, taskID)
 	delete(e.inFlightThread, taskID)
 	delete(e.cancels, taskID)
+	delete(e.steeredTasks, taskID)
 	e.mu.Unlock()
 
 	e.unregisterTaskMeta(taskID)

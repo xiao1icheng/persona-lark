@@ -46,7 +46,9 @@ type TaskRecord struct {
 	EngineUsed       string    `json:"engine_used,omitempty"`
 	HandoffCount     int       `json:"handoff_count,omitempty"`
 	HandoffHistory   []string  `json:"handoff_history,omitempty"`
-	Status           string    `json:"status"` // backlog | queued | running | waiting | done | error | stopped | drained | interrupted
+	SteerFastLane    bool      `json:"steer_fast_lane,omitempty"`
+	SteeredByTaskID  string    `json:"steered_by_task_id,omitempty"`
+	Status           string    `json:"status"` // backlog | queued | running | waiting | done | error | stopped | drained | interrupted | steered
 	LastSummary      string    `json:"last_summary,omitempty"`
 	LastActivityAt   time.Time `json:"last_activity_at,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`
