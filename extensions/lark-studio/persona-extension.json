@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "lark-studio",
   "name": "飞书协同",
-  "version": "2.4.3",
+  "version": "2.4.4",
   "description": "在 Persona App 与 Web 侧边栏一站式完成 3 步首次引导与一键拉起本地后台，内置并行任务中途精准纠偏与止损技能，处理飞书私聊/群@我与老板全群需求不满雷达、可视化管理待执行任务队列看板并实时热调并发槽位与队列上限、管理四模型多账号自动切号池，配置飞书知识库源与模型路由并执行一键运维自救。",
   "engines": {
     "extension_protocol": 1,

@@ -123,6 +123,7 @@ func TestMultimodalMediaAndMergeForwardForwardedToPersona(t *testing.T) {
 		expandedText:   "Alice: 网关返回 502\nBob: 已复现",
 	}
 	eng := NewEngine(cfg, st, fp, bot, nil)
+	t.Cleanup(func() { _ = eng.Drain(2 * time.Second) })
 
 	// 1. Image-only message (empty Text!) must NOT be dropped and must download & pass local path to Persona
 	tid, err := eng.HandleMessage(t.Context(), InboundMessage{
@@ -205,6 +206,7 @@ func TestMobileSessionCommandsCWDNewHistoryAndOutboxRetryDiscard(t *testing.T) {
 	fp := &v16PersonaStub{}
 	bot := &v16MediaMessenger{}
 	eng := NewEngine(cfg, st, fp, bot, nil)
+	t.Cleanup(func() { _ = eng.Drain(3 * time.Second) })
 
 	// /cwd alt switches active workspace for this chat
 	if _, err := eng.HandleMessage(t.Context(), InboundMessage{
@@ -334,6 +336,7 @@ func TestReplyToQuotedMergeForwardIncludesTextAndEmbeddedImage(t *testing.T) {
 		expandedText:   "<forwarded_messages>\n维修单打印分区显示优化\n</forwarded_messages>",
 	}
 	eng := NewEngine(cfg, st, fp, bot, nil)
+	t.Cleanup(func() { _ = eng.Drain(2 * time.Second) })
 	tid, err := eng.HandleMessage(t.Context(), InboundMessage{
 		EventID:          "ev_reply_mf",
 		MessageID:        "om_reply_cmd",
@@ -524,6 +527,7 @@ func TestAskUserRichCardPostDecisionTurnAndDetachedFallback(t *testing.T) {
 	}
 	bot := &v16RecordingMessenger{}
 	eng := NewEngine(cfg, st, fp, bot, nil)
+	t.Cleanup(func() { _ = eng.Drain(2 * time.Second) })
 
 	tid, err := eng.HandleMessage(t.Context(), InboundMessage{
 		MessageID: "om_u1", ChatID: "oc_dm", ChatType: "p2p", SenderOpenID: "ou_owner", Text: "建单并处理这个",

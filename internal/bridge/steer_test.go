@@ -193,6 +193,7 @@ func newSteerTestEngine(t *testing.T, maxConc int, p PersonaAPI, bot Messenger) 
 	cfg.Notifications.SerializeSameCWD = false
 	cfg.Notifications.ReactionReceipt = false
 	eng := NewEngine(cfg, st, p, bot, bot)
+	t.Cleanup(func() { _ = eng.Drain(3 * time.Second) })
 	return eng, st
 }
 

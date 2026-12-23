@@ -246,7 +246,9 @@ func newCoalesceTestSetup(t *testing.T, p *trackingPersona, bot *coalesceFakeBot
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewEngine(cfg, st, p, bot, bot), st, cfg
+	eng := NewEngine(cfg, st, p, bot, bot)
+	t.Cleanup(func() { _ = eng.Drain(3 * time.Second) })
+	return eng, st, cfg
 }
 
 // TestCoalescerForwardWithCommentMergesIntoSingleTurn reproduces the real 13:49 incident:

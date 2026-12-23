@@ -439,9 +439,6 @@ func TestStartupZombieReconciliationAndStatusCard(t *testing.T) {
 	}
 
 	// Adversarial: ignored group message (AllowGroupAt=false) MUST NOT trigger a reaction receipt!
-	bot.mu.Lock()
-	rxBefore := len(bot.reactions)
-	bot.mu.Unlock()
 	if _, err := eng.HandleMessage(t.Context(), InboundMessage{
 		EventID: "ev_grp_ignored", MessageID: "om_grp_1", ChatID: "oc_grp", ChatType: "group",
 		SenderOpenID: "ou_owner", Text: "普通群聊消息",
@@ -450,9 +447,11 @@ func TestStartupZombieReconciliationAndStatusCard(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 	bot.mu.Lock()
-	rxAfter := len(bot.reactions)
+	gotReactions := append([]string(nil), bot.reactions...)
 	bot.mu.Unlock()
-	if rxAfter != rxBefore {
-		t.Fatalf("ignored group message must not send reaction receipt, before=%d after=%d", rxBefore, rxAfter)
+	for _, rx := range gotReactions {
+		if strings.HasPrefix(rx, "om_grp_1:") {
+			t.Fatalf("ignored group message must not send reaction receipt, got reactions=%v", gotReactions)
+		}
 	}
 }
