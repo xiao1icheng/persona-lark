@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,10 +18,32 @@ import (
 const maxMediaBytes = 15 << 20 // 15 MiB safety cap per downloaded attachment
 
 var (
-	safeResourceKeyRe = regexp.MustCompile(`^[A-Za-z0-9._-]{4,160}$`)
-	inlineImageKeyRe  = regexp.MustCompile(`img_v[0-9]+_[A-Za-z0-9_-]{8,}`)
-	inlineFileKeyRe   = regexp.MustCompile(`file_v[0-9]+_[A-Za-z0-9_-]{8,}`)
+	safeResourceKeyRe   = regexp.MustCompile(`^[A-Za-z0-9._-]{4,160}$`)
+	inlineImageKeyRe    = regexp.MustCompile(`img_v[0-9]+_[A-Za-z0-9_-]{8,}`)
+	inlineFileKeyRe     = regexp.MustCompile(`file_v[0-9]+_[A-Za-z0-9_-]{8,}`)
+	htmlParagraphWrapRe = regexp.MustCompile(`(?is)^\s*<p(?:\s+[^>]*)?>([\s\S]*)</p>\s*$`)
+	htmlParagraphSepRe  = regexp.MustCompile(`(?is)</p>\s*<p(?:\s+[^>]*)?>`)
+	htmlBreakRe         = regexp.MustCompile(`(?i)<br\s*/?>`)
 )
+
+// StripSimpleHTMLParagraphs unwraps Lark/lark-cli HTML paragraph wrappers such as
+// "<p>国强发消息来了</p>" or "<p>第一行</p><p>第二行</p>" while leaving ordinary text,
+// code snippets, and XML markers like <forwarded_messages> untouched.
+func StripSimpleHTMLParagraphs(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
+	}
+	m := htmlParagraphWrapRe.FindStringSubmatch(trimmed)
+	if len(m) < 2 {
+		return trimmed
+	}
+	inner := htmlParagraphSepRe.ReplaceAllString(m[1], "\n")
+	inner = htmlBreakRe.ReplaceAllString(inner, "\n")
+	inner = html.UnescapeString(inner)
+	inner = strings.ReplaceAll(inner, "\u00a0", " ")
+	return strings.TrimSpace(inner)
+}
 
 // MediaRef describes an image, file, audio, or merge-forward payload inside a Lark message.
 type MediaRef struct {
@@ -43,7 +66,10 @@ func ParseMediaRefs(msgType, rawContent string) (string, []MediaRef) {
 			refs = append(refs, MediaRef{Kind: "file", Key: m})
 		}
 		if strings.Contains(raw, "<forwarded_messages>") {
-			return raw, refs
+			if mt == "" || mt == "text" {
+		return StripSimpleHTMLParagraphs(raw), refs
+	}
+	return raw, refs
 		}
 		return "[合并转发消息]", refs
 	}
@@ -66,7 +92,7 @@ func ParseMediaRefs(msgType, rawContent string) (string, []MediaRef) {
 		switch mt {
 		case "", "text":
 			txt, _ := body["text"].(string)
-			return strings.TrimSpace(txt), nil
+			return StripSimpleHTMLParagraphs(txt), nil
 		case "image":
 			if k, _ := body["image_key"].(string); k != "" {
 				addRef("image", k, "")
@@ -127,6 +153,9 @@ func ParseMediaRefs(msgType, rawContent string) (string, []MediaRef) {
 	}
 	if len(refs) == 0 && (mt == "image" || mt == "file" || mt == "audio" || mt == "media") {
 		addRef(mt, "", "")
+	}
+	if mt == "" || mt == "text" {
+		return StripSimpleHTMLParagraphs(raw), refs
 	}
 	return raw, refs
 }

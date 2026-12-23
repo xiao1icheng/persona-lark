@@ -23,7 +23,10 @@ type TaskRecord struct {
 	TaskID           string    `json:"task_id"`
 	RootMessageID    string    `json:"root_message_id"`
 	ChatID           string    `json:"chat_id"`
-	ProgressCardID   string    `json:"progress_card_id,omitempty"`
+	ProgressCardID      string    `json:"progress_card_id,omitempty"`
+	FinalCardID         string    `json:"final_card_id,omitempty"`
+	CoalescedMessageIDs []string  `json:"coalesced_message_ids,omitempty"`
+	FreshSession        bool      `json:"fresh_session,omitempty"`
 	Title            string    `json:"title"`
 	Prompt           string    `json:"prompt,omitempty"`
 	CWD              string    `json:"cwd"`
@@ -274,6 +277,18 @@ func ComputeOutboxPayloadHash(op, targetID string, card map[string]any, text str
 	return hex.EncodeToString(sum[:16])
 }
 
+// HasSeenEvent checks read-only whether an event/message ID has already been recorded.
+func (s *Store) HasSeenEvent(eventID string) bool {
+	if eventID == "" {
+		return false
+	}
+	var exists bool
+	s.withReadLock(func() {
+		_, exists = s.data.SeenEvents[eventID]
+	})
+	return exists
+}
+
 // MarkEventOnce atomically checks and marks an event ID for deduplication.
 // Returns true if this event is new and was recorded; false if already seen.
 func (s *Store) MarkEventOnce(eventID string) (bool, error) {
@@ -301,14 +316,51 @@ func (s *Store) MarkEventOnce(eventID string) (bool, error) {
 	return created, err
 }
 
-// UpsertTask saves a task record atomically.
+// UpsertTask saves a task record atomically, preserving already-recorded card IDs against stale overwrites.
 func (s *Store) UpsertTask(t TaskRecord) error {
 	return s.withWriteLock(func() (bool, error) {
+		if prev, exists := s.data.Tasks[t.TaskID]; exists {
+			if t.ProgressCardID == "" && prev.ProgressCardID != "" {
+				t.ProgressCardID = prev.ProgressCardID
+			}
+			if t.FinalCardID == "" && prev.FinalCardID != "" {
+				t.FinalCardID = prev.FinalCardID
+			}
+		}
 		if t.CreatedAt.IsZero() {
 			t.CreatedAt = time.Now()
 		}
 		t.UpdatedAt = time.Now()
 		s.data.Tasks[t.TaskID] = t
+		return true, nil
+	})
+}
+
+// SetTaskCardIDs atomically records non-empty ProgressCardID / FinalCardID on an existing task
+// without overwriting any concurrent status or summary updates.
+func (s *Store) SetTaskCardIDs(taskID, progressCardID, finalCardID string) error {
+	if taskID == "" || (progressCardID == "" && finalCardID == "") {
+		return nil
+	}
+	return s.withWriteLock(func() (bool, error) {
+		t, ok := s.data.Tasks[taskID]
+		if !ok {
+			return false, nil
+		}
+		changed := false
+		if progressCardID != "" && t.ProgressCardID != progressCardID {
+			t.ProgressCardID = progressCardID
+			changed = true
+		}
+		if finalCardID != "" && t.FinalCardID != finalCardID {
+			t.FinalCardID = finalCardID
+			changed = true
+		}
+		if !changed {
+			return false, nil
+		}
+		t.UpdatedAt = time.Now()
+		s.data.Tasks[taskID] = t
 		return true, nil
 	})
 }
@@ -323,13 +375,140 @@ func (s *Store) GetTask(taskID string) (TaskRecord, bool) {
 	return t, ok
 }
 
-// FindTaskByRootMessage follows the newest task, including a session switched during handoff.
+// FindTaskByRootMessage follows the newest task in a thread, preferring tasks that already
+// hold a bound PersonaSessionID so a queued follow-up never masks an established session,
+// while never crossing backwards past a FreshSession (/new) reset boundary.
 func (s *Store) FindTaskByRootMessage(rootID string) (TaskRecord, bool) {
+	if rootID == "" {
+		return TaskRecord{}, false
+	}
+	var bestWithSess, bestAny TaskRecord
+	var okSess, okAny bool
+	s.withReadLock(func() {
+		var freshCutoff time.Time
+		for _, t := range s.data.Tasks {
+			if t.RootMessageID == rootID && t.FreshSession && t.CreatedAt.After(freshCutoff) {
+				freshCutoff = t.CreatedAt
+			}
+		}
+		for _, t := range s.data.Tasks {
+			if t.RootMessageID != rootID {
+				continue
+			}
+			if !okAny || t.CreatedAt.After(bestAny.CreatedAt) {
+				bestAny = t
+				okAny = true
+			}
+			if !freshCutoff.IsZero() && t.CreatedAt.Before(freshCutoff) {
+				continue
+			}
+			if t.PersonaSessionID != "" && (!okSess || t.CreatedAt.After(bestWithSess.CreatedAt)) {
+				bestWithSess = t
+				okSess = true
+			}
+		}
+	})
+	if okSess {
+		return bestWithSess, true
+	}
+	return bestAny, okAny
+}
+
+// FindTaskByMessageOrCard locates the thread task by rootID first, falling back to matching
+// replyToID against a task's RootMessageID, CoalescedMessageIDs, ProgressCardID, or FinalCardID
+// so replying to any message in a coalesced burst or a completion card continues the same session.
+func (s *Store) FindTaskByMessageOrCard(rootID, replyToID string) (TaskRecord, bool) {
+	if rec, ok := s.FindTaskByRootMessage(rootID); ok {
+		return rec, true
+	}
+	candidates := make([]string, 0, 2)
+	if rootID != "" {
+		candidates = append(candidates, rootID)
+	}
+	if replyToID != "" && replyToID != rootID {
+		candidates = append(candidates, replyToID)
+	}
+	if len(candidates) == 0 {
+		return TaskRecord{}, false
+	}
+	matchesID := func(t TaskRecord, id string) bool {
+		if t.RootMessageID == id || t.ProgressCardID == id || t.FinalCardID == id {
+			return true
+		}
+		for _, cmid := range t.CoalescedMessageIDs {
+			if cmid == id {
+				return true
+			}
+		}
+		return false
+	}
+	var fallback TaskRecord
+	var okFallback bool
+	s.withReadLock(func() {
+		for _, t := range s.data.Tasks {
+			matched := false
+			for _, cid := range candidates {
+				if matchesID(t, cid) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			if !okFallback || t.CreatedAt.After(fallback.CreatedAt) {
+				fallback = t
+				okFallback = true
+			}
+		}
+	})
+	if !okFallback {
+		return TaskRecord{}, false
+	}
+	if fallback.RootMessageID != "" {
+		if rec, ok := s.FindTaskByRootMessage(fallback.RootMessageID); ok {
+			return rec, true
+		}
+	}
+	return fallback, true
+}
+
+// FindLatestSessionForThread returns the newest prior task in the same thread that already has a
+// bound Persona session, used right before execution starts to eliminate enqueue-time session races.
+// It never crosses backwards past an explicit FreshSession (/new) reset boundary.
+func (s *Store) FindLatestSessionForThread(rootID, excludeTaskID string, maxCreatedAt time.Time) (TaskRecord, bool) {
+	if rootID == "" {
+		return TaskRecord{}, false
+	}
 	var found TaskRecord
 	var ok bool
 	s.withReadLock(func() {
+		var freshCutoff time.Time
 		for _, t := range s.data.Tasks {
-			if t.RootMessageID == rootID && (!ok || t.CreatedAt.After(found.CreatedAt)) {
+			if t.RootMessageID != rootID || !t.FreshSession {
+				continue
+			}
+			if !maxCreatedAt.IsZero() && t.CreatedAt.After(maxCreatedAt) {
+				continue
+			}
+			if t.CreatedAt.After(freshCutoff) {
+				freshCutoff = t.CreatedAt
+			}
+		}
+		for _, t := range s.data.Tasks {
+			if t.RootMessageID != rootID || t.TaskID == excludeTaskID {
+				continue
+			}
+			if t.PersonaSessionID == "" || t.PersonaMachineID == "" {
+				continue
+			}
+			if !maxCreatedAt.IsZero() && t.CreatedAt.After(maxCreatedAt) {
+				continue
+			}
+			if !freshCutoff.IsZero() && t.CreatedAt.Before(freshCutoff) {
+				continue
+			}
+			if !ok || t.CreatedAt.After(found.CreatedAt) {
 				found = t
 				ok = true
 			}

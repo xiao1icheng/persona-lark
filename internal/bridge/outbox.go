@@ -518,6 +518,11 @@ func (e *Engine) deliverFinalCardWithNotify(ctx context.Context, rec store.TaskR
 	if e.commandBot == nil {
 		return
 	}
+	if rec.ProgressCardID == "" {
+		if latest, ok := e.store.GetTask(rec.TaskID); ok && latest.ProgressCardID != "" {
+			rec.ProgressCardID = latest.ProgressCardID
+		}
+	}
 	card := cards.ProgressCard(rec.Title, rec.Status, "", body, rec.TaskID, time.Since(rec.CreatedAt))
 	idemKey := fmt.Sprintf("final:%s:%s", rec.TaskID, rec.Status)
 	if rec.ProgressCardID != "" {
@@ -535,12 +540,22 @@ func (e *Engine) deliverFinalCardWithNotify(ctx context.Context, rec store.TaskR
 			_ = e.store.AddAudit("outbox_queued", fmt.Sprintf("终态刷卡暂失败，已入持久化重试队列（%s）", rec.TaskID))
 		}
 		if notifyBottom && rec.RootMessageID != "" {
-			_, _ = ReliableSendFenced(ctx, e.store, e.commandBot, "command", idemKey+":bottom", "reply_card", rec.RootMessageID, true, card, "", e.LeaderEpoch())
+			if out, err := ReliableSendFenced(ctx, e.store, e.commandBot, "command", idemKey+":bottom", "reply_card", rec.RootMessageID, true, card, "", e.LeaderEpoch()); err == nil && out.RemoteMessageID != "" {
+				_ = e.store.SetTaskCardIDs(rec.TaskID, "", out.RemoteMessageID)
+			}
+		}
+		return
+	}
+	if rec.RootMessageID != "" {
+		if out, err := ReliableSendFenced(ctx, e.store, e.commandBot, "command", idemKey, "reply_card", rec.RootMessageID, true, card, "", e.LeaderEpoch()); err == nil && out.RemoteMessageID != "" {
+			_ = e.store.SetTaskCardIDs(rec.TaskID, "", out.RemoteMessageID)
 		}
 		return
 	}
 	if rec.ChatID != "" {
-		_, _ = ReliableSendFenced(ctx, e.store, e.commandBot, "command", idemKey, "send_card", rec.ChatID, false, card, "", e.LeaderEpoch())
+		if out, err := ReliableSendFenced(ctx, e.store, e.commandBot, "command", idemKey, "send_card", rec.ChatID, false, card, "", e.LeaderEpoch()); err == nil && out.RemoteMessageID != "" {
+			_ = e.store.SetTaskCardIDs(rec.TaskID, "", out.RemoteMessageID)
+		}
 	}
 }
 

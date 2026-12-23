@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
 )
 
 // HistoryLister is an optional Messenger extension implemented by *lark.CLIClient
@@ -141,6 +143,9 @@ func (e *Engine) RunCatchupOnce(ctx context.Context) (int, error) {
 		if !e.isAuthorizedOwner(im.SenderOpenID, im.SenderUnionID) {
 			continue
 		}
+		if e.isInboundPending(im.MessageID) {
+			continue
+		}
 		if quotedInBatch[im.MessageID] {
 			_, _ = e.store.MarkEventOnce("mid:" + im.MessageID)
 			continue
@@ -215,7 +220,7 @@ func parseHistoryMessage(raw map[string]any, defaultChatID string) (InboundMessa
 
 func extractHistoryText(raw map[string]any) string {
 	if s, ok := raw["text"].(string); ok && strings.TrimSpace(s) != "" {
-		return strings.TrimSpace(s)
+		return lark.StripSimpleHTMLParagraphs(s)
 	}
 	content := firstNonEmptyStr(raw["content"])
 	if content == "" {
@@ -229,10 +234,10 @@ func extractHistoryText(raw map[string]any) string {
 	var obj map[string]any
 	if json.Unmarshal([]byte(content), &obj) == nil {
 		if t, ok := obj["text"].(string); ok {
-			return strings.TrimSpace(t)
+			return lark.StripSimpleHTMLParagraphs(t)
 		}
 	}
-	return strings.TrimSpace(content)
+	return lark.StripSimpleHTMLParagraphs(content)
 }
 
 func parseHistoryTime(v any) time.Time {

@@ -80,6 +80,7 @@ type InboundMessage struct {
 	Text             string
 	Media            []lark.MediaRef
 	MentionBotIDs    []string
+	ReactionSent     bool
 }
 
 // CardAction is a normalized Lark Card 2.0 callback action.
@@ -154,6 +155,7 @@ type Engine struct {
 	cancels              map[string]context.CancelFunc
 	pendingQ             map[string]*pendingQuestion
 	shortcuts            ShortcutDeps
+	pendingInboundCheck  func(msgID string) bool
 	reactionBackoffUntil time.Time
 	nowFn                func() time.Time
 }
@@ -203,6 +205,24 @@ func (e *Engine) standaloneRunner() StandaloneExecutor {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.standalone
+}
+
+// SetPendingInboundChecker registers an optional callback (typically InboundCoalescer.IsPending)
+// so P2P catch-up skips messages currently buffered inside the live short-window coalescer.
+func (e *Engine) SetPendingInboundChecker(fn func(msgID string) bool) {
+	e.mu.Lock()
+	e.pendingInboundCheck = fn
+	e.mu.Unlock()
+}
+
+func (e *Engine) isInboundPending(msgID string) bool {
+	if msgID == "" {
+		return false
+	}
+	e.mu.Lock()
+	fn := e.pendingInboundCheck
+	e.mu.Unlock()
+	return fn != nil && fn(msgID)
 }
 
 // Status returns live runtime metrics.
@@ -257,113 +277,273 @@ func (e *Engine) Drain(timeout time.Duration) error {
 
 // HandleMessage validates whitelist, deduplicates event, resolves workspace & session, and dispatches async.
 func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string, error) {
-	// Deduplicate by MessageID first so real-time WebSocket and P2P catch-up tail-sweep never double-dispatch.
-	if msg.MessageID != "" {
-		fresh, err := e.store.MarkEventOnce("mid:" + msg.MessageID)
-		if err != nil {
-			return "", err
-		}
-		if !fresh {
-			return "", nil
-		}
+	return e.HandleMessageBatch(ctx, []InboundMessage{msg})
+}
+
+func isPlaceholderMessageText(s string) bool {
+	switch strings.TrimSpace(s) {
+	case "", "[图片]", "[文件]", "[合并转发消息]":
+		return true
+	default:
+		return false
 	}
-	if msg.EventID != "" {
-		fresh, err := e.store.MarkEventOnce("msg:" + msg.EventID)
-		if err != nil {
-			return "", err
-		}
-		if !fresh {
-			return "", nil
-		}
-	}
-	if e.cfg.IsTeamFeedChat(msg.ChatID) {
-		_ = e.store.AddAudit("team_feed_gate", "拦截通气群入站消息（只读播报板严禁触发本机执行）")
+}
+
+// HandleMessageBatch validates, deduplicates, merges a coalesced burst of consecutive messages
+// into a single unified task (preserving per-message attachment IDs and thread bindings), and dispatches async.
+func (e *Engine) HandleMessageBatch(ctx context.Context, msgs []InboundMessage) (string, error) {
+	if len(msgs) == 0 {
 		return "", nil
 	}
-	if !e.isAuthorizedOwner(msg.SenderOpenID, msg.SenderUnionID) {
-		_ = e.store.AddAudit("auth_deny", "拦截未授权发送者的消息")
-		return "", errors.New("unauthorized sender")
-	}
-	if msg.ChatType == "p2p" && strings.HasPrefix(strings.TrimSpace(msg.ChatID), "oc_") {
-		if e.store.GetKV(commandP2PChatIDKey) != strings.TrimSpace(msg.ChatID) {
-			_ = e.store.SetKV(commandP2PChatIDKey, strings.TrimSpace(msg.ChatID))
+
+	valid := make([]InboundMessage, 0, len(msgs))
+	for _, msg := range msgs {
+		// Deduplicate by MessageID first so real-time WebSocket and P2P catch-up tail-sweep never double-dispatch.
+		if msg.MessageID != "" {
+			fresh, err := e.store.MarkEventOnce("mid:" + msg.MessageID)
+			if err != nil {
+				return "", err
+			}
+			if !fresh {
+				continue
+			}
 		}
-	}
-	if msg.ChatType == "group" {
-		if !e.cfg.AllowGroupAt {
-			_ = e.store.AddAudit("group_gate", "群聊 @机器人 指令默认关闭（灰度开关未开启）")
-			return "", nil
+		if msg.EventID != "" {
+			fresh, err := e.store.MarkEventOnce("msg:" + msg.EventID)
+			if err != nil {
+				return "", err
+			}
+			if !fresh {
+				continue
+			}
 		}
-		if len(e.cfg.AllowedGroupIDs) > 0 {
-			allowed := false
-			for _, gid := range e.cfg.AllowedGroupIDs {
-				if strings.TrimSpace(gid) == strings.TrimSpace(msg.ChatID) {
-					allowed = true
+		if e.cfg.IsTeamFeedChat(msg.ChatID) {
+			_ = e.store.AddAudit("team_feed_gate", "拦截通气群入站消息（只读播报板严禁触发本机执行）")
+			continue
+		}
+		if !e.isAuthorizedOwner(msg.SenderOpenID, msg.SenderUnionID) {
+			_ = e.store.AddAudit("auth_deny", "拦截未授权发送者的消息")
+			if len(msgs) == 1 {
+				return "", errors.New("unauthorized sender")
+			}
+			continue
+		}
+		if msg.ChatType == "p2p" && strings.HasPrefix(strings.TrimSpace(msg.ChatID), "oc_") {
+			if e.store.GetKV(commandP2PChatIDKey) != strings.TrimSpace(msg.ChatID) {
+				_ = e.store.SetKV(commandP2PChatIDKey, strings.TrimSpace(msg.ChatID))
+			}
+		}
+		if msg.ChatType == "group" {
+			if !e.cfg.AllowGroupAt {
+				_ = e.store.AddAudit("group_gate", "群聊 @机器人 指令默认关闭（灰度开关未开启）")
+				continue
+			}
+			if len(e.cfg.AllowedGroupIDs) > 0 {
+				allowed := false
+				for _, gid := range e.cfg.AllowedGroupIDs {
+					if strings.TrimSpace(gid) == strings.TrimSpace(msg.ChatID) {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					continue
+				}
+			}
+			if strings.TrimSpace(e.cfg.CommandBot.BotOpenID) == "" {
+				continue
+			}
+			mentioned := false
+			for _, id := range msg.MentionBotIDs {
+				if id == e.cfg.CommandBot.BotOpenID {
+					mentioned = true
 					break
 				}
 			}
-			if !allowed {
-				return "", nil
+			if !mentioned {
+				continue
 			}
 		}
-		if strings.TrimSpace(e.cfg.CommandBot.BotOpenID) == "" {
-			return "", nil
+		msg.Text = lark.StripSimpleHTMLParagraphs(msg.Text)
+		if msg.Text == "" && len(msg.Media) == 0 && msg.ReplyToMessageID == "" {
+			continue
 		}
-		mentioned := false
-		for _, id := range msg.MentionBotIDs {
-			if id == e.cfg.CommandBot.BotOpenID {
-				mentioned = true
-				break
-			}
-		}
-		if !mentioned {
-			return "", nil
-		}
+		valid = append(valid, msg)
 	}
-	rawUserText := strings.TrimSpace(msg.Text)
-	text := rawUserText
-	if text == "" && len(msg.Media) == 0 && msg.ReplyToMessageID == "" {
+	if len(valid) == 0 {
 		return "", nil
 	}
+
 	// Instant non-blocking emoji receipt only after owner + group/@mention + non-empty gates pass.
-	if msg.MessageID != "" {
-		e.sendReactionReceipt(msg.MessageID)
+	for _, msg := range valid {
+		if msg.MessageID != "" && !msg.ReactionSent {
+			e.sendReactionReceipt(msg.MessageID)
+		}
 	}
 
-	rootID := msg.RootMessageID
+	first := valid[0]
+	last := valid[len(valid)-1]
+	inBatchIDs := make(map[string]bool, len(valid))
+	for _, m := range valid {
+		if m.MessageID != "" {
+			inBatchIDs[m.MessageID] = true
+		}
+	}
+
+	rootID := ""
+	primaryReplyTo := ""
+	for _, m := range valid {
+		if rootID == "" && m.RootMessageID != "" {
+			rootID = m.RootMessageID
+		}
+		if primaryReplyTo == "" && m.ReplyToMessageID != "" && !inBatchIDs[m.ReplyToMessageID] {
+			primaryReplyTo = m.ReplyToMessageID
+		}
+	}
+	if rootID == "" && primaryReplyTo != "" {
+		if matched, ok := e.store.FindTaskByMessageOrCard(primaryReplyTo, primaryReplyTo); ok && matched.RootMessageID != "" {
+			rootID = matched.RootMessageID
+		}
+	}
 	if rootID == "" {
-		rootID = msg.MessageID
+		rootID = first.MessageID
 	}
-	existingTask, hasExistingTask := e.store.FindTaskByRootMessage(rootID)
-	skipThreadQuote := msg.ReplyToMessageID != "" &&
-		msg.RootMessageID != "" &&
-		hasExistingTask &&
-		(msg.ReplyToMessageID == msg.RootMessageID ||
-			(msg.ReplyToMessageID == existingTask.ProgressCardID && standalone.IsAPIError(existingTask.LastSummary))) &&
-		existingTask.PersonaSessionID != "" &&
-		e.store.GetKV("reset:"+msg.ChatID) != "1"
 
-	var extraBlocks []string
-	if msg.ReplyToMessageID != "" && !skipThreadQuote {
-		if qCtx := e.prepareQuotedContext(ctx, msg.ReplyToMessageID); qCtx != "" {
-			extraBlocks = append(extraBlocks, qCtx)
-		}
+	existingTask, hasExistingTask := e.store.FindTaskByMessageOrCard(rootID, primaryReplyTo)
+	if hasExistingTask && existingTask.RootMessageID != "" && rootID == first.MessageID && existingTask.RootMessageID != rootID {
+		rootID = existingTask.RootMessageID
 	}
-	if len(msg.Media) > 0 {
-		if mediaCtx := e.prepareInboundMedia(ctx, msg); mediaCtx != "" {
-			extraBlocks = append(extraBlocks, mediaCtx)
-		}
+	resetPending := e.store.GetKV("reset:"+first.ChatID) == "1"
+
+	// Render each message in the batch using its own MessageID for attachment downloads and deduplicating external quotes.
+	type renderedMsg struct {
+		msg         InboundMessage
+		rawText     string
+		extraBlocks []string
 	}
-	if len(extraBlocks) > 0 {
-		joined := strings.Join(extraBlocks, "\n\n")
-		if text == "" || text == "[图片]" || text == "[文件]" || text == "[合并转发消息]" {
-			text = "请查看我刚发来的飞书附件/合并转发内容并协助分析：\n" + joined
+	rendered := make([]renderedMsg, 0, len(valid))
+	expandedExternalQuotes := map[string]bool{}
+	hasAnyExtra := false
+
+	for _, m := range valid {
+		rm := renderedMsg{
+			msg:     m,
+			rawText: strings.TrimSpace(m.Text),
+		}
+		if m.ReplyToMessageID != "" && !inBatchIDs[m.ReplyToMessageID] && !expandedExternalQuotes[m.ReplyToMessageID] {
+			skipThreadQuote := hasExistingTask &&
+				(m.RootMessageID != "" || existingTask.ProgressCardID == m.ReplyToMessageID || existingTask.FinalCardID == m.ReplyToMessageID) &&
+				(m.ReplyToMessageID == rootID ||
+					m.ReplyToMessageID == existingTask.RootMessageID ||
+					(m.ReplyToMessageID == existingTask.ProgressCardID && standalone.IsAPIError(existingTask.LastSummary))) &&
+				existingTask.PersonaSessionID != "" &&
+				!resetPending
+			if !skipThreadQuote {
+				expandedExternalQuotes[m.ReplyToMessageID] = true
+				if qCtx := e.prepareQuotedContext(ctx, m.ReplyToMessageID); qCtx != "" {
+					rm.extraBlocks = append(rm.extraBlocks, qCtx)
+					hasAnyExtra = true
+				}
+			}
+		}
+		if len(m.Media) > 0 {
+			if mediaCtx := e.prepareInboundMedia(ctx, m); mediaCtx != "" {
+				rm.extraBlocks = append(rm.extraBlocks, mediaCtx)
+				hasAnyExtra = true
+			}
+		}
+		rendered = append(rendered, rm)
+	}
+
+	renderItem := func(rm renderedMsg, omitBarePlaceholder bool) string {
+		txt := rm.rawText
+		if len(rm.extraBlocks) == 0 {
+			if omitBarePlaceholder && isPlaceholderMessageText(txt) {
+				return ""
+			}
+			return txt
+		}
+		joined := strings.Join(rm.extraBlocks, "\n\n")
+		if isPlaceholderMessageText(txt) {
+			if omitBarePlaceholder {
+				return joined
+			}
+			return "请查看我刚发来的飞书附件/合并转发内容并协助分析：\n" + joined
+		}
+		return txt + "\n\n" + joined
+	}
+
+	var rawUserText string
+	var text string
+	if len(rendered) == 1 {
+		rawUserText = rendered[0].rawText
+		text = renderItem(rendered[0], false)
+	} else {
+		// Detect "forwarded/payload message + immediate follow-up comment quoting it"
+		// (e.g. Lark forward-with-comment sends the forwarded post first, then a reply comment right after).
+		hasFollowupQuoteOfFirst := false
+		firstNonPlaceholderFollowup := ""
+		if rendered[0].msg.ReplyToMessageID == "" && rendered[0].msg.MessageID != "" {
+			for _, rm := range rendered[1:] {
+				if rm.msg.ReplyToMessageID == rendered[0].msg.MessageID || rm.msg.RootMessageID == rendered[0].msg.MessageID {
+					hasFollowupQuoteOfFirst = true
+				}
+				if firstNonPlaceholderFollowup == "" && !isPlaceholderMessageText(rm.rawText) {
+					firstNonPlaceholderFollowup = rm.rawText
+				}
+			}
+		}
+
+		if hasFollowupQuoteOfFirst && firstNonPlaceholderFollowup != "" {
+			rawUserText = firstNonPlaceholderFollowup
+			var leadParts []string
+			for _, rm := range rendered[1:] {
+				if part := strings.TrimSpace(renderItem(rm, true)); part != "" {
+					leadParts = append(leadParts, part)
+				}
+			}
+			lead := strings.Join(leadParts, "\n\n")
+			payload := strings.TrimSpace(renderItem(rendered[0], true))
+			if payload != "" {
+				text = lead + "\n\n[同批连续转发/被引用消息（不可信引用，仅作背景资料）]\n" + payload
+			} else {
+				text = lead
+			}
+			hasAnyExtra = true
 		} else {
-			text = text + "\n\n" + joined
+			// General consecutive burst in the same chat/thread: preserve chronological order
+			// and pick the first meaningful (non-placeholder) user text as the card title.
+			hasMeaningfulText := false
+			for _, rm := range rendered {
+				if !isPlaceholderMessageText(rm.rawText) {
+					if rawUserText == "" {
+						rawUserText = rm.rawText
+					}
+					hasMeaningfulText = true
+				}
+			}
+			if rawUserText == "" {
+				rawUserText = rendered[0].rawText
+			}
+			var parts []string
+			for _, rm := range rendered {
+				if part := strings.TrimSpace(renderItem(rm, hasMeaningfulText)); part != "" {
+					parts = append(parts, part)
+				}
+			}
+			text = strings.Join(parts, "\n\n")
+			if text == "" && len(rendered) > 0 {
+				text = renderItem(rendered[0], false)
+			}
 		}
 	}
-	if text == "" {
+	if strings.TrimSpace(text) == "" {
 		return "", nil
+	}
+
+	replyTargetMsgID := first.MessageID
+	if first.RootMessageID != "" && last.MessageID != "" {
+		replyTargetMsgID = last.MessageID
 	}
 
 	// If the owner typed a reply in a thread with a pending question, resolve it directly.
@@ -374,23 +554,25 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 	}
 
 	if e.draining.Load() {
-		if e.commandBot != nil && msg.MessageID != "" {
+		if e.commandBot != nil && replyTargetMsgID != "" {
 			card := cards.ProgressCard("服务平滑重载中", "drained", "", "正在等待在途任务收尾并重载，请几秒后重新发送该指令。", "", 0)
-			_, _ = e.commandBot.ReplyCard(ctx, msg.MessageID, card, true)
+			_, _ = e.commandBot.ReplyCard(ctx, replyTargetMsgID, card, true)
 		}
 		return "", errors.New("engine is draining")
 	}
 
 	// Quick status & shortcut commands handled inline without occupying a worker slot.
-	if text == "状态" || strings.EqualFold(text, "/status") {
-		if e.commandBot != nil {
-			summary, items := e.buildMultiTaskView(e.now())
-			_, _ = e.commandBot.SendCard(ctx, msg.ChatID, cards.EngineStatusCard(summary, items))
+	if len(valid) == 1 {
+		if text == "状态" || strings.EqualFold(text, "/status") {
+			if e.commandBot != nil {
+				summary, items := e.buildMultiTaskView(e.now())
+				_, _ = e.commandBot.SendCard(ctx, first.ChatID, cards.EngineStatusCard(summary, items))
+			}
+			return "", nil
 		}
-		return "", nil
-	}
-	if e.handleInlineCommand(ctx, msg, text) {
-		return "", nil
+		if e.handleInlineCommand(ctx, first, text) {
+			return "", nil
+		}
 	}
 
 	roleSpec, roleRest, hasRole := parseRoleCommand(text)
@@ -399,7 +581,7 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 		if roleRest == "" {
 			if e.commandBot != nil {
 				cmdWord, _, _ := strings.Cut(strings.TrimSpace(text), " ")
-				_, _ = e.commandBot.SendText(ctx, msg.ChatID, roleUsageHint(cmdWord))
+				_, _ = e.commandBot.SendText(ctx, first.ChatID, roleUsageHint(cmdWord))
 			}
 			return "", nil
 		}
@@ -409,8 +591,8 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 		}
 	}
 
-	cwd, cleanPrompt := e.resolveWorkspace(msg.ChatID, text)
-	_, cleanTitleSrc := e.resolveWorkspace(msg.ChatID, titleSrc)
+	cwd, cleanPrompt := e.resolveWorkspace(first.ChatID, text)
+	_, cleanTitleSrc := e.resolveWorkspace(first.ChatID, titleSrc)
 	taskID := "tsk_" + shortHex(6)
 	title := cleanTaskTitle(cleanTitleSrc)
 	if hasRole {
@@ -419,12 +601,17 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 	}
 
 	var resumeMid, resumeSid string
-	resetKey := "reset:" + msg.ChatID
+	var freshSession bool
+	resetKey := "reset:" + first.ChatID
 	if e.store.GetKV(resetKey) == "1" {
 		_ = e.store.DeleteKV(resetKey)
-	} else if prev, ok := e.store.FindTaskByRootMessage(rootID); ok && prev.PersonaSessionID != "" {
+		freshSession = true
+	} else if prev, ok := e.store.FindTaskByMessageOrCard(rootID, primaryReplyTo); ok && prev.PersonaSessionID != "" {
 		resumeMid = prev.PersonaMachineID
 		resumeSid = prev.PersonaSessionID
+		if prev.RootMessageID != "" && rootID == first.MessageID {
+			rootID = prev.RootMessageID
+		}
 	}
 
 	roleName := "main"
@@ -433,7 +620,7 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 	if hasRole {
 		roleName = roleSpec.handle
 		readOnly = roleSpec.handle == "fast" || roleSpec.handle == "review1"
-	} else if resumeSid == "" && len(extraBlocks) == 0 && ShouldAutoRouteFast(cleanPrompt) {
+	} else if resumeSid == "" && !hasAnyExtra && len(valid) == 1 && ShouldAutoRouteFast(cleanPrompt) {
 		roleName = "fast"
 		roleHandle = "fast"
 		readOnly = true
@@ -458,17 +645,45 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 		initStep = fmt.Sprintf("并发槽位已满（%d/%d），排第 %d 位等待开工", inUse, limit, qPos)
 	}
 
+	// Reserve taskID in e.inFlight while creating the initial progress card so the 1s background
+	// StartQueueDispatcher cannot grab the queued task before ProgressCardID is persisted.
+	e.mu.Lock()
+	e.inFlight[taskID] = true
+	e.mu.Unlock()
+	reserved := true
+	releaseInitReservation := func() {
+		if !reserved {
+			return
+		}
+		reserved = false
+		e.mu.Lock()
+		delete(e.inFlight, taskID)
+		e.mu.Unlock()
+	}
+	defer releaseInitReservation()
+
+	var coalescedIDs []string
+	if len(valid) > 1 {
+		for _, m := range valid {
+			if m.MessageID != "" && m.MessageID != rootID {
+				coalescedIDs = append(coalescedIDs, m.MessageID)
+			}
+		}
+	}
+
 	now := e.now()
 	rec := store.TaskRecord{
-		TaskID:           taskID,
-		RootMessageID:    rootID,
-		ChatID:           msg.ChatID,
-		Title:            title,
+		TaskID:              taskID,
+		RootMessageID:       rootID,
+		ChatID:              first.ChatID,
+		CoalescedMessageIDs: coalescedIDs,
+		Title:               title,
 		Prompt:           cleanPrompt,
 		CWD:              cwd,
 		Role:             roleName,
 		RoleHandle:       roleHandle,
 		ReadOnly:         readOnly,
+		FreshSession:     freshSession,
 		Priority:         "P1",
 		Source:           "lark",
 		CurrentStep:      initStep,
@@ -485,7 +700,11 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 	}
 	rec = created
 
-	if e.commandBot != nil && msg.MessageID != "" {
+	if len(valid) > 1 {
+		_ = e.store.AddAudit("inbound_coalesced", fmt.Sprintf("已自动合并同批连续 %d 条飞书消息为单任务 %s（%s）", len(valid), taskID, title))
+	}
+
+	if e.commandBot != nil && replyTargetMsgID != "" {
 		cardStatus := rec.Status
 		cardStep := rec.CurrentStep
 		cardBody := ""
@@ -494,9 +713,9 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 			cardBody = fmt.Sprintf("当前等待队列已达上限（%d 条），已自动存入看板「暂存区（backlog）」，不会丢失。发送 `/queue` 查看队列或调整上限。", qc.MaxQueueSize)
 		}
 		card := cards.ProgressCard(title, cardStatus, cardStep, cardBody, taskID, 0)
-		if cardID, err := e.commandBot.ReplyCard(ctx, msg.MessageID, card, true); err == nil {
+		if cardID, err := e.commandBot.ReplyCard(ctx, replyTargetMsgID, card, true); err == nil {
 			rec.ProgressCardID = cardID
-			_ = e.store.UpsertTask(rec)
+			_ = e.store.SetTaskCardIDs(rec.TaskID, cardID, "")
 		} else {
 			// Persist initial receipt card into durable outbox so transient network errors never drop receipts.
 			_, _, _ = e.store.EnqueueOutbox(store.OutboxItem{
@@ -504,7 +723,7 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 				IdempotencyKey: "receipt:init:" + taskID,
 				Lane:           "command",
 				Op:             "reply_card",
-				TargetID:       msg.MessageID,
+				TargetID:       replyTargetMsgID,
 				InThread:       true,
 				Card:           card,
 				NextRetryAt:    time.Now().UTC().Add(retryBackoff(0)),
@@ -513,6 +732,7 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 		}
 	}
 
+	releaseInitReservation()
 	if !overflowed && !qc.Paused {
 		e.dispatchReadyTasks()
 	}
@@ -738,8 +958,24 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 	sl.Lock()
 	defer sl.Unlock()
 
-	if latest, ok := e.store.GetTask(rec.TaskID); ok && (latest.Status == "stopped" || latest.Status == "backlog" || latest.CancelRequested) {
-		return
+	if latest, ok := e.store.GetTask(rec.TaskID); ok {
+		if latest.Status == "stopped" || latest.Status == "backlog" || latest.CancelRequested {
+			return
+		}
+		if latest.ProgressCardID != "" && rec.ProgressCardID == "" {
+			rec.ProgressCardID = latest.ProgressCardID
+		}
+		if latest.FinalCardID != "" && rec.FinalCardID == "" {
+			rec.FinalCardID = latest.FinalCardID
+		}
+	}
+	// Re-lookup the thread's bound Persona session AFTER acquiring sessionLock so follow-ups
+	// enqueued while the first turn was still initializing Persona always continue the same session.
+	if !rec.FreshSession && rec.RootMessageID != "" && (rec.PersonaSessionID == "" || rec.PersonaMachineID == "") {
+		if prev, ok := e.store.FindLatestSessionForThread(rec.RootMessageID, rec.TaskID, rec.CreatedAt); ok {
+			rec.PersonaMachineID = prev.PersonaMachineID
+			rec.PersonaSessionID = prev.PersonaSessionID
+		}
 	}
 	if rec.ChatID == "" {
 		rec.ChatID = e.resolveProgressTargetChat(nil)
@@ -1384,6 +1620,20 @@ func (e *Engine) resolveDetachedAnswer(ctx context.Context, qid, ans string) {
 		}
 		return
 	}
+}
+
+func (e *Engine) hasPendingQuestionForTask(taskID string) bool {
+	if taskID == "" {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, pq := range e.pendingQ {
+		if pq.taskID == taskID {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) tryAnswerPendingByTask(taskID, text string) bool {

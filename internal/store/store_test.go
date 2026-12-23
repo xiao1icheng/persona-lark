@@ -27,6 +27,53 @@ func TestThreadFollowsNewestHandoffSession(t *testing.T) {
 	if rec, ok := s.FindTaskByRootMessage("thread"); !ok || rec.PersonaSessionID != "backup" {
 		t.Fatalf("expected latest session, got %+v", rec)
 	}
+
+	// A newer queued task with empty PersonaSessionID must NOT mask the established session.
+	if err := s.UpsertTask(TaskRecord{
+		TaskID: "queued_followup", RootMessageID: "thread", PersonaSessionID: "", Status: "queued", CreatedAt: now.Add(time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rec, ok := s.FindTaskByRootMessage("thread"); !ok || rec.PersonaSessionID != "backup" {
+		t.Fatalf("queued task masked bound session: got %+v", rec)
+	}
+
+	// FindLatestSessionForThread skips self and resolves prior bound session.
+	if rec, ok := s.FindLatestSessionForThread("thread", "queued_followup", now.Add(time.Second)); !ok || rec.PersonaSessionID != "backup" {
+		// Note: new had empty PersonaMachineID; set it and recheck.
+		_ = s.UpsertTask(TaskRecord{TaskID: "new", RootMessageID: "thread", PersonaMachineID: "mac-1", PersonaSessionID: "backup", CreatedAt: now})
+		if rec2, ok2 := s.FindLatestSessionForThread("thread", "queued_followup", now.Add(time.Second)); !ok2 || rec2.PersonaSessionID != "backup" {
+			t.Fatalf("expected backup session from FindLatestSessionForThread, got ok=%v rec=%+v", ok2, rec2)
+		}
+	}
+
+	// A FreshSession (/new) barrier prevents crossing backwards to pre-reset sessions.
+	if err := s.UpsertTask(TaskRecord{
+		TaskID: "after_new_failed", RootMessageID: "thread", FreshSession: true, Status: "error", CreatedAt: now.Add(2 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rec, ok := s.FindLatestSessionForThread("thread", "next_after_new", now.Add(3*time.Second)); ok {
+		t.Fatalf("expected FreshSession barrier to block pre-reset session, got %+v", rec)
+	}
+
+	// UpsertTask must preserve previously recorded ProgressCardID and FinalCardID against stale overwrites.
+	if err := s.UpsertTask(TaskRecord{TaskID: "card_guard", RootMessageID: "r_card", ProgressCardID: "om_prog_1", FinalCardID: "om_final_1", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertTask(TaskRecord{TaskID: "card_guard", RootMessageID: "r_card", Status: "running", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.GetTask("card_guard")
+	if got.ProgressCardID != "om_prog_1" || got.FinalCardID != "om_final_1" {
+		t.Fatalf("stale UpsertTask clobbered card IDs: %+v", got)
+	}
+
+	// FindTaskByMessageOrCard locates a thread via its FinalCardID.
+	_ = s.UpsertTask(TaskRecord{TaskID: "card_guard", RootMessageID: "r_card", PersonaMachineID: "m1", PersonaSessionID: "sess_card", ProgressCardID: "om_prog_1", FinalCardID: "om_final_1", CreatedAt: now})
+	if rec, ok := s.FindTaskByMessageOrCard("om_final_1", "om_final_1"); !ok || rec.PersonaSessionID != "sess_card" || rec.RootMessageID != "r_card" {
+		t.Fatalf("FindTaskByMessageOrCard failed on FinalCardID: ok=%v rec=%+v", ok, rec)
+	}
 }
 
 func TestStoreCrossInstanceFlockNoLostUpdates(t *testing.T) {

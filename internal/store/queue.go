@@ -485,6 +485,7 @@ func (s *Store) MutateQueueTask(taskID, action string, opts TaskMutation) (TaskR
 			t.LastSummary = ""
 			t.PersonaSessionID = ""
 			t.PersonaMachineID = ""
+			t.FreshSession = true
 			t.EngineUsed = ""
 			t.HandoffCount = 0
 			t.HandoffHistory = nil

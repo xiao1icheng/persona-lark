@@ -34,6 +34,34 @@ func TestParseMediaRefsCoversAllTypes(t *testing.T) {
 	}
 }
 
+func TestStripSimpleHTMLParagraphs(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"single paragraph", "<p>国强发消息来了</p>", "国强发消息来了"},
+		{"multi paragraph", "<p>第一行</p><p>第二行</p>", "第一行\n第二行"},
+		{"paragraph with br and entities", "<p>A &amp; B<br/>C &lt; D&nbsp;ok</p>", "A & B\nC < D ok"},
+		{"inline html in prose untouched", "把模板里的 <p>hello</p> 改成 div", "把模板里的 <p>hello</p> 改成 div"},
+		{"xml marker untouched", "<forwarded_messages>\n内容\n</forwarded_messages>", "<forwarded_messages>\n内容\n</forwarded_messages>"},
+		{"plain text untouched", "普通文本 a < b && c > d", "普通文本 a < b && c > d"},
+	}
+	for _, tc := range cases {
+		if got := StripSimpleHTMLParagraphs(tc.in); got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// Verify ParseMediaRefs applies paragraph stripping to both raw and JSON text payloads.
+	if txt, _ := ParseMediaRefs("text", `{"text":"<p>国强发消息来了</p>"}`); txt != "国强发消息来了" {
+		t.Fatalf("JSON text parse did not strip <p>: got %q", txt)
+	}
+	if txt, _ := ParseMediaRefs("text", `<p>孝梦发消息来了，你跟一下</p>`); txt != "孝梦发消息来了，你跟一下" {
+		t.Fatalf("raw text parse did not strip <p>: got %q", txt)
+	}
+}
+
 func TestFormatExpandedMgetRedactsAndFlattens(t *testing.T) {
 	payload := map[string]any{
 		"data": map[string]any{

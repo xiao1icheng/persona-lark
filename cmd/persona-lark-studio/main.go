@@ -319,8 +319,29 @@ func runBridge(args []string) {
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 
+	var coalescer *bridge.InboundCoalescer
 	if cfg.CommandBot.Enabled {
 		resolvedLark := config.ResolveBinary(cfg.LarkBin)
+		debounceWin := cfg.EffectiveInboundDebounce()
+		coalescer = bridge.NewInboundCoalescer(eng, debounceWin, func(tid string, batch []bridge.InboundMessage, err error) {
+			if err != nil {
+				mid := ""
+				if len(batch) > 0 {
+					mid = batch[0].MessageID
+				}
+				fmt.Fprintf(os.Stderr, "[bridge] inbound batch (%d msg, first=%s) rejected: %v\n", len(batch), mid, err)
+				return
+			}
+			if tid != "" && len(batch) > 0 {
+				first := batch[0]
+				if len(batch) > 1 {
+					fmt.Fprintf(os.Stderr, "[bridge] dispatched coalesced task %s for %d messages (first=%s last=%s type=%s)\n", tid, len(batch), first.MessageID, batch[len(batch)-1].MessageID, first.MsgType)
+				} else {
+					fmt.Fprintf(os.Stderr, "[bridge] dispatched task %s for message %s (type=%s reply_to=%s)\n", tid, first.MessageID, first.MsgType, first.ReplyToMessageID)
+				}
+			}
+		})
+		eng.SetPendingInboundChecker(coalescer.IsPending)
 		msgStream := &lark.EventStream{Bin: resolvedLark, Profile: cfg.CommandBot.Profile, EventKey: "im.message.receive_v1"}
 		go func() {
 			_ = msgStream.Run(streamCtx, func(ev map[string]any) {
@@ -329,9 +350,9 @@ func runBridge(args []string) {
 					fmt.Fprintf(os.Stderr, "[bridge] skipped unrecognized inbound event keys=%d\n", len(ev))
 					return
 				}
-				if tid, err := eng.HandleMessage(streamCtx, im); err != nil {
+				if tid, buffered, err := coalescer.Submit(streamCtx, im); err != nil {
 					fmt.Fprintf(os.Stderr, "[bridge] inbound message %s rejected: %v\n", im.MessageID, err)
-				} else if tid != "" {
+				} else if !buffered && tid != "" {
 					fmt.Fprintf(os.Stderr, "[bridge] dispatched task %s for message %s (type=%s reply_to=%s)\n", tid, im.MessageID, im.MsgType, im.ReplyToMessageID)
 				}
 			})
@@ -718,6 +739,9 @@ func runBridge(args []string) {
 		fmt.Println("收到跨平台排空标记（bridge.drain），开始执行 --drain 优雅排空…")
 	}
 	cancelStreams()
+	if coalescer != nil {
+		coalescer.FlushAll(context.Background())
+	}
 	if err := eng.Drain(time.Duration(cfg.DrainTimeoutS) * time.Second); err != nil {
 		fmt.Fprintf(os.Stderr, "排空提示：%v\n", err)
 	}

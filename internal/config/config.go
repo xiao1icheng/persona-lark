@@ -327,6 +327,7 @@ type Config struct {
 	TurnTimeoutS     int               `json:"turn_timeout_s"`
 	PollIntervalS    float64           `json:"poll_interval_s"`
 	CatchupIntervalS int               `json:"catchup_interval_s,omitempty"`
+	InboundDebounceS *int              `json:"inbound_debounce_s,omitempty"` // nil defaults to 5s; 0 disables coalescing; max 15s
 	AllowGroupAt     bool              `json:"allow_group_at,omitempty"`
 	AllowedGroupIDs  []string          `json:"allowed_group_ids,omitempty"`
 
@@ -509,6 +510,9 @@ func (c *Config) Validate() error {
 	if c.PollIntervalS <= 0 || c.PollIntervalS > 30 {
 		return errors.New("poll_interval_s must be between 0 and 30")
 	}
+	if c.InboundDebounceS != nil && (*c.InboundDebounceS < 0 || *c.InboundDebounceS > 15) {
+		return errors.New("inbound_debounce_s must be between 0 and 15")
+	}
 	switch c.Models.Mode {
 	case "auto", "agy", "codex", "claude":
 	default:
@@ -540,6 +544,22 @@ func (c *Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+// EffectiveInboundDebounce returns the short-window coalescing duration for consecutive Lark commands.
+// nil defaults to 5s; 0 explicitly disables coalescing; values above 15s are clamped to 15s.
+func (c *Config) EffectiveInboundDebounce() time.Duration {
+	if c == nil || c.InboundDebounceS == nil {
+		return 5 * time.Second
+	}
+	v := *c.InboundDebounceS
+	if v <= 0 {
+		return 0
+	}
+	if v > 15 {
+		v = 15
+	}
+	return time.Duration(v) * time.Second
 }
 
 // EffectiveKnowledgeSync resolves cloud KB sync settings with safe defaults.
