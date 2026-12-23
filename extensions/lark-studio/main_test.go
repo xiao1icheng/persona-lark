@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/exttest"
@@ -123,15 +125,21 @@ func TestCloudKBQueryRoleEnforcementAndTeamFeedMCP(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(tmp, "team-cache"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	feedJSON := `{
-		"updated_at": "2026-12-21T08:00:00Z",
+	now := time.Now().UTC()
+	tsNow := now.Format(time.RFC3339)
+	ts30m := now.Add(-30 * time.Minute).Format(time.RFC3339)
+	ts15m := now.Add(-15 * time.Minute).Format(time.RFC3339)
+	ts1h := now.Add(-1 * time.Hour).Format(time.RFC3339)
+	ts2h := now.Add(-2 * time.Hour).Format(time.RFC3339)
+	feedJSON := fmt.Sprintf(`{
+		"updated_at": %q,
 		"active_work": [
-			{"member": "肖立程", "repo": "op", "branch": "xlc/feature/demo", "module": "wallet", "status": "进行中", "summary": "self", "updated_at": "2026-12-21T07:30:00Z"},
-			{"member": "张三", "repo": "op", "branch": "xlc/feature/demo", "module": "wallet-core", "status": "进行中", "summary": "colleague lock", "updated_at": "2026-12-21T07:45:00Z"}
+			{"member": "肖立程", "repo": "op", "branch": "xlc/feature/demo", "module": "wallet", "status": "进行中", "summary": "self", "updated_at": %q},
+			{"member": "张三", "repo": "op", "branch": "xlc/feature/demo", "module": "wallet-core", "status": "进行中", "summary": "colleague lock", "updated_at": %q}
 		],
-		"pitfalls": [{"title": "profile 坑", "author": "李四", "fix": "显式写 profile", "updated_at": "2026-12-21T07:00:00Z"}],
-		"releases": [{"project": "op", "version": "v1.2", "env": "prod", "summary": "上线", "author": "王五", "updated_at": "2026-12-21T06:00:00Z"}]
-	}`
+		"pitfalls": [{"title": "profile 坑", "author": "李四", "fix": "显式写 profile", "updated_at": %q}],
+		"releases": [{"project": "op", "version": "v1.2", "env": "prod", "summary": "上线", "author": "王五", "updated_at": %q}]
+	}`, tsNow, ts30m, ts15m, ts1h, ts2h)
 	if err := os.WriteFile(filepath.Join(tmp, "team-cache", "feed.json"), []byte(feedJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}

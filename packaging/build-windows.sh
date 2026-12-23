@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-v2.0.2}"
+VERSION="${VERSION:-v2.4.0}"
 DIST="$ROOT/dist"
 mkdir -p "$DIST"
 
