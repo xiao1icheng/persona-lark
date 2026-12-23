@@ -204,17 +204,26 @@ func TestSteerIntentClassificationAndAdversarialNoFalsePositives(t *testing.T) {
 		{TaskID: "tsk_cccc33", Title: "C 重构订单导出", CWD: "/ws/odoo", Status: "queued"},
 	}
 
-	// Must trigger auto multi-task steer
+	// Must trigger auto multi-task steer (works for arbitrary task counts & naming, not limited to A/B/C/D)
+	largeActive := append(append([]store.TaskRecord(nil), active...),
+		store.TaskRecord{TaskID: "tsk_dddd44", Title: "DPSG-9004 账单对账任务", CWD: "/ws/op", Status: "running"},
+		store.TaskRecord{TaskID: "tsk_eeee55", Title: "DPSG-9005 电池换电报表", CWD: "/ws/op", Status: "running"},
+		store.TaskRecord{TaskID: "tsk_ffff66", Title: "工单打印排版优化", CWD: "/ws/ticket", Status: "running"},
+		store.TaskRecord{TaskID: "tsk_gggg77", Title: "库存预警通知", CWD: "/ws/odoo", Status: "queued"},
+		store.TaskRecord{TaskID: "tsk_hhhh88", Title: "海外多语言导出校验", CWD: "/ws/op", Status: "running"},
+	)
 	mustMatch := []string{
-		"刚派的四个活里，B 改用方案 2，C 顺便加上字段 X，A 和 D 继续",
+		"刚派的活里，B 改用方案 2，C 顺便加上字段 X，其他继续",
 		"B 改用方案 2，C 顺便加字段 X",
 		"库存筛选改成按时间倒序，订单导出加上时间戳",
 		"tsk_bbbb22 先别按老方案了，改成方案 2",
 		"前面那个别做了，直接换思路",
 		"第2个和第3个调整一下，其他继续",
+		"第 6 个和第 8 个改用新策略，后三个顺便补上单元测试",
+		"DPSG-9005 顺便加上字段校验，海外多语言导出校验改成只导出英文",
 	}
 	for _, msg := range mustMatch {
-		if !ShouldAutoMultiTaskSteer(msg, active) {
+		if !ShouldAutoMultiTaskSteer(msg, largeActive) {
 			t.Errorf("expected ShouldAutoMultiTaskSteer=true for %q", msg)
 		}
 	}

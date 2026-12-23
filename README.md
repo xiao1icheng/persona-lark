@@ -4,11 +4,11 @@
 
 ## 核心特性
 
-- **并行任务中途精准纠偏（免排队止损 · 开箱内置铁律 · v2.4.3）**：
-  - 同时推进多个并行任务或 WorkAgent（如 A、B、C、D）时，中途发出新想法或方向改动（如「B 改用方案 2，C 顺便加字段 X，A 和 D 继续」），无需等旧任务烧完 token 才返工：
-  - **三重自动内置，下载安装即生效**：① Persona 侧边栏扩展（`extensions/lark-studio` v2.4.3）原生内置 `mid-flight-steer` 技能，Persona App/Web 直接对话也能自动触发；② 二进制 `init` / `service install` / `studio` / `bridge` 自动幂等同步该技能至 `~/.persona/assistant/.claude/skills/`（不改动 Persona 自动生成的 `CLAUDE.md`，与扩展和平共处）；③ 飞书主会话自动注入极精简纠偏铁律。
-  - **双层快车道绕过并发排队**：支持显式 `/steer`（别名 `/纠偏`、`/改向`，绕过 5s 防抖秒发）、在途线程直接回复改向（即时 `InterruptSession` 中止旧回合、静默标 `steered` 不发红卡，同会话无缝续跑复用 worktree，纯进度询问绝不误打断）、排队任务原地合并更新置顶 `P0`（0 额外 token），以及多任务自然语言自动归因协调器（即使并发槽位 4/4 全满也免排队直达 SuperAgent，附带 `<in_flight_tasks>` 与 Persona App 活跃会话快照，只调受影响的 B/C、绝不打扰无关的 A/D）。
-- **Persona 原生侧边栏扩展「飞书协同」（`extensions/lark-studio` v2.4.3）**：
+- **并行任务中途精准纠偏（免排队止损 · 开箱内置铁律 · v2.4.4）**：
+  - 同时推进任意多个并行任务或 WorkAgent（不限数量与命名）时，中途发出新想法或方向改动，无需等在途任务烧完 token 才返工：
+  - **三重自动内置，下载安装即生效**：① Persona 侧边栏扩展（`extensions/lark-studio` v2.4.4）原生内置 `mid-flight-steer` 技能，Persona App/Web 直接对话也能自动触发；② 二进制 `init` / `service install` / `studio` / `bridge` 自动幂等同步该技能至 `~/.persona/assistant/.claude/skills/`（不改动 Persona 自动生成的 `CLAUDE.md`，与扩展和平共处）；③ 飞书主会话自动注入极精简纠偏铁律。
+  - **双层快车道绕过并发排队**：支持显式 `/steer`（别名 `/纠偏`、`/改向`，绕过 5s 防抖秒发）、在途线程直接回复改向（即时 `InterruptSession` 中止旧回合、静默标 `steered` 不发红卡，同会话无缝续跑复用 worktree，纯进度询问绝不误打断）、排队任务原地合并更新置顶 `P0`（0 额外 token），以及跨任意多任务自然语言自动归因协调器（即使并发槽位全满也免排队直达 SuperAgent，附带最多 50+60 条 `<in_flight_tasks>` 与 Persona App 活跃会话快照，只调受影响子集、绝不打扰无关任务）。
+- **Persona 原生侧边栏扩展「飞书协同」（`extensions/lark-studio` v2.4.4）**：
   - 彻底移除旧 `127.0.0.1:18770` 独立静态网页，统一收敛至 Persona Hub 侧边栏与手机 App，直接提供四大入口与新用户零终端引导：**「飞书桥接与知识库」**（离线一键拉起本地后台、未初始化自动展开 3 步引导且支持单 Bot 起步、直接粘贴链接增删飞书知识源并切换角色权限、带二次确认切换全局模型路由、紧急外发写闸门、云端知识库同步、SHA-256 审计链核验、系统体检与早晚报预览）、**「消息与老板雷达」**（顶部 3 页签分离待处理/雷达/规则、原生 Switch 开关、原生回复框合并单一「发送回复」按钮、通讯录按姓名模糊搜人直选、详情页一键转总管排查或加入待执行任务队列、免打扰时段仅 P0 穿透、本地风格自学习样本可视增删、真实飞书群下拉筛选）、**「任务队列看板」**（原生 Stepper 实时热调同时执行并发数 1–16、Switch 控自动派发、等待队列上限、4 页签分离待执行/执行中/待拍板/已完成、置顶插队与重试）、**「多模型账号池」**（四平台一键弹浏览器 OAuth / 密文存 Key），并在首页挂载 **「飞书与雷达 · 今日概况」** 实时卡片。
 - **持久化待执行任务队列与并发热调节（Persona 侧边栏 + 飞书 `/queue`）**：
   - 支持在页面实时热调**同时执行并发槽位（`1–16`，扩容秒级唤醒、缩容柔性收敛不强杀在途任务）**与**等待队列上限（`0=不限`，满员自动转存暂存区绝不丢单）**，以及一键暂停/恢复派发；
@@ -44,7 +44,7 @@
 - **群消息增量归档 & 零依赖本地 BM25 知识库（v1.4 → v1.7）**：持续归档关注群消息与修订历史，自动投影至本地 Markdown 知识库供毫秒级中英文 BM25 检索；并支持零 Persona 依赖的 S/M/L 门禁异构只读代码二审（`second-review`）。
 - **全平台原生安全与零泄露硬门禁（v1.9 → v2.3）**：macOS Keychain / **Windows DPAPI** / Linux AES-256-GCM 三级密钥保护；Windows 原生 Win32 JobObject 无黑窗进程树强杀、无黑窗 `schtasks` 后台服务与零依赖 WinForms 中文 GUI 安装向导；`127.0.0.1` 随机 Session Token 守卫 + 构建期 224 文件零泄露硬门禁（`leak-check`）。
 - **飞书云端知识库按角色增量同步**：支持增量同步飞书 Wiki 空间 / Docx / Drive 文件夹与本地 Markdown 目录，自动脱敏密钥/Token/JWT/本机路径并按源构建零依赖 BM25 索引，检索时实时按 `config.json` 校验角色授权并附带原文链接与过期提醒（`kb-sync` / `kb-query` / `/kb`）。
-- **Persona 官方侧边栏扩展（`飞书协同` v2.4.3）**：配套 `extensions/lark-studio`，直接嵌入 Persona App / Web 侧边栏，原生内置 `mid-flight-steer` 并行任务中途纠偏技能，提供「消息与老板雷达」「任务队列看板」「多模型账号池」「飞书桥接与知识库」四大原生页面（含一键拉起本地后台与 3 步首次引导），并向主脑提供只读云端/本地知识检索（`larkstudio_kb_query`）等 MCP 工具。
+- **Persona 官方侧边栏扩展（`飞书协同` v2.4.4）**：配套 `extensions/lark-studio`，直接嵌入 Persona App / Web 侧边栏，原生内置 `mid-flight-steer` 并行任务中途纠偏技能，提供「消息与老板雷达」「任务队列看板」「多模型账号池」「飞书桥接与知识库」四大原生页面（含一键拉起本地后台与 3 步首次引导），并向主脑提供只读云端/本地知识检索（`larkstudio_kb_query`）等 MCP 工具。
 
 ## 使用前提（分享给他人前必看）
 
@@ -113,7 +113,7 @@ Windows 用户解压 Release 压缩包后，直接双击 `Install-Wizard.bat` �
 
 ## 版本演进
 
-- **v2.4.3**：**并行任务中途精准纠偏（免排队止损 · 开箱内置铁律）** —— 将精简纠偏铁律直接打进代码并三端自动生效（Persona 扩展原生 `skills/mid-flight-steer` + 二进制启动/安装幂等同步 + 飞书主会话精简注入，人人下载安装即自带，无需手工配置）；飞书 Bridge 新增双层中途纠偏快车道：显式 `/steer`（`/纠偏`、`/改向`，免 5s 防抖）、在途线程直接回复改向（先 `InterruptSession` 止损并静默标 `steered` 防红卡，同会话复用 worktree 续跑，纯进度问询绝不误中断）、排队任务原地更新置顶 `P0`（零额外 token）以及跨多任务自然语言协调器快车道（并发满槽时免排队直达 SuperAgent，携带 `<in_flight_tasks>` + Persona 直开会话快照精准只动 B/C、不扰 A/D）。
+- **v2.4.4**：**任意多任务中途精准纠偏（免排队止损 · 开箱内置铁律）+ 桥接并发单测零 flake 加固** —— 将精简纠偏铁律直接打进代码并三端自动生效（Persona 扩展原生 `skills/mid-flight-steer` + 二进制启动/安装幂等同步 + 飞书主会话精简注入，人人下载安装即自带，无需手工配置）；支持任意数量与命名的并行在途任务（泛化序数/范围正则匹配与 50+60 项快照上界并提示调 `agents_list` 查全量），飞书 Bridge 内置双层中途纠偏快车道（显式 `/steer` 免 5s 防抖、线程回复即时 `InterruptSession` 止损并静默标 `steered` 防红卡、排队任务 0 token 原地更新置顶 `P0`、满槽免排队协调器精准只调受影响子集、不扰无关任务）。
 - **v2.4.2**：**全平台友好桌面安装交互升级（macOS 原生桌面管理器 + Linux 交互安装器）** —— macOS `.app` 升级为原生桌面弹窗控制面板（实时看运行状态、一键启停/重启、进入终端向导与健康体检，关闭弹窗不杀后台服务）；Linux 新增交互式 `install.sh` 与保留配置的安全 `uninstall.sh`（自动检测 `systemd --user` 并配置双服务，失败自动降级后台守护），补充 CI `bash -n` 语法门禁。
 - **v2.4.1**：**Windows 无黑窗控制台与双开机静默后台服务** —— 新增零依赖原生 WinForms 图形控制面板（`LarkStudio-Panel.ps1` + `LarkStudio-Panel.vbs`）及双无黑窗 `schtasks` 后台服务（Bridge + Studio API），双击 `.exe` 不再卡死黑框控制台、关闭面板绝不中断后台服务；新增 `service install/stop/status` 与 `doctor --test-card`，补充 CI PowerShell AST 语法门禁。
 - **v2.4.0**：**彻底移除 `18770` 独立静态网页 + Persona 3 步零终端引导与一键拉起后台** —— 删除旧 176 KB 独立网页前端，`127.0.0.1:18770` 收敛为纯本地回环 API（非 API 请求一律返回 404 JSON）；Persona 侧边栏 4 页离线态统一支持「一键启动本地后台」，首次未配置自动展开 3 步引导（环境自检 → 单 Bot 起步、日报 Bot 选填 → 注册 Bridge + Studio API 双开机常驻服务并发测试卡），补齐原生知识库链接增删/角色切权与全局模型路由切换；同步新增无 Persona 纯命令行 `persona-lark-studio init` 3 步交互向导。

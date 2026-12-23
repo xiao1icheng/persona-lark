@@ -22,9 +22,11 @@ const (
 )
 
 var (
-	reTaskIDToken  = regexp.MustCompile(`(?i)\btsk_[a-z0-9]{4,16}\b`)
-	reIssueKey     = regexp.MustCompile(`\b[A-Z]{2,8}-\d{1,6}\b`)
-	reSingleLabel  = regexp.MustCompile(`(?:^|[\s,，、/（(【\[：:和与跟])([A-Za-z])(?:$|[\s,，、/）)】\]：:和与跟改换停别不顺加删])`)
+	reTaskIDToken    = regexp.MustCompile(`(?i)\btsk_[a-z0-9]{4,16}\b`)
+	reIssueKey       = regexp.MustCompile(`\b[A-Z]{2,8}-\d{1,6}\b`)
+	reSingleLabel    = regexp.MustCompile(`(?:^|[\s,，、/（(【\[：:和与跟])([A-Za-z])(?:$|[\s,，、/）)】\]：:和与跟改换停别不顺加删])`)
+	reOrdinalTaskRef = regexp.MustCompile(`第\s*(?:\d+|[一二三四五六七八九十两百]+)\s*[个条项路号]`)
+	reTaskRangeRef   = regexp.MustCompile(`[前后]\s*(?:\d+|[一二三四五六七八九十两]+)\s*[个条项路]`)
 )
 
 // parseSteerCommand parses explicit "/steer ...", "/纠偏 ...", or "/改向 ..." commands.
@@ -122,12 +124,14 @@ func hasExplicitNewTaskPhrase(low string) bool {
 }
 
 func hasInFlightReferencePhrase(low string) bool {
+	if reOrdinalTaskRef.MatchString(low) || reTaskRangeRef.MatchString(low) {
+		return true
+	}
 	for _, ref := range []string{
-		"刚才", "刚刚", "刚派", "正在跑", "在跑", "在途", "这几个", "那几个", "这批",
-		"前面那个", "刚才那个", "上面那个", "几个活", "几个任务", "其中", "别跑了",
+		"刚才", "刚刚", "刚派", "正在跑", "在跑", "在途", "这几个", "那几个", "这批", "这一批",
+		"前面那个", "刚才那个", "上面那个", "几个活", "几个任务", "哪些活", "其中", "别跑了",
 		"掉头", "调转", "改方向", "中途", "重新调整", "workagent", "work agent", "subagent",
-		"第一个", "第二个", "第三个", "第四个", "第1个", "第2个", "第3个", "第4个",
-		"前两个", "后两个", "那两个", "那俩", "那个活", "那几个活", "其他继续", "别的继续",
+		"那两个", "那俩", "那几个活", "那个活", "其他继续", "别的继续", "其余继续",
 		"不动", "别动", "继续跑",
 	} {
 		if strings.Contains(low, ref) {
@@ -716,9 +720,13 @@ func (e *Engine) buildInFlightTasksSnapshot(ctx context.Context, active []store.
 	sb.WriteString("<in_flight_tasks>\n")
 	trackedSessions := map[string]bool{}
 	count := 0
+	const maxBridgeSnapshot = 50
+	const maxTotalSnapshot = 60
+	omittedBridge := 0
 	for _, t := range active {
-		if count >= 20 {
-			break
+		if count >= maxBridgeSnapshot {
+			omittedBridge++
+			continue
 		}
 		if t.PersonaSessionID != "" {
 			trackedSessions[t.PersonaSessionID] = true
@@ -731,15 +739,18 @@ func (e *Engine) buildInFlightTasksSnapshot(ctx context.Context, active []store.
 			t.TaskID, t.Status, clipTitle(redact.Text(t.Title)), cwdDisplayName(t.CWD), clipTitle(step), nonEmptyDash(t.PersonaSessionID))
 		count++
 	}
+	if omittedBridge > 0 {
+		fmt.Fprintf(&sb, "- (另有 %d 个在途/排队任务未展开，请结合 agents_list 查看全量)\n", omittedBridge)
+	}
 
 	// Best-effort read-only peek at live Persona Hub working sessions not originating from Lark.
 	if e.persona != nil {
 		lctx, lcancel := context.WithTimeout(ctx, 2*time.Second)
-		sessions, err := e.persona.ListSessions(lctx, 30)
+		sessions, err := e.persona.ListSessions(lctx, 60)
 		lcancel()
 		if err == nil {
 			for _, s := range sessions {
-				if count >= 25 {
+				if count >= maxTotalSnapshot {
 					break
 				}
 				sid := s.ResolvedID()
