@@ -46,7 +46,7 @@ import (
 	"github.com/xiao1icheng/persona-lark/internal/triage"
 )
 
-var Version = "v2.5.0"
+var Version = "v2.5.1"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -62,6 +62,8 @@ func main() {
 		runSetupModel(args)
 	case "setup-sidebar":
 		runSetupSidebar(args)
+	case "persona-login":
+		runPersonaLogin(args)
 	case "studio":
 		runStudio(args)
 	case "bridge":
@@ -129,6 +131,8 @@ func printUsage() {
                                  检测本机 AI 模型 CLI、配置首选模型/加密 API Key、切换团队规模与一键扩容工作角色
   persona-lark setup-sidebar [--home <dir>] [--extension-dir <dir>] [--status] [--json]
                                  动态探测 Persona 真实端口（防 18660 冲突）、自动安装/启用侧边栏扩展并生成 Lark 客户端左侧栏 AppLink
+  persona-lark persona-login [--home <dir>] [--target browser|lark|copy] [--open] [--json]
+                                 本机免密直登 Persona 控制台 / Lark 左侧栏（一次性安全换票），或一键生成专属登录链接供粘贴
   persona-lark studio [--port 18770] [--home <dir>]
                                  启动 127.0.0.1 本地后台 API（端口被占用自动顺延）与飞书监控服务
   persona-lark-studio bridge [--home <dir>]

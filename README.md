@@ -4,6 +4,10 @@
 
 ## 核心特性
 
+- **零门禁一键免密直登 Persona & Lark 左侧栏 + 防误贴登录引导（v2.5.1）**：
+  - **浏览器免密直登**：新用户安装后点击「立即打开 Persona」或运行 `persona-lark persona-login --target browser --open`，自动调用本机 Persona `POST /api/v1/auth/tokens` 签发独立可撤销的 `jd_...` 网页设备凭据（绝不暴露 `~/.persona/hub.json` 主密钥），经 `#token=` 自动登录并立即从地址栏擦除，彻底告别首次打开被登录页卡住的体验。
+  - **Lark 左侧栏一次性安全换票（零凭据经外网）**：点「在 Lark 左侧栏打开」或运行 `persona-lark persona-login --target lark --open` 时，绝不把 Persona 凭据拼入 `applink.larksuite.com` / `applink.feishu.cn` 参数；而是通过本机 `127.0.0.1` 一次性 120s 短码跳转接口（支持 `HEAD` 预取不消费、并发防重放、无后台时自动起临时本地通道用完即退），让 Lark 内置浏览器也能一键免密直进工作台。
+  - **一键复制专属登录链接与清晰防误贴指引**：macOS 桌面管家、Windows 三页签面板与 CLI 新增 `persona-lark persona-login --target copy`（「复制 Persona 专属登录链接」），并在全端文案中明确区分 Lark 入口链接与 Persona 登录链接，避免新用户误把 `applink` 粘贴进登录框。
 - **开放式自定义 Agent 工作角色 + 动态端口防冲突 + 全平台 4 步上手（v2.5.0）**：
   - **自定义 Agent 工作角色团队**：不再锁死在「4 技术 + 1 产品 + 1 设计 + 2 审核 + 1 快手」。在 Persona 侧边栏「多模型与工作角色 → 工作角色团队」或桌面管家里，支持**一键 `+1` 按工种扩容**（如秒加 `@dev5/@dev6` 并自动交替异构配模）、**4 套专项开箱模板**（`@qa` / `@dba` / `@ops` / `@doc`）、**团队规模预设**（极简 2 人 / 标准 9 人 / 高配 13 人）及完全自定义增删改启停；有 Persona 时通过 `PUT /api/v1/model-roles` 自动双向同步（继承同组降级链），飞书直接发 `/dev5` 或 `/qa` 即可派活，任务队列下拉动态同步，Windows 独立模式同样按角色首选模型与只读边界执行。
   - **动态端口彻底防冲突**：不再写死 `18660` 或 `18770`——Persona Hub 地址优先从 `~/.persona/hub.json` 的真实 `listen` 端口动态解析与探测；本地 API 后台若 `18770` 被占用自动顺延至空闲回环端口并写入 `studio-runtime.json`，全端无感直连。
@@ -82,6 +86,11 @@ go build -o dist/persona-lark ./cmd/persona-lark
 # 动态探测 Persona 真实端口、自动安装/修复侧边栏扩展并输出 Lark 客户端左侧栏 AppLink
 ./dist/persona-lark setup-sidebar
 
+# 一键免密直登 Persona 控制台 / Lark 左侧栏，或生成本机专属登录链接供剪贴板粘贴
+./dist/persona-lark persona-login --target browser --open
+./dist/persona-lark persona-login --target lark --open
+./dist/persona-lark persona-login --target copy
+
 # 启动本地后台 API 服务（127.0.0.1，端口被占用自动顺延）
 ./dist/persona-lark studio
 
@@ -124,7 +133,9 @@ Windows 用户解压 Release 压缩包后，直接双击 `Install-Wizard.bat` �
 
 ## 版本演进
 
-- **v2.4.5（最新签发 Release）**：**任意多任务中途精准纠偏（免排队止损 · 开箱内置铁律）+ 全平台桌面友好交互** —— 将精简纠偏铁律直接打进代码并三端自动生效（Persona 扩展原生 `skills/mid-flight-steer` + 二进制启动/安装幂等同步 + 飞书主会话精简注入，人人下载安装即自带，无需手工配置）；支持任意数量与命名的并行在途任务（泛化序数/范围正则匹配与 50+60 项快照上界并提示调 `agents_list` 查全量），飞书 Bridge 内置双层中途纠偏快车道（显式 `/steer` 免 5s 防抖、线程回复即时 `InterruptSession` 止损并静默标 `steered` 防红卡、排队任务 0 token 原地更新置顶 `P0`、满槽免排队协调器精准只调受影响子集、不扰无关任务）。
+- **v2.5.1（最新签发 Release）**：**零门禁一键免密直登 Persona & Lark 左侧栏 + 防误贴登录引导** —— 新增 `POST /api/persona/handoff` 与 `GET/HEAD /open-persona` 一次性本地安全换票通道、`persona-lark persona-login --target browser|lark|copy` 子命令与主密钥防泄露双重硬门禁；macOS 桌面管家 / Windows 面板 / Linux 安装脚本全面切至一键免密打开并新增「复制 Persona 专属登录链接」按钮，未启后台时自动启用本机临时一次性通道，彻底解决新用户首次打开被登录页卡住或误贴 `applink` 的痛点。
+- **v2.5.0**：**更名 Persona Lark + 开放自定义 Agent 工作角色 + 动态端口发现 + 内嵌侧边栏扩展 + Windows 模型向导** —— 告别 18660 / 18770 端口写死冲突，安装包自带 `extensions/lark-studio` 自动装配并生成 Lark 左侧栏入口，支持自由增删与一键 `+1` 扩容工作角色并与 Persona 双向同步。
+- **v2.4.5**：**任意多任务中途精准纠偏（免排队止损 · 开箱内置铁律）+ 全平台桌面友好交互** —— 将精简纠偏铁律直接打进代码并三端自动生效（Persona 扩展原生 `skills/mid-flight-steer` + 二进制启动/安装幂等同步 + 飞书主会话精简注入，人人下载安装即自带，无需手工配置）；支持任意数量与命名的并行在途任务（泛化序数/范围正则匹配与 50+60 项快照上界并提示调 `agents_list` 查全量），飞书 Bridge 内置双层中途纠偏快车道（显式 `/steer` 免 5s 防抖、线程回复即时 `InterruptSession` 止损并静默标 `steered` 防红卡、排队任务 0 token 原地更新置顶 `P0`、满槽免排队协调器精准只调受影响子集、不扰无关任务）。
 - **v2.4.2**：**全平台友好桌面安装交互升级（macOS 原生桌面管理器 + Linux 交互安装器）** —— macOS `.app` 升级为原生桌面弹窗控制面板（实时看运行状态、一键启停/重启、进入终端向导与健康体检，关闭弹窗不杀后台服务）；Linux 新增交互式 `install.sh` 与保留配置的安全 `uninstall.sh`（自动检测 `systemd --user` 并配置双服务，失败自动降级后台守护），补充 CI `bash -n` 语法门禁。
 - **v2.4.1**：**Windows 无黑窗控制台与双开机静默后台服务** —— 新增零依赖原生 WinForms 图形控制面板（`LarkStudio-Panel.ps1` + `LarkStudio-Panel.vbs`）及双无黑窗 `schtasks` 后台服务（Bridge + Studio API），双击 `.exe` 不再卡死黑框控制台、关闭面板绝不中断后台服务；新增 `service install/stop/status` 与 `doctor --test-card`，补充 CI PowerShell AST 语法门禁。
 - **v2.4.0**：**彻底移除 `18770` 独立静态网页 + Persona 3 步零终端引导与一键拉起后台** —— 删除旧 176 KB 独立网页前端，`127.0.0.1:18770` 收敛为纯本地回环 API（非 API 请求一律返回 404 JSON）；Persona 侧边栏 4 页离线态统一支持「一键启动本地后台」，首次未配置自动展开 3 步引导（环境自检 → 单 Bot 起步、日报 Bot 选填 → 注册 Bridge + Studio API 双开机常驻服务并发测试卡），补齐原生知识库链接增删/角色切权与全局模型路由切换；同步新增无 Persona 纯命令行 `persona-lark-studio init` 3 步交互向导。

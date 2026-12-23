@@ -282,14 +282,19 @@ func probePersonaEndpoint(ctx context.Context, baseURL, token string) bool {
 	return false
 }
 
-// LarkSidebarAppLink builds the official desktop Lark/Feishu AppLink that opens hubURL inside the
+// LarkSidebarAppLink builds the official desktop Lark/Feishu AppLink that opens targetURL inside the
 // desktop client's left navigation bar (appCenter mode) without creating any Feishu web app.
-func LarkSidebarAppLink(domain, hubURL string) string {
-	target := strings.TrimSpace(hubURL)
+// Never pass raw Persona tokens inside targetURL because targetURL is sent to applink.larksuite.com/feishu.cn.
+func LarkSidebarAppLink(domain, targetURL string) string {
+	target := strings.TrimSpace(targetURL)
 	if target == "" {
 		target = DefaultHubURL
 	}
-	if !strings.HasSuffix(target, "/") {
+	if u, err := url.Parse(target); err == nil && u.Scheme != "" && u.Host != "" {
+		if u.Path == "" && u.RawQuery == "" && u.Fragment == "" {
+			target += "/"
+		}
+	} else if !strings.HasSuffix(target, "/") {
 		target += "/"
 	}
 	host := "applink.larksuite.com"
@@ -297,4 +302,14 @@ func LarkSidebarAppLink(domain, hubURL string) string {
 		host = "applink.feishu.cn"
 	}
 	return "https://" + host + "/client/web_url/open?mode=appCenter&url=" + url.QueryEscape(target)
+}
+
+// IsLoopbackURL reports whether raw is an HTTP/HTTPS URL targeting localhost / 127.0.0.1 / ::1.
+func IsLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
 }

@@ -181,8 +181,9 @@ func runSetupSidebarWithIO(ctx context.Context, args []string, out io.Writer) er
 
 	if rep.HubOnline {
 		rep.NextSteps = append(rep.NextSteps,
-			fmt.Sprintf("1. 浏览器打开 Persona 控制台：%s（左侧边栏进入「飞书协同」）", rep.HubURL),
-			fmt.Sprintf("2. 如需把 Persona 挂进桌面端 Lark/飞书左侧主导航栏，点击打开链接：%s", rep.LarkSidebarAppLink),
+			fmt.Sprintf("1. 浏览器免密打开 Persona 控制台：运行 `persona-lark persona-login --target browser --open`（目标：%s，左侧边栏进入「飞书协同」）", rep.HubURL),
+			"2. Lark/飞书左侧栏免密打开 Persona：运行 `persona-lark persona-login --target lark --open`（一次性安全换票，零凭据经过外网）",
+			"3. 若页面弹出「连接到 Persona」登录框：运行 `persona-lark persona-login --target copy` 复制本机专属登录链接粘贴（切勿把下方 applink.larksuite.com / applink.feishu.cn 链接粘贴进登录框）",
 		)
 		rep.Message = fmt.Sprintf("已探测到在线 Persona 基座（%s，来源：%s）", rep.HubURL, rep.HubSource)
 	} else if rep.PersonaInstalled {
@@ -213,7 +214,7 @@ func runSetupSidebarWithIO(ctx context.Context, args []string, out io.Writer) er
 	if rep.LarkStudioAction != "" {
 		fmt.Fprintf(out, "Persona 侧边栏扩展（飞书协同）：%s\n", rep.LarkStudioAction)
 	}
-	fmt.Fprintf(out, "Lark/飞书 客户端左侧栏链接：%s\n", rep.LarkSidebarAppLink)
+	fmt.Fprintf(out, "Lark/飞书 客户端左侧栏入口链接（仅用于唤起左侧栏，勿粘贴进 Persona 登录框）：%s\n", rep.LarkSidebarAppLink)
 	for _, s := range rep.NextSteps {
 		fmt.Fprintln(out, "  "+s)
 	}

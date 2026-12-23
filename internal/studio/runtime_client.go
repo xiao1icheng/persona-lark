@@ -308,3 +308,33 @@ func (c *LocalRuntimeClient) CompleteTodo(ctx context.Context, id, source string
 	}, nil)
 	return true, err
 }
+
+// CreatePersonaHandoff asks the running local Studio daemon to issue a short-lived single-use
+// loopback handoff URL and corresponding safe Lark AppLink (carrying zero Persona credentials).
+// Returns (resp, running, err); running=false when no local Studio daemon is active.
+func (c *LocalRuntimeClient) CreatePersonaHandoff(ctx context.Context, target, deviceName, domain string) (*PersonaHandoffResponse, bool, error) {
+	if _, ok := c.load(); !ok {
+		return nil, false, nil
+	}
+	var resp PersonaHandoffResponse
+	status, err := c.do(ctx, http.MethodPost, "/api/persona/handoff", map[string]string{
+		"target":      strings.TrimSpace(target),
+		"device_name": strings.TrimSpace(deviceName),
+		"domain":      strings.TrimSpace(domain),
+	}, &resp)
+	if err != nil {
+		// Connection refused / dead stale runtime file -> treat Studio as not running so caller can fall back.
+		if status == 0 {
+			return nil, false, nil
+		}
+		return &resp, true, err
+	}
+	if !resp.OK || strings.TrimSpace(resp.AppLink) == "" {
+		msg := strings.TrimSpace(resp.Error)
+		if msg == "" {
+			msg = "本地后台未返回有效跳转链接"
+		}
+		return &resp, true, errors.New(msg)
+	}
+	return &resp, true, nil
+}

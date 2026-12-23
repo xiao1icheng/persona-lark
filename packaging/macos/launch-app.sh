@@ -294,6 +294,43 @@ APPLESCRIPT
   fi
 }
 
+open_persona_browser() {
+  local fallback_url="$1"
+  local out rc=0
+  out="$("$BIN" persona-login --home "$LARK_HOME" --target browser --open 2>&1)" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    if [[ -n "$fallback_url" ]]; then
+      open "$fallback_url"
+    fi
+    alert_info "打开 Persona 登录提示" "已尝试打开 Persona 控制台，但自动换票未成功：\n$out\n\n如果页面弹出「连接到 Persona」登录框，请在主菜单点「复制 Persona 专属登录链接」后粘贴（切勿粘贴 applink 链接）。"
+  fi
+}
+
+open_persona_lark_sidebar() {
+  local fallback_link="$1"
+  "$BIN" setup-sidebar --home "$LARK_HOME" "${EXT_ARG[@]}" >/dev/null 2>&1 || true
+  if [[ -x "$BIN" ]]; then
+    # Run in background so temporary local one-time handoff listener never blocks AppleScript UI.
+    "$BIN" persona-login --home "$LARK_HOME" --target lark --open >/dev/null 2>&1 &
+  elif [[ -n "$fallback_link" ]]; then
+    open "$fallback_link"
+  else
+    alert_info "未生成侧边栏链接" "请先检查 Persona 基座配置。"
+  fi
+}
+
+copy_persona_login_link() {
+  local out rc=0
+  out="$("$BIN" persona-login --home "$LARK_HOME" --target copy 2>&1)" || rc=$?
+  out="$(printf '%s' "$out" | tr -d '\r\n')"
+  if [[ "$rc" -eq 0 && "$out" == http* ]]; then
+    printf '%s' "$out" | pbcopy
+    alert_info "已复制 Persona 专属登录链接" "已为本机生成独立的浏览器专属登录链接并复制到剪贴板。\n\n使用方法：\n1. 切回弹出「连接到 Persona」的浏览器或 Lark 侧边栏页面；\n2. 在输入框直接粘贴并点「登录」即可（请勿粘贴 applink.larksuite.com 链接）。\n\n安全说明：该链接不包含总钥匙，后续可随时在 Persona「设置 › 设备」中单独撤销。"
+  else
+    alert_info "未能自动生成登录链接" "$out\n\n若连接的是他人部署的远程 Persona，请在已登录设备打开「设置 › 设备 › 连接新设备 › 浏览器」点击「拷贝登录链接」。"
+  fi
+}
+
 # First-launch guided prompt: immediately tell new users where to go instead of dropping them in a cold menu.
 FIRST_MARKER="$LARK_HOME/.first_launch_guided"
 if [[ ! -f "$FIRST_MARKER" ]]; then
@@ -308,15 +345,15 @@ if [[ ! -f "$FIRST_MARKER" ]]; then
     FIRST_BTN="$(osascript - "$INIT_URL" <<'APPLESCRIPT' 2>/dev/null || true
 on run argv
   set hubUrl to item 1 of argv
-  set r to display dialog ("欢迎使用 Persona Lark！\n\n已检测到在线 Persona 基座（" & hubUrl & "），并已自动为你安装/更新「飞书协同」侧边栏扩展。\n\n建议现在直接打开 Persona 控制台完成 3 步引导，或一键在 Lark 客户端左侧栏打开：") with title "Persona Lark · 首次启动引导" buttons {"进入桌面管家", "在 Lark 左侧栏打开", "立即打开 Persona"} default button "立即打开 Persona"
+  set r to display dialog ("欢迎使用 Persona Lark！\n\n已检测到在线 Persona 基座（" & hubUrl & "），并已自动为你安装/更新「飞书协同」侧边栏扩展。\n\n点击下方按钮会自动为你完成本机免密登录并直达工作台（无需手动找登录链接）：") with title "Persona Lark · 首次启动引导" buttons {"进入桌面管家", "在 Lark 左侧栏打开", "立即打开 Persona"} default button "立即打开 Persona"
   return button returned of r
 end run
 APPLESCRIPT
 )"
     if [[ "$FIRST_BTN" == "立即打开 Persona" ]]; then
-      open "$INIT_URL"
-    elif [[ "$FIRST_BTN" == "在 Lark 左侧栏打开" && -n "$INIT_LINK" ]]; then
-      open "$INIT_LINK"
+      open_persona_browser "$INIT_URL"
+    elif [[ "$FIRST_BTN" == "在 Lark 左侧栏打开" ]]; then
+      open_persona_lark_sidebar "$INIT_LINK"
     fi
   else
     FIRST_BTN="$(osascript - "$INIT_URL" <<'APPLESCRIPT' 2>/dev/null || true
@@ -351,7 +388,7 @@ while true; do
 on run argv
   set statusText to item 1 of argv
   set hubOpt to item 2 of argv
-  set opts to {hubOpt, "在 Lark / 飞书桌面客户端左侧栏打开 Persona", "① 配置 AI 模型与自定义工作角色（含 API Key / +1 扩容）", "② 绑定飞书机器人（单 Bot 即刻起步）", "③ 一键启动 / 重启开机后台服务（无黑窗）", "一键安装 / 修复 Persona 侧边栏扩展", "发送飞书 Card 2.0 验收测试卡", "运行 8 项端到端健康体检", "打开日志与配置目录（Finder）", "停止后台服务（保留全部配置）", "卸载开机自启服务（保留个人数据）", "关闭本窗口（后台继续运行）"}
+  set opts to {hubOpt, "在 Lark / 飞书桌面客户端左侧栏打开 Persona（自动免密）", "复制 Persona 专属登录链接（遇登录页粘贴用）", "① 配置 AI 模型与自定义工作角色（含 API Key / +1 扩容）", "② 绑定飞书机器人（单 Bot 即刻起步）", "③ 一键启动 / 重启开机后台服务（无黑窗）", "一键安装 / 修复 Persona 侧边栏扩展", "发送飞书 Card 2.0 验收测试卡", "运行 8 项端到端健康体检", "打开日志与配置目录（Finder）", "停止后台服务（保留全部配置）", "卸载开机自启服务（保留个人数据）", "关闭本窗口（后台继续运行）"}
   set picked to choose from list opts with title "Persona Lark · 飞书协同（macOS 桌面管家）" with prompt statusText default items {item 1 of opts} OK button name "执行" cancel button name "关闭窗口"
   if picked is false then
     return ""
@@ -367,18 +404,20 @@ APPLESCRIPT
       ;;
     "打开 Persona 控制台"*)
       if [[ "$HUB_ONLINE" == "true" ]]; then
-        open "$HUB_URL"
+        open_persona_browser "$HUB_URL"
       else
         alert_info "Persona 基座尚未运行" "当前未探测到运行中的 Persona 基座（探测地址：${HUB_URL}）。\n\n· 如已安装 Persona，请先启动 Persona 后再打开 ${HUB_URL}；\n· 如暂不安装 Persona，直接在本管家完成「① 配置 AI 模型」和「② 绑定飞书机器人」即可在飞书中使用。"
       fi
       ;;
-    "在 Lark / 飞书桌面客户端左侧栏打开 Persona")
-      "$BIN" setup-sidebar --home "$LARK_HOME" "${EXT_ARG[@]}" >/dev/null 2>&1 || true
-      if [[ -n "$LARK_LINK" ]]; then
-        open "$LARK_LINK"
+    "在 Lark / 飞书桌面客户端左侧栏打开 Persona"*)
+      if [[ "$HUB_ONLINE" == "true" ]]; then
+        open_persona_lark_sidebar "$LARK_LINK"
       else
-        alert_info "未生成侧边栏链接" "请先检查 Persona 基座配置。"
+        alert_info "Persona 基座尚未运行" "当前未探测到运行中的 Persona 基座（探测地址：${HUB_URL}），请先启动 Persona 后再打开 Lark 左侧栏。"
       fi
+      ;;
+    "复制 Persona 专属登录链接"*)
+      copy_persona_login_link
       ;;
     "① 配置 AI 模型"*)
       run_model_wizard

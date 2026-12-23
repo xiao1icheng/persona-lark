@@ -301,6 +301,62 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, out 
 	return resp.StatusCode, nil
 }
 
+// IssuedWebToken represents a dedicated per-browser credential issued by POST /api/v1/auth/tokens.
+// It is revocable individually in Persona Settings -> Devices and never exposes the hub master key.
+type IssuedWebToken struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Role  string `json:"role,omitempty"`
+	Token string `json:"token"`
+}
+
+// IssueWebToken exchanges the local hub auth token for a dedicated, revocable browser token (jd_...).
+// It refuses any non-jd_ response to guarantee the hub master key is never placed into a login URL.
+func (c *Client) IssueWebToken(ctx context.Context, deviceName string) (*IssuedWebToken, error) {
+	if strings.TrimSpace(c.Token) == "" {
+		return nil, errors.New("本机缺少 Persona 访问令牌（~/.persona/hub.json），无法自动签发浏览器凭据")
+	}
+	name := strings.TrimSpace(deviceName)
+	if name == "" {
+		name = "Persona Lark · 浏览器"
+	}
+	if len([]rune(name)) > 64 {
+		name = string([]rune(name)[:64])
+	}
+	var resp IssuedWebToken
+	_, err := c.doJSON(ctx, http.MethodPost, "/api/v1/auth/tokens", map[string]any{
+		"name": name,
+		"kind": "web",
+	}, &resp)
+	if err != nil {
+		return nil, err
+	}
+	resp.Token = strings.TrimSpace(resp.Token)
+	resp.ID = strings.TrimSpace(resp.ID)
+	if resp.Token == "" || !strings.HasPrefix(resp.Token, "jd_") {
+		return nil, errors.New("Persona 未返回标准浏览器专属凭据（jd_），已中止自动换票以保护主密钥")
+	}
+	return &resp, nil
+}
+
+// BuildAutoLoginURL constructs a local/HTTPS Persona Web auto-login URL carrying a dedicated jd_ token
+// in the URL fragment (#token=...), which Persona Web consumes immediately and strips via history.replaceState.
+func BuildAutoLoginURL(hubURL, webToken string) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(hubURL), "/")
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return "", errors.New("Persona 地址无效")
+	}
+	if u.Scheme == "http" && !IsLoopbackURL(base) {
+		return "", errors.New("非本机 Persona 地址必须使用 https://")
+	}
+	tok := strings.TrimSpace(webToken)
+	if !strings.HasPrefix(tok, "jd_") {
+		return "", errors.New("拒绝将非浏览器专属凭据拼入登录链接")
+	}
+	return base + "/#token=" + url.QueryEscape(tok), nil
+}
+
 // Health queries /api/v1/health.
 func (c *Client) Health(ctx context.Context) (*HealthInfo, error) {
 	var info HealthInfo

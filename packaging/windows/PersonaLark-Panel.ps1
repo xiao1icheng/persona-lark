@@ -392,7 +392,7 @@ $hubInfoLbl.Size = New-Object System.Drawing.Size(548, 52)
 $sbGroup.Controls.Add($hubInfoLbl)
 
 $applinkLbl = New-Object System.Windows.Forms.Label
-$applinkLbl.Text = "Lark / 飞书桌面客户端左侧栏 AppLink："
+$applinkLbl.Text = "Lark / 飞书桌面客户端左侧栏入口链接（仅用于唤起左侧栏，切勿粘贴进 Persona 登录框）："
 $applinkLbl.Location = New-Object System.Drawing.Point(14, 88)
 $applinkLbl.Size = New-Object System.Drawing.Size(548, 22)
 $sbGroup.Controls.Add($applinkLbl)
@@ -404,19 +404,25 @@ $applinkBox.Size = New-Object System.Drawing.Size(548, 26)
 $sbGroup.Controls.Add($applinkBox)
 
 $setupSidebarBtn = New-Object System.Windows.Forms.Button
-$setupSidebarBtn.Text = "一键探测端口并安装/修复侧边栏"
+$setupSidebarBtn.Text = "探测端口并修复侧边栏"
 $setupSidebarBtn.Location = New-Object System.Drawing.Point(14, 156)
-$setupSidebarBtn.Size = New-Object System.Drawing.Size(270, 34)
+$setupSidebarBtn.Size = New-Object System.Drawing.Size(180, 34)
 $sbGroup.Controls.Add($setupSidebarBtn)
 
+$copyPersonaLoginBtn = New-Object System.Windows.Forms.Button
+$copyPersonaLoginBtn.Text = "复制 Persona 登录链接"
+$copyPersonaLoginBtn.Location = New-Object System.Drawing.Point(202, 156)
+$copyPersonaLoginBtn.Size = New-Object System.Drawing.Size(184, 34)
+$sbGroup.Controls.Add($copyPersonaLoginBtn)
+
 $copyLinkBtn = New-Object System.Windows.Forms.Button
-$copyLinkBtn.Text = "复制 Lark 左侧栏链接"
-$copyLinkBtn.Location = New-Object System.Drawing.Point(296, 156)
-$copyLinkBtn.Size = New-Object System.Drawing.Size(266, 34)
+$copyLinkBtn.Text = "复制 Lark 入口链接"
+$copyLinkBtn.Location = New-Object System.Drawing.Point(394, 156)
+$copyLinkBtn.Size = New-Object System.Drawing.Size(168, 34)
 $sbGroup.Controls.Add($copyLinkBtn)
 
 $sbTipLbl = New-Object System.Windows.Forms.Label
-$sbTipLbl.Text = "提示：若不想装 Persona，Windows 独立模式已可直接用 AI 模型 + 飞书机器人全部能力；若已启 Persona，点顶部按钮即可打开侧边栏。"
+$sbTipLbl.Text = "提示：点顶部按钮已支持本机免密直登；若仍弹出登录页，请点「复制 Persona 登录链接」粘贴（勿贴 Lark 入口链接）。"
 $sbTipLbl.ForeColor = [System.Drawing.Color]::DimGray
 $sbTipLbl.Location = New-Object System.Drawing.Point(14, 200)
 $sbTipLbl.Size = New-Object System.Drawing.Size(548, 38)
@@ -431,7 +437,7 @@ $statusLbl.Size = New-Object System.Drawing.Size(614, 34)
 $form.Controls.Add($statusLbl)
 
 function Set-Busy([bool]$Busy, [string]$Msg) {
-    foreach ($b in @($startBtn, $stopBtn, $doctorBtn, $saveBotBtn, $testCardBtn, $saveModelBtn, $scaleDevBtn, $addQaBtn, $setupSidebarBtn)) {
+    foreach ($b in @($startBtn, $stopBtn, $doctorBtn, $saveBotBtn, $testCardBtn, $saveModelBtn, $scaleDevBtn, $addQaBtn, $setupSidebarBtn, $copyPersonaLoginBtn)) {
         $b.Enabled = (-not $Busy)
     }
     if ($Msg) { $statusLbl.Text = $Msg }
@@ -550,7 +556,13 @@ $personaBtn.Add_Click({
     $sb = $script:LatestSidebar
     $url = if ($sb -and $sb.hub_url) { [string]$sb.hub_url } else { "http://127.0.0.1:18660" }
     if ($sb -and $sb.hub_online) {
-        Start-Process $url
+        $res = Invoke-PersonaLarkCLI -Arguments @("persona-login", "--home", $LarkHome, "--target", "browser", "--open") -TimeoutMs 15000
+        if ($res.Code -eq 0) {
+            $statusLbl.Text = "已通过本机专属凭据免密打开 Persona 控制台。"
+        } else {
+            Start-Process $url
+            $statusLbl.Text = "已打开 Persona 控制台；若弹出登录页请点「复制 Persona 登录链接」粘贴。"
+        }
     } else {
         $ans = [System.Windows.Forms.MessageBox]::Show(
             "当前未检测到在线 Persona 基座（探测地址：$url）。`n`n· 如果您只想在 Windows 独立使用，直接在本面板配好「1. AI 模型」和「2. 飞书机器人」即可，无需安装 Persona。`n· 如果已在其他端口或 WSL 启动 Persona，点击「是」仍尝试在浏览器打开 $url。",
@@ -560,6 +572,22 @@ $personaBtn.Add_Click({
 })
 
 $larkSidebarBtn.Add_Click({
+    $sb = $script:LatestSidebar
+    if ($sb -and $sb.hub_online -and (Test-Path $ExePath)) {
+        try {
+            # Launch hidden async process via ProcessStartInfo with proper quoting for paths containing spaces.
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $ExePath
+            $psi.WorkingDirectory = $InstallDir
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $safeHome = '"' + ($LarkHome -replace '"', '\"') + '"'
+            $psi.Arguments = "persona-login --home $safeHome --target lark --open"
+            [void][System.Diagnostics.Process]::Start($psi)
+            $statusLbl.Text = "已通过本机安全一次性通道唤起 Lark 左侧栏免密直登（零凭据经过外网）。"
+            return
+        } catch {}
+    }
     $link = $applinkBox.Text.Trim()
     if (-not $link) {
         $link = "https://applink.larksuite.com/client/web_url/open?mode=appCenter&url=http%3A%2F%2F127.0.0.1%3A18660%2F"
@@ -689,10 +717,30 @@ $setupSidebarBtn.Add_Click({
     [System.Windows.Forms.MessageBox]::Show(($res.Out + "`n" + $res.Err).Trim(), "侧边栏配置结果", "OK", "Information") | Out-Null
 })
 
+$copyPersonaLoginBtn.Add_Click({
+    Set-Busy $true "正在签发本机 Persona 专属登录链接..."
+    $res = Invoke-PersonaLarkCLI -Arguments @("persona-login", "--home", $LarkHome, "--target", "copy") -TimeoutMs 15000
+    Set-Busy $false ""
+    $link = if ($res.Out) { $res.Out.Trim() } else { "" }
+    if ($res.Code -eq 0 -and $link.StartsWith("http")) {
+        [System.Windows.Forms.Clipboard]::SetText($link)
+        $statusLbl.Text = "已复制本机 Persona 专属登录链接到剪贴板！"
+        [System.Windows.Forms.MessageBox]::Show(
+            "已复制本机 Persona 专属登录链接到剪贴板！`n`n使用方法：切回弹出「连接到 Persona」的浏览器或 Lark 左侧栏，在输入框直接粘贴并点「登录」即可（请勿粘贴 applink.larksuite.com 链接）。`n`n安全说明：不包含总钥匙，后续可在 Persona「设置 › 设备」中随时撤销。",
+            "已复制登录链接", "OK", "Information") | Out-Null
+    } else {
+        $errText = ($res.Out + "`n" + $res.Err).Trim()
+        $statusLbl.Text = "未能自动生成登录链接。"
+        [System.Windows.Forms.MessageBox]::Show(
+            "$errText`n`n若连接的是他人部署的远程 Persona，请在已登录设备打开「设置 › 设备 › 连接新设备 › 浏览器」点击「拷贝登录链接」。",
+            "无法生成本机登录链接", "OK", "Warning") | Out-Null
+    }
+})
+
 $copyLinkBtn.Add_Click({
     if ($applinkBox.Text.Trim()) {
         [System.Windows.Forms.Clipboard]::SetText($applinkBox.Text.Trim())
-        $statusLbl.Text = "已复制 Lark / 飞书左侧栏链接，直接粘贴到飞书聊天中点击即可打开侧边栏。"
+        $statusLbl.Text = "已复制 Lark 左侧栏入口链接（仅用于唤起左侧栏，切勿粘贴到 Persona 登录框）。"
     }
 })
 

@@ -61,9 +61,11 @@ type Server struct {
 	sessionToken string
 	binPath      string
 	presetsDir      string
-	simQuotaPct     int // < 0 means use real Persona quota windows (never fake)
-	oauthMgr        *oauthLoginManager
-	dispatchPersona func(ctx context.Context, prompt, clientMsgID string) (machineID, sessionID string, err error)
+	simQuotaPct        int // < 0 means use real Persona quota windows (never fake)
+	oauthMgr           *oauthLoginManager
+	handoffs           *personaHandoffStore
+	issuePersonaWebURL func(ctx context.Context, hubURL, deviceName string) (string, error)
+	dispatchPersona    func(ctx context.Context, prompt, clientMsgID string) (machineID, sessionID string, err error)
 }
 
 // NewServer initializes the local Studio control center server.
@@ -83,6 +85,7 @@ func NewServer(version string, cfg *config.Config, vault *secrets.Vault, st *sto
 		presetsDir:   presetsDir,
 		simQuotaPct:  -1,
 		oauthMgr:     newOAuthLoginManager(),
+		handoffs:     newPersonaHandoffStore(),
 	}, nil
 }
 
@@ -101,7 +104,12 @@ func (s *Server) Handler() http.Handler {
 		})
 	})
 
+	// Local single-use Persona auto-login handoff (strictly loopback-guarded by hostGuard;
+	// keeps Persona credentials out of external applink.larksuite.com / applink.feishu.cn URLs).
+	mux.HandleFunc("/open-persona", s.handleOpenPersona)
+
 	// Protected API routes
+	mux.HandleFunc("/api/persona/handoff", s.authed(s.handlePersonaHandoffCreate))
 	mux.HandleFunc("/api/events", s.authed(s.handleEvents))
 	mux.HandleFunc("/api/queue", s.authed(s.handleQueue))
 	mux.HandleFunc("/api/queue/settings", s.authed(s.handleQueueSettings))

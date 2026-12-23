@@ -415,9 +415,9 @@ func runInitWithIO(ctx context.Context, args []string, in io.Reader, out io.Writ
 	if !*skipSidebar {
 		hubURL, _ := persona.ResolveHubURL(next.PersonaHome, next.PersonaURL)
 		fmt.Fprintf(out, "初始化完成！接下来你可以：\n")
-		fmt.Fprintf(out, "  1. Persona 控制台（自动按本机配置探测）：%s → 左侧栏进入「飞书协同」\n", hubURL)
-		fmt.Fprintf(out, "  2. 如需把 Persona 挂进桌面端 Lark/飞书左侧栏，打开链接：%s\n", persona.LarkSidebarAppLink(dom, hubURL))
-		fmt.Fprintf(out, "  3. 自动安装/修复 Persona 侧边栏扩展：persona-lark setup-sidebar\n")
+		fmt.Fprintf(out, "  1. 浏览器免密打开 Persona 控制台：persona-lark persona-login --target browser --open（探测地址：%s → 左侧栏进入「飞书协同」）\n", hubURL)
+		fmt.Fprintf(out, "  2. Lark/飞书左侧栏免密打开 Persona：persona-lark persona-login --target lark --open（或直接点击入口链接：%s，切勿将该入口链接贴进 Persona 登录框）\n", persona.LarkSidebarAppLink(dom, hubURL))
+		fmt.Fprintf(out, "  3. 如页面要求粘贴登录链接：persona-lark persona-login --target copy（一键生成本机专属登录链接）；同步扩展：persona-lark setup-sidebar\n")
 	} else {
 		fmt.Fprintln(out, "初始化完成！")
 	}
