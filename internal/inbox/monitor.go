@@ -200,9 +200,12 @@ func Open(ctx context.Context, home, profile string) (*Monitor, error) {
 			}
 			chatID = history[0].Chat
 		}
-		allowAuto := false
 		m.mu.Lock()
 		ownerID := m.data.Owner
+		m.mu.Unlock()
+		quoted := m.resolveQuotedMessage(ctx, history, ownerID)
+		allowAuto := false
+		m.mu.Lock()
 		if m.data.AutoReply && chatType == "p2p" {
 			recentAuto := 0
 			if t, ok := m.data.AutoReplyLog[chatID]; ok && time.Since(t) < 10*time.Minute {
@@ -215,12 +218,11 @@ func Open(ctx context.Context, home, profile string) (*Monitor, error) {
 					attachments = []string{"media"}
 				}
 			}
-			if ok, _ := precheckAutoEligible(chatType, peerID, senderName, attachments, history, m.data.AlwaysReviewSenders, recentAuto); ok {
+			if ok, _ := precheckAutoEligible(chatType, peerID, senderName, attachments, history, m.data.AlwaysReviewSenders, recentAuto); ok && autoTextRisk(quoted) == "" {
 				allowAuto = true
 			}
 		}
 		m.mu.Unlock()
-		quoted := m.resolveQuotedMessage(ctx, history, ownerID)
 		return generateWithOpts(ctx, history, style.PromptContextForPeer(peerID), RedraftOpts{
 			OwnerID:       ownerID,
 			AllowAuto:     allowAuto,

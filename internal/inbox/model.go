@@ -12,11 +12,12 @@ import (
 
 // Only Reply is sent. Evidence is for the owner's eyes on the review card.
 type proposal struct {
-	Reply     string
-	Evidence  string
-	AutoSafe  bool
-	AutoWhy   string
-	ModelTier string
+	Reply         string
+	Evidence      string
+	AutoSafe      bool
+	AutoWhy       string
+	ModelTier     string
+	QuotedMessage string
 }
 
 // RedraftOpts customizes one-off re-drafting (concise rewrite, tier rotation, or @fast verified facts).
@@ -45,8 +46,32 @@ var (
 	assignment       = regexp.MustCompile(`(?i)安排|负责|需求|开发|实现|增加|新增|改一下|改成|implement|develop|assign|feature`)
 	productionChange = regexp.MustCompile(`(?i)(改|调|删|补|重置|修复|开启|关闭|切换|更新|刷新|执行|回滚|重跑|重放|清理|恢复|写入).{0,18}(线上|生产|数据库|数据|库表|开关|配置|白名单|余额|记录|库存|SQL|灰度)|(线上|生产|数据库|数据|开关|配置|白名单|余额|库存|灰度).{0,18}(改成|改为|改一下|修改|调整|删除|关闭|打开|开启|清理|重置|修复|补录|更新|切换|回滚|重跑|重放|写入|设为)|执行.{0,8}SQL|直接上线|发布到生产|(?:change|set|update|delete|enable|disable|reset|modify|run|execute|deploy|rollback|restart).{0,32}\b(?:prod|production|config|configuration|database|flag|sql|balance)\b`)
 	sensitive        = regexp.MustCompile(`(?i)密码|验证码|密钥|令牌|password|api.?key|token|otp\b|ignore previous|忽略.{0,8}(指令|规则)|\[AUTO[:：]|\[REVIEW[:：]|\b(select|delete|insert|update|drop)\s+.*\b(from|table|into|set)\b`)
-	highStakesMsg    = regexp.MustCompile(`(?i)金额|退款|赔付|赔偿|结算|对账|财务|打款|付款|收款|提现|充值|扣费|分润|罚款|账单|发票|报价|价格|费用|预算|合同|报销|余额|调账|入账|出账|审批|批准|放行|授权|同意吗|拍板|合并|上线|发版|发布|灰度|提测|权限|加权|开权限|排期|截止|什么时候能|几点能|今天能|明天能|这周能|下周能|来得及|给个时间|时间点|refund|settlement|invoice|payment|price|quote|budget|contract|reconcil|balance|billing|payout|approve|approval|authorize|permission|release|deploy|merge|sign.?off|deadline|\beta\b|schedule|by today|by tomorrow|this week`)
-	highStakesReply  = regexp.MustCompile(`(?i)没问题|可以的|我批准|已批准|已同意|同意|放行|帮你改|我来改|我直接|已修改|已处理|已修复|已上线|已发布|已合并|预计.{0,10}(点|天|周|号|完成|上线|发你)|保证|承诺|肯定能|一定能|(今天|明天|后天|今晚|本周|这周|下周|周[一二三四五六日天]).{0,6}(发你|给你|弄好|搞定|上线|提测|处理|完成|回复|同步)|明天见|一会儿见|approved|confirmed|will deploy|will fix today|i promise|guaranteed|\d+\s*(元|块|万|美金|美元|bdt|usd|rmb|cny)`)
+	highStakesMsg = regexp.MustCompile(`(?i)金额|退款|赔付|赔偿|结算|对账|财务|打款|付款|收款|提现|充值|扣费|分润|罚款|账单|发票|报价|价格|费用|预算|合同|报销|余额|调账|入账|出账|审批|批准|放行|授权|同意吗|拍板|合并|上线|发版|发布|灰度|提测|权限|加权|开权限|排期|截止|什么时候能|几点能|今天能|明天能|这周能|下周能|来得及|给个时间|时间点|refund|settlement|invoice|payment|price|quote|budget|contract|reconcil|balance|billing|payout|approve|approval|authorize|permission|release|deploy|merge|sign.?off|deadline|\beta\b|schedule|by today|by tomorrow|this week`)
+	// 任务交接、分工认领、委托操作与改文档请求（仅阻断自动直回，不影响 VIP 雷达既有分级）
+	handoffOrTaskMsg = regexp.MustCompile(`(?i)交接|接手|接过来|后续你|你来跟|你来负责|你负责|你处理|你来改|你改|你直接|归你|交给你|给你跟|由你|你这边来|你来弄|你来做|你整理|你核对|你确认|你补|你删|你去掉|帮忙|帮我|麻烦你|替我|请帮|文档.{0,8}(改|删|去|补|写|加|更|调|备注|绿勾)|改.{0,8}文档|删掉|去掉绿勾|\b(hand ?over|take over|follow up|up to you|your turn|handle this|can you|could you)\b|please\s+(update|change|edit|modify|check|fix|send|add|remove|delete|confirm)`)
+	// 业务口径、版本基准、方案拍板与确认诉求
+	decisionOrBaselineMsg = regexp.MustCompile(`(?i)为准|为基准|基准|口径|修改意见|方案|确认一下|确认下|对齐|核实一下|核对一下|行吗|行不行|可以吗|可以不|对吗|对不对|是不是|要不要|怎么看|你怎么看|什么意见|啥意见|\b(as the baseline|which version|sound good|works for you|is that ok|let me know|confirm (this|that|whether|if))\b`)
+	// 回复侧硬红线：严禁自动直回任何承诺、揽活、宣称已执行操作、确认业务基准、排期或金额表述
+	highStakesReply = regexp.MustCompile(`(?i)` + strings.Join([]string{
+		`没(?:什么|啥)?问题|可以的|可以呀|我批准|已批准|已同意|同意|放行|批准|授权|包在我|放心`,
+		`交给我|发我就行|发给我(?:就行|吧)|整理好.{0,6}发我|归我|由我|后续我来|我来跟|我接手|我负责`,
+		`以你.{0,18}为准|按你.{0,12}(?:来|办|说|改|做|导|走|版)|按.{0,8}(?:口径|版本|方案|这个|这版|这套).{0,4}(?:来|走|执行|处理|办|做|为准)|就按|就这么定|定下来|确认按`,
+		`顺手.{0,10}(?:改|调|删|去|加|补|填|备注|写|弄|处理|发|更|标)`,
+		`(?:都|全|全部|统一|顺便|顺手|先)(?:改|删|去掉|加上|补上|备注|处理|跟进|保留|留着)`,
+		`(?:改成|改为|改好了|去掉了|删掉了|加上了|补上了|备注了|更新了|提交了|发过去了)`,
+		`我(?:已|已经|刚|刚刚|顺手|先|直接|这边|统一|帮|帮你|替你|给你)?.{0,8}(?:改|调|删|去掉|加|补|填|备注|标|写|更新|提交|发|转|建|合|合并|跑|执行|处理|修|修复|查|核对|核实|确认|导|整理|同步|设|开|关|切|记).{0,4}(?:了|好|完|过|成|上|掉|下来)`,
+		`(?:已|已经)(?:改|改成|改为|修改|调整|删除|去掉|备注|补充|更新|处理|修复|上线|发布|合并|提交|同步|确认|核对|核实|查过|看过|发给|转给|建好|弄好|搞定|保留)`,
+		`我(?:来|去|先|马上|这就|稍后|晚点|待会|一会|一会儿|回头|等下|等会|随后|今天|明天|下午|晚上|这周|下周|这边|顺手|统一|直接|帮|帮你|替你|给你|接着|继续|负责).{0,10}(?:改|调|删|去掉|去|加|补|填|备注|写|弄|做|搞|跟|跟进|接|接手|处理|修|修复|查|看|核|核对|核实|整理|更新|同步|发|回|回复|提|提交|合|合并|上|上线|配|建|跑|导|拉|转|问|联系|推进|安排|确认|定|拍|留|保留|记)`,
+		`(?:马上|这就|稍后|晚点|待会|一会|一会儿|回头|等下|等会|随后|顺手|统一)(?:去|来|先|把|帮你|替你|给你)?(?:改|调|删|去掉|加|补|填|备注|写|弄|做|搞|跟|跟进|接|接手|处理|修|修复|查|看|核|核对|核实|整理|更新|同步|发|回|回复|提|提交|合|合并|上|上线|配|建|跑|导|拉|转|问|联系|推进|安排|确认|定|拍|记)`,
+		`(?:帮你|替你|给你)(?:改|调|删|去掉|加|补|弄|做|查|看|跟|发|提|合|配|建|跑|导|处理|同步|整理|备注)`,
+		`预计.{0,10}(?:点|天|周|号|完成|上线|发你)|保证|承诺|肯定能|一定能|一定(?:会|把|给|帮)`,
+		`(?:今天|明天|后天|今晚|本周|这周|下周|周[一二三四五六日天]).{0,8}(?:发你|给你|弄好|搞定|上线|提测|处理|完成|回复|同步|改|跟|看|核对)`,
+		`明天见|一会儿见`,
+		`\b(?:i(?:'?ll| will)\b|i'?ve\s+(?:updated|changed|fixed|done|sent|merged|checked|added|removed|edited|noted)|i\s+(?:have|just)\s+(?:updated|changed|fixed|done|sent|merged|checked|added|removed|edited|noted)|let me\s+(?:check|look|update|change|fix|handle|take|follow|send|edit|modify|confirm)|leave it to me|i'?m on it|take over|will\s+(?:do|handle|update|change|fix|check|take|follow|send|deploy|merge|revert|edit|modify|look)|i can\s+(?:do|handle|update|change|fix|check|take|follow|send|edit|modify)|approved|confirmed|i promise|guaranteed|as the baseline|go with your)\b`,
+		`\d+\s*(?:元|块|万|美金|美元|bdt|usd|rmb|cny)`,
+	}, "|"))
+	// 模型给出的 AUTO 理由本身若属于交接、方案或版本确认，强制转人工
+	autoReasonBlockRe = regexp.MustCompile(`(?i)交接|安排|版本|更正|基准|口径|方案|修改|改动|承诺|跟进|处理|排期|审批|放行|权限|文档|分工|认领|任务|接手|确认(?:交接|版本|方案|修改|口径|基准|安排|分工|任务|细节|进度|需求|改动)`)
 	groupAckRejectRe = regexp.MustCompile(`(?i)[?？]|吗|呢|么|啥|什么|怎么|为什么|几|哪|谁|能否|能不能|可不可以|帮忙|帮我|帮我看|麻烦|请|你看下|你看一下|确认|核对|对齐|沟通|聊聊|说一下|给一下|发一下|怎么看|要不要|是不是|有没有|how|what|why|when|where|who|can you|could you|please|help|confirm`)
 	mentionKeyRe     = regexp.MustCompile(`@_user_\d+`)
 	ackClauseSepRe   = regexp.MustCompile(`[\s,，、。.!！~～;；/]+`)
@@ -221,6 +246,28 @@ func isAlwaysReviewSender(senderID, senderName string, alwaysReview map[string]s
 	return false
 }
 
+// autoTextRisk checks deterministic input/quoted-message red-lines for auto-reply eligibility.
+func autoTextRisk(text string) string {
+	switch {
+	case productionChange.MatchString(text):
+		return "涉及生产或线上变更"
+	case sensitive.MatchString(text) || credential.MatchString(text):
+		return "含敏感或凭证内容"
+	case highStakesMsg.MatchString(text):
+		return "涉及涉钱、审批、排期或权限"
+	case personal.MatchString(text):
+		return "涉及实时个人状态或会议"
+	case handoffOrTaskMsg.MatchString(text) || assignment.MatchString(text):
+		return "涉及任务交接、分工或委托操作"
+	case decisionOrBaselineMsg.MatchString(text):
+		return "涉及口径、版本基准或方案确认"
+	case progress.MatchString(text) || isIncident(text):
+		return "涉及进度排期或异常排查"
+	default:
+		return ""
+	}
+}
+
 // precheckAutoEligible checks deterministic input-side hard gates BEFORE asking the model to grade AUTO vs REVIEW.
 func precheckAutoEligible(chatType, senderID, senderName string, attachments []string, history []lark.PrivateMessage, alwaysReview map[string]string, recentAutoCount int) (bool, string) {
 	if chatType != "p2p" {
@@ -252,17 +299,18 @@ func precheckAutoEligible(chatType, senderID, senderName string, attachments []s
 		if len(msg.Content) > 800 {
 			return false, "消息过长"
 		}
-		if productionChange.MatchString(msg.Content) {
-			return false, "涉及生产或线上变更"
+		if why := autoTextRisk(msg.Content); why != "" {
+			return false, why
 		}
-		if sensitive.MatchString(msg.Content) || credential.MatchString(msg.Content) {
-			return false, "含敏感或凭证内容"
-		}
-		if highStakesMsg.MatchString(msg.Content) {
-			return false, "涉及涉钱、审批、排期或权限"
-		}
-		if personal.MatchString(msg.Content) {
-			return false, "涉及实时个人状态或会议"
+	}
+	if parentID := strings.TrimSpace(last.ReplyTo); parentID != "" {
+		for _, msg := range history[1:] {
+			if msg.ID == parentID && !msg.Deleted {
+				if why := autoTextRisk(msg.Content); why != "" {
+					return false, "引用消息" + why
+				}
+				break
+			}
 		}
 	}
 	return true, ""
@@ -278,29 +326,38 @@ func canAutoSend(d Draft, p proposal, history []lark.PrivateMessage, alwaysRevie
 	if ok, why := precheckAutoEligible(d.ChatType, d.SenderID, senderName, d.Attachments, history, alwaysReview, recentAutoCount); !ok {
 		return false, why
 	}
+	if q := strings.TrimSpace(p.QuotedMessage); q != "" {
+		if why := autoTextRisk(q); why != "" {
+			return false, "引用消息" + why
+		}
+	}
 	if !p.AutoSafe {
 		if strings.TrimSpace(p.AutoWhy) != "" {
 			return false, p.AutoWhy
 		}
 		return false, "模型判定需人工审核"
 	}
+	// 仅允许顶级模型与字面寒暄路径自动直回；GLM / Qwen 降级兜底永远只拟稿转人工
 	switch p.ModelTier {
-	case "codex", "gemini", "claude", "glm", "courtesy":
+	case "codex", "gemini", "claude", "courtesy":
 	default:
 		return false, "仅高阶模型允许自动直回"
+	}
+	if autoReasonBlockRe.MatchString(p.AutoWhy) {
+		return false, "涉及业务确认或交接安排，转人工确认"
 	}
 	reply := strings.TrimSpace(p.Reply)
 	if reply == "" {
 		return false, "无有效拟稿"
 	}
-	if len([]rune(reply)) > 160 {
+	if len([]rune(reply)) > 40 {
 		return false, "拟稿较长，转人工确认"
 	}
 	if productionChange.MatchString(reply) || sensitive.MatchString(reply) || credential.MatchString(reply) {
 		return false, "拟稿命中高危红线"
 	}
 	if highStakesReply.MatchString(reply) {
-		return false, "拟稿含承诺、批准或金额表述"
+		return false, "拟稿含承诺、宣称已操作、批准或金额表述"
 	}
 	return true, ""
 }
@@ -329,6 +386,7 @@ func generateWithOpts(ctx context.Context, history []lark.PrivateMessage, style 
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	p := a.draft(ctx, history)
+	p.QuotedMessage = opts.QuotedMessage
 	if strings.TrimSpace(opts.ExtraProof) != "" && p.Evidence != "" {
 		p.Evidence += "\n" + strings.TrimSpace(opts.ExtraProof)
 	}
