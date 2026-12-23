@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v2.4.1)"
+        description: "Release version tag (e.g. v2.4.2)"
         required: true
-        default: "v2.4.1"
+        default: "v2.4.2"
 
 permissions:
   contents: write
@@ -25,6 +25,8 @@ jobs:
           go-version-file: go.mod
       - name: Zero-Leak Security Gate
         run: go run ./cmd/persona-lark-studio leak-check --dir .
+      - name: Shell Installer Syntax Gate
+        run: bash -n packaging/build-macos.sh packaging/build-linux.sh packaging/build-windows.sh packaging/macos/launch-app.sh packaging/linux/install.sh packaging/linux/uninstall.sh
       - name: Go Race Tests (Core)
         run: go test -race -count=1 ./...
       - name: Go Race Tests (Extension)

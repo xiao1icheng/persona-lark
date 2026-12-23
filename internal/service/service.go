@@ -362,7 +362,9 @@ func Uninstall(ctx context.Context) error {
 		return nil
 	case "linux":
 		_ = exec.CommandContext(ctx, "systemctl", "--user", "disable", "--now", LinuxBridgeUnit).Run()
+		_ = exec.CommandContext(ctx, "systemctl", "--user", "disable", "--now", LinuxStudioUnit).Run()
 		_ = os.Remove(filepath.Join(home, ".config", "systemd", "user", LinuxBridgeUnit))
+		_ = os.Remove(filepath.Join(home, ".config", "systemd", "user", LinuxStudioUnit))
 		_ = exec.CommandContext(ctx, "systemctl", "--user", "daemon-reload").Run()
 		return nil
 	case "windows":

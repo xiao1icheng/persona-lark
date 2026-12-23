@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-v2.4.1}"
+VERSION="${VERSION:-v2.4.2}"
 
 cd "$ROOT"
 
@@ -25,17 +25,9 @@ for GOARCH in amd64 arm64; do
   cp "$ROOT"/templates/*.json "$PKG_DIR/templates/"
   cp "$ROOT/README.md" "$PKG_DIR/"
 
-  cat > "$PKG_DIR/install.sh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-SRC="$(cd "$(dirname "$0")" && pwd)"
-TARGET="${HOME}/.local/bin"
-mkdir -p "$TARGET"
-install -m 0755 "$SRC/persona-lark-studio" "$TARGET/persona-lark-studio"
-echo "已安装到 $TARGET/persona-lark-studio"
-echo "运行：$TARGET/persona-lark-studio studio"
-EOF
-  chmod +x "$PKG_DIR/install.sh"
+  cp "$ROOT/packaging/linux/install.sh" "$PKG_DIR/install.sh"
+  cp "$ROOT/packaging/linux/uninstall.sh" "$PKG_DIR/uninstall.sh"
+  chmod +x "$PKG_DIR/install.sh" "$PKG_DIR/uninstall.sh"
 
   TAR_PATH="$ROOT/dist/${PKG_NAME}.tar.gz"
   tar -C "$STAGE_DIR" -czf "$TAR_PATH" "$PKG_NAME"
