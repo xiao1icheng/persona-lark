@@ -1,0 +1,327 @@
+// Author: xiaolicheng
+package bridge
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark-studio/internal/store"
+)
+
+// SyncQueueControl reloads hot-adjustable queue parameters from config.json and state.json
+// and honors any cross-process CancelRequested flags set by Studio or Persona Sidebar.
+func (e *Engine) SyncQueueControl() store.QueueControl {
+	defConc := e.cfg.MaxConcurrent
+	defCap := e.cfg.EffectiveQueue().MaxQueueSize
+
+	// Reload config.json if modified on disk (cross-process update from Studio).
+	if strings.TrimSpace(e.cfg.StudioHome) != "" {
+		cfgPath := config.ConfigPath(e.cfg.StudioHome)
+		if fi, err := os.Stat(cfgPath); err == nil {
+			mod := fi.ModTime().UnixNano()
+			if mod != e.lastConfigMod.Load() {
+				if loaded, lErr := config.Load(e.cfg.StudioHome); lErr == nil && loaded != nil {
+					e.lastConfigMod.Store(mod)
+					e.mu.Lock()
+					e.cfg.MaxConcurrent = loaded.MaxConcurrent
+					e.cfg.Queue = loaded.Queue
+					e.mu.Unlock()
+					defConc = loaded.MaxConcurrent
+					defCap = loaded.EffectiveQueue().MaxQueueSize
+				}
+			}
+		}
+	}
+
+	qc := e.store.GetQueueControl(defConc, defCap)
+	oldLim, newLim, changed := e.slotPool.SetLimit(qc.MaxConcurrent)
+	if changed {
+		_ = e.store.AddAudit("queue_resize", fmt.Sprintf("并发队列槽位热调整：%d → %d（当前在途 %d）", oldLim, newLim, e.slotPool.InUse()))
+	}
+	e.maxQueueSize.Store(int64(qc.MaxQueueSize))
+	e.queuePaused.Store(qc.Paused)
+
+	// Honor cross-process stop/cancel requests written by Studio or Persona Sidebar.
+	for _, rec := range e.store.ListActiveTasks() {
+		if rec.CancelRequested {
+			e.cancelTaskByID(context.Background(), rec.TaskID, "已在任务队列看板中手动停止")
+		}
+	}
+	return qc
+}
+
+// UpdateQueueSettings updates hot-adjustable queue parameters in store + config.json and triggers dispatch.
+func (e *Engine) UpdateQueueSettings(maxConc, maxQueue *int, paused *bool) (store.QueueControl, error) {
+	e.mu.Lock()
+	defConc := e.cfg.MaxConcurrent
+	defCap := e.cfg.EffectiveQueue().MaxQueueSize
+	studioHome := e.cfg.StudioHome
+	e.mu.Unlock()
+
+	qc, err := e.store.UpdateQueueControl(defConc, defCap, maxConc, maxQueue, paused)
+	if err != nil {
+		return store.QueueControl{}, err
+	}
+	if maxConc != nil || maxQueue != nil {
+		e.mu.Lock()
+		if maxConc != nil {
+			e.cfg.MaxConcurrent = *maxConc
+		}
+		if maxQueue != nil {
+			if e.cfg.Queue == nil {
+				e.cfg.Queue = config.DefaultQueue()
+			}
+			e.cfg.Queue.MaxQueueSize = *maxQueue
+		}
+		cfgCopy := *e.cfg
+		e.mu.Unlock()
+		if strings.TrimSpace(studioHome) != "" {
+			if _, statErr := os.Stat(config.ConfigPath(studioHome)); statErr == nil {
+				_, _ = config.Save(&cfgCopy)
+				if fi, sErr := os.Stat(config.ConfigPath(studioHome)); sErr == nil {
+					e.lastConfigMod.Store(fi.ModTime().UnixNano())
+				}
+			}
+		}
+	}
+
+	e.slotPool.SetLimit(qc.MaxConcurrent)
+	e.maxQueueSize.Store(int64(qc.MaxQueueSize))
+	e.queuePaused.Store(qc.Paused)
+	if !qc.Paused && !e.draining.Load() {
+		e.dispatchReadyTasks()
+	}
+	return qc, nil
+}
+
+// SetMaxConcurrent hot-resizes the live concurrency slot limit (1..16) and immediately wakes queued work if expanded.
+func (e *Engine) SetMaxConcurrent(limit int) (store.QueueControl, error) {
+	return e.UpdateQueueSettings(&limit, nil, nil)
+}
+
+// SetQueuePaused pauses or resumes automatic dispatching of queued tasks.
+func (e *Engine) SetQueuePaused(paused bool) (store.QueueControl, error) {
+	return e.UpdateQueueSettings(nil, nil, &paused)
+}
+
+// StartQueueDispatcher runs the cross-process 1s queue scheduler loop so tasks queued from Studio,
+// Persona Sidebar, or persisted across Bridge restarts are automatically dispatched in priority order.
+func (e *Engine) StartQueueDispatcher(ctx context.Context, tickInterval time.Duration) {
+	if tickInterval <= 0 {
+		tickInterval = 1 * time.Second
+	}
+	// Run immediately on startup to resume persisted queued tasks after restart.
+	e.dispatchReadyTasks()
+
+	ticker := time.NewTicker(tickInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			e.dispatchReadyTasks()
+		}
+	}
+}
+
+// RunDispatchPass executes one deterministic dispatch pass (useful for tests and immediate wakeups).
+func (e *Engine) RunDispatchPass() int {
+	return e.dispatchReadyTasks()
+}
+
+func (e *Engine) isCWDBusyLocked(cwdKey string) bool {
+	if cwdKey == "" {
+		return false
+	}
+	if _, held := e.cwdOwners[cwdKey]; held {
+		return true
+	}
+	for _, reserved := range e.inFlightCWD {
+		if reserved == cwdKey {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) isThreadBusyLocked(rootID string) bool {
+	if rootID == "" {
+		return false
+	}
+	for _, th := range e.inFlightThread {
+		if th == rootID {
+			return true
+		}
+	}
+	return false
+}
+
+// dispatchReadyTasks scans persisted queued tasks in Priority -> Order -> CreatedAt sequence,
+// skips write tasks blocked on an active same-CWD lock (preventing head-of-line blocking),
+// and launches as many tasks as free dynamic slots allow.
+func (e *Engine) dispatchReadyTasks() int {
+	qc := e.SyncQueueControl()
+	if e.draining.Load() || qc.Paused {
+		return 0
+	}
+
+	queued := e.store.ListQueuedTasksSorted()
+	if len(queued) == 0 {
+		return 0
+	}
+	ncfg := e.cfg.EffectiveNotifications()
+	launched := 0
+
+	for _, rec := range queued {
+		if strings.TrimSpace(rec.Prompt) == "" {
+			continue
+		}
+		if rec.CancelRequested {
+			e.cancelTaskByID(context.Background(), rec.TaskID, "已在任务队列看板中取消")
+			continue
+		}
+
+		e.mu.Lock()
+		if e.inFlight[rec.TaskID] {
+			e.mu.Unlock()
+			continue
+		}
+		// Keep messages in the exact same Lark thread serialized without wasting a global slot.
+		if rec.RootMessageID != "" && e.isThreadBusyLocked(rec.RootMessageID) {
+			e.mu.Unlock()
+			continue
+		}
+		cwdKey := ""
+		if !rec.ReadOnly && ncfg.SerializeSameCWD {
+			cwdKey = normalizeCWDKey(rec.CWD)
+			if cwdKey != "" && e.isCWDBusyLocked(cwdKey) {
+				holder := e.cwdOwners[cwdKey]
+				e.mu.Unlock()
+				waitMsg := fmt.Sprintf("等待同目录（%s）上一写任务完成后自动开工", cwdDisplayName(rec.CWD))
+				if holder != "" {
+					waitMsg = fmt.Sprintf("等待同目录任务 %s 完成后自动开工", holder)
+				}
+				e.setTaskSameCWDWait(rec.TaskID, true, waitMsg)
+				if rec.CurrentStep != waitMsg {
+					rec.CurrentStep = waitMsg
+					_ = e.store.UpsertTask(rec)
+					e.patchProgress(context.Background(), rec, waitMsg, "")
+				}
+				continue
+			}
+		}
+
+		if !e.slotPool.TryAcquire() {
+			e.mu.Unlock()
+			break
+		}
+
+		// Reserve tracking state synchronously under e.mu before spawning goroutine so
+		// sibling iterations never double-dispatch or race on the same CWD/thread.
+		e.inFlight[rec.TaskID] = true
+		e.taskHoldingSlot[rec.TaskID] = true
+		if cwdKey != "" {
+			e.inFlightCWD[rec.TaskID] = cwdKey
+		}
+		if rec.RootMessageID != "" {
+			e.inFlightThread[rec.TaskID] = rec.RootMessageID
+		}
+		e.wg.Add(1)
+		e.mu.Unlock()
+
+		e.registerTaskMeta(rec)
+		launched++
+		go e.runDispatchedTask(rec)
+	}
+	return launched
+}
+
+func (e *Engine) suspendTaskSlot(taskID string) {
+	if !e.cfg.EffectiveQueue().ReleaseSlotWhileWaiting() {
+		return
+	}
+	e.mu.Lock()
+	held := e.taskHoldingSlot[taskID]
+	if held {
+		e.taskHoldingSlot[taskID] = false
+	}
+	e.mu.Unlock()
+	if held {
+		e.slotPool.Release()
+		if !e.draining.Load() {
+			go e.dispatchReadyTasks()
+		}
+	}
+}
+
+func (e *Engine) resumeTaskSlot(taskID string) {
+	if !e.cfg.EffectiveQueue().ReleaseSlotWhileWaiting() {
+		return
+	}
+	e.mu.Lock()
+	held := e.taskHoldingSlot[taskID]
+	if !held {
+		e.taskHoldingSlot[taskID] = true
+	}
+	e.mu.Unlock()
+	if !held {
+		e.slotPool.ForceAcquire()
+	}
+}
+
+func (e *Engine) finishTaskTracking(taskID string) {
+	e.mu.Lock()
+	held := e.taskHoldingSlot[taskID]
+	delete(e.taskHoldingSlot, taskID)
+	delete(e.inFlight, taskID)
+	delete(e.inFlightCWD, taskID)
+	delete(e.inFlightThread, taskID)
+	delete(e.cancels, taskID)
+	e.mu.Unlock()
+
+	e.unregisterTaskMeta(taskID)
+	if held {
+		e.slotPool.Release()
+	}
+}
+
+func (e *Engine) cancelTaskByID(ctx context.Context, taskID, summary string) {
+	e.mu.Lock()
+	cancel := e.cancels[taskID]
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if rec, ok := e.store.GetTask(taskID); ok {
+		interrupted := false
+		if (rec.Status == "running" || rec.Status == "waiting") && rec.PersonaMachineID != "" && rec.PersonaSessionID != "" {
+			if si, ok := e.persona.(SessionInterrupter); ok {
+				if err := si.InterruptSession(ctx, rec.PersonaMachineID, rec.PersonaSessionID); err == nil {
+					interrupted = true
+				}
+			}
+		}
+		if rec.Status != "done" && rec.Status != "stopped" {
+			rec.Status = "stopped"
+			rec.QueuePos = 0
+			rec.CancelRequested = false
+			if summary == "" {
+				summary = "已手动停止"
+			}
+			if interrupted {
+				rec.LastSummary = summary + "（已向 Persona 发送中断信号）"
+			} else {
+				rec.LastSummary = summary
+			}
+			_ = e.store.UpsertTask(rec)
+			e.deliverFinalCard(ctx, rec, rec.LastSummary)
+		} else {
+			e.store.ClearCancelRequested(taskID)
+		}
+	}
+}

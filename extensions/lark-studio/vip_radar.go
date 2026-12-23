@@ -765,6 +765,15 @@ func (a *app) vipDraftDetailView(r *ext.UIRequest, s vipRadarState, inb studioIn
 				Action:    &wire.Action{ID: "draft_dispatch_persona", Confirm: "将此条消息的原话与摘要发给 Persona 总管新建会话排查？"},
 			},
 			{
+				Type:      wire.ComponentRow,
+				Key:       "act_enqueue_task",
+				Title:     "加入待执行任务队列",
+				Subtitle:  "带原话与摘要收入「任务队列看板」按并发顺序自动推进，不硬顶当前槽位",
+				Icon:      "list",
+				IconColor: rowIconColor(r, wire.ColorGreen),
+				Action:    &wire.Action{ID: "draft_enqueue_task"},
+			},
+			{
 				Type:     wire.ComponentRow,
 				Key:      "act_redraft_alt",
 				Title:    "换一档模型重新拟稿",
@@ -2000,6 +2009,17 @@ func (a *app) vipRadarAction(ctx context.Context, r *ext.UIRequest) (*wire.Actio
 			return renderToast("转交总管失败：" + err.Error())
 		}
 		return renderToast(nonEmpty(resp.Status, "已转交 Persona 总管开工排查"))
+
+	case r.Action == "draft_enqueue_task":
+		var resp struct {
+			OK     bool   `json:"ok"`
+			Status string `json:"status"`
+			Error  string `json:"error"`
+		}
+		if err := a.callStudioAPI(ctx, http.MethodPost, "/api/inbox/dispatch", map[string]any{"key": s.OpenDraft, "mode": "queue"}, &resp); err != nil {
+			return renderToast("加入任务队列失败：" + err.Error())
+		}
+		return renderToast(nonEmpty(resp.Status, "已加入待执行任务队列"))
 
 	case r.Action == "search_vip_contact":
 		q := strings.TrimSpace(r.Values["new_vip_sender"])

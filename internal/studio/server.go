@@ -104,6 +104,10 @@ func (s *Server) Handler() http.Handler {
 
 	// Protected API routes
 	mux.HandleFunc("/api/events", s.authed(s.handleEvents))
+	mux.HandleFunc("/api/queue", s.authed(s.handleQueue))
+	mux.HandleFunc("/api/queue/settings", s.authed(s.handleQueueSettings))
+	mux.HandleFunc("/api/queue/tasks", s.authed(s.handleQueueTasks))
+	mux.HandleFunc("/api/queue/tasks/action", s.authed(s.handleQueueTaskAction))
 	mux.HandleFunc("/api/logs", s.authed(s.handleLogs))
 	mux.HandleFunc("/api/outbox/action", s.authed(s.handleOutboxAction))
 	mux.HandleFunc("/api/outbox/journal", s.authed(s.handleOutboxJournal))
@@ -333,10 +337,20 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	codexSnap := accountSnap.Providers["codex"]
 	failoverState := models.LoadFailoverState(s.store)
 	archiveStats := archive.Open(cfg.StudioHome).Stats()
+	qSnap := s.store.GetQueueSnapshot(cfg.MaxConcurrent, cfg.EffectiveQueue().MaxQueueSize, 1)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
 		"version":          s.version,
+		"queue_summary": map[string]any{
+			"max_concurrent": qSnap.Control.MaxConcurrent,
+			"max_queue_size": qSnap.Control.MaxQueueSize,
+			"paused":         qSnap.Control.Paused,
+			"running":        len(qSnap.Running),
+			"waiting":        len(qSnap.Waiting),
+			"queued":         len(qSnap.Queued),
+			"backlog":        len(qSnap.Backlog),
+		},
 		"persona_online":   personaOnline,
 		"persona_version":  personaVer,
 		"services":         services,
@@ -1111,6 +1125,10 @@ func (s *Server) handleConfigGetSave(w http.ResponseWriter, r *http.Request) {
 	}
 	*s.cfg = next
 	s.mu.Unlock()
+	if req.MaxConcurrent > 0 && s.store != nil {
+		mc := next.MaxConcurrent
+		_, _ = s.store.UpdateQueueControl(next.MaxConcurrent, next.EffectiveQueue().MaxQueueSize, &mc, nil, nil)
+	}
 	_ = s.store.AddAudit("config_save", "更新基础与工作区配置")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "backup": bak, "config": next})
 }

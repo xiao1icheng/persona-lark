@@ -649,6 +649,7 @@ func ShortcutHelpCard() map[string]any {
 		"- `/inbox`（`/inbox pause|resume` · `/inbox vip on|off` · `/inbox group on|off` · `/inbox auto on|off`）— 查看/切换老板全群雷达、私聊与群聊 `@我` 监控",
 		"- `/triage`（或 `未读分拣`）— 立即扫描未回私聊与群聊 `@我` 并推送集中拍板卡",
 		"- `/progress`（或 `进度`）— 秒查所有在途与排队任务的实时进度、心跳和子计划步数",
+		"- `/queue`（或 `队列` / `看板`）— 查看任务队列看板；支持 `/queue size <1-16>` 热调并发、`/queue cap <0-200>` 设队列上限、`/queue pause|resume`、`/queue add <内容>` 存入暂存区",
 		"- `/status`（或 `状态`）— 卡片化查看引擎并发、目录锁、Outbox 与待拍板状态",
 		"",
 		"**团队知识库与 A2A 防撞车协同**",
@@ -848,6 +849,87 @@ func TaskAlertCard(title, severity string, lines []string, taskID string) map[st
 	}
 	elems = append(elems, md("<font color='grey'>PersonaHub 自动巡检提醒 · 随时发「进度」查全局状态。</font>"))
 	return baseCard(title, color, elems)
+}
+
+// QueueBoardMeta carries live queue concurrency and pending items for Lark /queue cards.
+type QueueBoardMeta struct {
+	ActiveSlots  int
+	MaxSlots     int
+	Shrinking    bool
+	MaxQueueSize int
+	Paused       bool
+	RunningCount int
+	WaitingCount int
+	Queued       []store.TaskRecord
+	Backlog      []store.TaskRecord
+}
+
+// QueueBoardCard renders an interactive Lark Card 2.0 snapshot of the task queue and slot controls.
+func QueueBoardCard(m QueueBoardMeta) map[string]any {
+	tpl := "blue"
+	stateLabel := "自动派发运行中"
+	if m.Paused {
+		tpl = "orange"
+		stateLabel = "已暂停派发（在途任务照常收尾）"
+	} else if m.Shrinking {
+		tpl = "wathet"
+		stateLabel = fmt.Sprintf("缩容收敛中（当前 %d / 目标 %d）", m.ActiveSlots, m.MaxSlots)
+	}
+	capText := "不限"
+	if m.MaxQueueSize > 0 {
+		capText = fmt.Sprintf("%d 条", m.MaxQueueSize)
+	}
+	var slotsBar strings.Builder
+	totalShow := m.MaxSlots
+	if m.ActiveSlots > totalShow {
+		totalShow = m.ActiveSlots
+	}
+	if totalShow > 16 {
+		totalShow = 16
+	}
+	for i := 0; i < totalShow; i++ {
+		if i < m.ActiveSlots {
+			slotsBar.WriteString("■")
+		} else {
+			slotsBar.WriteString("□")
+		}
+	}
+	lines := []string{
+		fmt.Sprintf("**派发状态**：%s", stateLabel),
+		fmt.Sprintf("**并发槽位**：`%s` **%d / %d**　｜　**等待上限**：%s", slotsBar.String(), m.ActiveSlots, m.MaxSlots, capText),
+		fmt.Sprintf("**看板分布**：执行中 `%d` · 待拍板 `%d` · 排队待执行 `%d` · 暂存区 `%d`", m.RunningCount, m.WaitingCount, len(m.Queued), len(m.Backlog)),
+	}
+	if len(m.Queued) > 0 {
+		lines = append(lines, "", "**排队待执行（按优先级/顺序）**：")
+		for i, t := range m.Queued {
+			if i >= 6 {
+				lines = append(lines, fmt.Sprintf("- …其余 %d 条请在看板页面查看", len(m.Queued)-6))
+				break
+			}
+			pri := store.NormalizePriority(t.Priority)
+			lines = append(lines, fmt.Sprintf("%d. `[%s]` %s（`%s`）", i+1, pri, SanitizeLarkMarkdown(t.Title), t.TaskID))
+		}
+	}
+	if len(m.Backlog) > 0 {
+		lines = append(lines, "", "**暂存区（未入队）**：")
+		for i, t := range m.Backlog {
+			if i >= 4 {
+				lines = append(lines, fmt.Sprintf("- …其余 %d 条请在看板页面查看", len(m.Backlog)-4))
+				break
+			}
+			pri := store.NormalizePriority(t.Priority)
+			lines = append(lines, fmt.Sprintf("- `[%s]` %s（`%s`）", pri, SanitizeLarkMarkdown(t.Title), t.TaskID))
+		}
+	}
+	lines = append(lines, "", "快捷调参：`/queue size <1-16>` · `/queue cap <0-200>` · `/queue add <任务>`")
+
+	elems := []map[string]any{md(strings.Join(lines, "\n"))}
+	if m.Paused {
+		elems = append(elems, button("恢复自动派发", map[string]any{"kind": "queue_resume"}, "primary"))
+	} else {
+		elems = append(elems, button("暂停自动派发", map[string]any{"kind": "queue_pause"}, "danger"))
+	}
+	return baseCard("任务队列与并发看板", tpl, elems)
 }
 
 // ApprovalReminderCard re-reminds the owner about an unanswered approval/decision card with direct action buttons.

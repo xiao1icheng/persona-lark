@@ -352,6 +352,7 @@ func runBridge(args []string) {
 	if n := eng.ReconcileOnStartup(streamCtx); n > 0 {
 		fmt.Fprintf(os.Stderr, "[bridge] reconciled %d stale task(s) left from prior run\n", n)
 	}
+	go eng.StartQueueDispatcher(streamCtx, 1*time.Second)
 	go eng.StartProgressMonitor(streamCtx, 30*time.Second)
 
 	// Built-in background scheduler: daily morning triage, evening/weekly digests, PG backup, 6-CLI busy-aware updates.

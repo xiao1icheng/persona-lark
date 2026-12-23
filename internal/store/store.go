@@ -18,16 +18,22 @@ import (
 // in ambiguous "unknown" state without explicit owner force confirmation.
 var ErrOutboxUnknownRequiresForce = errors.New("该条消息处于结果未知状态（unknown），为防重复发送禁止直接重试；请先点“回读核验”或在确认未送达后强制重发")
 
-// TaskRecord tracks one delegated command-lane task and its Persona session binding.
+// TaskRecord tracks one delegated command-lane or queued-kanban task and its Persona session binding.
 type TaskRecord struct {
 	TaskID           string    `json:"task_id"`
 	RootMessageID    string    `json:"root_message_id"`
 	ChatID           string    `json:"chat_id"`
 	ProgressCardID   string    `json:"progress_card_id,omitempty"`
 	Title            string    `json:"title"`
+	Prompt           string    `json:"prompt,omitempty"`
 	CWD              string    `json:"cwd"`
 	Role             string    `json:"role,omitempty"`
+	RoleHandle       string    `json:"role_handle,omitempty"`
 	ReadOnly         bool      `json:"read_only,omitempty"`
+	Priority         string    `json:"priority,omitempty"`         // P0 | P1 | P2 (default P1)
+	Order            int64     `json:"order,omitempty"`            // manual sort key (smaller runs first)
+	Source           string    `json:"source,omitempty"`           // lark | studio | sidebar | vip_radar
+	CancelRequested  bool      `json:"cancel_requested,omitempty"` // cross-process stop request for running/waiting tasks
 	CurrentStep      string    `json:"current_step,omitempty"`
 	QueuePos         int       `json:"queue_pos,omitempty"`
 	PlanTotal        int       `json:"plan_total,omitempty"`
@@ -37,7 +43,7 @@ type TaskRecord struct {
 	EngineUsed       string    `json:"engine_used,omitempty"`
 	HandoffCount     int       `json:"handoff_count,omitempty"`
 	HandoffHistory   []string  `json:"handoff_history,omitempty"`
-	Status           string    `json:"status"` // queued | running | waiting | done | error | stopped | drained | interrupted
+	Status           string    `json:"status"` // backlog | queued | running | waiting | done | error | stopped | drained | interrupted
 	LastSummary      string    `json:"last_summary,omitempty"`
 	LastActivityAt   time.Time `json:"last_activity_at,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`
@@ -96,15 +102,16 @@ type OutboxItem struct {
 }
 
 type snapshot struct {
-	Revision    int64                 `json:"revision,omitempty"`
-	Leader      LeaderLease           `json:"leader,omitempty"`
-	WriteGate   *WriteGate            `json:"write_gate,omitempty"`
-	SeenEvents  map[string]int64      `json:"seen_events"`
-	Tasks       map[string]TaskRecord `json:"tasks"`
-	TriageItems map[string]TriageItem `json:"triage_items"`
-	Outbox      map[string]OutboxItem `json:"outbox,omitempty"`
-	KV          map[string]string     `json:"kv"`
-	Audit       []AuditEntry          `json:"audit"`
+	Revision     int64                 `json:"revision,omitempty"`
+	Leader       LeaderLease           `json:"leader,omitempty"`
+	WriteGate    *WriteGate            `json:"write_gate,omitempty"`
+	QueueControl *QueueControl         `json:"queue_control,omitempty"`
+	SeenEvents   map[string]int64      `json:"seen_events"`
+	Tasks        map[string]TaskRecord `json:"tasks"`
+	TriageItems  map[string]TriageItem `json:"triage_items"`
+	Outbox       map[string]OutboxItem `json:"outbox,omitempty"`
+	KV           map[string]string     `json:"kv"`
+	Audit        []AuditEntry          `json:"audit"`
 }
 
 func emptySnapshot() snapshot {
@@ -366,8 +373,8 @@ func (s *Store) ListActiveTasks() []TaskRecord {
 	return out
 }
 
-// ReconcileStaleTasks marks any persisted queued/running/waiting tasks left over from a prior
-// bridge process as interrupted so restarts never leave ghost active tasks behind.
+// ReconcileStaleTasks marks any persisted running/waiting tasks (and legacy prompt-less queued tasks)
+// left over from a prior bridge process as interrupted, while preserving backlog and resumable queued tasks.
 func (s *Store) ReconcileStaleTasks(reason string) []TaskRecord {
 	if reason == "" {
 		reason = "服务重启前未完成，已自动收口（如需继续请直接重发或在原话题追问）"
@@ -376,10 +383,12 @@ func (s *Store) ReconcileStaleTasks(reason string) []TaskRecord {
 	_ = s.withWriteLock(func() (bool, error) {
 		now := time.Now()
 		for id, t := range s.data.Tasks {
-			if t.Status == "queued" || t.Status == "running" || t.Status == "waiting" {
+			legacyQueued := t.Status == "queued" && len(t.Prompt) == 0
+			if t.Status == "running" || t.Status == "waiting" || legacyQueued {
 				t.Status = "interrupted"
 				t.CurrentStep = ""
 				t.QueuePos = 0
+				t.CancelRequested = false
 				if t.LastSummary == "" {
 					t.LastSummary = reason
 				} else {

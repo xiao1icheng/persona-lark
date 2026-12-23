@@ -15,6 +15,7 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
 	"github.com/xiao1icheng/persona-lark-studio/internal/prompts"
 	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
+	"github.com/xiao1icheng/persona-lark-studio/internal/store"
 	"github.com/xiao1icheng/persona-lark-studio/internal/teamcollab"
 )
 
@@ -146,6 +147,10 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 	deps := e.getShortcuts()
 
 	switch {
+	case lower == "/queue" || strings.HasPrefix(lower, "/queue ") || lower == "队列" || lower == "看板" || lower == "/backlog" || strings.HasPrefix(lower, "/backlog "):
+		e.handleQueueCommand(ctx, msg, strings.TrimSpace(text))
+		return true
+
 	case lower == "/progress" || lower == "进度" || lower == "任务进度" || lower == "/workers":
 		if e.commandBot != nil {
 			summary, items := e.buildMultiTaskView(e.now())
@@ -317,6 +322,139 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 		return true
 	}
 	return false
+}
+
+func (e *Engine) buildQueueBoardCard() map[string]any {
+	qc := e.SyncQueueControl()
+	snap := e.store.GetQueueSnapshot(qc.MaxConcurrent, qc.MaxQueueSize, 5)
+	return cards.QueueBoardCard(cards.QueueBoardMeta{
+		ActiveSlots:  e.slotPool.InUse(),
+		MaxSlots:     e.slotPool.Limit(),
+		Shrinking:    e.slotPool.IsShrinking(),
+		MaxQueueSize: snap.Control.MaxQueueSize,
+		Paused:       snap.Control.Paused,
+		RunningCount: len(snap.Running),
+		WaitingCount: len(snap.Waiting),
+		Queued:       snap.Queued,
+		Backlog:      snap.Backlog,
+	})
+}
+
+func (e *Engine) handleQueueCommand(ctx context.Context, msg InboundMessage, raw string) {
+	if e.commandBot == nil {
+		return
+	}
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	// Support `/backlog <content>` shorthand as `/queue add <content>`.
+	if lower == "/backlog" || strings.HasPrefix(lower, "/backlog ") {
+		_, content, _ := strings.Cut(raw, " ")
+		content = strings.TrimSpace(content)
+		if content == "" {
+			_, _ = e.commandBot.SendText(ctx, msg.ChatID, "用法：`/backlog <任务内容>` 或 `/queue add <任务内容>`（仅存入暂存区，不自动执行）")
+			return
+		}
+		e.createBacklogFromCommand(ctx, msg, content)
+		return
+	}
+
+	_, rest, hasArg := strings.Cut(raw, " ")
+	rest = strings.TrimSpace(rest)
+	if !hasArg || rest == "" {
+		_, _ = e.commandBot.SendCard(ctx, msg.ChatID, e.buildQueueBoardCard())
+		return
+	}
+	sub, arg, _ := strings.Cut(rest, " ")
+	subLower := strings.ToLower(strings.TrimSpace(sub))
+	arg = strings.TrimSpace(arg)
+
+	switch subLower {
+	case "add", "backlog":
+		if arg == "" {
+			_, _ = e.commandBot.SendText(ctx, msg.ChatID, "用法：`/queue add <任务内容>`（支持前缀 `@工作区` 或 `/dev` `/fast` 指定角色）")
+			return
+		}
+		e.createBacklogFromCommand(ctx, msg, arg)
+
+	case "size", "concurrency", "slots":
+		n, err := strconv.Atoi(arg)
+		if err != nil || n < 1 || n > 16 {
+			_, _ = e.commandBot.SendText(ctx, msg.ChatID, "用法：`/queue size <1-16>`（例如 `/queue size 4` 热调整并发执行槽位数）")
+			return
+		}
+		if _, err := e.SetMaxConcurrent(n); err != nil {
+			_, _ = e.commandBot.SendText(ctx, msg.ChatID, "调整并发槽位失败："+err.Error())
+			return
+		}
+		_, _ = e.commandBot.SendCard(ctx, msg.ChatID, e.buildQueueBoardCard())
+
+	case "cap", "limit":
+		n, err := strconv.Atoi(arg)
+		if err != nil || n < 0 || n > 200 {
+			_, _ = e.commandBot.SendText(ctx, msg.ChatID, "用法：`/queue cap <0-200>`（0 表示不限等待队列条数）")
+			return
+		}
+		if _, err := e.UpdateQueueSettings(nil, &n, nil); err != nil {
+			_, _ = e.commandBot.SendText(ctx, msg.ChatID, "调整等待队列上限失败："+err.Error())
+			return
+		}
+		_, _ = e.commandBot.SendCard(ctx, msg.ChatID, e.buildQueueBoardCard())
+
+	case "pause", "stop":
+		if _, err := e.SetQueuePaused(true); err != nil {
+			_, _ = e.commandBot.SendText(ctx, msg.ChatID, "暂停派发失败："+err.Error())
+			return
+		}
+		_, _ = e.commandBot.SendCard(ctx, msg.ChatID, e.buildQueueBoardCard())
+
+	case "resume", "start":
+		if _, err := e.SetQueuePaused(false); err != nil {
+			_, _ = e.commandBot.SendText(ctx, msg.ChatID, "恢复派发失败："+err.Error())
+			return
+		}
+		_, _ = e.commandBot.SendCard(ctx, msg.ChatID, e.buildQueueBoardCard())
+
+	default:
+		_, _ = e.commandBot.SendText(ctx, msg.ChatID, "队列快捷指令：\n- `/queue` — 查看队列与槽位看板卡\n- `/queue size <1-16>` — 实时热调同时执行并发数\n- `/queue cap <0-200>` — 设置等待队列上限（0=不限）\n- `/queue pause` / `/queue resume` — 暂停/恢复自动派发\n- `/queue add <任务内容>` — 存入暂存区（backlog），待手动入队")
+	}
+}
+
+func (e *Engine) createBacklogFromCommand(ctx context.Context, msg InboundMessage, text string) {
+	roleSpec, roleRest, hasRole := parseRoleCommand(text)
+	promptSrc := text
+	roleName := "main"
+	roleHandle := ""
+	readOnly := false
+	if hasRole && roleRest != "" {
+		promptSrc = roleRest
+		roleName = roleSpec.handle
+		roleHandle = roleSpec.handle
+		readOnly = roleSpec.handle == "fast" || roleSpec.handle == "review1"
+	}
+	cwd, cleanPrompt := e.resolveWorkspace(msg.ChatID, promptSrc)
+	title := cleanTaskTitle(cleanPrompt)
+	if hasRole {
+		title = clipTitle("[" + roleSpec.label + "] " + title)
+		cleanPrompt = roleSpec.directive + cleanPrompt
+	}
+	rec := store.TaskRecord{
+		ChatID:      msg.ChatID,
+		Title:       title,
+		Prompt:      cleanPrompt,
+		CWD:         cwd,
+		Role:        roleName,
+		RoleHandle:  roleHandle,
+		ReadOnly:    readOnly,
+		Priority:    "P1",
+		Source:      "lark",
+		Status:      "backlog",
+		CurrentStep: "已存入暂存区，待看板手动入队",
+	}
+	created, _, err := e.store.CreateQueuedTask(rec, 0)
+	if err != nil {
+		_, _ = e.commandBot.SendText(ctx, msg.ChatID, "写入暂存区失败："+err.Error())
+		return
+	}
+	_, _ = e.commandBot.SendText(ctx, msg.ChatID, fmt.Sprintf("已加入任务看板暂存区（%s）：%s\n目录：`%s` · 角色：`%s`\n在桌面控制台或 Persona 侧边栏「任务队列看板」中可排序、调优先级并一键入队。", created.TaskID, created.Title, cwdDisplayName(created.CWD), created.Role))
 }
 
 func (e *Engine) liveConfig() *config.Config {

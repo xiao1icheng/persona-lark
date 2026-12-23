@@ -665,9 +665,18 @@ func (a *app) mcpNamespace(_ context.Context, method string, raw json.RawMessage
 				pending++
 			}
 		}
+		queuedCnt, backlogCnt := 0, 0
+		for _, t := range st.Tasks {
+			switch t.Status {
+			case "queued":
+				queuedCnt++
+			case "backlog":
+				backlogCnt++
+			}
+		}
 		tcEnabled := cfg.TeamCollab != nil && cfg.TeamCollab.Enabled && cfg.TeamCollab.BaseAppToken != ""
-		text := fmt.Sprintf("飞书协同（lark-studio v2.2.0）状态：configured=%v, routing_mode=%s, pending_drafts=%d, vip_watch_enabled=%v, vip_pending=%d, group_at_me=%v, outbox_pending=%d, knowledge_sources=%d, cloud_kb_docs=%d, local_kb_chunks=%d, team_collab_enabled=%v, pending_decisions=%d, total_tasks=%d",
-			configured, cfg.Models.Mode, met.PendingDrafts, met.VipWatchEnabled, met.VipPending, met.GroupAtMe, met.OutboxPending, len(cfg.Knowledge), met.CloudKBDocs, met.LocalKBChunks, tcEnabled, pending, len(st.Tasks))
+		text := fmt.Sprintf("飞书协同（lark-studio v2.3.0）状态：configured=%v, routing_mode=%s, pending_drafts=%d, vip_watch_enabled=%v, vip_pending=%d, group_at_me=%v, outbox_pending=%d, knowledge_sources=%d, cloud_kb_docs=%d, local_kb_chunks=%d, team_collab_enabled=%v, pending_decisions=%d, queued_tasks=%d, backlog_tasks=%d, total_tasks=%d",
+			configured, cfg.Models.Mode, met.PendingDrafts, met.VipWatchEnabled, met.VipPending, met.GroupAtMe, met.OutboxPending, len(cfg.Knowledge), met.CloudKBDocs, met.LocalKBChunks, tcEnabled, pending, queuedCnt, backlogCnt, len(st.Tasks))
 		return wire.MCPToolCallResult{Text: text}, nil
 
 	case "larkstudio_kb_query":

@@ -269,6 +269,48 @@ func (c *Config) EffectiveNotifications() NotificationsConfig {
 	return n
 }
 
+// QueueConfig governs the persistent task queue, hot-adjustable concurrency, and waiting-slot release policy.
+type QueueConfig struct {
+	MaxQueueSize         int   `json:"max_queue_size,omitempty"`          // 0 = unlimited; 1..200 caps queued count
+	ReleaseSlotOnWaiting *bool `json:"release_slot_on_waiting,omitempty"` // nil defaults to true
+}
+
+// DefaultQueue returns default task queue settings.
+func DefaultQueue() *QueueConfig {
+	rel := true
+	return &QueueConfig{
+		MaxQueueSize:         0,
+		ReleaseSlotOnWaiting: &rel,
+	}
+}
+
+// EffectiveQueue returns non-nil QueueConfig with defaults applied.
+func (c *Config) EffectiveQueue() QueueConfig {
+	def := DefaultQueue()
+	if c == nil || c.Queue == nil {
+		return *def
+	}
+	q := *c.Queue
+	if q.MaxQueueSize < 0 {
+		q.MaxQueueSize = 0
+	}
+	if q.MaxQueueSize > 200 {
+		q.MaxQueueSize = 200
+	}
+	if q.ReleaseSlotOnWaiting == nil {
+		q.ReleaseSlotOnWaiting = def.ReleaseSlotOnWaiting
+	}
+	return q
+}
+
+// ReleaseSlotWhileWaiting reports whether tasks waiting on owner confirmation yield their global concurrency slot.
+func (q QueueConfig) ReleaseSlotWhileWaiting() bool {
+	if q.ReleaseSlotOnWaiting == nil {
+		return true
+	}
+	return *q.ReleaseSlotOnWaiting
+}
+
 // Config is the root sanitized configuration persisted at ~/.persona-lark-studio/config.json.
 type Config struct {
 	SchemaVersion int               `json:"schema_version"`
@@ -303,6 +345,7 @@ type Config struct {
 	Execution     *ExecutionConfig     `json:"execution,omitempty"`
 	Backup        BackupConfig         `json:"backup"`
 	Notifications *NotificationsConfig `json:"notifications,omitempty"`
+	Queue         *QueueConfig         `json:"queue,omitempty"`
 
 	PromptTemplate string `json:"prompt_template"`
 	PresetName     string `json:"preset_name,omitempty"`
@@ -403,6 +446,7 @@ func Default(studioHome string) *Config {
 			BackupDir: filepath.Join(studioHome, "backups"),
 		},
 		Notifications:  DefaultNotifications(),
+		Queue:          DefaultQueue(),
 		PromptTemplate: "这是通过飞书指挥 Bot 下发的任务。请先给出结论，内容简洁适合手机阅读；凡涉及对外发消息、生产写操作、合并主干或删除数据，必须通过交互确认卡征得确认后再执行。",
 		PresetName:     "personal-minimal",
 	}
@@ -452,6 +496,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxConcurrent < 1 || c.MaxConcurrent > 16 {
 		return errors.New("max_concurrent must be between 1 and 16")
+	}
+	if c.Queue != nil && (c.Queue.MaxQueueSize < 0 || c.Queue.MaxQueueSize > 200) {
+		return errors.New("queue.max_queue_size must be between 0 and 200")
 	}
 	if c.DrainTimeoutS < 5 || c.DrainTimeoutS > 600 {
 		return errors.New("drain_timeout_s must be between 5 and 600")

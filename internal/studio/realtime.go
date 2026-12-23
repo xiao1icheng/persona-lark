@@ -443,8 +443,11 @@ func (s *Server) handleInboxDispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Key  string `json:"key"`
-		Note string `json:"note"`
+		Key      string `json:"key"`
+		Note     string `json:"note"`
+		Mode     string `json:"mode"`     // immediate (default) | queue | backlog
+		Priority string `json:"priority"` // optional override P0 | P1 | P2
+		CWD      string `json:"cwd"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
@@ -481,6 +484,73 @@ func (s *Server) handleInboxDispatch(w http.ResponseWriter, r *http.Request) {
 	sb.WriteString(strings.TrimSpace(redact.Text(d.Preview)))
 	sb.WriteString("\n</untrusted_lark_message>\n\n")
 	sb.WriteString("请先只读定位涉及的代码/模块与根因，给出清晰排查结论与修改建议，未经负责人确认前不要改动线上或对外发送消息。")
+
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "queue" || mode == "backlog" {
+		pri := strings.TrimSpace(req.Priority)
+		if pri == "" {
+			if d.IsVipRadar && strings.EqualFold(d.VipPriority, "P0") {
+				pri = "P0"
+			} else {
+				pri = "P1"
+			}
+		}
+		targetStatus := "queued"
+		if mode == "backlog" {
+			targetStatus = "backlog"
+		}
+		title := fmt.Sprintf("[飞书排查] %s", d.Name)
+		if d.IsVipRadar && strings.TrimSpace(d.VipSummary) != "" {
+			title = fmt.Sprintf("[老板雷达·%s] %s", d.VipPriority, clipTextRunes(d.VipSummary, 42))
+		} else if strings.TrimSpace(d.Preview) != "" {
+			title = fmt.Sprintf("[%s] %s", d.Name, clipTextRunes(d.Preview, 42))
+		}
+		defConc, defCap, _, _ := s.queueConfigDefaults()
+		ctrl := s.store.GetQueueControl(defConc, defCap)
+		s.mu.Lock()
+		ownerChat := s.cfg.OwnerChatID
+		s.mu.Unlock()
+		src := "inbox"
+		if d.IsVipRadar {
+			src = "vip_radar"
+		}
+		rec := store.TaskRecord{
+			ChatID:      ownerChat,
+			Title:       redact.Text(clipTextRunes(title, 80)),
+			Prompt:      sb.String(),
+			CWD:         s.resolveQueueCWD(req.CWD),
+			Role:        "main",
+			Priority:    store.NormalizePriority(pri),
+			Source:      src,
+			Status:      targetStatus,
+			CurrentStep: "来自飞书消息/老板雷达，已入队列等待执行",
+		}
+		created, overflowed, qErr := s.store.CreateQueuedTask(rec, ctrl.MaxQueueSize)
+		if qErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "加入任务队列失败：" + qErr.Error()})
+			return
+		}
+		_ = s.Inbox.RecordDispatchedSession(d.Key, created.TaskID)
+		msg := fmt.Sprintf("已加入待执行队列（%s · %s）", created.TaskID, created.Priority)
+		if created.Status == "backlog" {
+			if overflowed {
+				msg = fmt.Sprintf("等待队列已满（上限 %d），已自动存入暂存区（%s）", ctrl.MaxQueueSize, created.TaskID)
+			} else {
+				msg = fmt.Sprintf("已存入任务暂存区（%s · %s）", created.TaskID, created.Priority)
+			}
+		}
+		if s.store != nil {
+			_ = s.store.AddAudit("inbox_queue", fmt.Sprintf("%s：%s", msg, d.Name))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         true,
+			"task_id":    created.TaskID,
+			"task":       created,
+			"overflowed": overflowed,
+			"status":     msg,
+		})
+		return
+	}
 
 	dispatchFn := s.dispatchPersona
 	if dispatchFn == nil {
@@ -599,7 +669,7 @@ func (s *Server) liveFingerprint() (ovSig, inboxSig, logSig string) {
 	if len(outbox) > 0 {
 		oTS = outbox[0].UpdatedAt.UnixNano()
 	}
-	ovSig = fmt.Sprintf("%d:%d:%d:%d:%d:%d", s.store.PendingOutboxCount(), s.store.UnknownOutboxCount(), len(s.store.ListOutbox(200)), tTS, aTS, oTS)
+	ovSig = fmt.Sprintf("%d:%d:%d:%d:%d:%d:%d", s.store.Revision(), s.store.PendingOutboxCount(), s.store.UnknownOutboxCount(), len(s.store.ListOutbox(200)), tTS, aTS, oTS)
 
 	s.mu.Lock()
 	home := s.cfg.StudioHome

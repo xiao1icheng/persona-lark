@@ -100,11 +100,16 @@ type CardAction struct {
 
 // RuntimeStatus reports live bridge telemetry for Studio Dashboard.
 type RuntimeStatus struct {
-	Draining       bool `json:"draining"`
-	ActiveTasks    int  `json:"active_tasks"`
-	PendingAnswers int  `json:"pending_answers"`
+	Draining       bool  `json:"draining"`
+	ActiveTasks    int   `json:"active_tasks"`
+	PendingAnswers int   `json:"pending_answers"`
 	PendingOutbox  int   `json:"pending_outbox"`
 	MaxConcurrent  int   `json:"max_concurrent"`
+	MaxQueueSize   int   `json:"max_queue_size,omitempty"`
+	QueuePaused    bool  `json:"queue_paused,omitempty"`
+	Shrinking      bool  `json:"shrinking,omitempty"`
+	QueuedTasks    int   `json:"queued_tasks,omitempty"`
+	BacklogTasks   int   `json:"backlog_tasks,omitempty"`
 	LeaderEpoch    int64 `json:"leader_epoch,omitempty"`
 	WriteGateOpen  bool  `json:"write_gate_open"`
 }
@@ -130,15 +135,21 @@ type Engine struct {
 	commandBot Messenger
 	digestBot  Messenger // read-only lane for digests/alerts; falls back to commandBot only when digestBot is nil
 
-	sem                  chan struct{}
+	slotPool             *DynamicSlotPool
 	draining             atomic.Bool
-	activeCount          atomic.Int64
+	queuePaused          atomic.Bool
+	maxQueueSize         atomic.Int64
+	lastConfigMod        atomic.Int64
 	leaderEpoch          atomic.Int64
 	wg                   sync.WaitGroup
 	mu                   sync.Mutex
 	sessionLocks         map[string]*sync.Mutex
 	cwdLocks             map[string]chan struct{}
 	cwdOwners            map[string]string
+	inFlight             map[string]bool
+	inFlightCWD          map[string]string
+	inFlightThread       map[string]string
+	taskHoldingSlot      map[string]bool
 	taskMeta             map[string]*taskRuntimeMeta
 	cancels              map[string]context.CancelFunc
 	pendingQ             map[string]*pendingQuestion
@@ -153,20 +164,31 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 	if maxConc < 1 {
 		maxConc = 3
 	}
-	return &Engine{
-		cfg:          cfg,
-		store:        st,
-		persona:      p,
-		commandBot:   commandBot,
-		digestBot:    digestBot,
-		sem:          make(chan struct{}, maxConc),
-		sessionLocks: map[string]*sync.Mutex{},
-		cwdLocks:     map[string]chan struct{}{},
-		cwdOwners:    map[string]string{},
-		taskMeta:     map[string]*taskRuntimeMeta{},
-		cancels:      map[string]context.CancelFunc{},
-		pendingQ:     map[string]*pendingQuestion{},
+	eng := &Engine{
+		cfg:             cfg,
+		store:           st,
+		persona:         p,
+		commandBot:      commandBot,
+		digestBot:       digestBot,
+		slotPool:        NewDynamicSlotPool(maxConc),
+		sessionLocks:    map[string]*sync.Mutex{},
+		cwdLocks:        map[string]chan struct{}{},
+		cwdOwners:       map[string]string{},
+		inFlight:        map[string]bool{},
+		inFlightCWD:     map[string]string{},
+		inFlightThread:  map[string]string{},
+		taskHoldingSlot: map[string]bool{},
+		taskMeta:        map[string]*taskRuntimeMeta{},
+		cancels:         map[string]context.CancelFunc{},
+		pendingQ:        map[string]*pendingQuestion{},
 	}
+	if st != nil {
+		qc := st.GetQueueControl(maxConc, cfg.EffectiveQueue().MaxQueueSize)
+		eng.slotPool.SetLimit(qc.MaxConcurrent)
+		eng.maxQueueSize.Store(int64(qc.MaxQueueSize))
+		eng.queuePaused.Store(qc.Paused)
+	}
+	return eng
 }
 
 // SetStandaloneRunner attaches the zero-Persona lightweight CLI runner used for standalone mode
@@ -188,12 +210,18 @@ func (e *Engine) Status() RuntimeStatus {
 	e.mu.Lock()
 	pq := len(e.pendingQ)
 	e.mu.Unlock()
+	snap := e.store.GetQueueSnapshot(e.slotPool.Limit(), int(e.maxQueueSize.Load()), 1)
 	return RuntimeStatus{
 		Draining:       e.draining.Load(),
-		ActiveTasks:    int(e.activeCount.Load()),
+		ActiveTasks:    e.slotPool.InUse(),
 		PendingAnswers: pq,
 		PendingOutbox:  e.store.PendingOutboxCount(),
-		MaxConcurrent:  cap(e.sem),
+		MaxConcurrent:  e.slotPool.Limit(),
+		MaxQueueSize:   snap.Control.MaxQueueSize,
+		QueuePaused:    e.queuePaused.Load(),
+		Shrinking:      e.slotPool.IsShrinking(),
+		QueuedTasks:    len(snap.Queued),
+		BacklogTasks:   len(snap.Backlog),
 		LeaderEpoch:    e.leaderEpoch.Load(),
 		WriteGateOpen:  e.store.WriteGateStatus().Open,
 	}
@@ -412,6 +440,7 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 		title = clipTitle("[⚡@fast] " + title)
 		cleanPrompt = prompts.FastDirective + cleanPrompt
 	}
+	qc := e.SyncQueueControl()
 	activeBefore := e.store.ListActiveTasks()
 	queuedBefore := 0
 	for _, t := range activeBefore {
@@ -420,9 +449,13 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 		}
 	}
 	qPos := queuedBefore + 1
-	initStep := fmt.Sprintf("已接单排队（当前槽位 %d/%d，目录 `%s`）", int(e.activeCount.Load()), cap(e.sem), cwdDisplayName(cwd))
-	if int(e.activeCount.Load()) >= cap(e.sem) {
-		initStep = fmt.Sprintf("并发槽位已满（%d/%d），排第 %d 位等待开工", int(e.activeCount.Load()), cap(e.sem), qPos)
+	inUse := e.slotPool.InUse()
+	limit := e.slotPool.Limit()
+	initStep := fmt.Sprintf("已接单排队（当前槽位 %d/%d，目录 `%s`）", inUse, limit, cwdDisplayName(cwd))
+	if qc.Paused {
+		initStep = fmt.Sprintf("队列已暂停派发，已排第 %d 位等待恢复", qPos)
+	} else if inUse >= limit {
+		initStep = fmt.Sprintf("并发槽位已满（%d/%d），排第 %d 位等待开工", inUse, limit, qPos)
 	}
 
 	now := e.now()
@@ -431,9 +464,13 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 		RootMessageID:    rootID,
 		ChatID:           msg.ChatID,
 		Title:            title,
+		Prompt:           cleanPrompt,
 		CWD:              cwd,
 		Role:             roleName,
+		RoleHandle:       roleHandle,
 		ReadOnly:         readOnly,
+		Priority:         "P1",
+		Source:           "lark",
 		CurrentStep:      initStep,
 		QueuePos:         qPos,
 		PersonaMachineID: resumeMid,
@@ -442,13 +479,21 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 		LastActivityAt:   now,
 		CreatedAt:        now,
 	}
-	if err := e.store.UpsertTask(rec); err != nil {
+	created, overflowed, err := e.store.CreateQueuedTask(rec, qc.MaxQueueSize)
+	if err != nil {
 		return "", err
 	}
-	e.registerTaskMeta(rec)
+	rec = created
 
 	if e.commandBot != nil && msg.MessageID != "" {
-		card := cards.ProgressCard(title, "queued", initStep, "", taskID, 0)
+		cardStatus := rec.Status
+		cardStep := rec.CurrentStep
+		cardBody := ""
+		if overflowed {
+			cardStatus = "queued"
+			cardBody = fmt.Sprintf("当前等待队列已达上限（%d 条），已自动存入看板「暂存区（backlog）」，不会丢失。发送 `/queue` 查看队列或调整上限。", qc.MaxQueueSize)
+		}
+		card := cards.ProgressCard(title, cardStatus, cardStep, cardBody, taskID, 0)
 		if cardID, err := e.commandBot.ReplyCard(ctx, msg.MessageID, card, true); err == nil {
 			rec.ProgressCardID = cardID
 			_ = e.store.UpsertTask(rec)
@@ -468,8 +513,9 @@ func (e *Engine) HandleMessage(ctx context.Context, msg InboundMessage) (string,
 		}
 	}
 
-	e.wg.Add(1)
-	go e.runTaskWithRole(rec, cleanPrompt, roleHandle)
+	if !overflowed && !qc.Paused {
+		e.dispatchReadyTasks()
+	}
 	return taskID, nil
 }
 
@@ -495,30 +541,16 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 
 	switch act.Kind {
 	case "stop":
-		e.mu.Lock()
-		cancel := e.cancels[act.TaskID]
-		e.mu.Unlock()
-		if cancel != nil {
-			cancel()
+		e.cancelTaskByID(ctx, act.TaskID, "已由负责人在飞书手动停止")
+		return nil
+
+	case "queue_pause", "queue_resume":
+		paused := act.Kind == "queue_pause"
+		if _, err := e.SetQueuePaused(paused); err != nil {
+			return err
 		}
-		if rec, ok := e.store.GetTask(act.TaskID); ok {
-			interrupted := false
-			// Only interrupt Persona when THIS task is actively running/waiting, never when still queued behind an earlier task sharing the same session.
-			if (rec.Status == "running" || rec.Status == "waiting") && rec.PersonaMachineID != "" && rec.PersonaSessionID != "" {
-				if si, ok := e.persona.(SessionInterrupter); ok {
-					if err := si.InterruptSession(ctx, rec.PersonaMachineID, rec.PersonaSessionID); err == nil {
-						interrupted = true
-					}
-				}
-			}
-			rec.Status = "stopped"
-			if interrupted {
-				rec.LastSummary = "已由负责人在飞书手动停止（已向 Persona 发送中断信号）"
-			} else {
-				rec.LastSummary = "已由负责人在飞书手动停止"
-			}
-			_ = e.store.UpsertTask(rec)
-			e.deliverFinalCard(ctx, rec, rec.LastSummary)
+		if e.commandBot != nil && act.MessageID != "" {
+			_ = e.commandBot.PatchCard(ctx, act.MessageID, e.buildQueueBoardCard())
 		}
 		return nil
 
@@ -659,46 +691,45 @@ func (e *Engine) SendDigest(ctx context.Context, chatID string, card map[string]
 	return bot.SendCard(ctx, chatID, card)
 }
 
-func (e *Engine) runTask(rec store.TaskRecord, prompt string) {
-	e.runTaskWithRole(rec, prompt, "")
-}
-
-func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string) {
+func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
+	// Strict LIFO defer order:
+	//   1. sessionLock.Unlock()
+	//   2. releaseCWD()
+	//   3. finishTaskTracking() (releases slot, clears inFlight/cancels/taskMeta)
+	//   4. dispatchReadyTasks() (immediately promotes next queued task before wg hits 0)
+	//   5. wg.Done()
 	defer e.wg.Done()
-	defer e.unregisterTaskMeta(rec.TaskID)
+	defer func() {
+		if !e.draining.Load() {
+			e.dispatchReadyTasks()
+		}
+	}()
+	defer e.finishTaskTracking(rec.TaskID)
 
-	// Register a cancelable context immediately so clicking Stop cancels tasks even while queued or waiting on a CWD lock.
+	// Re-fetch latest persisted state in case task was edited, deferred, or cancelled right before goroutine start.
+	if latest, ok := e.store.GetTask(rec.TaskID); ok {
+		if latest.Status != "queued" || latest.CancelRequested {
+			return
+		}
+		rec = latest
+	}
+	prompt := rec.Prompt
+	roleHandle := rec.RoleHandle
+
 	waitCtx, waitCancel := context.WithCancel(context.Background())
 	e.mu.Lock()
 	e.cancels[rec.TaskID] = waitCancel
 	e.mu.Unlock()
-	defer func() {
-		waitCancel()
-		e.mu.Lock()
-		delete(e.cancels, rec.TaskID)
-		e.mu.Unlock()
-	}()
+	defer waitCancel()
 
-	// Lock order: cwdLock -> e.sem -> sessionLock (strict total order prevents deadlocks and avoids wasting slots on same-dir waits).
+	// Defense-in-depth CWD write lock (dispatcher already skips busy CWDs to avoid head-of-line blocking).
 	releaseCWD, okCWD := e.acquireCWDLock(waitCtx, &rec)
 	if !okCWD {
 		return
 	}
 	defer releaseCWD()
 
-	// Acquire global concurrency slot (cancelable while queued).
-	select {
-	case e.sem <- struct{}{}:
-	case <-waitCtx.Done():
-		return
-	}
-	e.activeCount.Add(1)
-	defer func() {
-		e.activeCount.Add(-1)
-		<-e.sem
-	}()
-
-	// Acquire per-thread/session serial lock so follow-ups never race the same Persona session
+	// Per-thread/session serial lock so follow-ups never race the same Persona session.
 	lockKey := rec.RootMessageID
 	if lockKey == "" {
 		lockKey = rec.TaskID
@@ -707,9 +738,11 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 	sl.Lock()
 	defer sl.Unlock()
 
-	// If the owner clicked Stop while this task was queued behind an earlier task in the same thread, exit without touching Persona.
-	if latest, ok := e.store.GetTask(rec.TaskID); ok && latest.Status == "stopped" {
+	if latest, ok := e.store.GetTask(rec.TaskID); ok && (latest.Status == "stopped" || latest.Status == "backlog" || latest.CancelRequested) {
 		return
+	}
+	if rec.ChatID == "" {
+		rec.ChatID = e.resolveProgressTargetChat(nil)
 	}
 
 	turnTimeout := time.Duration(e.cfg.TurnTimeoutS) * time.Second
@@ -724,6 +757,8 @@ func (e *Engine) runTaskWithRole(rec store.TaskRecord, prompt, roleHandle string
 
 	rec.Status = "running"
 	rec.QueuePos = 0
+	rec.CancelRequested = false
+	_ = e.store.UpsertTask(rec)
 	execCfg := e.cfg.EffectiveExecution()
 
 	// Automatically move linked pending Yunxiao Req workitems to 「处理中」 when non-readonly implementation begins.
@@ -1244,13 +1279,23 @@ func (e *Engine) askOwner(ctx context.Context, rec store.TaskRecord, title, tpl,
 
 	rec.Status = "waiting"
 	_ = e.store.UpsertTask(rec)
+	// Yield global concurrency slot while awaiting human confirmation (same-CWD write lock remains held).
+	e.suspendTaskSlot(rec.TaskID)
 	e.patchProgress(ctx, rec, "等待你在下方卡片拍板确认", progressBody)
-	if e.commandBot != nil && rec.RootMessageID != "" {
+	if e.commandBot != nil {
 		c := cards.ApprovalCard(title, tpl, qid, prompt, opts)
-		if cardID, err := e.commandBot.ReplyCard(ctx, rec.RootMessageID, c, true); err == nil && cardID != "" {
-			e.mu.Lock()
-			pq.cardMsgID = cardID
-			e.mu.Unlock()
+		if rec.RootMessageID != "" {
+			if cardID, err := e.commandBot.ReplyCard(ctx, rec.RootMessageID, c, true); err == nil && cardID != "" {
+				e.mu.Lock()
+				pq.cardMsgID = cardID
+				e.mu.Unlock()
+			}
+		} else if rec.ChatID != "" {
+			if cardID, err := e.commandBot.SendCard(ctx, rec.ChatID, c); err == nil && cardID != "" {
+				e.mu.Lock()
+				pq.cardMsgID = cardID
+				e.mu.Unlock()
+			}
 		}
 	}
 
@@ -1264,6 +1309,7 @@ func (e *Engine) askOwner(ctx context.Context, rec store.TaskRecord, title, tpl,
 	for {
 		select {
 		case ans := <-ch:
+			e.resumeTaskSlot(rec.TaskID)
 			rec.Status = "running"
 			_ = e.store.UpsertTask(rec)
 			return ans, true, false
@@ -1286,6 +1332,7 @@ func (e *Engine) askOwner(ctx context.Context, rec store.TaskRecord, title, tpl,
 						if e.commandBot != nil && cid != "" {
 							_ = e.commandBot.PatchCard(ctx, cid, cards.AnsweredCard(title+" · 已处理", "已在 Persona 客户端完成确认"))
 						}
+						e.resumeTaskSlot(rec.TaskID)
 						rec.Status = "running"
 						_ = e.store.UpsertTask(rec)
 						return "", false, true

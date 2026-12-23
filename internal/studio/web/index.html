@@ -119,6 +119,44 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
   .app { grid-template-columns: 1fr; }
   .grid-4, .grid-2, .wiz-steps { grid-template-columns: 1fr 1fr; }
 }
+.queue-ctrl { display: grid; grid-template-columns: 1.5fr 1fr auto; gap: 16px; align-items: center; }
+.slot-visual { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 8px 0 10px; }
+.slot-cell { width: 22px; height: 14px; border-radius: 4px; border: 1px solid var(--line); background: var(--surface-2); transition: background 180ms, transform 180ms; }
+.slot-cell.used { background: var(--ok); border-color: var(--ok); }
+.slot-cell.over { background: var(--warn); border-color: var(--warn); }
+.slot-cell.paused { opacity: 0.5; }
+.slider-row { display: flex; align-items: center; gap: 10px; }
+.slider-row input[type="range"] { flex: 1; accent-color: var(--accent); cursor: pointer; }
+.stepper { display: inline-flex; align-items: center; gap: 4px; background: var(--surface-2); padding: 3px; border-radius: 999px; border: 1px solid var(--line); }
+.stepper button { width: 26px; height: 26px; border-radius: 50%; border: none; background: var(--surface); color: var(--ink); font-weight: 800; cursor: pointer; display: grid; place-items: center; }
+.stepper button:hover { background: var(--accent); color: #fff; }
+.stepper .step-val { min-width: 28px; text-align: center; font-family: var(--mono); font-weight: 800; font-size: 13.5px; }
+.preset-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.preset-chip { border: 1px solid var(--line); background: var(--surface-2); color: var(--ink-2); padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+.preset-chip.active { background: var(--accent-soft); color: var(--accent); border-color: rgba(239,91,37,0.4); }
+.kanban-grid { display: grid; grid-template-columns: repeat(5, minmax(210px, 1fr)); gap: 12px; align-items: start; overflow-x: auto; padding-bottom: 6px; }
+.kanban-col { background: var(--surface-2); border: 1px solid var(--line); border-radius: 14px; padding: 10px; min-height: 220px; }
+.kanban-col-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; padding: 2px 4px; font-weight: 700; font-size: 13px; }
+.k-card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 10px 11px; margin-bottom: 8px; box-shadow: 0 1px 2px rgba(0,0,0,0.03); }
+.k-card-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 5px; }
+.k-card-title { font-weight: 700; font-size: 13px; line-height: 1.4; word-break: break-word; }
+.k-card-meta { font-size: 11.5px; color: var(--ink-3); margin-top: 5px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.k-card-step { font-size: 11.5px; color: var(--ink-2); margin-top: 6px; padding: 5px 7px; border-radius: 8px; background: var(--surface-2); word-break: break-word; }
+.k-card-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+.k-btn { border: 1px solid var(--line); background: var(--surface-2); color: var(--ink); border-radius: 8px; padding: 3px 7px; font-size: 11px; font-weight: 600; cursor: pointer; }
+.k-btn:hover { border-color: var(--accent); color: var(--accent); }
+.k-btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
+.k-btn.danger { background: var(--err-soft); color: var(--err); border-color: rgba(220,38,38,0.22); }
+.pri-P0 { background: var(--err-soft); color: var(--err); }
+.pri-P1 { background: var(--accent-soft); color: var(--accent); }
+.pri-P2 { background: var(--surface-2); color: var(--ink-2); }
+@media (max-width: 1120px) {
+  .queue-ctrl { grid-template-columns: 1fr; }
+  .kanban-grid { grid-template-columns: repeat(2, minmax(220px, 1fr)); }
+}
+@media (max-width: 720px) {
+  .kanban-grid { grid-template-columns: 1fr; }
+}
 </style>
 </head>
 <body>
@@ -132,6 +170,7 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
       </div>
     </div>
     <button class="nav-item active" data-pane="dash"><span>总览仪表盘</span><span class="badge" id="nav-svc">-/-</span></button>
+    <button class="nav-item" data-pane="queue"><span>任务队列看板</span><span class="badge" id="nav-queue">0</span></button>
     <button class="nav-item" data-pane="wizard"><span>6 步部署向导</span><span class="badge">6步</span></button>
     <button class="nav-item" data-pane="models"><span>模型路由矩阵</span><span class="badge">9</span></button>
     <button class="nav-item" data-pane="kb"><span>知识库与团队协同</span><span class="badge" id="nav-kb">0</span></button>
@@ -244,6 +283,120 @@ pre.code { background: #141418; color: #e4e4eb; padding: 12px; border-radius: 12
         <table>
           <thead><tr><th>任务</th><th>调度时间</th><th>状态</th><th>最近触发</th></tr></thead>
           <tbody id="sched-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Task Queue & Visual Kanban -->
+    <section id="pane-queue" class="pane">
+      <div class="topbar">
+        <div>
+          <h1>任务队列与并发看板</h1>
+          <p>持久化待执行任务池 · 页面热调并发槽位与队列上限 · 同目录写锁跳过防队头阻塞</p>
+        </div>
+        <div class="actions">
+          <div class="seg" id="q-view-seg">
+            <button class="active" data-qview="board" onclick="setQueueView('board')">看板视图</button>
+            <button data-qview="list" onclick="setQueueView('list')">列表视图</button>
+          </div>
+          <button class="btn" onclick="loadQueue()">↻ 刷新</button>
+          <button class="btn btn-accent" onclick="toggleQueueForm(true)">+ 新建任务</button>
+        </div>
+      </div>
+
+      <!-- Visual Queue Size & Dispatch Controls -->
+      <div class="card" id="queue-ctrl-card">
+        <div class="queue-ctrl">
+          <div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <strong style="font-size:14px">同时执行并发槽位（实时热生效，缩容不强杀）</strong>
+              <span class="pill pill-ok" id="q-status-pill">自动派发运行中</span>
+            </div>
+            <div class="slot-visual" id="q-slot-bar" title="绿色=运行中槽位，琥珀色=缩容收敛中超额槽位，灰色=空闲槽位"></div>
+            <div class="slider-row">
+              <div class="stepper">
+                <button type="button" id="q-conc-dec" title="减少并发">−</button>
+                <span class="step-val" id="q-conc-val">3</span>
+                <button type="button" id="q-conc-inc" title="增加并发">+</button>
+              </div>
+              <input type="range" id="q-conc-slider" min="1" max="16" step="1" value="3">
+              <span class="mono" style="font-size:12px;color:var(--ink-2);min-width:74px" id="q-slot-ratio">0 / 3 占用</span>
+            </div>
+            <div class="preset-chips" id="q-conc-presets">
+              <button type="button" class="preset-chip" data-n="1" onclick="applyQueueConcurrency(1)">1 · 串行省额</button>
+              <button type="button" class="preset-chip" data-n="2" onclick="applyQueueConcurrency(2)">2 · 稳健</button>
+              <button type="button" class="preset-chip" data-n="3" onclick="applyQueueConcurrency(3)">3 · 默认</button>
+              <button type="button" class="preset-chip" data-n="5" onclick="applyQueueConcurrency(5)">5 · 加速</button>
+              <button type="button" class="preset-chip" data-n="8" onclick="applyQueueConcurrency(8)">8 · 高并发</button>
+            </div>
+          </div>
+
+          <div style="border-left:1px solid var(--line);padding-left:14px">
+            <div class="kpi-label" style="margin-bottom:6px">等待队列上限（0 = 不限）</div>
+            <div style="display:flex;gap:6px;align-items:center">
+              <input type="number" id="q-cap-input" min="0" max="200" value="0" style="width:92px">
+              <button type="button" class="btn" id="q-cap-save" onclick="applyQueueCap()">应用上限</button>
+            </div>
+            <div class="kpi-sub" style="margin-top:6px" id="q-cap-hint">满员时新任务自动转入暂存区，绝不静默丢失</div>
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:8px;align-items:flex-end">
+            <button type="button" class="btn btn-danger" id="q-pause-btn" onclick="toggleQueuePaused()">⏸ 暂停自动派发</button>
+            <span class="mono" style="font-size:11.5px;color:var(--ink-3)" id="q-summary-counts">暂存 0 · 排队 0 · 执行 0 · 待拍板 0</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- New / Edit Task Form -->
+      <div class="card" id="queue-form-card" style="display:none">
+        <h3><span id="qf-heading">新建待执行任务</span><button type="button" class="btn" onclick="toggleQueueForm(false)">收起</button></h3>
+        <input type="hidden" id="qf-edit-id" value="">
+        <div class="form-row">
+          <label>任务标题</label>
+          <input type="text" id="qf-title" placeholder="例如：排查换电柜余额对账差异（留空则自动取指令首行）">
+        </div>
+        <div class="form-row">
+          <label>执行指令 / Prompt</label>
+          <textarea id="qf-prompt" placeholder="写明目标、范围和约束（例如：先只读定位根因并给方案，未确认不改线）"></textarea>
+        </div>
+        <div class="form-row">
+          <label>工作区与执行角色</label>
+          <div style="display:grid;grid-template-columns:1fr 1fr 140px;gap:8px">
+            <select id="qf-cwd-select"></select>
+            <select id="qf-role">
+              <option value="main">main · 主脑编排</option>
+              <option value="fast">@fast · 硬只读快手</option>
+              <option value="pm">@pm · 产品梳理</option>
+              <option value="design">@design · 设计原型</option>
+              <option value="dev1">@dev · 研发实现</option>
+              <option value="review1">@review · 只读红队审查</option>
+            </select>
+            <select id="qf-priority">
+              <option value="P0">P0 · 紧急置顶</option>
+              <option value="P1" selected>P1 · 普通</option>
+              <option value="P2">P2 · 低优</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row" id="qf-custom-cwd-row" style="display:none">
+          <label>自定义工作区路径</label>
+          <input type="text" id="qf-custom-cwd" placeholder="输入绝对路径或 ~/...">
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px" id="qf-submit-bar">
+          <button type="button" class="btn" id="qf-btn-backlog" onclick="submitQueueForm('backlog')">先存暂存区（不立即跑）</button>
+          <button type="button" class="btn btn-accent" id="qf-btn-queued" onclick="submitQueueForm('queued')">加入排队队列</button>
+          <button type="button" class="btn btn-accent" id="qf-btn-save" style="display:none" onclick="submitQueueEdit()">保存修改</button>
+        </div>
+      </div>
+
+      <!-- 5-Column Kanban View -->
+      <div id="q-board-wrap" class="kanban-grid"></div>
+
+      <!-- Compact List View -->
+      <div id="q-list-wrap" class="card" style="display:none">
+        <table>
+          <thead><tr><th>优先级 / 状态</th><th>任务与步骤</th><th>工作区 / 角色</th><th>操作</th></tr></thead>
+          <tbody id="q-list-tbody"></tbody>
         </table>
       </div>
     </section>
@@ -658,7 +811,7 @@ document.getElementById('btn-theme').onclick = () => {
 };
 
 const TOKEN = sessionStorage.getItem('studio_token') || '';
-let STATE = { overview: null, env: null, clis: [], kb: [], models: null, cfg: null, wizStep: 1 };
+let STATE = { overview: null, queue: null, queueView: 'board', env: null, clis: [], kb: [], models: null, cfg: null, wizStep: 1 };
 
 async function api(path, opts = {}) {
   const headers = Object.assign({ 'X-Studio-Token': TOKEN }, opts.headers || {});
@@ -691,6 +844,7 @@ document.querySelectorAll('.nav-item').forEach(btn => {
     document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
     btn.classList.add('active');
     document.getElementById('pane-' + btn.dataset.pane).classList.add('active');
+    if (btn.dataset.pane === 'queue') loadQueue();
     if (btn.dataset.pane === 'wizard') renderWizard(STATE.wizStep);
     if (btn.dataset.pane === 'models') loadModels();
     if (btn.dataset.pane === 'kb') loadKB();
@@ -706,6 +860,12 @@ async function loadOverview() {
     STATE.overview = d;
     document.getElementById('ver-label').textContent = d.version;
     document.getElementById('nav-svc').textContent = `${d.services_online}/${d.services_total}`;
+    if (d.queue_summary) {
+      const qs = d.queue_summary;
+      const pending = (qs.queued || 0) + (qs.backlog || 0);
+      const qBadge = document.getElementById('nav-queue');
+      if (qBadge) qBadge.textContent = qs.paused ? `暂停·${pending}` : `${qs.running || 0}/${qs.max_concurrent || 3}·${pending}`;
+    }
     document.getElementById('nav-kb').textContent = d.knowledge_count;
     document.getElementById('nav-cli').textContent = `${d.clis_installed}/${d.clis_total}`;
     document.getElementById('nav-bk').textContent = d.backup_count;
@@ -2495,6 +2655,7 @@ async function loadInbox(force) {
           ['redraft_short', '精简重拟', false],
           ['redraft_alt', '换档重拟', false],
           ['investigate', '转 @fast 查证', false],
+          ['queue_dispatch', '加入任务队列', false],
           ['todo', '建待办', false],
           ['snooze_30m', '30分后提醒', false],
           ['skip', d.IsVipRadar ? '忽略(非我负责)' : '忽略', false],
@@ -2506,10 +2667,17 @@ async function loadInbox(force) {
           b.textContent = label;
           b.onclick = async () => {
             box.querySelectorAll('button').forEach(btn => btn.disabled = true);
-            const body = { key: d.Key, choice };
-            if (choice === 'send_edited') body.text = ta.value;
-            try { toast((await api('/api/inbox', { method: 'POST', body })).status); }
-            catch (e) { toast(e.message); }
+            try {
+              if (choice === 'queue_dispatch') {
+                const res = await api('/api/inbox/dispatch', { method: 'POST', body: { key: d.Key, mode: 'queue' } });
+                toast(res.status || '已加入任务队列');
+                loadQueue();
+              } else {
+                const body = { key: d.Key, choice };
+                if (choice === 'send_edited') body.text = ta.value;
+                toast((await api('/api/inbox', { method: 'POST', body })).status);
+              }
+            } catch (e) { toast(e.message); }
             await loadInbox(true);
           };
           row.append(b);
@@ -2521,8 +2689,352 @@ async function loadInbox(force) {
     document.getElementById('drafts').replaceChildren(...nodes);
   } catch (e) { status.textContent = e.message; }
 }
+// --- Task Queue & Visual Kanban ---
+function setQueueView(v) {
+  STATE.queueView = v === 'list' ? 'list' : 'board';
+  document.querySelectorAll('#q-view-seg button').forEach(b => b.classList.toggle('active', b.dataset.qview === STATE.queueView));
+  document.getElementById('q-board-wrap').style.display = STATE.queueView === 'board' ? 'grid' : 'none';
+  document.getElementById('q-list-wrap').style.display = STATE.queueView === 'list' ? 'block' : 'none';
+  if (STATE.queue) renderQueue(STATE.queue);
+}
+
+function toggleQueueForm(show, editTask) {
+  const card = document.getElementById('queue-form-card');
+  if (!show) {
+    card.style.display = 'none';
+    document.getElementById('qf-edit-id').value = '';
+    return;
+  }
+  populateQueueWorkspaces();
+  const isEdit = !!editTask;
+  document.getElementById('qf-heading').textContent = isEdit ? `编辑任务 · ${editTask.task_id}` : '新建待执行任务';
+  document.getElementById('qf-edit-id').value = isEdit ? editTask.task_id : '';
+  document.getElementById('qf-title').value = isEdit ? (editTask.title || '') : '';
+  document.getElementById('qf-prompt').value = isEdit ? (editTask.prompt || '') : '';
+  document.getElementById('qf-role').value = isEdit ? (editTask.role || 'main') : 'main';
+  document.getElementById('qf-priority').value = isEdit ? (editTask.priority || 'P1') : 'P1';
+  const sel = document.getElementById('qf-cwd-select');
+  if (isEdit && editTask.cwd) {
+    let matched = false;
+    for (const opt of sel.options) {
+      if (opt.value === editTask.cwd) { sel.value = opt.value; matched = true; break; }
+    }
+    if (!matched) {
+      sel.value = '__custom__';
+      document.getElementById('qf-custom-cwd-row').style.display = 'grid';
+      document.getElementById('qf-custom-cwd').value = editTask.cwd;
+    } else {
+      document.getElementById('qf-custom-cwd-row').style.display = 'none';
+    }
+  } else {
+    document.getElementById('qf-custom-cwd-row').style.display = 'none';
+  }
+  document.getElementById('qf-btn-backlog').style.display = isEdit ? 'none' : 'inline-flex';
+  document.getElementById('qf-btn-queued').style.display = isEdit ? 'none' : 'inline-flex';
+  document.getElementById('qf-btn-save').style.display = isEdit ? 'inline-flex' : 'none';
+  card.style.display = 'block';
+  document.getElementById('qf-title').focus();
+}
+
+function populateQueueWorkspaces() {
+  const sel = document.getElementById('qf-cwd-select');
+  if (!sel) return;
+  const q = STATE.queue || {};
+  const ws = q.workspaces || {};
+  const def = q.default_cwd || '';
+  const curVal = sel.value;
+  const opts = [];
+  if (def) opts.push(`<option value="${esc(def)}">默认工作区 (${esc(shortDir(def))})</option>`);
+  for (const [k, v] of Object.entries(ws)) {
+    if (!v || v === def) continue;
+    opts.push(`<option value="${esc(v)}">@${esc(k)} (${esc(shortDir(v))})</option>`);
+  }
+  opts.push('<option value="__custom__">自定义路径…</option>');
+  sel.innerHTML = opts.join('');
+  if (curVal && Array.from(sel.options).some(o => o.value === curVal)) sel.value = curVal;
+  sel.onchange = () => {
+    document.getElementById('qf-custom-cwd-row').style.display = sel.value === '__custom__' ? 'grid' : 'none';
+  };
+}
+
+function shortDir(p) {
+  if (!p) return '-';
+  const clean = String(p).replace(/\/+$/, '');
+  const parts = clean.split(/[\\/]/);
+  return parts[parts.length - 1] || clean;
+}
+
+function readFormCWD() {
+  const sel = document.getElementById('qf-cwd-select');
+  if (sel.value === '__custom__') return document.getElementById('qf-custom-cwd').value.trim();
+  return sel.value;
+}
+
+async function submitQueueForm(target) {
+  const title = document.getElementById('qf-title').value.trim();
+  const prompt = document.getElementById('qf-prompt').value.trim();
+  if (!title && !prompt) { toast('请至少填写任务标题或执行指令'); return; }
+  try {
+    const res = await api('/api/queue/tasks', {
+      method: 'POST',
+      body: {
+        title,
+        prompt,
+        cwd: readFormCWD(),
+        role: document.getElementById('qf-role').value,
+        priority: document.getElementById('qf-priority').value,
+        target,
+        source: 'studio',
+      },
+    });
+    STATE.queue = res;
+    renderQueue(res);
+    toggleQueueForm(false);
+    toast(res.message || '任务已创建');
+    loadOverview();
+  } catch (e) { toast(e.message); }
+}
+
+async function submitQueueEdit() {
+  const taskID = document.getElementById('qf-edit-id').value;
+  if (!taskID) return;
+  try {
+    const res = await api('/api/queue/tasks/action', {
+      method: 'POST',
+      body: {
+        task_id: taskID,
+        action: 'edit',
+        title: document.getElementById('qf-title').value.trim(),
+        prompt: document.getElementById('qf-prompt').value.trim(),
+        cwd: readFormCWD(),
+        role: document.getElementById('qf-role').value,
+        priority: document.getElementById('qf-priority').value,
+      },
+    });
+    STATE.queue = res;
+    renderQueue(res);
+    toggleQueueForm(false);
+    toast(res.message || '任务已更新');
+  } catch (e) { toast(e.message); }
+}
+
+async function applyQueueConcurrency(n) {
+  n = Math.max(1, Math.min(16, parseInt(n, 10) || 1));
+  document.getElementById('q-conc-slider').value = n;
+  document.getElementById('q-conc-val').textContent = String(n);
+  try {
+    const res = await api('/api/queue/settings', { method: 'POST', body: { max_concurrent: n } });
+    STATE.queue = res;
+    renderQueue(res);
+    toast(res.message || `并发槽位已调整为 ${n}`);
+    loadOverview();
+  } catch (e) { toast(e.message); loadQueue(); }
+}
+
+async function applyQueueCap() {
+  const v = Math.max(0, Math.min(200, parseInt(document.getElementById('q-cap-input').value, 10) || 0));
+  try {
+    const res = await api('/api/queue/settings', { method: 'POST', body: { max_queue_size: v } });
+    STATE.queue = res;
+    renderQueue(res);
+    toast(res.message || '等待队列上限已更新');
+  } catch (e) { toast(e.message); loadQueue(); }
+}
+
+async function toggleQueuePaused() {
+  const cur = !!(STATE.queue && STATE.queue.control && STATE.queue.control.paused);
+  try {
+    const res = await api('/api/queue/settings', { method: 'POST', body: { paused: !cur } });
+    STATE.queue = res;
+    renderQueue(res);
+    toast(res.message || (!cur ? '已暂停队列派发' : '已恢复队列派发'));
+    loadOverview();
+  } catch (e) { toast(e.message); }
+}
+
+async function queueTaskAction(taskID, action, extra = {}) {
+  if (action === 'delete' && !confirm('确定从看板永久删除该任务？')) return;
+  if ((action === 'stop' || action === 'cancel') && extra.running && !confirm('确定停止该正在执行的任务？')) return;
+  try {
+    const res = await api('/api/queue/tasks/action', {
+      method: 'POST',
+      body: Object.assign({ task_id: taskID, action }, extra),
+    });
+    STATE.queue = res;
+    renderQueue(res);
+    toast(res.message || '操作已完成');
+    loadOverview();
+  } catch (e) { toast(e.message); }
+}
+
+function findQueueTask(taskID) {
+  const q = STATE.queue || {};
+  for (const k of ['backlog', 'queued', 'running', 'waiting', 'finished']) {
+    const hit = (q[k] || []).find(t => t.task_id === taskID);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function editQueueTaskByID(taskID) {
+  const t = findQueueTask(taskID);
+  if (t) toggleQueueForm(true, t);
+}
+
+function renderTaskCard(t, colKey) {
+  const pri = t.priority || 'P1';
+  const step = t.current_step || t.last_summary || '';
+  const btns = [];
+  if (colKey === 'backlog') {
+    btns.push(`<button class="k-btn primary" onclick="queueTaskAction('${esc(t.task_id)}','enqueue')">▶ 入队</button>`);
+    btns.push(`<button class="k-btn" onclick="queueTaskAction('${esc(t.task_id)}','move_top')">置顶</button>`);
+    btns.push(`<button class="k-btn" onclick="queueTaskAction('${esc(t.task_id)}','move_up')">↑</button>`);
+    btns.push(`<button class="k-btn" onclick="queueTaskAction('${esc(t.task_id)}','move_down')">↓</button>`);
+    btns.push(`<button class="k-btn" onclick="editQueueTaskByID('${esc(t.task_id)}')">编辑</button>`);
+    btns.push(`<button class="k-btn danger" onclick="queueTaskAction('${esc(t.task_id)}','delete')">删</button>`);
+  } else if (colKey === 'queued') {
+    btns.push(`<button class="k-btn" onclick="queueTaskAction('${esc(t.task_id)}','move_top')">置顶</button>`);
+    btns.push(`<button class="k-btn" onclick="queueTaskAction('${esc(t.task_id)}','move_up')">↑</button>`);
+    btns.push(`<button class="k-btn" onclick="queueTaskAction('${esc(t.task_id)}','move_down')">↓</button>`);
+    btns.push(`<button class="k-btn" onclick="queueTaskAction('${esc(t.task_id)}','defer')">放暂存</button>`);
+    btns.push(`<button class="k-btn" onclick="editQueueTaskByID('${esc(t.task_id)}')">编辑</button>`);
+    btns.push(`<button class="k-btn danger" onclick="queueTaskAction('${esc(t.task_id)}','cancel')">取消</button>`);
+  } else if (colKey === 'running' || colKey === 'waiting') {
+    btns.push(`<button class="k-btn danger" onclick="queueTaskAction('${esc(t.task_id)}','stop',{running:true})">${t.cancel_requested ? '停止中…' : '停止'}</button>`);
+  } else {
+    btns.push(`<button class="k-btn primary" onclick="queueTaskAction('${esc(t.task_id)}','retry')">↻ 重试入队</button>`);
+    btns.push(`<button class="k-btn danger" onclick="queueTaskAction('${esc(t.task_id)}','delete')">删</button>`);
+  }
+  const posTag = colKey === 'queued' && t.queue_pos ? `<span class="mono" style="font-size:11px;color:var(--ink-3)">#${t.queue_pos}</span>` : '';
+  const stTag = colKey === 'finished' ? `<span class="pill ${t.status==='done'?'pill-ok':'pill-err'}">${esc(t.status)}</span>` : '';
+  return `<div class="k-card">
+    <div class="k-card-top">
+      <div><span class="pill pri-${esc(pri)}">${esc(pri)}</span> ${posTag} ${stTag}</div>
+      <span class="mono" style="font-size:10.5px;color:var(--ink-3)">${esc(t.role || 'main')}</span>
+    </div>
+    <div class="k-card-title">${esc(t.title || t.task_id)}</div>
+    <div class="k-card-meta">
+      <span class="mono">${esc(shortDir(t.cwd))}</span>
+      ${t.source ? `<span>· ${esc(t.source)}</span>` : ''}
+      ${t.engine_used ? `<span>· ${esc(t.engine_used)}</span>` : ''}
+    </div>
+    ${step ? `<div class="k-card-step">${esc(step.slice(0, 120))}</div>` : ''}
+    <div class="k-card-actions">${btns.join('')}</div>
+  </div>`;
+}
+
+function renderQueue(d) {
+  if (!d || !d.control) return;
+  const ctrl = d.control;
+  const maxConc = ctrl.max_concurrent || 3;
+  const activeSlots = d.active_slots || 0;
+  const shrinking = !!d.shrinking;
+  const paused = !!ctrl.paused;
+
+  const slider = document.getElementById('q-conc-slider');
+  if (slider && document.activeElement !== slider) slider.value = maxConc;
+  document.getElementById('q-conc-val').textContent = String(maxConc);
+  document.getElementById('q-slot-ratio').textContent = `${activeSlots} / ${maxConc} 占用`;
+  const capInput = document.getElementById('q-cap-input');
+  if (capInput && document.activeElement !== capInput) capInput.value = ctrl.max_queue_size || 0;
+  document.getElementById('q-cap-hint').textContent = ctrl.max_queue_size > 0
+    ? `当前排队 ${(d.queued||[]).length} / ${ctrl.max_queue_size} 条，满员自动转入暂存区`
+    : '当前不限排队条数，可随时设上限防止堆积';
+
+  const stPill = document.getElementById('q-status-pill');
+  if (paused) {
+    stPill.textContent = '已暂停派发（在途照常收尾）';
+    stPill.className = 'pill pill-warn';
+  } else if (shrinking) {
+    stPill.textContent = `缩容收敛中（当前 ${activeSlots} / 目标 ${maxConc}）`;
+    stPill.className = 'pill pill-warn';
+  } else {
+    stPill.textContent = '自动派发运行中';
+    stPill.className = 'pill pill-ok';
+  }
+  const pBtn = document.getElementById('q-pause-btn');
+  pBtn.textContent = paused ? '▶ 恢复自动派发' : '⏸ 暂停自动派发';
+  pBtn.className = paused ? 'btn btn-accent' : 'btn btn-danger';
+
+  const totalCells = Math.max(maxConc, activeSlots);
+  const cells = [];
+  for (let i = 0; i < totalCells; i++) {
+    let cls = 'slot-cell';
+    if (i < activeSlots) cls += (i >= maxConc ? ' over' : ' used');
+    if (paused) cls += ' paused';
+    cells.push(`<span class="${cls}" title="槽位 #${i + 1}"></span>`);
+  }
+  document.getElementById('q-slot-bar').innerHTML = cells.join('');
+  document.querySelectorAll('#q-conc-presets .preset-chip').forEach(ch => {
+    ch.classList.toggle('active', parseInt(ch.dataset.n, 10) === maxConc);
+  });
+
+  const c = d.counts || {};
+  document.getElementById('q-summary-counts').textContent =
+    `暂存 ${c.backlog||0} · 排队 ${c.queued||0} · 执行 ${c.running||0} · 待拍板 ${c.waiting||0}`;
+  const navQ = document.getElementById('nav-queue');
+  if (navQ) {
+    const pend = (c.queued || 0) + (c.backlog || 0);
+    navQ.textContent = paused ? `暂停·${pend}` : `${activeSlots}/${maxConc}·${pend}`;
+  }
+
+  const cols = [
+    { key: 'backlog', title: '暂存待入队', pill: 'pill-accent', items: d.backlog || [] },
+    { key: 'queued', title: '排队待执行', pill: 'pill-warn', items: d.queued || [] },
+    { key: 'running', title: '执行中', pill: 'pill-ok', items: d.running || [] },
+    { key: 'waiting', title: '等待拍板', pill: 'pill-warn', items: d.waiting || [] },
+    { key: 'finished', title: '已完成与异常', pill: 'pill-ok', items: (d.finished || []).slice(0, 20) },
+  ];
+  document.getElementById('q-board-wrap').innerHTML = cols.map(col => `
+    <div class="kanban-col">
+      <div class="kanban-col-head">
+        <span>${col.title}</span>
+        <span class="pill ${col.pill}">${col.items.length}</span>
+      </div>
+      ${col.items.length ? col.items.map(t => renderTaskCard(t, col.key)).join('') : '<div style="font-size:12px;color:var(--ink-3);text-align:center;padding:24px 6px">暂无任务</div>'}
+    </div>
+  `).join('');
+
+  const allRows = [];
+  for (const col of cols) {
+    for (const t of col.items) {
+      allRows.push({ col, t });
+    }
+  }
+  document.getElementById('q-list-tbody').innerHTML = allRows.length ? allRows.map(({ col, t }) => `
+    <tr>
+      <td><span class="pill pri-${esc(t.priority||'P1')}">${esc(t.priority||'P1')}</span> <span class="pill ${col.pill}">${esc(col.title)}</span></td>
+      <td><strong>${esc(t.title || t.task_id)}</strong><div style="font-size:11.5px;color:var(--ink-2)">${esc((t.current_step || t.last_summary || '').slice(0, 100))}</div></td>
+      <td class="mono" style="font-size:11.5px">${esc(shortDir(t.cwd))} · ${esc(t.role || 'main')}</td>
+      <td>${col.key === 'backlog' ? `<button class="k-btn primary" onclick="queueTaskAction('${esc(t.task_id)}','enqueue')">入队</button> ` : ''}${col.key === 'queued' ? `<button class="k-btn" onclick="queueTaskAction('${esc(t.task_id)}','move_top')">置顶</button> <button class="k-btn" onclick="queueTaskAction('${esc(t.task_id)}','defer')">暂存</button> ` : ''}${(col.key === 'running' || col.key === 'waiting') ? `<button class="k-btn danger" onclick="queueTaskAction('${esc(t.task_id)}','stop',{running:true})">停止</button>` : (col.key === 'finished' ? `<button class="k-btn primary" onclick="queueTaskAction('${esc(t.task_id)}','retry')">重试</button>` : `<button class="k-btn danger" onclick="queueTaskAction('${esc(t.task_id)}','cancel')">取消</button>`)}</td>
+    </tr>
+  `).join('') : '<tr><td colspan="4" style="color:var(--ink-3)">暂无任务，点击右上角「+ 新建任务」开始排期</td></tr>';
+}
+
+async function loadQueue() {
+  try {
+    const d = await api('/api/queue');
+    STATE.queue = d;
+    renderQueue(d);
+  } catch (e) { toast(e.message); }
+}
+
+(function bindQueueControls() {
+  const slider = document.getElementById('q-conc-slider');
+  const valEl = document.getElementById('q-conc-val');
+  if (slider) {
+    slider.oninput = () => { valEl.textContent = slider.value; };
+    slider.onchange = () => { applyQueueConcurrency(slider.value); };
+  }
+  const dec = document.getElementById('q-conc-dec');
+  const inc = document.getElementById('q-conc-inc');
+  if (dec) dec.onclick = () => applyQueueConcurrency((parseInt(slider.value, 10) || 1) - 1);
+  if (inc) inc.onclick = () => applyQueueConcurrency((parseInt(slider.value, 10) || 1) + 1);
+})();
+
 loadInbox(true);
 loadOverview();
+loadQueue();
 
 // Authenticated SSE live push stream (token sent in header, never in URL).
 let sseAbort = null;
@@ -2553,7 +3065,10 @@ async function startSSE() {
         if (!dataLine) continue;
         try {
           const ev = JSON.parse(dataLine.slice(5).trim());
-          if (ev.overview) loadOverview();
+          if (ev.overview) {
+            loadOverview();
+            if (document.getElementById('pane-queue')?.classList.contains('active')) loadQueue();
+          }
           if (ev.inbox) loadInbox(false);
           if (ev.logs && document.getElementById('pane-ops')?.classList.contains('active')) loadLogs();
         } catch (_) {}
