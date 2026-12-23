@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
-	"github.com/xiao1icheng/persona-lark-studio/internal/store"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/store"
 )
 
 var (

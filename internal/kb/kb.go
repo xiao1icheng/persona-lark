@@ -7,8 +7,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/lark"
 )
 
 // ValidRoles enumerates supported role authorization tags.

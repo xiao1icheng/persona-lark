@@ -14,9 +14,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
 )
 
 // Snapshot describes one logical backup artifact on disk.

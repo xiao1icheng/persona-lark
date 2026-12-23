@@ -13,16 +13,16 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/kb"
-	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
-	"github.com/xiao1icheng/persona-lark-studio/internal/models"
-	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
-	"github.com/xiao1icheng/persona-lark-studio/internal/prompts"
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
-	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
-	"github.com/xiao1icheng/persona-lark-studio/internal/store"
+	"github.com/xiao1icheng/persona-lark/internal/cards"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/kb"
+	"github.com/xiao1icheng/persona-lark/internal/lark"
+	"github.com/xiao1icheng/persona-lark/internal/models"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"github.com/xiao1icheng/persona-lark/internal/prompts"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/standalone"
+	"github.com/xiao1icheng/persona-lark/internal/store"
 )
 
 // MediaDownloader is optionally implemented by commandBot (*lark.CLIClient) to download
@@ -591,7 +591,7 @@ func (e *Engine) HandleMessageBatch(ctx context.Context, msgs []InboundMessage) 
 	if _, _, isSteerCmd := parseSteerCommand(text); isSteerCmd {
 		return e.handleExplicitSteer(ctx, first, replyTargetMsgID, hasThreadTarget, threadTarget, text, rawUserText)
 	}
-	_, _, isRoleCmd := parseRoleCommand(text)
+	_, _, isRoleCmd := e.parseRoleCommand(text)
 	if hasThreadTarget && !resetPending && !isRoleCmd &&
 		(threadTarget.Status == "running" || threadTarget.Status == "waiting") &&
 		!e.hasPendingQuestionForTask(threadTarget.TaskID) &&
@@ -608,7 +608,7 @@ func (e *Engine) HandleMessageBatch(ctx context.Context, msgs []InboundMessage) 
 		}
 	}
 
-	roleSpec, roleRest, hasRole := parseRoleCommand(text)
+	roleSpec, roleRest, hasRole := e.parseRoleCommand(text)
 	titleSrc := rawUserText
 	if hasRole {
 		if roleRest == "" {
@@ -619,7 +619,7 @@ func (e *Engine) HandleMessageBatch(ctx context.Context, msgs []InboundMessage) 
 			return "", nil
 		}
 		text = roleRest
-		if _, rawRest, ok := parseRoleCommand(rawUserText); ok {
+		if _, rawRest, ok := e.parseRoleCommand(rawUserText); ok {
 			titleSrc = rawRest
 		}
 	}
@@ -652,7 +652,7 @@ func (e *Engine) HandleMessageBatch(ctx context.Context, msgs []InboundMessage) 
 	readOnly := false
 	if hasRole {
 		roleName = roleSpec.handle
-		readOnly = roleSpec.handle == "fast" || roleSpec.handle == "review1"
+		readOnly = roleSpec.readOnly || roleSpec.handle == "fast" || roleSpec.handle == "review1"
 	} else if resumeSid == "" && !hasAnyExtra && len(valid) == 1 && ShouldAutoRouteFast(cleanPrompt) {
 		roleName = "fast"
 		roleHandle = "fast"

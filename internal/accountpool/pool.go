@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
-	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/secrets"
 )
 
 // AllProviders lists the four supported multi-account model providers in canonical order.

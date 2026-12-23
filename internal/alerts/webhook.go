@@ -7,11 +7,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/bridge"
-	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
-	"github.com/xiao1icheng/persona-lark-studio/internal/store"
+	"github.com/xiao1icheng/persona-lark/internal/bridge"
+	"github.com/xiao1icheng/persona-lark/internal/cards"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/store"
 )
 
 // UrgentMessenger is an optional extension implemented by *lark.CLIClient for P0/P1 Lark urgent DING.

@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/lark"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
 )
 
 // LocalTodo stores a fallback personal todo item when Lark Task OAuth scope is unavailable.

@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
 )
 
 // CLIProfileInfo describes one local lark-cli profile from `lark-cli profile list`.

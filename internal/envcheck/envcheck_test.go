@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/config"
 )
 
 func TestEnvCheckStandalonePersonaOptionalAndSupportedNative(t *testing.T) {

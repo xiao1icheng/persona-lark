@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/localkb"
+	"github.com/xiao1icheng/persona-lark/internal/localkb"
 )
 
 type stubFetcher struct {

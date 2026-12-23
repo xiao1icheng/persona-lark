@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/config"
 )
 
 const (
@@ -372,10 +372,7 @@ func Uninstall(ctx context.Context) error {
 		_ = exec.CommandContext(ctx, "schtasks", "/Delete", "/TN", WinBridgeTask, "/F").Run()
 		_ = exec.CommandContext(ctx, "schtasks", "/End", "/TN", WinStudioTask).Run()
 		_ = exec.CommandContext(ctx, "schtasks", "/Delete", "/TN", WinStudioTask, "/F").Run()
-		studioHome := strings.TrimSpace(os.Getenv("PERSONA_LARK_STUDIO_HOME"))
-		if studioHome == "" {
-			studioHome = filepath.Join(home, ".persona-lark-studio")
-		}
+		studioHome := config.DefaultHome()
 		_ = Stop(ctx, studioHome)
 		_ = os.Remove(filepath.Join(studioHome, "start-bridge.vbs"))
 		_ = os.Remove(filepath.Join(studioHome, "start-bridge.cmd"))

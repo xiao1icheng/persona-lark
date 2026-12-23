@@ -13,10 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/accountpool"
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
-	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
+	"github.com/xiao1icheng/persona-lark/internal/accountpool"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/secrets"
 )
 
 const agyReadOnlySettings = `{"permissions":{"deny":["write_file(*)","command(*)","execute_url(*)"]}}`
@@ -287,6 +287,9 @@ func defaultExecCLI(ctx context.Context, provider string, acc accountpool.Accoun
 		}
 		sandbox := "workspace-write"
 		args := []string{"exec", "--ephemeral", "--skip-git-repo-check", "--color", "never"}
+		if strings.TrimSpace(acc.Model) != "" && !strings.HasPrefix(strings.TrimSpace(acc.Model), "-") {
+			args = append(args, "-m", strings.TrimSpace(acc.Model))
+		}
 		if req.ReadOnly {
 			sandbox = "read-only"
 			args = append(args, "-c", `web_search="disabled"`)
@@ -297,6 +300,16 @@ func defaultExecCLI(ctx context.Context, provider string, acc accountpool.Accoun
 		env := append([]string{}, os.Environ()...)
 		if strings.TrimSpace(acc.Home) != "" {
 			env = accountpool.ReplaceEnv(env, "CODEX_HOME", strings.TrimSpace(acc.Home))
+		}
+		if strings.TrimSpace(acc.BaseURL) != "" {
+			env = accountpool.ReplaceEnv(env, "OPENAI_BASE_URL", strings.TrimSpace(acc.BaseURL))
+		}
+		if strings.TrimSpace(acc.SecretKey) != "" {
+			apiKey, err := accountpool.ResolveVaultSecret(acc, vault)
+			if err != nil {
+				return "", err
+			}
+			env = accountpool.ReplaceEnv(env, "OPENAI_API_KEY", apiKey)
 		}
 		cmd.Env = env
 

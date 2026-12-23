@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
-	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
-	"github.com/xiao1icheng/persona-lark-studio/internal/store"
+	"github.com/xiao1icheng/persona-lark/internal/cards"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"github.com/xiao1icheng/persona-lark/internal/store"
 )
 
 // ReactionMessenger is an optional Messenger capability implemented by *lark.CLIClient

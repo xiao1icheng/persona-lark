@@ -1,8 +1,13 @@
-# 飞书协同 · Persona Lark
+# Persona Lark（飞书协同）
 
-> **Persona 原生飞书协同扩展 & 本地纯 Go AI 协作中枢**（GitHub: [`xiao1icheng/persona-lark`](https://github.com/xiao1icheng/persona-lark) · 官网: [xiao1icheng.github.io/persona-lark](https://xiao1icheng.github.io/persona-lark/)）—— 原生嵌入 Persona Hub（Web / 手机 App）侧边栏，一站式搞定**老板全群需求不满雷达、个人私聊/群 `@我` 智能拟稿、四模型多账号自动切号池、双 Bot 读写分轨与团队知识库**；同时支持零 Persona 依赖的 30 MB 独立轻量模式（macOS / Linux / Windows · MIT 开源）。
+> **Persona 原生飞书协同扩展 & 本地纯 Go AI 协作中枢**（GitHub: [`xiao1icheng/persona-lark`](https://github.com/xiao1icheng/persona-lark) · 官网: [xiao1icheng.github.io/persona-lark](https://xiao1icheng.github.io/persona-lark/)）—— 一键安装即自动探测 Persona 动态端口并装好侧边栏扩展，提供 **Lark 客户端左侧栏 AppLink**、**开放式自定义 Agent 工作角色（支持一键 +1 扩容、专项模板与 Persona 双向同步）**、**Windows/macOS/Linux AI 模型与加密 API Key 配置向导**、老板全群需求不满雷达、个人私聊/群 `@我` 智能拟稿与四模型多账号池；同时支持零 Persona 依赖的 30 MB 独立轻量模式（macOS / Linux / Windows · MIT 开源）。
 
 ## 核心特性
+
+- **开放式自定义 Agent 工作角色 + 动态端口防冲突 + 全平台 4 步上手（v2.5.0）**：
+  - **自定义 Agent 工作角色团队**：不再锁死在「4 技术 + 1 产品 + 1 设计 + 2 审核 + 1 快手」。在 Persona 侧边栏「多模型与工作角色 → 工作角色团队」或桌面管家里，支持**一键 `+1` 按工种扩容**（如秒加 `@dev5/@dev6` 并自动交替异构配模）、**4 套专项开箱模板**（`@qa` / `@dba` / `@ops` / `@doc`）、**团队规模预设**（极简 2 人 / 标准 9 人 / 高配 13 人）及完全自定义增删改启停；有 Persona 时通过 `PUT /api/v1/model-roles` 自动双向同步（继承同组降级链），飞书直接发 `/dev5` 或 `/qa` 即可派活，任务队列下拉动态同步，Windows 独立模式同样按角色首选模型与只读边界执行。
+  - **动态端口彻底防冲突**：不再写死 `18660` 或 `18770`——Persona Hub 地址优先从 `~/.persona/hub.json` 的真实 `listen` 端口动态解析与探测；本地 API 后台若 `18770` 被占用自动顺延至空闲回环端口并写入 `studio-runtime.json`，全端无感直连。
+  - **安装包内嵌侧边栏扩展 + Lark 左侧栏一键直达 + 模型引导**：macOS / Linux 安装包直接内嵌预编译 `extensions/lark-studio`，安装与首次启动自动注册启用并弹出线性新手引导直达动态 Persona 控制台与 Lark/飞书客户端左侧主导航栏（AppLink）；Windows 安装向导与 3 页签控制面板新增完整 **「1. AI 模型与工作角色」** 配置（首选模型、DPAPI 加密 API Key、Codex/Claude CLI 快捷登录与角色扩容），数据目录统一升级为 `~/.persona-lark`（老用户自动平滑沿用 `~/.persona-lark-studio`，零数据丢失）。
 
 - **并行任务中途精准纠偏（免排队止损 · 开箱内置铁律 · v2.4.5）**：
   - 同时推进任意多个并行任务或 WorkAgent（不限数量与命名）时，中途发出新想法或方向改动，无需等在途任务烧完 token 才返工：
@@ -56,22 +61,28 @@
 
 ## 快速开始
 
-### 方式一：Persona 用户（推荐 · 零终端 3 步上手）
+### 方式一：Persona 用户（推荐 · 安装包自动装好侧边栏 + 零终端上手）
 
-1. 在 Persona 安装并启用 `飞书协同` 扩展（`extensions/lark-studio`），并将编译好的 `persona-lark-studio` 放到 `~/.persona-lark-studio/` 或 `PATH`。
-2. 在 Persona 侧边栏打开 **「飞书协同 → 飞书桥接与知识库」**，若本地后台尚未启动，直接点 **「一键启动本地后台」** 自动拉起连接。
-3. 按页面顶部自动展开的 **3 步引导** 依次完成：环境自检 → 填 1 个指挥 Bot App ID / Secret（日报 Bot 可先留空）→ 点「一键注册开机后台服务」并「发送飞书验证卡」即全部打通。
+1. 下载对应平台安装包（macOS `.dmg` / Linux `.tar.gz` 已内嵌预编译「飞书协同」扩展），安装并打开 **Persona Lark**；程序会自动探测本机 Persona 动态端口、自动注册并启用侧边栏扩展，并弹出首次引导直达 Persona 控制台或 Lark 客户端左侧主导航栏。
+2. 在 Persona 侧边栏打开 **「飞书协同 → 飞书桥接与知识库」** 完成机器人绑定，并在 **「多模型与工作角色」** 配置模型账号与自由增删/扩容自定义 Agent 工作角色。
 
-### 方式二：无 Persona / 命令行用户（零网页 · 3 步交互向导）
+### 方式二：Windows / 命令行用户（4 步交互向导 · 含 AI 模型配置）
 
 ```bash
 # 编译单二进制（纯 Go 标准库，零外部依赖）
-go build -o dist/persona-lark ./cmd/persona-lark-studio
+go build -o dist/persona-lark ./cmd/persona-lark
 
-# 运行 3 步交互式初始化向导（环境检测 + 绑定机器人 + 注册后台服务 + 发测试卡）
+# 运行 4 步交互式初始化向导（环境与模型自检 + AI 模型与角色配置 + 绑定机器人 + 后台服务与侧边栏）
 ./dist/persona-lark init
 
-# 启动本地后台 API 服务（仅监听 127.0.0.1，供 Persona 侧边栏扩展连接）
+# 单独配置 AI 模型、加密 API Key、团队规模预设或一键 +1 扩容工作角色
+./dist/persona-lark setup-model --status
+./dist/persona-lark setup-model --primary-provider claude --scale-role dev --add-template qa
+
+# 动态探测 Persona 真实端口、自动安装/修复侧边栏扩展并输出 Lark 客户端左侧栏 AppLink
+./dist/persona-lark setup-sidebar
+
+# 启动本地后台 API 服务（127.0.0.1，端口被占用自动顺延）
 ./dist/persona-lark studio
 
 # 运行 8 项端到端健康体检
@@ -94,7 +105,7 @@ go build -o dist/persona-lark ./cmd/persona-lark-studio
 ./dist/persona-lark leak-check
 ```
 
-Windows 用户解压 Release 压缩包后，直接双击 `Install-Wizard.bat` 启动原生中文图形安装向导（免管理员 UAC，支持一键注册无黑窗开机后台服务）。
+Windows 用户解压 Release 压缩包后，直接双击 `Install-Wizard.bat` 启动原生中文图形安装向导（免管理员 UAC，可直接选择首选 AI 模型与工作角色规模预设，装完自动弹出 3 页签桌面控制面板完成 API Key / 机器人 / 侧边栏接入）。
 
 ## 打包发行
 

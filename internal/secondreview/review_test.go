@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/accountpool"
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/accountpool"
+	"github.com/xiao1icheng/persona-lark/internal/config"
 )
 
 func initTempGitRepo(t *testing.T) string {

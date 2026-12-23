@@ -20,11 +20,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/kb"
-	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
-	"github.com/xiao1icheng/persona-lark-studio/internal/localkb"
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/kb"
+	"github.com/xiao1icheng/persona-lark/internal/lark"
+	"github.com/xiao1icheng/persona-lark/internal/localkb"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
 )
 
 const (

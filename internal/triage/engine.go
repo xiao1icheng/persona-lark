@@ -9,14 +9,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/bridge"
-	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/kb"
-	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
-	"github.com/xiao1icheng/persona-lark-studio/internal/prompts"
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
-	"github.com/xiao1icheng/persona-lark-studio/internal/store"
+	"github.com/xiao1icheng/persona-lark/internal/bridge"
+	"github.com/xiao1icheng/persona-lark/internal/cards"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/kb"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"github.com/xiao1icheng/persona-lark/internal/prompts"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/store"
 )
 
 // RawInboxItem represents an unread message, doc comment, or alert gathered before verification.

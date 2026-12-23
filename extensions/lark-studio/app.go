@@ -204,10 +204,21 @@ func (a *app) resolveHome() string {
 	if a.studioHome != "" {
 		return expandHome(a.studioHome)
 	}
+	if env := strings.TrimSpace(os.Getenv("PERSONA_LARK_HOME")); env != "" {
+		return expandHome(env)
+	}
 	if env := strings.TrimSpace(os.Getenv("PERSONA_LARK_STUDIO_HOME")); env != "" {
 		return expandHome(env)
 	}
-	return expandHome("~/.persona-lark-studio")
+	canonical := expandHome("~/.persona-lark")
+	if fi, err := os.Stat(canonical); err == nil && fi.IsDir() {
+		return canonical
+	}
+	legacy := expandHome("~/.persona-lark-studio")
+	if fi, err := os.Stat(legacy); err == nil && fi.IsDir() {
+		return legacy
+	}
+	return canonical
 }
 
 func (a *app) loadData() (studioConfig, studioState, studioMetrics, bool) {

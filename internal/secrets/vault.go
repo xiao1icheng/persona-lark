@@ -16,7 +16,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
 )
 
 const keychainService = "com.persona-lark-studio.vault"

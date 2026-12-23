@@ -5,16 +5,16 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
-	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/kbsync"
-	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
-	"github.com/xiao1icheng/persona-lark-studio/internal/models"
-	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
-	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
-	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
-	"github.com/xiao1icheng/persona-lark-studio/internal/teamcollab"
+	"github.com/xiao1icheng/persona-lark/internal/cards"
+	"github.com/xiao1icheng/persona-lark/internal/cliupd"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/kbsync"
+	"github.com/xiao1icheng/persona-lark/internal/lark"
+	"github.com/xiao1icheng/persona-lark/internal/models"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"github.com/xiao1icheng/persona-lark/internal/secrets"
+	"github.com/xiao1icheng/persona-lark/internal/standalone"
+	"github.com/xiao1icheng/persona-lark/internal/teamcollab"
 )
 
 // CheckItem is one of the 7 end-to-end health checks in Wizard Step 6.

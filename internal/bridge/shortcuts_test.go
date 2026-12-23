@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
-	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
+	"github.com/xiao1icheng/persona-lark/internal/cards"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
 )
 
 type fakeTieredPersona struct {

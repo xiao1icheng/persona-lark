@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/accountpool"
-	"github.com/xiao1icheng/persona-lark-studio/internal/codexpool"
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/accountpool"
+	"github.com/xiao1icheng/persona-lark/internal/codexpool"
+	"github.com/xiao1icheng/persona-lark/internal/config"
 )
 
 func TestStandaloneRunnerCodexPoolRotationAndProviderFailover(t *testing.T) {

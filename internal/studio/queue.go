@@ -9,9 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
-	"github.com/xiao1icheng/persona-lark-studio/internal/store"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/store"
 )
 
 func (s *Server) queueConfigDefaults() (maxConc, maxQueue int, defaultCWD string, workspaces map[string]string) {
@@ -30,18 +30,47 @@ func (s *Server) queueConfigDefaults() (maxConc, maxQueue int, defaultCWD string
 	return maxConc, maxQueue, defaultCWD, workspaces
 }
 
+func (s *Server) availableQueueRoles() []map[string]any {
+	s.mu.Lock()
+	roles := s.cfg.EffectiveWorkRoles()
+	s.mu.Unlock()
+	out := []map[string]any{
+		{"id": "main", "label": "main · 主脑编排", "read_only": false, "group": "main"},
+	}
+	for _, r := range roles {
+		if !r.Enabled {
+			continue
+		}
+		lbl := strings.TrimSpace(r.DisplayName)
+		if lbl == "" {
+			lbl = "@" + r.ID
+		} else if !strings.Contains(lbl, "@"+r.ID) {
+			lbl = "@" + r.ID + " · " + lbl
+		}
+		out = append(out, map[string]any{
+			"id":        r.ID,
+			"label":     lbl,
+			"read_only": r.ReadOnly,
+			"group":     r.Group,
+			"provider":  r.Provider,
+		})
+	}
+	return out
+}
+
 func (s *Server) buildQueueResponse() map[string]any {
 	defConc, defCap, defaultCWD, workspaces := s.queueConfigDefaults()
 	snap := s.store.GetQueueSnapshot(defConc, defCap, 50)
 	activeSlots := len(snap.Running)
 	shrinking := activeSlots > snap.Control.MaxConcurrent
 	return map[string]any{
-		"ok":           true,
-		"control":      snap.Control,
-		"active_slots": activeSlots,
-		"shrinking":    shrinking,
-		"default_cwd":  defaultCWD,
-		"workspaces":   workspaces,
+		"ok":              true,
+		"control":         snap.Control,
+		"active_slots":    activeSlots,
+		"shrinking":       shrinking,
+		"default_cwd":     defaultCWD,
+		"workspaces":      workspaces,
+		"available_roles": s.availableQueueRoles(),
 		"counts": map[string]int{
 			"backlog":  len(snap.Backlog),
 			"queued":   len(snap.Queued),
@@ -72,6 +101,26 @@ func (s *Server) resolveQueueCWD(raw string) string {
 		}
 	}
 	return config.ExpandHome(raw)
+}
+
+func (s *Server) normalizeQueueRole(role string) (roleName, roleHandle string, readOnly bool) {
+	norm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(role), "@"))
+	if norm == "" || norm == "main" {
+		return "main", "", false
+	}
+	s.mu.Lock()
+	cfgCopy := *s.cfg
+	s.mu.Unlock()
+	if wr, ok := cfgCopy.FindWorkRole(norm); ok && wr.Enabled {
+		return wr.ID, wr.ID, wr.ReadOnly
+	}
+	// Group aliases (e.g. "dev" -> first enabled dev role, "review" -> first enabled review role)
+	if g := config.NormalizeWorkRoleGroup(norm); g != "" {
+		if list := cfgCopy.EnabledWorkRolesByGroup(g); len(list) > 0 {
+			return list[0].ID, list[0].ID, list[0].ReadOnly
+		}
+	}
+	return normalizeQueueRole(role)
 }
 
 func normalizeQueueRole(role string) (roleName, roleHandle string, readOnly bool) {
@@ -203,7 +252,7 @@ func (s *Server) handleQueueTasks(w http.ResponseWriter, r *http.Request) {
 	if title == "" {
 		title = clipTextRunes(prompt, 48)
 	}
-	roleName, roleHandle, readOnly := normalizeQueueRole(req.Role)
+	roleName, roleHandle, readOnly := s.normalizeQueueRole(req.Role)
 	cwd := s.resolveQueueCWD(req.CWD)
 	status := "queued"
 	if strings.EqualFold(strings.TrimSpace(req.Target), "backlog") {
@@ -290,7 +339,7 @@ func (s *Server) handleQueueTaskAction(w http.ResponseWriter, r *http.Request) {
 		mut.CWD = s.resolveQueueCWD(req.CWD)
 	}
 	if strings.TrimSpace(req.Role) != "" {
-		rn, rh, ro := normalizeQueueRole(req.Role)
+		rn, rh, ro := s.normalizeQueueRole(req.Role)
 		mut.Role = rn
 		mut.RoleHandle = rh
 		mut.ReadOnly = &ro

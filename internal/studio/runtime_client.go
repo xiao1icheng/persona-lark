@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
+	"github.com/xiao1icheng/persona-lark/internal/cards"
 )
 
 const runtimeInfoFile = "studio-runtime.json"

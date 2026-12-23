@@ -14,39 +14,39 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/accountpool"
-	"github.com/xiao1icheng/persona-lark-studio/internal/alerts"
-	"github.com/xiao1icheng/persona-lark-studio/internal/archive"
-	"github.com/xiao1icheng/persona-lark-studio/internal/backup"
-	"github.com/xiao1icheng/persona-lark-studio/internal/bridge"
-	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
-	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/difftier"
-	"github.com/xiao1icheng/persona-lark-studio/internal/digest"
-	"github.com/xiao1icheng/persona-lark-studio/internal/diskgc"
-	"github.com/xiao1icheng/persona-lark-studio/internal/doctor"
-	"github.com/xiao1icheng/persona-lark-studio/internal/inbox"
-	"github.com/xiao1icheng/persona-lark-studio/internal/kbsync"
-	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
-	"github.com/xiao1icheng/persona-lark-studio/internal/leakgate"
-	"github.com/xiao1icheng/persona-lark-studio/internal/localkb"
-	"github.com/xiao1icheng/persona-lark-studio/internal/models"
-	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
-	"github.com/xiao1icheng/persona-lark-studio/internal/prompts"
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
-	"github.com/xiao1icheng/persona-lark-studio/internal/scheduler"
-	"github.com/xiao1icheng/persona-lark-studio/internal/secondreview"
-	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
-	"github.com/xiao1icheng/persona-lark-studio/internal/service"
-	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
-	"github.com/xiao1icheng/persona-lark-studio/internal/store"
-	"github.com/xiao1icheng/persona-lark-studio/internal/studio"
-	"github.com/xiao1icheng/persona-lark-studio/internal/teamcollab"
-	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
+	"github.com/xiao1icheng/persona-lark/internal/accountpool"
+	"github.com/xiao1icheng/persona-lark/internal/alerts"
+	"github.com/xiao1icheng/persona-lark/internal/archive"
+	"github.com/xiao1icheng/persona-lark/internal/backup"
+	"github.com/xiao1icheng/persona-lark/internal/bridge"
+	"github.com/xiao1icheng/persona-lark/internal/cards"
+	"github.com/xiao1icheng/persona-lark/internal/cliupd"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/difftier"
+	"github.com/xiao1icheng/persona-lark/internal/digest"
+	"github.com/xiao1icheng/persona-lark/internal/diskgc"
+	"github.com/xiao1icheng/persona-lark/internal/doctor"
+	"github.com/xiao1icheng/persona-lark/internal/inbox"
+	"github.com/xiao1icheng/persona-lark/internal/kbsync"
+	"github.com/xiao1icheng/persona-lark/internal/lark"
+	"github.com/xiao1icheng/persona-lark/internal/leakgate"
+	"github.com/xiao1icheng/persona-lark/internal/localkb"
+	"github.com/xiao1icheng/persona-lark/internal/models"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"github.com/xiao1icheng/persona-lark/internal/prompts"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/scheduler"
+	"github.com/xiao1icheng/persona-lark/internal/secondreview"
+	"github.com/xiao1icheng/persona-lark/internal/secrets"
+	"github.com/xiao1icheng/persona-lark/internal/service"
+	"github.com/xiao1icheng/persona-lark/internal/standalone"
+	"github.com/xiao1icheng/persona-lark/internal/store"
+	"github.com/xiao1icheng/persona-lark/internal/studio"
+	"github.com/xiao1icheng/persona-lark/internal/teamcollab"
+	"github.com/xiao1icheng/persona-lark/internal/triage"
 )
 
-var Version = "v2.4.5"
+var Version = "v2.5.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -58,6 +58,10 @@ func main() {
 	switch sub {
 	case "init":
 		runInit(args)
+	case "setup-model":
+		runSetupModel(args)
+	case "setup-sidebar":
+		runSetupSidebar(args)
 	case "studio":
 		runStudio(args)
 	case "bridge":
@@ -105,7 +109,7 @@ func main() {
 	case "leak-check":
 		runLeakCheck(args)
 	case "version", "-v", "--version":
-		fmt.Printf("persona-lark-studio %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+		fmt.Printf("persona-lark %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
 	case "help", "-h", "--help":
 		printUsage()
 	default:
@@ -116,13 +120,17 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(`Persona Lark Studio — 把多模型 Persona AI 团队装进飞书 / Lark
+	fmt.Println(`Persona Lark — 把多模型 AI 团队与飞书协同装进你的工作流
 
 用法:
-  persona-lark-studio init [--home <dir>] [--non-interactive ...]
-                                 3 步交互式初始化向导（环境检测 + 绑定飞书机器人 + 注册后台服务）
-  persona-lark-studio studio [--port 18770] [--home <dir>]
-                                 启动 127.0.0.1 本地后台 API 与飞书监控服务（供 Persona 侧边栏「飞书协同」扩展连接）
+  persona-lark init [--home <dir>] [--non-interactive ...]
+                                 4 步交互式初始化向导（环境自检 + AI 模型与角色配置 + 绑定飞书机器人 + 后台服务与侧边栏）
+  persona-lark setup-model [--home <dir>] [--status] [--json] [--exec-mode ...] [--primary-provider ...] [--api-key-env ...] [--role-preset ...] [--scale-role ...]
+                                 检测本机 AI 模型 CLI、配置首选模型/加密 API Key、切换团队规模与一键扩容工作角色
+  persona-lark setup-sidebar [--home <dir>] [--extension-dir <dir>] [--status] [--json]
+                                 动态探测 Persona 真实端口（防 18660 冲突）、自动安装/启用侧边栏扩展并生成 Lark 客户端左侧栏 AppLink
+  persona-lark studio [--port 18770] [--home <dir>]
+                                 启动 127.0.0.1 本地后台 API（端口被占用自动顺延）与飞书监控服务
   persona-lark-studio bridge [--home <dir>]
                                  运行双 Bot 常驻桥接引擎（支持 SIGHUP/SIGTERM --drain 排空）
   persona-lark-studio triage [--home <dir>] [--push] [--heuristic-only]
@@ -200,15 +208,19 @@ func handleNoArgLaunch() {
 	// that kills the daemon when closed. Prefer launching the zero-console native WinForms panel.
 	if exe, err := os.Executable(); err == nil && exe != "" {
 		dir := filepath.Dir(exe)
-		vbs := filepath.Join(dir, "LarkStudio-Panel.vbs")
-		if _, err := os.Stat(vbs); err == nil {
-			_ = exec.Command("wscript.exe", "//B", "//NoLogo", vbs).Start()
-			return
+		for _, vbsName := range []string{"PersonaLark-Panel.vbs", "LarkStudio-Panel.vbs"} {
+			vbs := filepath.Join(dir, vbsName)
+			if _, err := os.Stat(vbs); err == nil {
+				_ = exec.Command("wscript.exe", "//B", "//NoLogo", vbs).Start()
+				return
+			}
 		}
-		ps1 := filepath.Join(dir, "LarkStudio-Panel.ps1")
-		if _, err := os.Stat(ps1); err == nil {
-			_ = exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-STA", "-File", ps1).Start()
-			return
+		for _, ps1Name := range []string{"PersonaLark-Panel.ps1", "LarkStudio-Panel.ps1"} {
+			ps1 := filepath.Join(dir, ps1Name)
+			if _, err := os.Stat(ps1); err == nil {
+				_ = exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-STA", "-File", ps1).Start()
+				return
+			}
 		}
 	}
 	// Standalone bare .exe fallback: start silent background daemons so closing this window never stops services.
@@ -218,7 +230,7 @@ func handleNoArgLaunch() {
 	ctx := context.Background()
 	_, sErr := service.InstallStudio(ctx, binPath, cfg.StudioHome, strings.TrimSpace(os.Getenv("STUDIO_INBOX_PROFILE")))
 	_, bErr := service.Install(ctx, binPath, cfg.StudioHome)
-	fmt.Printf("Persona Lark Studio %s（Windows 后台模式）\n", Version)
+	fmt.Printf("Persona Lark %s（Windows 后台模式）\n", Version)
 	if sErr == nil && bErr == nil {
 		fmt.Println("✓ 已以无黑窗方式启动并注册开机后台服务（本地 API + 飞书桥接）。")
 		fmt.Println("  您可以放心关闭本窗口，后台服务将继续在后台稳定运行，不会中断。")
@@ -227,7 +239,7 @@ func handleNoArgLaunch() {
 	}
 	if !cfg.CommandBot.Enabled || strings.TrimSpace(cfg.CommandBot.AppID) == "" {
 		fmt.Println("")
-		fmt.Println("尚未检测到飞书机器人配置，正在进入 3 步交互式初始化向导...")
+		fmt.Println("尚未检测到飞书机器人配置，正在进入 4 步交互式初始化向导（含 AI 模型配置）...")
 		fmt.Println("")
 		if err := runInitWithIO(ctx, []string{"--home", cfg.StudioHome}, os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "初始化未完成：%v\n", err)
@@ -235,10 +247,11 @@ func handleNoArgLaunch() {
 	} else {
 		fmt.Println("")
 		fmt.Println("常用命令：")
-		fmt.Println("  persona-lark-studio.exe service status   查看后台运行状态")
-		fmt.Println("  persona-lark-studio.exe service stop     停止后台服务")
-		fmt.Println("  persona-lark-studio.exe init             重新配置飞书机器人")
-		fmt.Println("  persona-lark-studio.exe doctor           运行 8 项健康体检")
+		fmt.Println("  persona-lark.exe service status   查看后台运行状态")
+		fmt.Println("  persona-lark.exe setup-model      配置 AI 模型与工作角色")
+		fmt.Println("  persona-lark.exe setup-sidebar    探测 Persona 动态地址与 Lark 侧边栏链接")
+		fmt.Println("  persona-lark.exe init             重新配置模型与飞书机器人")
+		fmt.Println("  persona-lark.exe doctor           运行 8 项健康体检")
 	}
 	fmt.Print("\n按回车键关闭本窗口（后台服务不受影响）...")
 	var dummy string

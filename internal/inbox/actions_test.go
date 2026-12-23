@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
-	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
+	"github.com/xiao1icheng/persona-lark/internal/cards"
+	"github.com/xiao1icheng/persona-lark/internal/lark"
 )
 
 func setupActionFixture(t *testing.T, taskScript string) (*Monitor, string) {

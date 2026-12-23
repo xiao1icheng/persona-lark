@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
 )
 
 // HealthInfo summarizes GET /api/v1/health.
@@ -236,13 +236,14 @@ func NewClient(baseURL, token string) (*Client, error) {
 	}, nil
 }
 
-// NewFromConfig builds a client from Studio Config.
+// NewFromConfig builds a client from Persona Lark Config using dynamic Hub port discovery.
 func NewFromConfig(cfg *config.Config) (*Client, error) {
 	tok, err := ResolveHubToken(cfg.PersonaHome)
 	if err != nil {
 		return nil, err
 	}
-	return NewClient(cfg.PersonaURL, tok)
+	hubURL, _ := ResolveHubURL(cfg.PersonaHome, cfg.PersonaURL)
+	return NewClient(hubURL, tok)
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, body any, out any) (int, error) {

@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/models"
-	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
-	"github.com/xiao1icheng/persona-lark-studio/internal/store"
+	"github.com/xiao1icheng/persona-lark/internal/models"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"github.com/xiao1icheng/persona-lark/internal/store"
 )
 
 const quotaMessage = "API Error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 115h32m5s."

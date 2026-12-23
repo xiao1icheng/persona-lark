@@ -21,9 +21,11 @@ import (
 )
 
 type accountPoolState struct {
-	Tab     string `json:"tab,omitempty"`      // all | gemini | codex | claude | glm
-	AddMode string `json:"add_mode,omitempty"` // gemini_oauth | codex_oauth | claude_oauth | glm_key | claude_key
-	OpenKey string `json:"open_key,omitempty"` // provider:accountID
+	PageTab  string `json:"page_tab,omitempty"`  // pools | roles
+	Tab      string `json:"tab,omitempty"`       // all | gemini | codex | claude | glm
+	AddMode  string `json:"add_mode,omitempty"`  // gemini_oauth | codex_oauth | claude_oauth | codex_key | glm_key | claude_key
+	OpenKey  string `json:"open_key,omitempty"`  // provider:accountID
+	OpenRole string `json:"open_role,omitempty"` // custom work role ID
 }
 
 type studioAccountState struct {
@@ -121,7 +123,7 @@ func (a *app) resolveStudioEndpoint() (baseURL, token string, err error) {
 			return strings.TrimRight(addr, "/"), tm[1], nil
 		}
 	}
-	return "", "", errors.New("未检测到运行中的本地 Studio 控制中枢（127.0.0.1:18770）")
+	return "", "", errors.New("未检测到运行中的本地 Persona Lark 后台（动态回环端口）")
 }
 
 func isLoopbackHTTP(raw string) bool {
@@ -182,6 +184,13 @@ func (a *app) callStudioAPI(ctx context.Context, method, path string, body any, 
 	return nil
 }
 
+func normalizePoolPageTab(t string) string {
+	if strings.EqualFold(strings.TrimSpace(t), "roles") {
+		return "roles"
+	}
+	return "pools"
+}
+
 func normalizePoolTab(tab string) string {
 	switch strings.ToLower(strings.TrimSpace(tab)) {
 	case "gemini", "codex", "claude", "glm":
@@ -193,7 +202,7 @@ func normalizePoolTab(tab string) string {
 
 func normalizeAddMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "gemini_oauth", "codex_oauth", "claude_oauth", "glm_key", "claude_key":
+	case "gemini_oauth", "codex_oauth", "claude_oauth", "codex_key", "glm_key", "claude_key":
 		return strings.ToLower(strings.TrimSpace(mode))
 	default:
 		return "gemini_oauth"
@@ -217,13 +226,14 @@ func (a *app) accountPoolView(ctx context.Context, r *ext.UIRequest) (*wire.View
 	if err := r.DecodeState(&s); err != nil {
 		return nil, err
 	}
+	s.PageTab = normalizePoolPageTab(s.PageTab)
 	s.Tab = normalizePoolTab(s.Tab)
 	s.AddMode = normalizeAddMode(s.AddMode)
 
 	var poolsResp studioPoolsResponse
 	if err := a.callStudioAPI(ctx, http.MethodGet, "/api/account-pool", nil, &poolsResp); err != nil {
 		return &wire.View{
-			Title:   "多模型账号池",
+			Title:   "多模型与工作角色",
 			State:   ext.EncodeState(s),
 			NoCache: true,
 			Sections: []wire.Section{
@@ -232,8 +242,51 @@ func (a *app) accountPoolView(ctx context.Context, r *ext.UIRequest) (*wire.View
 		}, nil
 	}
 
+	if s.OpenRole != "" {
+		return a.workRoleDetailView(ctx, r, s)
+	}
 	if s.OpenKey != "" {
 		return a.accountPoolDetailView(r, s, poolsResp), nil
+	}
+
+	attachPageTabs := func(v *wire.View) *wire.View {
+		if r.UIVersion >= 3 {
+			v.Tabs = &wire.Tabs{
+				Name:  "page_tab",
+				Value: s.PageTab,
+				Items: []wire.Tab{
+					{Value: "pools", Title: "多模型账号池"},
+					{Value: "roles", Title: "工作角色团队"},
+				},
+				Action: wire.Action{ID: "switch_page_tab", Submit: true},
+			}
+		} else {
+			switcher := wire.Section{
+				Items: []wire.Component{{
+					Type:  wire.ComponentSegmented,
+					Name:  "page_tab",
+					Value: s.PageTab,
+					Choices: []wire.Choice{
+						{Value: "pools", Title: "多模型账号池"},
+						{Value: "roles", Title: "工作角色团队"},
+					},
+					Action: &wire.Action{ID: "switch_page_tab", Submit: true},
+				}},
+			}
+			v.Sections = append([]wire.Section{switcher}, v.Sections...)
+		}
+		return v
+	}
+
+	if s.PageTab == "roles" {
+		roleSecs, _ := a.workRolesTabSections(ctx, r, s)
+		return attachPageTabs(&wire.View{
+			Title:        "多模型与工作角色",
+			State:        ext.EncodeState(s),
+			NoCache:      true,
+			RefreshAfter: 30,
+			Sections:     roleSecs,
+		}), nil
 	}
 
 	var oauthResp studioOAuthResponse
@@ -313,6 +366,7 @@ func (a *app) accountPoolView(ctx context.Context, r *ext.UIRequest) (*wire.View
 					{Value: "gemini_oauth", Title: "Gemini (AGY) · 弹浏览器登录（自动互通 Persona）"},
 					{Value: "codex_oauth", Title: "Codex · 弹浏览器登录"},
 					{Value: "claude_oauth", Title: "Claude · 弹浏览器登录"},
+					{Value: "codex_key", Title: "Codex · 填 OpenAI API Key（加密入保险箱）"},
 					{Value: "glm_key", Title: "智谱 GLM · 填 API Key（加密入保险箱）"},
 					{Value: "claude_key", Title: "Claude · 填 API Key（加密入保险箱）"},
 				},
@@ -430,8 +484,8 @@ func (a *app) accountPoolView(ctx context.Context, r *ext.UIRequest) (*wire.View
 		})
 	}
 
-	return &wire.View{
-		Title:        "多模型账号池",
+	return attachPageTabs(&wire.View{
+		Title:        "多模型与工作角色",
 		State:        ext.EncodeState(s),
 		NoCache:      true,
 		RefreshAfter: 30,
@@ -440,7 +494,7 @@ func (a *app) accountPoolView(ctx context.Context, r *ext.UIRequest) (*wire.View
 			addSection,
 			{Title: "已纳管账号与策略", Items: listItems},
 		},
-	}, nil
+	}), nil
 }
 
 func (a *app) accountPoolDetailView(r *ext.UIRequest, s accountPoolState, poolsResp studioPoolsResponse) *wire.View {
@@ -512,6 +566,7 @@ func (a *app) accountPoolDetailView(r *ext.UIRequest, s accountPoolState, poolsR
 func (a *app) accountPoolAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult, error) {
 	var s accountPoolState
 	_ = r.DecodeState(&s)
+	s.PageTab = normalizePoolPageTab(s.PageTab)
 	s.Tab = normalizePoolTab(s.Tab)
 	s.AddMode = normalizeAddMode(s.AddMode)
 
@@ -542,17 +597,39 @@ func (a *app) accountPoolAction(ctx context.Context, r *ext.UIRequest) (*wire.Ac
 
 	case r.Action == "back":
 		s.OpenKey = ""
+		s.OpenRole = ""
 		r.State = ext.EncodeState(s)
 		return nil, nil
+
+	case strings.HasPrefix(r.Action, "wr_"):
+		handled, toast, pop := a.handleWorkRoleAction(ctx, r, &s)
+		if handled {
+			r.State = ext.EncodeState(s)
+			if pop && r.UIVersion >= 3 {
+				return &wire.ActionResult{Toast: toast, Pop: true}, nil
+			}
+			if toast != "" {
+				return renderWithToast(toast, "")
+			}
+			return nil, nil
+		}
 
 	case strings.HasPrefix(r.Action, "open:"):
 		s.OpenKey = strings.TrimPrefix(r.Action, "open:")
 		r.State = ext.EncodeState(s)
 		return nil, nil
 
+	case r.Action == "switch_page_tab":
+		s.PageTab = normalizePoolPageTab(r.Values["page_tab"])
+		s.OpenKey = ""
+		s.OpenRole = ""
+		r.State = ext.EncodeState(s)
+		return nil, nil
+
 	case r.Action == "switch_tab":
 		s.Tab = normalizePoolTab(r.Values["tab"])
 		s.OpenKey = ""
+		s.OpenRole = ""
 		r.State = ext.EncodeState(s)
 		return nil, nil
 
@@ -562,13 +639,16 @@ func (a *app) accountPoolAction(ctx context.Context, r *ext.UIRequest) (*wire.Ac
 		label := strings.TrimSpace(r.Values["add_label"])
 		apiKey := strings.TrimSpace(r.Values["add_api_key"])
 
-		if mode == "glm_key" || mode == "claude_key" {
+		if mode == "glm_key" || mode == "claude_key" || mode == "codex_key" {
 			if apiKey == "" {
 				return renderWithToast("请先在「API Key」框中粘贴密钥再保存", "")
 			}
 			prov := "glm"
-			if mode == "claude_key" {
+			switch mode {
+			case "claude_key":
 				prov = "claude"
+			case "codex_key":
+				prov = "codex"
 			}
 			var resp studioPoolsResponse
 			err := a.callStudioAPI(ctx, http.MethodPost, "/api/account-pool", map[string]any{

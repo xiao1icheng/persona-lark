@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
+	"github.com/xiao1icheng/persona-lark/internal/lark"
 )
 
 // EvidenceHookResult is the structured read-only output returned by an external evidence plugin.

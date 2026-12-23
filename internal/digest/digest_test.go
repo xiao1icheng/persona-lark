@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/store"
+	"github.com/xiao1icheng/persona-lark/internal/store"
 )
 
 func TestFetchYunxiaoFullPaginationFilterAndAdversarialCases(t *testing.T) {

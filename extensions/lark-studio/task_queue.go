@@ -42,20 +42,29 @@ type studioQueueTask struct {
 	UpdatedAt       string `json:"updated_at"`
 }
 
+type studioAvailableRole struct {
+	ID       string `json:"id"`
+	Label    string `json:"label"`
+	ReadOnly bool   `json:"read_only"`
+	Group    string `json:"group"`
+	Provider string `json:"provider"`
+}
+
 type studioQueueResponse struct {
-	OK          bool               `json:"ok"`
-	Error       string             `json:"error"`
-	Message     string             `json:"message"`
-	Control     studioQueueControl `json:"control"`
-	ActiveSlots int                `json:"active_slots"`
-	Shrinking   bool               `json:"shrinking"`
-	DefaultCWD  string             `json:"default_cwd"`
-	Workspaces  map[string]string  `json:"workspaces"`
-	Backlog     []studioQueueTask  `json:"backlog"`
-	Queued      []studioQueueTask  `json:"queued"`
-	Running     []studioQueueTask  `json:"running"`
-	Waiting     []studioQueueTask  `json:"waiting"`
-	Finished    []studioQueueTask  `json:"finished"`
+	OK             bool                  `json:"ok"`
+	Error          string                `json:"error"`
+	Message        string                `json:"message"`
+	Control        studioQueueControl    `json:"control"`
+	ActiveSlots    int                   `json:"active_slots"`
+	Shrinking      bool                  `json:"shrinking"`
+	DefaultCWD     string                `json:"default_cwd"`
+	Workspaces     map[string]string     `json:"workspaces"`
+	AvailableRoles []studioAvailableRole `json:"available_roles"`
+	Backlog        []studioQueueTask     `json:"backlog"`
+	Queued         []studioQueueTask     `json:"queued"`
+	Running        []studioQueueTask     `json:"running"`
+	Waiting        []studioQueueTask     `json:"waiting"`
+	Finished       []studioQueueTask     `json:"finished"`
 }
 
 func normalizeQueueTab(t string) string {
@@ -160,7 +169,7 @@ func (a *app) taskQueueView(ctx context.Context, r *ext.UIRequest) (*wire.View, 
 		sections = append(sections,
 			a.queueListSection(r, s, fmt.Sprintf("排队待执行（%d）", len(resp.Queued)), "clock", resp.Queued, "排队队列为空，可从下方新建或从暂存区入队"),
 			a.queueListSection(r, s, fmt.Sprintf("暂存待入队（%d）", len(resp.Backlog)), "list", resp.Backlog, "暂存区为空"),
-			a.queueCreateSection(r),
+			a.queueCreateSection(r, resp.AvailableRoles),
 		)
 	}
 
@@ -373,7 +382,26 @@ func (a *app) queueListSection(r *ext.UIRequest, s taskQueueState, title, icon s
 	}
 }
 
-func (a *app) queueCreateSection(r *ext.UIRequest) wire.Section {
+func (a *app) queueCreateSection(r *ext.UIRequest, available []studioAvailableRole) wire.Section {
+	roleChoices := make([]wire.Choice, 0, len(available)+5)
+	for _, ar := range available {
+		if strings.TrimSpace(ar.ID) == "" {
+			continue
+		}
+		roleChoices = append(roleChoices, wire.Choice{
+			Value: ar.ID,
+			Title: nonEmpty(ar.Label, "@"+ar.ID),
+		})
+	}
+	if len(roleChoices) == 0 {
+		roleChoices = []wire.Choice{
+			{Value: "main", Title: "main · 主脑编排"},
+			{Value: "fast", Title: "@fast · 硬只读快手"},
+			{Value: "pm", Title: "@pm · 产品梳理"},
+			{Value: "dev1", Title: "@dev · 研发实现"},
+			{Value: "review1", Title: "@review · 只读审查"},
+		}
+	}
 	return wire.Section{
 		Title: "新建待执行任务",
 		Icon:  sectionIcon(r, "edit"),
@@ -381,18 +409,12 @@ func (a *app) queueCreateSection(r *ext.UIRequest) wire.Section {
 			{Type: wire.ComponentField, Name: "new_q_title", Label: "任务标题", Kind: wire.FieldKindText, Placeholder: "简短描述任务（可留空自动取指令首行）"},
 			{Type: wire.ComponentField, Name: "new_q_prompt", Label: "执行指令", Kind: wire.FieldKindMultiline, Placeholder: "写明目标与约束"},
 			{
-				Type:  wire.ComponentField,
-				Name:  "new_q_role",
-				Label: "执行角色",
-				Kind:  wire.FieldKindChoice,
-				Value: "main",
-				Choices: []wire.Choice{
-					{Value: "main", Title: "main · 主脑编排"},
-					{Value: "fast", Title: "@fast · 硬只读快手"},
-					{Value: "pm", Title: "@pm · 产品梳理"},
-					{Value: "dev1", Title: "@dev · 研发实现"},
-					{Value: "review1", Title: "@review · 只读审查"},
-				},
+				Type:    wire.ComponentField,
+				Name:    "new_q_role",
+				Label:   "执行角色（含自定义工作角色）",
+				Kind:    wire.FieldKindChoice,
+				Value:   "main",
+				Choices: roleChoices,
 			},
 			{
 				Type:  wire.ComponentField,

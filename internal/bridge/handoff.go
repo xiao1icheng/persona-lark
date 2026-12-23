@@ -9,13 +9,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/accountpool"
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
-	"github.com/xiao1icheng/persona-lark-studio/internal/prompts"
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
-	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
-	"github.com/xiao1icheng/persona-lark-studio/internal/store"
+	"github.com/xiao1icheng/persona-lark/internal/accountpool"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"github.com/xiao1icheng/persona-lark/internal/prompts"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/standalone"
+	"github.com/xiao1icheng/persona-lark/internal/store"
 )
 
 // MultiAccountPersonaAPI is an optional PersonaAPI capability for discovering
@@ -446,12 +446,34 @@ func (e *Engine) runStandaloneTask(ctx context.Context, rec *store.TaskRecord, p
 	e.patchProgress(ctx, *rec, notice, "")
 
 	streamer, setStep := e.newProgressStreamer(ctx, rec)
-	guardedPrompt := prompts.BuildStandalonePrompt(rec.Role, rec.CWD, readOnly, prompt)
+	providers := append([]string(nil), execCfg.StandaloneProviders...)
+	rolePromptPrefix := ""
+	if cfg := e.liveConfig(); cfg != nil {
+		lookupID := strings.TrimSpace(rec.RoleHandle)
+		if lookupID == "" {
+			lookupID = strings.TrimSpace(rec.Role)
+		}
+		if wr, ok := cfg.FindWorkRole(lookupID); ok && wr.Enabled {
+			if p := config.NormalizeWorkRoleProvider(wr.Provider); p != "" {
+				ordered := []string{p}
+				for _, cand := range providers {
+					if !strings.EqualFold(cand, p) {
+						ordered = append(ordered, cand)
+					}
+				}
+				providers = ordered
+			}
+			if strings.TrimSpace(wr.Prompt) != "" && !strings.Contains(prompt, "【工作角色规范 @"+wr.ID) {
+				rolePromptPrefix = fmt.Sprintf("【工作角色规范 @%s · %s】\n%s\n\n", wr.ID, wr.DisplayName, strings.TrimSpace(wr.Prompt))
+			}
+		}
+	}
+	guardedPrompt := prompts.BuildStandalonePrompt(rec.Role, rec.CWD, readOnly, rolePromptPrefix+prompt)
 	res, err := runner.Run(ctx, standalone.RunRequest{
 		Prompt:    guardedPrompt,
 		CWD:       rec.CWD,
 		ReadOnly:  readOnly,
-		Providers: execCfg.StandaloneProviders,
+		Providers: providers,
 		Timeout:   time.Duration(e.cfg.TurnTimeoutS) * time.Second,
 	}, func(chunk string) {
 		e.touchTaskActivity(rec.TaskID, "独立引擎生成中")

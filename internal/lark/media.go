@@ -12,7 +12,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
 )
 
 const maxMediaBytes = 15 << 20 // 15 MiB safety cap per downloaded attachment

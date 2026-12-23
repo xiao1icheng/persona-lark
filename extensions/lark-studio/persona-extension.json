@@ -2,8 +2,8 @@
   "manifest_version": 1,
   "id": "lark-studio",
   "name": "飞书协同",
-  "version": "2.4.5",
-  "description": "在 Persona App 与 Web 侧边栏一站式完成 3 步首次引导与一键拉起本地后台，内置并行任务中途精准纠偏与止损技能，处理飞书私聊/群@我与老板全群需求不满雷达、可视化管理待执行任务队列看板并实时热调并发槽位与队列上限、管理四模型多账号自动切号池，配置飞书知识库源与模型路由并执行一键运维自救。",
+  "version": "2.5.0",
+  "description": "Persona Lark 原生侧边栏扩展：一站式完成 4 步首次引导与一键拉起本地后台（动态端口防冲突），开放自定义 Agent 工作角色扩容与 Persona 双向同步，内置并行任务中途纠偏、飞书私聊/群@我与老板全群需求不满雷达、任务队列看板与四模型多账号池。",
   "engines": {
     "extension_protocol": 1,
     "plugin_protocol": 1
@@ -32,7 +32,7 @@
       },
       {
         "id": "account-pool",
-        "title": "多模型账号池",
+        "title": "多模型与工作角色",
         "placement": "nav_page",
         "icon": "plug"
       },
@@ -163,8 +163,8 @@
       "studio_home": {
         "type": "string",
         "title": "本地数据目录",
-        "description": "飞书协同本地配置与状态目录，默认 ~/.persona-lark-studio",
-        "default": "~/.persona-lark-studio"
+        "description": "Persona Lark 本地配置与状态目录，留空自动识别 ~/.persona-lark（平滑兼容 ~/.persona-lark-studio）",
+        "default": ""
       }
     }
   }

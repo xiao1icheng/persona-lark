@@ -19,31 +19,31 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/accountpool"
-	"github.com/xiao1icheng/persona-lark-studio/internal/alerts"
-	"github.com/xiao1icheng/persona-lark-studio/internal/archive"
-	"github.com/xiao1icheng/persona-lark-studio/internal/backup"
-	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/difftier"
-	"github.com/xiao1icheng/persona-lark-studio/internal/diskgc"
-	"github.com/xiao1icheng/persona-lark-studio/internal/doctor"
-	"github.com/xiao1icheng/persona-lark-studio/internal/envcheck"
-	"github.com/xiao1icheng/persona-lark-studio/internal/inbox"
-	"github.com/xiao1icheng/persona-lark-studio/internal/kb"
-	"github.com/xiao1icheng/persona-lark-studio/internal/kbsync"
-	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
-	"github.com/xiao1icheng/persona-lark-studio/internal/localkb"
-	"github.com/xiao1icheng/persona-lark-studio/internal/models"
-	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
-	"github.com/xiao1icheng/persona-lark-studio/internal/scheduler"
-	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
-	"github.com/xiao1icheng/persona-lark-studio/internal/service"
-	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
-	"github.com/xiao1icheng/persona-lark-studio/internal/store"
-	"github.com/xiao1icheng/persona-lark-studio/internal/teamcollab"
-	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
+	"github.com/xiao1icheng/persona-lark/internal/accountpool"
+	"github.com/xiao1icheng/persona-lark/internal/alerts"
+	"github.com/xiao1icheng/persona-lark/internal/archive"
+	"github.com/xiao1icheng/persona-lark/internal/backup"
+	"github.com/xiao1icheng/persona-lark/internal/cliupd"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/difftier"
+	"github.com/xiao1icheng/persona-lark/internal/diskgc"
+	"github.com/xiao1icheng/persona-lark/internal/doctor"
+	"github.com/xiao1icheng/persona-lark/internal/envcheck"
+	"github.com/xiao1icheng/persona-lark/internal/inbox"
+	"github.com/xiao1icheng/persona-lark/internal/kb"
+	"github.com/xiao1icheng/persona-lark/internal/kbsync"
+	"github.com/xiao1icheng/persona-lark/internal/lark"
+	"github.com/xiao1icheng/persona-lark/internal/localkb"
+	"github.com/xiao1icheng/persona-lark/internal/models"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/scheduler"
+	"github.com/xiao1icheng/persona-lark/internal/secrets"
+	"github.com/xiao1icheng/persona-lark/internal/service"
+	"github.com/xiao1icheng/persona-lark/internal/standalone"
+	"github.com/xiao1icheng/persona-lark/internal/store"
+	"github.com/xiao1icheng/persona-lark/internal/teamcollab"
+	"github.com/xiao1icheng/persona-lark/internal/triage"
 )
 
 // Server hosts the 127.0.0.1 loopback API backend for the Persona sidebar extension and bridge daemon,
@@ -157,6 +157,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/models", s.authed(s.handleModelsGet))
 	mux.HandleFunc("/api/models/mode", s.authed(s.handleModelsMode))
 	mux.HandleFunc("/api/models/save", s.authed(s.handleModelsSave))
+	mux.HandleFunc("/api/work-roles", s.authed(s.handleWorkRoles))
 	mux.HandleFunc("/api/quota/simulate", s.authed(s.handleQuotaSimulate))
 	mux.HandleFunc("/api/service/install", s.authed(s.handleServiceInstall))
 	mux.HandleFunc("/api/service/uninstall", s.authed(s.handleServiceUninstall))
@@ -176,9 +177,10 @@ func (s *Server) Handler() http.Handler {
 }
 
 // ListenAndServe binds strictly to 127.0.0.1:port (never 0.0.0.0).
+// If preferred port > 0 is already occupied by another process, it automatically falls forward
+// across nearby loopback ports (port+1 .. port+29, then ephemeral :0) and records the live URL in studio-runtime.json.
 func (s *Server) ListenAndServe(ctx context.Context, port int) (string, error) {
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listenLoopbackWithFallback(port)
 	if err != nil {
 		return "", err
 	}
@@ -210,6 +212,30 @@ func (s *Server) ListenAndServe(ctx context.Context, port int) (string, error) {
 		_ = srv.Serve(ln)
 	}()
 	return actualAddr, nil
+}
+
+func listenLoopbackWithFallback(port int) (net.Listener, error) {
+	if port <= 0 {
+		return net.Listen("tcp", "127.0.0.1:0")
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err == nil {
+		return ln, nil
+	}
+	low := strings.ToLower(err.Error())
+	if !strings.Contains(low, "address already in use") && !strings.Contains(low, "only one usage of each socket address") && !strings.Contains(low, "bind:") {
+		return nil, err
+	}
+	for offset := 1; offset <= 29; offset++ {
+		cand := port + offset
+		if cand > 65535 {
+			break
+		}
+		if fln, ferr := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cand)); ferr == nil {
+			return fln, nil
+		}
+	}
+	return net.Listen("tcp", "127.0.0.1:0")
 }
 
 // hostGuard blocks DNS rebinding and cross-origin write requests.
@@ -337,6 +363,14 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	failoverState := models.LoadFailoverState(s.store)
 	archiveStats := archive.Open(cfg.StudioHome).Stats()
 	qSnap := s.store.GetQueueSnapshot(cfg.MaxConcurrent, cfg.EffectiveQueue().MaxQueueSize, 1)
+	hubURL, hubSource := persona.ResolveHubURL(cfg.PersonaHome, cfg.PersonaURL)
+	workRoles := cfg.EffectiveWorkRoles()
+	workRolesEnabled := 0
+	for _, wr := range workRoles {
+		if wr.Enabled {
+			workRolesEnabled++
+		}
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
@@ -350,8 +384,13 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			"queued":         len(qSnap.Queued),
 			"backlog":        len(qSnap.Backlog),
 		},
-		"persona_online":   personaOnline,
-		"persona_version":  personaVer,
+		"persona_online":       personaOnline,
+		"persona_version":      personaVer,
+		"persona_url":          hubURL,
+		"persona_url_source":   hubSource,
+		"lark_sidebar_applink": persona.LarkSidebarAppLink(cfg.CommandBot.Domain, hubURL),
+		"work_roles_count":     len(workRoles),
+		"work_roles_enabled":   workRolesEnabled,
 		"services":         services,
 		"services_online":  onlineServices,
 		"services_total":   len(services),

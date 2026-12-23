@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/inbox"
+	"github.com/xiao1icheng/persona-lark/internal/inbox"
 )
 
 func TestInboxPrefsAndChatsHTTPFlow(t *testing.T) {

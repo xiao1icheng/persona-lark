@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v2.4.5)"
+        description: "Release version tag (e.g. v2.5.0)"
         required: true
-        default: "v2.4.5"
+        default: "v2.5.0"
 
 permissions:
   contents: write
@@ -24,7 +24,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Zero-Leak Security Gate
-        run: go run ./cmd/persona-lark-studio leak-check --dir .
+        run: go run ./cmd/persona-lark leak-check --dir .
       - name: Shell Installer Syntax Gate
         run: bash -n packaging/build-macos.sh packaging/build-linux.sh packaging/build-windows.sh packaging/macos/launch-app.sh packaging/linux/install.sh packaging/linux/uninstall.sh
       - name: Go Race Tests (Core)
@@ -53,8 +53,8 @@ jobs:
         with:
           name: macos-all
           path: |
-            dist/PersonaLarkStudio-*-macos-*.dmg
-            dist/persona-lark-studio-darwin-*
+            dist/PersonaLark-*-macos-*.dmg
+            dist/persona-lark-darwin-*
             dist/SHA256SUMS-macos-*.txt
 
   build-linux:
@@ -73,7 +73,7 @@ jobs:
         with:
           name: linux-all
           path: |
-            dist/PersonaLarkStudio-*-linux-*.tar.gz
+            dist/PersonaLark-*-linux-*.tar.gz
             dist/SHA256SUMS-linux.txt
 
   build-windows:
@@ -88,9 +88,9 @@ jobs:
         shell: pwsh
         run: |
           $files = @(
-            "packaging\windows\Install-LarkStudio-GUI.ps1",
-            "packaging\windows\Uninstall-LarkStudio.ps1",
-            "packaging\windows\LarkStudio-Panel.ps1"
+            "packaging\windows\Install-PersonaLark-GUI.ps1",
+            "packaging\windows\Uninstall-PersonaLark.ps1",
+            "packaging\windows\PersonaLark-Panel.ps1"
           )
           foreach ($f in $files) {
             $tokens = $null
@@ -113,17 +113,17 @@ jobs:
             stage="dist/stage-win-${arch}"
             rm -rf "$stage"
             mkdir -p "$stage/templates"
-            CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" -o "$stage/persona-lark-studio.exe" ./cmd/persona-lark-studio
+            CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" -o "$stage/persona-lark.exe" ./cmd/persona-lark
             cp templates/*.json "$stage/templates/"
-            cp packaging/windows/Install-LarkStudio-GUI.ps1 "$stage/"
-            cp packaging/windows/Uninstall-LarkStudio.ps1 "$stage/"
-            cp packaging/windows/LarkStudio-Panel.ps1 "$stage/"
-            cp packaging/windows/LarkStudio-Panel.vbs "$stage/"
-            printf '@echo off\r\ncd /d "%%~dp0"\r\npowershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File "%%~dp0Install-LarkStudio-GUI.ps1"\r\n' > "$stage/Install-Wizard.bat"
-            printf '@echo off\r\nchcp 65001 >nul\r\ncd /d "%%~dp0"\r\npersona-lark-studio.exe service install\r\npersona-lark-studio.exe service status\r\necho.\r\necho Background services are running silently. You may safely close this window.\r\npause\r\n' > "$stage/Start-Background-Services.bat"
-            printf '@echo off\r\nchcp 65001 >nul\r\ncd /d "%%~dp0"\r\npersona-lark-studio.exe bridge\r\npause\r\n' > "$stage/Start-Standalone-Bridge.bat"
-            printf 'Persona Lark Studio %s for Windows (%s)\r\nZero external runtime dependencies (single native .exe + Windows GUI Control Panel).\r\nRun Install-Wizard.bat for GUI installation or double-click LarkStudio-Panel.vbs (or persona-lark-studio.exe) to open the Control Panel with no console window.\r\nClosing the Control Panel never stops the background services.\r\n' "${VERSION}" "${arch}" > "$stage/README-Windows.txt"
-            pwsh -NoProfile -Command "Compress-Archive -Path '${stage}/*' -DestinationPath 'dist/PersonaLarkStudio-${VERSION}-windows-${arch}.zip' -Force"
+            cp packaging/windows/Install-PersonaLark-GUI.ps1 "$stage/"
+            cp packaging/windows/Uninstall-PersonaLark.ps1 "$stage/"
+            cp packaging/windows/PersonaLark-Panel.ps1 "$stage/"
+            cp packaging/windows/PersonaLark-Panel.vbs "$stage/"
+            printf '@echo off\r\ncd /d "%%~dp0"\r\npowershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File "%%~dp0Install-PersonaLark-GUI.ps1"\r\n' > "$stage/Install-Wizard.bat"
+            printf '@echo off\r\nchcp 65001 >nul\r\ncd /d "%%~dp0"\r\npersona-lark.exe service install\r\npersona-lark.exe service status\r\necho.\r\necho Background services are running silently. You may safely close this window.\r\npause\r\n' > "$stage/Start-Background-Services.bat"
+            printf '@echo off\r\nchcp 65001 >nul\r\ncd /d "%%~dp0"\r\npersona-lark.exe bridge\r\npause\r\n' > "$stage/Start-Standalone-Bridge.bat"
+            printf 'Persona Lark %s for Windows (%s)\r\nZero external runtime dependencies (single native .exe + Windows 3-step GUI Control Panel).\r\nRun Install-Wizard.bat for GUI installation or double-click PersonaLark-Panel.vbs (or persona-lark.exe) to configure AI models, work roles, Feishu Bot & sidebar.\r\nClosing the Control Panel never stops the background services.\r\n' "${VERSION}" "${arch}" > "$stage/README-Windows.txt"
+            pwsh -NoProfile -Command "Compress-Archive -Path '${stage}/*' -DestinationPath 'dist/PersonaLark-${VERSION}-windows-${arch}.zip' -Force"
           done
       - name: Build Inno Setup Installer (.exe)
         shell: pwsh
@@ -135,11 +135,11 @@ jobs:
             choco install innosetup -y --no-progress
             $env:Path += ";C:\Program Files (x86)\Inno Setup 6"
           }
-          iscc "/DAppVersion=$env:VERSION" "/DSourceDir=..\..\dist\stage-win-amd64" packaging\windows\PersonaLarkStudio.iss
+          iscc "/DAppVersion=$env:VERSION" "/DSourceDir=..\..\dist\stage-win-amd64" packaging\windows\PersonaLark.iss
       - name: Generate Windows Checksums
         shell: pwsh
         run: |
-          Get-ChildItem dist\PersonaLarkStudio-*.zip, dist\PersonaLarkStudio-Setup-*.exe | ForEach-Object {
+          Get-ChildItem dist\PersonaLark-*.zip, dist\PersonaLark-Setup-*.exe | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$h  $($_.Name)"
           } | Out-File -Encoding ascii dist\SHA256SUMS-windows.txt
@@ -147,8 +147,8 @@ jobs:
         with:
           name: windows-all
           path: |
-            dist/PersonaLarkStudio-*-windows-*.zip
-            dist/PersonaLarkStudio-Setup-*.exe
+            dist/PersonaLark-*-windows-*.zip
+            dist/PersonaLark-Setup-*.exe
             dist/SHA256SUMS-windows.txt
 
   publish:

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
+	"github.com/xiao1icheng/persona-lark/internal/lark"
 )
 
 // Only literal, non-committal replies. Never authorize generated text.

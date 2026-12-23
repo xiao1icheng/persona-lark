@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/kbsync"
-	"github.com/xiao1icheng/persona-lark-studio/internal/localkb"
-	"github.com/xiao1icheng/persona-lark-studio/internal/store"
-	"github.com/xiao1icheng/persona-lark-studio/internal/teamcollab"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/kbsync"
+	"github.com/xiao1icheng/persona-lark/internal/localkb"
+	"github.com/xiao1icheng/persona-lark/internal/store"
+	"github.com/xiao1icheng/persona-lark/internal/teamcollab"
 )
 
 func TestAdversarialFeedChatIDAlwaysDroppedEvenWithGroupAtEnabled(t *testing.T) {

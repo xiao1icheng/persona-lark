@@ -59,27 +59,29 @@ func (a *app) isStudioOnline(ctx context.Context) bool {
 	return a.callStudioAPI(probeCtx, http.MethodGet, "/api/overview", nil, &ov) == nil
 }
 
-// findStudioBinary locates the persona-lark-studio executable from controlled local paths.
+// findStudioBinary locates the persona-lark (or legacy persona-lark-studio) executable from controlled local paths.
 func (a *app) findStudioBinary() string {
 	candidates := []string{}
 	if strings.TrimSpace(a.studioBin) != "" {
 		candidates = append(candidates, expandHome(a.studioBin))
 	}
 	home := a.resolveHome()
-	binName := "persona-lark-studio"
+	binNames := []string{"persona-lark", "persona-lark-studio"}
 	if runtime.GOOS == "windows" {
-		binName += ".exe"
+		binNames = []string{"persona-lark.exe", "persona-lark-studio.exe"}
 	}
-	candidates = append(candidates, filepath.Join(home, binName))
-	if exe, err := os.Executable(); err == nil && exe != "" {
-		exeDir := filepath.Dir(exe)
-		candidates = append(candidates,
-			filepath.Join(exeDir, binName),
-			filepath.Join(filepath.Dir(exeDir), binName),
-		)
-	}
-	if uh, err := os.UserHomeDir(); err == nil && uh != "" {
-		candidates = append(candidates, filepath.Join(uh, ".local", "bin", binName))
+	for _, binName := range binNames {
+		candidates = append(candidates, filepath.Join(home, binName))
+		if exe, err := os.Executable(); err == nil && exe != "" {
+			exeDir := filepath.Dir(exe)
+			candidates = append(candidates,
+				filepath.Join(exeDir, binName),
+				filepath.Join(filepath.Dir(exeDir), binName),
+			)
+		}
+		if uh, err := os.UserHomeDir(); err == nil && uh != "" {
+			candidates = append(candidates, filepath.Join(uh, ".local", "bin", binName))
+		}
 	}
 	for _, c := range candidates {
 		if c == "" {
@@ -89,7 +91,7 @@ func (a *app) findStudioBinary() string {
 			return c
 		}
 	}
-	for _, name := range []string{"persona-lark-studio", "persona-lark"} {
+	for _, name := range []string{"persona-lark", "persona-lark-studio"} {
 		if p, err := exec.LookPath(name); err == nil && p != "" {
 			return p
 		}
@@ -229,11 +231,21 @@ func (a *app) onboardingSection(ctx context.Context, r *ext.UIRequest, s page, c
 		return nil
 	}
 
-	// Step 1: live probe environment + personal lark-cli login status
+	// Step 1: live probe environment + personal lark-cli login status + overview model/applink status
 	var envResp studioEnvReport
 	_ = a.callStudioAPI(ctx, http.MethodGet, "/api/env", nil, &envResp)
 	var profResp studioLarkProfilesResp
 	_ = a.callStudioAPI(ctx, http.MethodGet, "/api/lark/profiles", nil, &profResp)
+	var ovResp struct {
+		LarkSidebarAppLink string `json:"lark_sidebar_applink"`
+		PersonaURL         string `json:"persona_url"`
+		WorkRolesEnabled   int    `json:"work_roles_enabled"`
+		AccountPools       struct {
+			Total   int `json:"total"`
+			Healthy int `json:"healthy"`
+		} `json:"account_pools"`
+	}
+	_ = a.callStudioAPI(ctx, http.MethodGet, "/api/overview", nil, &ovResp)
 
 	envPass, envWarn := 0, 0
 	var envNotes []string
@@ -289,6 +301,28 @@ func (a *app) onboardingSection(ctx context.Context, r *ext.UIRequest, s page, c
 			Icon:     "bell",
 			Badge:    larkBadge,
 			Action:   &wire.Action{ID: "refresh"},
+		},
+		{
+			Type:     wire.ComponentRow,
+			Key:      "setup_step1_model",
+			Title:    "第 1 步 · AI 模型与工作角色",
+			Subtitle: fmt.Sprintf("当前账号池 %d/%d 可用 · %d 个工作角色（可在左侧「多模型与工作角色」新增模型或自定义扩容角色）", ovResp.AccountPools.Healthy, ovResp.AccountPools.Total, ovResp.WorkRolesEnabled),
+			Icon:     "plug",
+			Badge: &wire.Badge{
+				Text: func() string {
+					if ovResp.AccountPools.Total > 0 {
+						return "已配置"
+					}
+					return "建议配置"
+				}(),
+				Tone: func() string {
+					if ovResp.AccountPools.Total > 0 {
+						return wire.TonePositive
+					}
+					return wire.ToneCaution
+				}(),
+			},
+			Action: &wire.Action{ID: "refresh"},
 		},
 		{Type: wire.ComponentDivider},
 		{
@@ -370,6 +404,13 @@ func (a *app) onboardingSection(ctx context.Context, r *ext.UIRequest, s page, c
 			Icon:     "check",
 			Action:   &wire.Action{ID: "setup_send_test_card"},
 		},
+	}
+	if link := strings.TrimSpace(ovResp.LarkSidebarAppLink); strings.HasPrefix(link, "https://applink.") {
+		items = append(items, wire.Component{
+			Type:  wire.ComponentLink,
+			Title: "在桌面端 Lark / 飞书左侧主导航栏打开 Persona 侧边栏",
+			URL:   link,
+		})
 	}
 
 	if botReady {

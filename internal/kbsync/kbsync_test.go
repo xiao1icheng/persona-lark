@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/config"
 )
 
 type fakeRunner struct {

@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
-	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
+	"github.com/xiao1icheng/persona-lark/internal/cliupd"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/secrets"
+	"github.com/xiao1icheng/persona-lark/internal/standalone"
 )
 
 func withMockCLIProbes(t *testing.T, aiInstalled []string, larkInstalled bool) {

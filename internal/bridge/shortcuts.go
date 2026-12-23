@@ -9,14 +9,14 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/cards"
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/kbsync"
-	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
-	"github.com/xiao1icheng/persona-lark-studio/internal/prompts"
-	"github.com/xiao1icheng/persona-lark-studio/internal/standalone"
-	"github.com/xiao1icheng/persona-lark-studio/internal/store"
-	"github.com/xiao1icheng/persona-lark-studio/internal/teamcollab"
+	"github.com/xiao1icheng/persona-lark/internal/cards"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/kbsync"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"github.com/xiao1icheng/persona-lark/internal/prompts"
+	"github.com/xiao1icheng/persona-lark/internal/standalone"
+	"github.com/xiao1icheng/persona-lark/internal/store"
+	"github.com/xiao1icheng/persona-lark/internal/teamcollab"
 )
 
 // TieredPersonaAPI is an optional extension implemented by *persona.Client for role-targeted launches.
@@ -80,14 +80,15 @@ type roleSpec struct {
 	handle    string
 	label     string
 	directive string
+	readOnly  bool
 }
 
 var roleShortcuts = map[string]roleSpec{
-	"/fast":   {handle: "fast", label: "@fast 快手", directive: prompts.FastDirective},
-	"/pm":     {handle: "pm", label: "@pm 产品", directive: prompts.PMDirective},
-	"/design": {handle: "design", label: "@design 设计", directive: prompts.DesignDirective},
-	"/dev":    {handle: "dev1", label: "@dev 研发", directive: prompts.DevDirective},
-	"/review": {handle: "review1", label: "@review 红队审查", directive: prompts.ReviewDirective},
+	"/fast":   {handle: "fast", label: "@fast 快手", directive: prompts.FastDirective, readOnly: true},
+	"/pm":     {handle: "pm", label: "@pm 产品", directive: prompts.PMDirective, readOnly: false},
+	"/design": {handle: "design", label: "@design 设计", directive: prompts.DesignDirective, readOnly: false},
+	"/dev":    {handle: "dev1", label: "@dev 研发", directive: prompts.DevDirective, readOnly: false},
+	"/review": {handle: "review1", label: "@review 红队审查", directive: prompts.ReviewDirective, readOnly: true},
 }
 
 // ShouldAutoRouteFast conservatively identifies short, purely read-only lookup queries
@@ -139,6 +140,90 @@ func parseRoleCommand(text string) (roleSpec, string, bool) {
 		return roleSpec{}, text, false
 	}
 	return spec, strings.TrimSpace(rest), true
+}
+
+func directiveForWorkRole(wr config.WorkRole) string {
+	base := ""
+	switch config.NormalizeWorkRoleGroup(wr.Group) {
+	case "pm":
+		base = prompts.PMDirective
+	case "design":
+		base = prompts.DesignDirective
+	case "dev":
+		base = prompts.DevDirective
+	case "review":
+		base = prompts.ReviewDirective
+	case "fast":
+		base = prompts.FastDirective
+	}
+	custom := strings.TrimSpace(wr.Prompt)
+	if custom == "" {
+		return base
+	}
+	header := fmt.Sprintf("【工作角色规范 @%s · %s】\n%s\n\n用户请求：", wr.ID, wr.DisplayName, custom)
+	if base != "" && !strings.Contains(custom, "【") {
+		return header
+	}
+	return header
+}
+
+// parseRoleCommandForConfig resolves both built-in shortcuts (/fast, /pm, /design, /dev, /review)
+// and any user-defined WorkRoles (e.g. /dev5, /qa, /dba, @qa), picking the first enabled role for group aliases.
+func (e *Engine) parseRoleCommand(text string) (roleSpec, string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "@") {
+		return roleSpec{}, text, false
+	}
+	cmdRaw, rest, _ := strings.Cut(trimmed, " ")
+	cmd := strings.ToLower(strings.TrimSpace(cmdRaw))
+	roleID := strings.TrimPrefix(strings.TrimPrefix(cmd, "/"), "@")
+	rest = strings.TrimSpace(rest)
+
+	cfg := e.liveConfig()
+	if cfg != nil && roleID != "" {
+		// Direct match against configured custom/built-in work roles (e.g. /dev5, /qa, @dba)
+		if wr, ok := cfg.FindWorkRole(roleID); ok && wr.Enabled {
+			// Preserve canonical directives for the 5 built-in shortcuts when matching default IDs
+			if defSpec, isBuiltIn := roleShortcuts["/"+roleID]; isBuiltIn && strings.HasPrefix(cmd, "/") {
+				defSpec.readOnly = wr.ReadOnly
+				if strings.TrimSpace(wr.DisplayName) != "" {
+					defSpec.label = "@" + wr.ID + " " + wr.DisplayName
+				}
+				return defSpec, rest, true
+			}
+			lbl := strings.TrimSpace(wr.DisplayName)
+			if lbl == "" {
+				lbl = "@" + wr.ID
+			} else if !strings.HasPrefix(lbl, "@") {
+				lbl = "@" + wr.ID + " " + lbl
+			}
+			return roleSpec{
+				handle:    wr.ID,
+				label:     lbl,
+				directive: directiveForWorkRole(wr),
+				readOnly:  wr.ReadOnly,
+			}, rest, true
+		}
+		// Group shortcut (e.g. /dev -> first enabled dev role, /review -> first enabled review role)
+		if strings.HasPrefix(cmd, "/") {
+			if baseSpec, isBuiltIn := roleShortcuts[cmd]; isBuiltIn {
+				grp := config.NormalizeWorkRoleGroup(roleID)
+				if grp != "" {
+					if candidates := cfg.EnabledWorkRolesByGroup(grp); len(candidates) > 0 {
+						picked := candidates[0]
+						baseSpec.handle = picked.ID
+						baseSpec.readOnly = picked.ReadOnly
+						return baseSpec, rest, true
+					}
+				}
+				return baseSpec, rest, true
+			}
+		}
+	}
+	if strings.HasPrefix(cmd, "/") {
+		return parseRoleCommand(text)
+	}
+	return roleSpec{}, text, false
 }
 
 // handleInlineCommand executes instant Lark commands (/help, /todo, /inbox, /triage) without occupying a worker slot.
@@ -419,7 +504,7 @@ func (e *Engine) handleQueueCommand(ctx context.Context, msg InboundMessage, raw
 }
 
 func (e *Engine) createBacklogFromCommand(ctx context.Context, msg InboundMessage, text string) {
-	roleSpec, roleRest, hasRole := parseRoleCommand(text)
+	roleSpec, roleRest, hasRole := e.parseRoleCommand(text)
 	promptSrc := text
 	roleName := "main"
 	roleHandle := ""

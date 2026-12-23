@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/inbox"
+	"github.com/xiao1icheng/persona-lark/internal/inbox"
 )
 
 func TestStudioV22EndpointsQuietHoursStylesContactsDispatch(t *testing.T) {

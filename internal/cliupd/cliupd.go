@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
 )
 
 // Spec defines one managed CLI tool in the 6-CLI family.

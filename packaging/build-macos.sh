@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
+# Author: xiaolicheng
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-v2.4.2}"
+VERSION="${VERSION:-v2.5.0}"
 ARCH="${ARCH:-$(uname -m)}"
 GOARCH="arm64"
 if [[ "$ARCH" == "x86_64" || "$ARCH" == "amd64" ]]; then
@@ -11,24 +12,40 @@ fi
 
 cd "$ROOT"
 
-echo "[1/5] 运行构建期零泄露硬门禁..."
-go run ./cmd/persona-lark-studio leak-check --dir "$ROOT"
+echo "[1/6] 运行构建期零泄露硬门禁..."
+go run ./cmd/persona-lark leak-check --dir "$ROOT"
 
-echo "[2/5] 编译裁剪版 macOS (${GOARCH}) 单二进制..."
+echo "[2/6] 编译裁剪版 macOS (${GOARCH}) 主程序 persona-lark..."
 mkdir -p "$ROOT/dist"
-BIN_PATH="$ROOT/dist/persona-lark-studio-darwin-${GOARCH}"
+BIN_PATH="$ROOT/dist/persona-lark-darwin-${GOARCH}"
 CGO_ENABLED=0 GOOS=darwin GOARCH="$GOARCH" go build \
   -trimpath \
   -ldflags="-s -w -X main.Version=${VERSION}" \
-  -o "$BIN_PATH" ./cmd/persona-lark-studio
+  -o "$BIN_PATH" ./cmd/persona-lark
 
-echo "[3/5] 组装 macOS 桌面应用包 Persona Lark Studio.app..."
-APP_DIR="$ROOT/dist/Persona Lark Studio.app"
+echo "[3/6] 编译内嵌 Persona 侧边栏扩展（extensions/lark-studio · darwin-${GOARCH}）..."
+EXT_STAGE="$ROOT/dist/ext-darwin-${GOARCH}/lark-studio"
+rm -rf "$EXT_STAGE"
+mkdir -p "$EXT_STAGE/bin"
+CGO_ENABLED=0 GOOS=darwin GOARCH="$GOARCH" go -C "$ROOT/extensions/lark-studio" build \
+  -trimpath -ldflags="-s -w" \
+  -o "$EXT_STAGE/bin/lark-studio-darwin-${GOARCH}" .
+cp "$ROOT/extensions/lark-studio/persona-extension.json" "$EXT_STAGE/persona-extension.json"
+cp "$ROOT/extensions/lark-studio/persona-extension.json" "$EXT_STAGE/persona-plugin.json"
+[[ -f "$ROOT/extensions/lark-studio/README.md" ]] && cp "$ROOT/extensions/lark-studio/README.md" "$EXT_STAGE/"
+if [[ -d "$ROOT/extensions/lark-studio/skills" ]]; then
+  cp -R "$ROOT/extensions/lark-studio/skills" "$EXT_STAGE/"
+fi
+
+echo "[4/6] 组装 macOS 桌面应用包 Persona Lark.app..."
+APP_DIR="$ROOT/dist/Persona Lark.app"
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/templates"
-cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/persona-lark-studio"
-chmod +x "$APP_DIR/Contents/MacOS/persona-lark-studio"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/templates" "$APP_DIR/Contents/Resources/extensions"
+cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/persona-lark"
+chmod +x "$APP_DIR/Contents/MacOS/persona-lark"
 cp "$ROOT"/templates/*.json "$APP_DIR/Contents/Resources/templates/"
+cp -R "$EXT_STAGE" "$APP_DIR/Contents/Resources/extensions/"
+rm -rf "$ROOT/dist/ext-darwin-${GOARCH}"
 
 cp "$ROOT/packaging/macos/launch-app.sh" "$APP_DIR/Contents/MacOS/launch"
 chmod +x "$APP_DIR/Contents/MacOS/launch"
@@ -39,11 +56,11 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>Persona Lark Studio</string>
+  <string>Persona Lark</string>
   <key>CFBundleDisplayName</key>
-  <string>Persona Lark Studio</string>
+  <string>Persona Lark</string>
   <key>CFBundleIdentifier</key>
-  <string>com.persona-lark-studio.app</string>
+  <string>com.persona-lark.app</string>
   <key>CFBundleVersion</key>
   <string>${VERSION#v}</string>
   <key>CFBundleShortVersionString</key>
@@ -60,27 +77,27 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "[4/5] 打包 .dmg 镜像..."
-DMG_PATH="$ROOT/dist/PersonaLarkStudio-${VERSION}-macos-${GOARCH}.dmg"
+echo "[5/6] 打包 .dmg 镜像..."
+DMG_PATH="$ROOT/dist/PersonaLark-${VERSION}-macos-${GOARCH}.dmg"
 rm -f "$DMG_PATH"
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 cp -R "$APP_DIR" "$STAGE_DIR/"
 ln -s /Applications "$STAGE_DIR/Applications"
 cat > "$STAGE_DIR/使用说明.txt" <<EOF
-飞书协同 · Persona Lark (${VERSION}) for macOS
-================================================
-1. 将「Persona Lark Studio.app」拖入右侧「Applications」文件夹。
-2. 双击打开「Persona Lark Studio.app」，即可弹出 macOS 原生中文桌面管家（无黑框终端）：
-   - 一键启动 / 注册 launchd 开机双后台服务（本地 API + 飞书桥接）；
-   - 3 步绑定飞书机器人（指挥 Bot 必填、日报 Bot 选填，密钥加密存入 macOS Keychain）；
-   - 一键发送飞书 Card 2.0 验收测试卡、运行 8 项健康体检或打开日志目录；
-   - 如果本机已启动 Persona 基座（18660），可直接点「打开 Persona 基座」进入侧边栏「飞书协同」扩展。
-3. 关闭桌面管家窗口不会停止后台服务；个人配置与审计日志保存在 ~/.persona-lark-studio，原地覆盖升级绝不丢失数据。
+Persona Lark (${VERSION}) for macOS
+====================================
+1. 将「Persona Lark.app」拖入右侧「Applications」文件夹。
+2. 双击打开「Persona Lark.app」，无需终端即可自动完成上手引导：
+   - 自动探测本机 Persona 真实端口（不写死 18660）并自动安装/启用「飞书协同」侧边栏扩展；
+   - 一键直达 Persona 控制台与桌面端 Lark / 飞书左侧主导航栏（AppLink）；
+   - 向导式配置 AI 模型、加密 API Key 与自定义 Agent 工作角色（支持一键 +1 扩容与模板添加）；
+   - 3 步绑定飞书机器人、注册 launchd 开机双后台服务（本地 API 端口被占用自动顺延防冲突）并发测试卡。
+3. 关闭桌面管家窗口不会停止后台服务；个人配置与密钥保存在 ~/.persona-lark（老用户自动平滑沿用 ~/.persona-lark-studio）。
 EOF
-hdiutil create -volname "Persona Lark Studio ${VERSION}" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null
+hdiutil create -volname "Persona Lark ${VERSION}" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null
 
-echo "[5/5] 生成 SHA-256 校验指纹..."
+echo "[6/6] 生成 SHA-256 校验指纹..."
 (cd "$ROOT/dist" && shasum -a 256 "$(basename "$BIN_PATH")" "$(basename "$DMG_PATH")" > SHA256SUMS-macos.txt)
 ls -lh "$BIN_PATH" "$DMG_PATH"
 cat "$ROOT/dist/SHA256SUMS-macos.txt"

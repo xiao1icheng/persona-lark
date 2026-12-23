@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/config"
 )
 
 // QuotaWindow represents one real, privacy-redacted provider quota window from ~/.persona/usage/windows.json.
@@ -39,12 +39,16 @@ type UsageSummary struct {
 
 // PersonaModelRole mirrors one role entry in GET /api/v1/model-roles.
 type PersonaModelRole struct {
-	ID          string `json:"id"`
-	DisplayName string `json:"display_name"`
-	Launcher    string `json:"launcher"`
-	Model       string `json:"model"`
-	ReadOnly    bool   `json:"readonly"`
-	Description string `json:"description,omitempty"`
+	ID               string `json:"id"`
+	DisplayName      string `json:"display_name"`
+	Launcher         string `json:"launcher"`
+	Model            string `json:"model"`
+	Effort           string `json:"effort,omitempty"`
+	ReadOnly         bool   `json:"readonly"`
+	PipelineKind     string `json:"pipeline_kind,omitempty"`
+	PipelineWorktree bool   `json:"pipeline_worktree,omitempty"`
+	Description      string `json:"description,omitempty"`
+	Prompt           string `json:"prompt,omitempty"`
 }
 
 // ModelRolesSnapshot holds the live roles returned by Persona Hub.
@@ -161,11 +165,15 @@ func (c *Client) GetModelRoles(ctx context.Context) (*ModelRolesSnapshot, error)
 		DefaultRole          string `json:"default_role"`
 		EffectiveDefaultRole string `json:"effective_default_role"`
 		Roles                map[string]struct {
-			DisplayName string `json:"display_name"`
-			Launcher    string `json:"launcher"`
-			Model       string `json:"model"`
-			ReadOnly    bool   `json:"readonly"`
-			Description string `json:"description"`
+			DisplayName      string `json:"display_name"`
+			Launcher         string `json:"launcher"`
+			Model            string `json:"model"`
+			Effort           string `json:"effort"`
+			ReadOnly         bool   `json:"readonly"`
+			PipelineKind     string `json:"pipeline_kind"`
+			PipelineWorktree bool   `json:"pipeline_worktree"`
+			Description      string `json:"description"`
+			Prompt           string `json:"prompt"`
 		} `json:"roles"`
 	}
 	if _, err := c.doJSON(ctx, http.MethodGet, "/api/v1/model-roles", nil, &raw); err != nil {
@@ -185,19 +193,193 @@ func (c *Client) GetModelRoles(ctx context.Context) (*ModelRolesSnapshot, error)
 	for _, k := range keys {
 		r := raw.Roles[k]
 		out.Roles = append(out.Roles, PersonaModelRole{
-			ID:          k,
-			DisplayName: r.DisplayName,
-			Launcher:    r.Launcher,
-			Model:       r.Model,
-			ReadOnly:    r.ReadOnly,
-			Description: r.Description,
+			ID:               k,
+			DisplayName:      r.DisplayName,
+			Launcher:         r.Launcher,
+			Model:            r.Model,
+			Effort:           r.Effort,
+			ReadOnly:         r.ReadOnly,
+			PipelineKind:     r.PipelineKind,
+			PipelineWorktree: r.PipelineWorktree,
+			Description:      r.Description,
+			Prompt:           r.Prompt,
 		})
 	}
 	return out, nil
 }
 
+// inferRoleGroup guesses a Persona role's canonical group from its handle or pipeline kind.
+func inferRoleGroup(id, pipelineKind string, readOnly bool) string {
+	low := strings.ToLower(strings.TrimSpace(id))
+	switch {
+	case low == "pm" || strings.HasPrefix(low, "pm") || pipelineKind == "plan":
+		return "pm"
+	case low == "design" || strings.HasPrefix(low, "design") || pipelineKind == "design":
+		return "design"
+	case strings.HasPrefix(low, "dev") || pipelineKind == "implement":
+		return "dev"
+	case strings.HasPrefix(low, "review") || pipelineKind == "review":
+		return "review"
+	case low == "fast" || strings.HasPrefix(low, "fast") || low == "supervise":
+		return "fast"
+	case readOnly:
+		return "custom"
+	default:
+		return "custom"
+	}
+}
+
+func pipelineKindForGroup(group string) string {
+	switch config.NormalizeWorkRoleGroup(group) {
+	case "pm":
+		return "investigate"
+	case "design":
+		return "design"
+	case "dev":
+		return "implement"
+	case "review":
+		return "review"
+	case "fast":
+		return "investigate"
+	default:
+		return "implement"
+	}
+}
+
+// UpsertModelRoleToPersona creates or updates one custom collaboration role in Persona Hub via PUT /api/v1/model-roles
+// while preserving unrelated roles, existing fields, and sibling group fallback candidates.
+func (c *Client) UpsertModelRoleToPersona(ctx context.Context, role config.WorkRole) (bool, error) {
+	if err := config.ValidateWorkRole(role); err != nil {
+		return false, err
+	}
+	var raw map[string]any
+	if code, err := c.doJSON(ctx, http.MethodGet, "/api/v1/model-roles", nil, &raw); err != nil {
+		if code == http.StatusNotFound || code == http.StatusMethodNotAllowed {
+			return false, nil
+		}
+		return false, err
+	}
+	rolesMap, ok := raw["roles"].(map[string]any)
+	if !ok || rolesMap == nil {
+		rolesMap = map[string]any{}
+	}
+
+	id := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(role.ID), "@"))
+	entry, _ := rolesMap[id].(map[string]any)
+	if entry == nil {
+		entry = map[string]any{
+			"role_kind":        "worker",
+			"delegation_mode":  "always",
+			"candidate_policy": "ordered",
+		}
+		// Inherit fallback candidates from an existing peer role in the same group so users don't hand-craft chains.
+		wantGroup := config.NormalizeWorkRoleGroup(role.Group)
+		for peerID, peerRaw := range rolesMap {
+			peerMap, ok := peerRaw.(map[string]any)
+			if !ok {
+				continue
+			}
+			pk, _ := peerMap["pipeline_kind"].(string)
+			pro, _ := peerMap["readonly"].(bool)
+			if inferRoleGroup(peerID, pk, pro) == wantGroup {
+				if cands, hasCands := peerMap["candidates"]; hasCands && cands != nil {
+					entry["candidates"] = cands
+				}
+				break
+			}
+		}
+	}
+
+	launcher := strings.TrimSpace(role.Launcher)
+	if launcher == "" {
+		launcher = config.NormalizeWorkRoleProvider(role.Provider)
+	}
+	entry["display_name"] = strings.TrimSpace(role.DisplayName)
+	if launcher != "" {
+		entry["launcher"] = launcher
+	}
+	if strings.TrimSpace(role.Model) != "" {
+		entry["model"] = strings.TrimSpace(role.Model)
+	}
+	if strings.TrimSpace(role.Effort) != "" {
+		entry["effort"] = strings.TrimSpace(role.Effort)
+	}
+	entry["readonly"] = role.ReadOnly
+	entry["pipeline_worktree"] = role.Worktree
+	if _, hasPK := entry["pipeline_kind"]; !hasPK {
+		entry["pipeline_kind"] = pipelineKindForGroup(role.Group)
+	}
+	if strings.TrimSpace(role.Description) != "" {
+		entry["description"] = strings.TrimSpace(role.Description)
+	}
+	if strings.TrimSpace(role.Prompt) != "" {
+		entry["prompt"] = strings.TrimSpace(role.Prompt)
+	}
+	rolesMap[id] = entry
+
+	payload := map[string]any{
+		"revision":     raw["revision"],
+		"default_role": raw["default_role"],
+		"roles":        rolesMap,
+	}
+	code, err := c.doJSON(ctx, http.MethodPut, "/api/v1/model-roles", payload, nil)
+	if err != nil {
+		if code == http.StatusMethodNotAllowed || code == http.StatusNotFound {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// DeleteModelRoleFromPersona removes a custom collaboration role from Persona Hub via PUT /api/v1/model-roles.
+func (c *Client) DeleteModelRoleFromPersona(ctx context.Context, roleID string) (bool, error) {
+	id := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(roleID), "@"))
+	if id == "" || id == "main" || id == "supervise" {
+		return false, nil
+	}
+	var raw map[string]any
+	if code, err := c.doJSON(ctx, http.MethodGet, "/api/v1/model-roles", nil, &raw); err != nil {
+		if code == http.StatusNotFound || code == http.StatusMethodNotAllowed {
+			return false, nil
+		}
+		return false, err
+	}
+	rolesMap, ok := raw["roles"].(map[string]any)
+	if !ok || rolesMap == nil {
+		return false, nil
+	}
+	if _, exists := rolesMap[id]; !exists {
+		return true, nil
+	}
+	delete(rolesMap, id)
+	defaultRole, _ := raw["default_role"].(string)
+	if strings.EqualFold(defaultRole, id) {
+		defaultRole = ""
+		for k := range rolesMap {
+			if k != "supervise" && k != "fast" {
+				defaultRole = k
+				break
+			}
+		}
+	}
+	payload := map[string]any{
+		"revision":     raw["revision"],
+		"default_role": defaultRole,
+		"roles":        rolesMap,
+	}
+	code, err := c.doJSON(ctx, http.MethodPut, "/api/v1/model-roles", payload, nil)
+	if err != nil {
+		if code == http.StatusMethodNotAllowed || code == http.StatusNotFound {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // SyncRoleModelsToPersona attempts to update matching roles in Persona Hub via PUT /api/v1/model-roles
-// while preserving Persona's existing prompts and non-matching fields. Returns synced count and whether Hub accepted the write.
+// while preserving Persona's existing prompts and non-matching fields. Supports both canonical and scaled custom roles (dev5+, review3+, etc.).
 func (c *Client) SyncRoleModelsToPersona(ctx context.Context, studioRoles []config.RoleModel) (int, bool, error) {
 	var raw map[string]any
 	if _, err := c.doJSON(ctx, http.MethodGet, "/api/v1/model-roles", nil, &raw); err != nil {
@@ -211,7 +393,7 @@ func (c *Client) SyncRoleModelsToPersona(ctx context.Context, studioRoles []conf
 	for _, sr := range studioRoles {
 		byID[sr.Role] = sr
 	}
-	// Map studio canonical roles onto Persona roles where IDs match directly or by common aliases.
+	// Map studio canonical roles onto Persona roles where IDs match directly, by alias, or by dynamic scaled prefix.
 	aliasToStudio := map[string]string{
 		"pm": "planner", "design": "planner",
 		"dev1": "worker", "dev2": "worker",
@@ -229,6 +411,27 @@ func (c *Client) SyncRoleModelsToPersona(ctx context.Context, studioRoles []conf
 		if !found {
 			if mapped, ok := aliasToStudio[k]; ok {
 				target, found = byID[mapped]
+			}
+		}
+		if !found {
+			low := strings.ToLower(k)
+			switch {
+			case strings.HasPrefix(low, "dev"):
+				if len(low) > 3 && (low[len(low)-1]-'0')%2 == 0 {
+					target, found = byID["worker_alt"]
+				} else {
+					target, found = byID["worker"]
+				}
+			case strings.HasPrefix(low, "review"):
+				if len(low) > 6 && (low[len(low)-1]-'0')%2 == 0 {
+					target, found = byID["second_review"]
+				} else {
+					target, found = byID["primary_review"]
+				}
+			case strings.HasPrefix(low, "pm") || strings.HasPrefix(low, "design"):
+				target, found = byID["planner"]
+			case strings.HasPrefix(low, "fast"):
+				target, found = byID["observer"]
 			}
 		}
 		if !found || target.Provider == "" || target.Model == "" {

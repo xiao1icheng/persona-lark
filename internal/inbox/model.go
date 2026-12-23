@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
+	"github.com/xiao1icheng/persona-lark/internal/lark"
 )
 
 // Only Reply is sent. Evidence is for the owner's eyes on the review card.

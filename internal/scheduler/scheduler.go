@@ -10,15 +10,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/backup"
-	"github.com/xiao1icheng/persona-lark-studio/internal/bridge"
-	"github.com/xiao1icheng/persona-lark-studio/internal/cliupd"
-	"github.com/xiao1icheng/persona-lark-studio/internal/config"
-	"github.com/xiao1icheng/persona-lark-studio/internal/digest"
-	"github.com/xiao1icheng/persona-lark-studio/internal/diskgc"
-	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
-	"github.com/xiao1icheng/persona-lark-studio/internal/secrets"
-	"github.com/xiao1icheng/persona-lark-studio/internal/store"
+	"github.com/xiao1icheng/persona-lark/internal/backup"
+	"github.com/xiao1icheng/persona-lark/internal/bridge"
+	"github.com/xiao1icheng/persona-lark/internal/cliupd"
+	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/digest"
+	"github.com/xiao1icheng/persona-lark/internal/diskgc"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"github.com/xiao1icheng/persona-lark/internal/secrets"
+	"github.com/xiao1icheng/persona-lark/internal/store"
 )
 
 // JobHandlers plugs concrete executors into the daily/weekly background scheduler.

@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xiao1icheng/persona-lark-studio/internal/lark"
-	"github.com/xiao1icheng/persona-lark-studio/internal/persona"
+	"github.com/xiao1icheng/persona-lark/internal/lark"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
 )
 
 const investigatePromptPrefix = `请以硬只读轻量角色 @fast 执行本次核查，只输出可直接用于回复同事的 2~4 句客观事实摘要（不要称呼老大，不要给操作命令，不要输出密钥或内部敏感路径）。

@@ -335,6 +335,7 @@ type Config struct {
 	DigestBot  BotConfig `json:"digest_bot"`
 
 	Models        ModelRoutingConfig   `json:"models"`
+	WorkRoles     []WorkRole           `json:"work_roles,omitempty"`
 	Knowledge     []KnowledgeSource    `json:"knowledge"`
 	KnowledgeSync *KnowledgeSyncConfig `json:"knowledge_sync,omitempty"`
 	TeamCollab    *TeamCollabConfig    `json:"team_collab,omitempty"`
@@ -352,16 +353,40 @@ type Config struct {
 	PresetName     string `json:"preset_name,omitempty"`
 }
 
-// DefaultHome returns ~/.persona-lark-studio or PERSONA_LARK_STUDIO_HOME if set.
+// DefaultHome resolves the user data directory:
+// 1. PERSONA_LARK_HOME (new canonical env)
+// 2. PERSONA_LARK_STUDIO_HOME (legacy env compatibility)
+// 3. ~/.persona-lark if it already exists
+// 4. ~/.persona-lark-studio if an existing legacy directory already has user data (seamless zero-migration upgrade)
+// 5. ~/.persona-lark for fresh installations
 func DefaultHome() string {
+	if env := strings.TrimSpace(os.Getenv("PERSONA_LARK_HOME")); env != "" {
+		return ExpandHome(env)
+	}
 	if env := strings.TrimSpace(os.Getenv("PERSONA_LARK_STUDIO_HOME")); env != "" {
 		return ExpandHome(env)
 	}
 	h, err := os.UserHomeDir()
 	if err != nil || h == "" {
-		return ".persona-lark-studio"
+		return ".persona-lark"
 	}
-	return filepath.Join(h, ".persona-lark-studio")
+	canonical := filepath.Join(h, ".persona-lark")
+	if fi, err := os.Stat(canonical); err == nil && fi.IsDir() {
+		return canonical
+	}
+	legacy := filepath.Join(h, ".persona-lark-studio")
+	if fi, err := os.Stat(legacy); err == nil && fi.IsDir() {
+		if _, err1 := os.Stat(filepath.Join(legacy, "config.json")); err1 == nil {
+			return legacy
+		}
+		if _, err2 := os.Stat(filepath.Join(legacy, "inbox.json")); err2 == nil {
+			return legacy
+		}
+		if _, err3 := os.Stat(filepath.Join(legacy, "state.json")); err3 == nil {
+			return legacy
+		}
+	}
+	return canonical
 }
 
 // ExpandHome resolves leading ~ to the current user's home directory.
@@ -534,6 +559,9 @@ func (c *Config) Validate() error {
 				return errors.New("non-loopback digest.yunxiao.api_base must use https://")
 			}
 		}
+	}
+	if err := c.ValidateWorkRoles(); err != nil {
+		return err
 	}
 	if err := c.ValidateTeamCollab(); err != nil {
 		return err
