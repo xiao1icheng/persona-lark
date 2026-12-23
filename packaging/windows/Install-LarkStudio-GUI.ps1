@@ -60,7 +60,7 @@ function Invoke-StudioInstall {
     New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
     Copy-Item -Force $SourceExe (Join-Path $TargetDir "persona-lark-studio.exe")
 
-    foreach ($extra in @("Uninstall-LarkStudio.ps1", "Start-Studio.bat", "Start-Standalone-Bridge.bat", "README-Windows.txt")) {
+    foreach ($extra in @("Uninstall-LarkStudio.ps1", "LarkStudio-Panel.ps1", "LarkStudio-Panel.vbs", "Start-Background-Services.bat", "Start-Standalone-Bridge.bat", "README-Windows.txt")) {
         $p = Join-Path $SourceDir $extra
         if (Test-Path $p) {
             Copy-Item -Force $p (Join-Path $TargetDir $extra)
@@ -90,11 +90,14 @@ function Invoke-StudioInstall {
     }
 
     $exePath = Join-Path $TargetDir "persona-lark-studio.exe"
+    $panelVbs = Join-Path $TargetDir "LarkStudio-Panel.vbs"
+    $wscriptExe = Join-Path $env:WINDIR "System32\wscript.exe"
+    $panelArgs = "//B //NoLogo `"$panelVbs`""
     $startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Persona Lark Studio"
     New-Item -ItemType Directory -Force -Path $startMenuDir | Out-Null
     New-Shortcut -LinkPath (Join-Path $startMenuDir "Persona Lark Studio.lnk") `
-        -TargetPath $exePath -Arguments "studio --port 18770" -WorkingDir $TargetDir `
-        -Description "Persona Lark Studio 控制中枢"
+        -TargetPath $wscriptExe -Arguments $panelArgs -WorkingDir $TargetDir `
+        -Description "打开飞书协同桌面控制面板（关窗不影响无黑窗后台服务）"
     New-Shortcut -LinkPath (Join-Path $startMenuDir "卸载 Persona Lark Studio.lnk") `
         -TargetPath "powershell.exe" `
         -Arguments "-ExecutionPolicy Bypass -File `"$(Join-Path $TargetDir 'Uninstall-LarkStudio.ps1')`"" `
@@ -103,8 +106,8 @@ function Invoke-StudioInstall {
     if ($DesktopIcon) {
         $desktop = [Environment]::GetFolderPath("Desktop")
         New-Shortcut -LinkPath (Join-Path $desktop "Persona Lark Studio.lnk") `
-            -TargetPath $exePath -Arguments "studio --port 18770" -WorkingDir $TargetDir `
-            -Description "启动 Persona Lark Studio 本地后台 API 服务"
+            -TargetPath $wscriptExe -Arguments $panelArgs -WorkingDir $TargetDir `
+            -Description "打开飞书协同桌面控制面板（关窗不影响无黑窗后台服务）"
     }
 
     if ($RegService) {
@@ -112,7 +115,11 @@ function Invoke-StudioInstall {
     }
 
     if ($StartAfter) {
-        Start-Process -FilePath $exePath -ArgumentList "studio --port 18770" -WorkingDirectory $TargetDir -WindowStyle Hidden
+        if (Test-Path $panelVbs) {
+            Start-Process -FilePath $wscriptExe -ArgumentList $panelArgs -WorkingDirectory $TargetDir
+        } else {
+            & $exePath service install --home $studioHome | Out-Null
+        }
     }
 }
 
@@ -200,14 +207,14 @@ $chkDesktop.Size = New-Object System.Drawing.Size(470, 24)
 $form.Controls.Add($chkDesktop)
 
 $chkService = New-Object System.Windows.Forms.CheckBox
-$chkService.Text = "注册开机无黑窗后台桥接服务（Windows 任务计划程序）"
+$chkService.Text = "注册开机无黑窗双后台服务（本地 API + 飞书桥接，关窗不停服）"
 $chkService.Checked = $true
 $chkService.Location = New-Object System.Drawing.Point(24, 264)
 $chkService.Size = New-Object System.Drawing.Size(470, 24)
 $form.Controls.Add($chkService)
 
 $chkLaunch = New-Object System.Windows.Forms.CheckBox
-$chkLaunch.Text = "安装完成后立即启动 127.0.0.1 本地后台 API 服务"
+$chkLaunch.Text = "安装完成后立即打开中文桌面控制面板（查看状态与配置机器人）"
 $chkLaunch.Checked = $true
 $chkLaunch.Location = New-Object System.Drawing.Point(24, 294)
 $chkLaunch.Size = New-Object System.Drawing.Size(470, 24)

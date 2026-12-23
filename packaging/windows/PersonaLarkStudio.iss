@@ -34,20 +34,22 @@ Name: "autostart"; Description: "Register silent background bridge service (Wind
 
 [Files]
 Source: "{#SourceDir}\persona-lark-studio.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\Start-Studio.bat"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\LarkStudio-Panel.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\LarkStudio-Panel.vbs"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\Start-Background-Services.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\Start-Standalone-Bridge.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\Uninstall-LarkStudio.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\README-Windows.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\templates\*"; DestDir: "{app}\templates"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\Persona Lark Studio"; Filename: "{app}\persona-lark-studio.exe"; Parameters: "studio --port 18770"; WorkingDir: "{app}"
+Name: "{group}\Persona Lark Studio"; Filename: "{sys}\wscript.exe"; Parameters: "//B //NoLogo ""{app}\LarkStudio-Panel.vbs"""; WorkingDir: "{app}"
 Name: "{group}\Uninstall Persona Lark Studio"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\Persona Lark Studio"; Filename: "{app}\persona-lark-studio.exe"; Parameters: "studio --port 18770"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\Persona Lark Studio"; Filename: "{sys}\wscript.exe"; Parameters: "//B //NoLogo ""{app}\LarkStudio-Panel.vbs"""; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\persona-lark-studio.exe"; Parameters: "service install"; Flags: runhidden waituntilterminated; Tasks: autostart
-Filename: "{app}\persona-lark-studio.exe"; Parameters: "studio --port 18770"; Description: "Start Persona Lark Studio Local API Daemon"; Flags: nowait postinstall skipifsilent
+Filename: "{sys}\wscript.exe"; Parameters: "//B //NoLogo ""{app}\LarkStudio-Panel.vbs"""; Description: "Open Persona Lark Studio Control Panel (Zero Console)"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{app}\persona-lark-studio.exe"; Parameters: "service uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallBridgeTask"

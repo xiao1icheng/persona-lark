@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -108,10 +109,11 @@ WantedBy=default.target
 
 // RenderWindowsLauncherCmd builds the Windows cmd launcher with enriched PATH and log redirection.
 func RenderWindowsLauncherCmd(binPath, studioHome string) string {
-	return fmt.Sprintf("@echo off\r\nsetlocal\r\nset PERSONA_LARK_STUDIO_HOME=%s\r\n\"%s\" bridge --home \"%s\" >> \"%s\" 2>> \"%s\"\r\n",
-		studioHome, binPath, studioHome,
-		filepath.Join(studioHome, "logs", "bridge.out.log"),
-		filepath.Join(studioHome, "logs", "bridge.err.log"))
+	logDir := filepath.Join(studioHome, "logs")
+	return fmt.Sprintf("@echo off\r\nsetlocal\r\nif not exist \"%s\" mkdir \"%s\"\r\nset PERSONA_LARK_STUDIO_HOME=%s\r\n\"%s\" bridge --home \"%s\" >> \"%s\" 2>> \"%s\"\r\n",
+		logDir, logDir, studioHome, binPath, studioHome,
+		filepath.Join(logDir, "bridge.out.log"),
+		filepath.Join(logDir, "bridge.err.log"))
 }
 
 // RenderWindowsHiddenVBS builds a zero-flash WSH wrapper so Windows schtasks runs the bridge silently without a black console window.
@@ -176,6 +178,10 @@ func Install(ctx context.Context, binPath, studioHome string) (string, error) {
 			return vbsLauncher, fmt.Errorf("schtasks 注册失败：%v (%s)", err, strings.TrimSpace(string(out)))
 		}
 		_ = exec.CommandContext(ctx, "schtasks", "/Run", "/TN", WinBridgeTask).Run()
+		time.Sleep(500 * time.Millisecond)
+		if readAlivePID(filepath.Join(studioHome, "bridge.pid")) == 0 {
+			_ = exec.Command("wscript.exe", "//B", "//NoLogo", vbsLauncher).Start()
+		}
 		return vbsLauncher, nil
 	default:
 		return "", fmt.Errorf("当前系统 %s 暂未启用原生服务注册", runtime.GOOS)
@@ -261,10 +267,11 @@ WantedBy=default.target
 
 // RenderWindowsStudioLauncherCmd builds the Windows cmd launcher for the local Studio API daemon.
 func RenderWindowsStudioLauncherCmd(binPath, studioHome string) string {
-	return fmt.Sprintf("@echo off\r\nsetlocal\r\nset PERSONA_LARK_STUDIO_HOME=%s\r\n\"%s\" studio --home \"%s\" --port 18770 >> \"%s\" 2>> \"%s\"\r\n",
-		studioHome, binPath, studioHome,
-		filepath.Join(studioHome, "logs", "studio.out.log"),
-		filepath.Join(studioHome, "logs", "studio.err.log"))
+	logDir := filepath.Join(studioHome, "logs")
+	return fmt.Sprintf("@echo off\r\nsetlocal\r\nif not exist \"%s\" mkdir \"%s\"\r\nset PERSONA_LARK_STUDIO_HOME=%s\r\n\"%s\" studio --home \"%s\" --port 18770 >> \"%s\" 2>> \"%s\"\r\n",
+		logDir, logDir, studioHome, binPath, studioHome,
+		filepath.Join(logDir, "studio.out.log"),
+		filepath.Join(logDir, "studio.err.log"))
 }
 
 // InstallStudio registers the local loopback Studio API daemon for auto-start without overwriting
@@ -331,6 +338,10 @@ func InstallStudio(ctx context.Context, binPath, studioHome, inboxProfile string
 			return vbsLauncher, fmt.Errorf("schtasks 注册 studio 失败：%v (%s)", err, strings.TrimSpace(string(out)))
 		}
 		_ = exec.CommandContext(ctx, "schtasks", "/Run", "/TN", WinStudioTask).Run()
+		time.Sleep(500 * time.Millisecond)
+		if readStudioRuntimePID(studioHome) == 0 {
+			_ = exec.Command("wscript.exe", "//B", "//NoLogo", vbsLauncher).Start()
+		}
 		return vbsLauncher, nil
 	default:
 		return "", fmt.Errorf("当前系统 %s 暂未启用原生服务注册", runtime.GOOS)
@@ -357,16 +368,91 @@ func Uninstall(ctx context.Context) error {
 	case "windows":
 		_ = exec.CommandContext(ctx, "schtasks", "/End", "/TN", WinBridgeTask).Run()
 		_ = exec.CommandContext(ctx, "schtasks", "/Delete", "/TN", WinBridgeTask, "/F").Run()
+		_ = exec.CommandContext(ctx, "schtasks", "/End", "/TN", WinStudioTask).Run()
+		_ = exec.CommandContext(ctx, "schtasks", "/Delete", "/TN", WinStudioTask, "/F").Run()
 		studioHome := strings.TrimSpace(os.Getenv("PERSONA_LARK_STUDIO_HOME"))
 		if studioHome == "" {
 			studioHome = filepath.Join(home, ".persona-lark-studio")
 		}
+		_ = Stop(ctx, studioHome)
 		_ = os.Remove(filepath.Join(studioHome, "start-bridge.vbs"))
 		_ = os.Remove(filepath.Join(studioHome, "start-bridge.cmd"))
+		_ = os.Remove(filepath.Join(studioHome, "start-studio.vbs"))
+		_ = os.Remove(filepath.Join(studioHome, "start-studio.cmd"))
 		return nil
 	default:
 		return nil
 	}
+}
+
+// DaemonRuntimeSummary reports live running status of both background daemons (Bridge + Studio API).
+type DaemonRuntimeSummary struct {
+	StudioRunning bool   `json:"studio_running"`
+	StudioPID     int    `json:"studio_pid,omitempty"`
+	StudioURL     string `json:"studio_url,omitempty"`
+	BridgeRunning bool   `json:"bridge_running"`
+	BridgePID     int    `json:"bridge_pid,omitempty"`
+}
+
+func readStudioRuntime(studioHome string) (pid int, rawURL string) {
+	b, err := os.ReadFile(filepath.Join(studioHome, "studio-runtime.json"))
+	if err != nil {
+		return 0, ""
+	}
+	var rt struct {
+		URL string `json:"url"`
+		PID int    `json:"pid"`
+	}
+	if json.Unmarshal(b, &rt) != nil || rt.PID <= 0 {
+		return 0, ""
+	}
+	if !isPIDAlive(rt.PID) {
+		return 0, ""
+	}
+	return rt.PID, strings.TrimSpace(rt.URL)
+}
+
+func readStudioRuntimePID(studioHome string) int {
+	pid, _ := readStudioRuntime(studioHome)
+	return pid
+}
+
+// RuntimeSummary returns the live status of both local background daemons.
+func RuntimeSummary(studioHome string) DaemonRuntimeSummary {
+	spid, surl := readStudioRuntime(studioHome)
+	bpid := readAlivePID(filepath.Join(studioHome, "bridge.pid"))
+	return DaemonRuntimeSummary{
+		StudioRunning: spid > 0,
+		StudioPID:     spid,
+		StudioURL:     surl,
+		BridgeRunning: bpid > 0,
+		BridgePID:     bpid,
+	}
+}
+
+// Stop stops both background daemons (Bridge + Studio API) cleanly by recorded PIDs without removing user data.
+func Stop(ctx context.Context, studioHome string) error {
+	switch runtime.GOOS {
+	case "darwin":
+		domain := fmt.Sprintf("gui/%d", os.Getuid())
+		_ = exec.CommandContext(ctx, "launchctl", "bootout", domain+"/"+MacBridgeLabel).Run()
+		_ = exec.CommandContext(ctx, "launchctl", "bootout", domain+"/"+MacStudioLabel).Run()
+	case "linux":
+		_ = exec.CommandContext(ctx, "systemctl", "--user", "stop", LinuxBridgeUnit).Run()
+		_ = exec.CommandContext(ctx, "systemctl", "--user", "stop", LinuxStudioUnit).Run()
+	case "windows":
+		_ = exec.CommandContext(ctx, "schtasks", "/End", "/TN", WinBridgeTask).Run()
+		_ = exec.CommandContext(ctx, "schtasks", "/End", "/TN", WinStudioTask).Run()
+	}
+	if bpid := readAlivePID(filepath.Join(studioHome, "bridge.pid")); bpid > 0 && bpid != os.Getpid() {
+		_ = terminatePID(bpid)
+	}
+	if spid := readStudioRuntimePID(studioHome); spid > 0 && spid != os.Getpid() {
+		_ = terminatePID(spid)
+	}
+	_ = os.Remove(filepath.Join(studioHome, "bridge.pid"))
+	_ = os.Remove(filepath.Join(studioHome, "studio-runtime.json"))
+	return nil
 }
 
 // DrainMarkerPath returns the cross-platform graceful drain control file path (used on Windows and as fallback).

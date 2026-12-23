@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v2.4.0)"
+        description: "Release version tag (e.g. v2.4.1)"
         required: true
-        default: "v2.4.0"
+        default: "v2.4.1"
 
 permissions:
   contents: write
@@ -82,6 +82,24 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Validate PowerShell Scripts Syntax
+        shell: pwsh
+        run: |
+          $files = @(
+            "packaging\windows\Install-LarkStudio-GUI.ps1",
+            "packaging\windows\Uninstall-LarkStudio.ps1",
+            "packaging\windows\LarkStudio-Panel.ps1"
+          )
+          foreach ($f in $files) {
+            $tokens = $null
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f).Path, [ref]$tokens, [ref]$errs)
+            if ($errs -and $errs.Count -gt 0) {
+              $errs | ForEach-Object { Write-Error "$($f): $($_.Message)" }
+              exit 1
+            }
+            Write-Host "PASS PowerShell AST check: $f"
+          }
       - name: Build Windows ZIPs & GUI Staging
         shell: bash
         env:
@@ -97,10 +115,12 @@ jobs:
             cp templates/*.json "$stage/templates/"
             cp packaging/windows/Install-LarkStudio-GUI.ps1 "$stage/"
             cp packaging/windows/Uninstall-LarkStudio.ps1 "$stage/"
-            printf '@echo off\r\ncd /d "%%~dp0"\r\npowershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%%~dp0Install-LarkStudio-GUI.ps1"\r\n' > "$stage/Install-Wizard.bat"
-            printf '@echo off\r\ncd /d "%%~dp0"\r\npersona-lark-studio.exe studio --port 18770\r\npause\r\n' > "$stage/Start-Studio.bat"
-            printf '@echo off\r\ncd /d "%%~dp0"\r\npersona-lark-studio.exe bridge\r\npause\r\n' > "$stage/Start-Standalone-Bridge.bat"
-            printf 'Persona Lark Studio %s for Windows (%s)\r\nZero external runtime dependencies (single native .exe).\r\nRun Install-Wizard.bat for GUI installation or Start-Studio.bat for portable mode.\r\n' "${VERSION}" "${arch}" > "$stage/README-Windows.txt"
+            cp packaging/windows/LarkStudio-Panel.ps1 "$stage/"
+            cp packaging/windows/LarkStudio-Panel.vbs "$stage/"
+            printf '@echo off\r\ncd /d "%%~dp0"\r\npowershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File "%%~dp0Install-LarkStudio-GUI.ps1"\r\n' > "$stage/Install-Wizard.bat"
+            printf '@echo off\r\nchcp 65001 >nul\r\ncd /d "%%~dp0"\r\npersona-lark-studio.exe service install\r\npersona-lark-studio.exe service status\r\necho.\r\necho Background services are running silently. You may safely close this window.\r\npause\r\n' > "$stage/Start-Background-Services.bat"
+            printf '@echo off\r\nchcp 65001 >nul\r\ncd /d "%%~dp0"\r\npersona-lark-studio.exe bridge\r\npause\r\n' > "$stage/Start-Standalone-Bridge.bat"
+            printf 'Persona Lark Studio %s for Windows (%s)\r\nZero external runtime dependencies (single native .exe + Windows GUI Control Panel).\r\nRun Install-Wizard.bat for GUI installation or double-click LarkStudio-Panel.vbs (or persona-lark-studio.exe) to open the Control Panel with no console window.\r\nClosing the Control Panel never stops the background services.\r\n' "${VERSION}" "${arch}" > "$stage/README-Windows.txt"
             pwsh -NoProfile -Command "Compress-Archive -Path '${stage}/*' -DestinationPath 'dist/PersonaLarkStudio-${VERSION}-windows-${arch}.zip' -Force"
           done
       - name: Build Inno Setup Installer (.exe)

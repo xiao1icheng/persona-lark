@@ -5,6 +5,8 @@ package service
 
 import (
 	"errors"
+	"os/exec"
+	"strconv"
 	"syscall"
 )
 
@@ -31,4 +33,11 @@ func isPIDAlive(pid int) bool {
 
 func signalDrainPID(_ int) error {
 	return errors.New("windows uses drain marker file")
+}
+
+func terminatePID(pid int) error {
+	if pid <= 0 {
+		return nil
+	}
+	return exec.Command("taskkill", "/PID", strconv.Itoa(pid), "/T", "/F").Run()
 }

@@ -14,6 +14,8 @@ if (Test-Path $exePath) {
 } else {
     schtasks /End /TN PersonaLarkStudioBridge 2>$null | Out-Null
     schtasks /Delete /TN PersonaLarkStudioBridge /F 2>$null | Out-Null
+    schtasks /End /TN PersonaLarkStudioAPI 2>$null | Out-Null
+    schtasks /Delete /TN PersonaLarkStudioAPI /F 2>$null | Out-Null
 }
 Get-Process -Name "persona-lark-studio" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
@@ -31,7 +33,7 @@ if ($curPath) {
 }
 
 Write-Host "[4/4] 清理程序文件（严格保留个人配置与日志目录）..."
-foreach ($f in @("persona-lark-studio.exe", "Start-Studio.bat", "Start-Standalone-Bridge.bat", "README-Windows.txt")) {
+foreach ($f in @("persona-lark-studio.exe", "LarkStudio-Panel.ps1", "LarkStudio-Panel.vbs", "Start-Background-Services.bat", "Start-Studio.bat", "Start-Standalone-Bridge.bat", "README-Windows.txt")) {
     $p = Join-Path $InstallDir $f
     if (Test-Path $p) { Remove-Item -Force $p }
 }

@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-v2.4.0}"
+VERSION="${VERSION:-v2.4.1}"
 DIST="$ROOT/dist"
 mkdir -p "$DIST"
 
@@ -25,22 +25,29 @@ build_arch() {
   cp "$ROOT"/templates/*.json "$stage/templates/"
   cp "$ROOT/packaging/windows/Install-LarkStudio-GUI.ps1" "$stage/"
   cp "$ROOT/packaging/windows/Uninstall-LarkStudio.ps1" "$stage/"
+  cp "$ROOT/packaging/windows/LarkStudio-Panel.ps1" "$stage/"
+  cp "$ROOT/packaging/windows/LarkStudio-Panel.vbs" "$stage/"
 
   cat > "$stage/Install-Wizard.bat" <<'EOF'
 @echo off
 cd /d "%~dp0"
-powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0Install-LarkStudio-GUI.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File "%~dp0Install-LarkStudio-GUI.ps1"
 EOF
 
-  cat > "$stage/Start-Studio.bat" <<'EOF'
+  cat > "$stage/Start-Background-Services.bat" <<'EOF'
 @echo off
+chcp 65001 >nul
 cd /d "%~dp0"
-persona-lark-studio.exe studio --port 18770
+persona-lark-studio.exe service install
+persona-lark-studio.exe service status
+echo.
+echo Background services are running silently with no console window. You may safely close this window.
 pause
 EOF
 
   cat > "$stage/Start-Standalone-Bridge.bat" <<'EOF'
 @echo off
+chcp 65001 >nul
 cd /d "%~dp0"
 persona-lark-studio.exe bridge
 pause
@@ -49,17 +56,17 @@ EOF
   cat > "$stage/README-Windows.txt" <<EOF
 Persona Lark Studio ${VERSION} for Windows (${arch})
 ====================================================
-Zero external runtime dependencies (single native .exe).
-Includes Windows DPAPI secret vault, Win32 JobObject child-tree isolation, and silent background Task Scheduler service.
+Zero external runtime dependencies (single native .exe + built-in Windows GUI control panel).
+Includes Windows DPAPI secret vault, Win32 JobObject child-tree isolation, and silent background Task Scheduler services (closing the panel never stops the background daemons).
 
-Quick Start (GUI Wizard):
-1. Double-click "Install-Wizard.bat" to launch the native Windows GUI installer (no admin UAC required).
+Quick Start (Recommended):
+1. Double-click "Install-Wizard.bat" (or run the Setup .exe) to install without admin UAC.
    - Installs to %LOCALAPPDATA%\PersonaLarkStudio
-   - Configures "standalone" (30MB lightweight mode, zero Persona Hub needed) or "auto_fallback" (WSL2 Persona Hub + automatic standalone failover)
-   - Creates Desktop/Start Menu shortcuts and registers a zero-flash background bridge task.
+   - Registers zero-console background services (Bridge + Local API) so closing any window keeps them running.
+   - Opens the native Chinese GUI Control Panel to check status, configure your Feishu/Lark Bot, and send a test card.
 
 Quick Start (Portable):
-1. Double-click Start-Studio.bat to start the local loopback API daemon on 127.0.0.1:18770 for the Persona sidebar extension.
+1. Double-click "LarkStudio-Panel.vbs" (or double-click persona-lark-studio.exe) to open the GUI Control Panel directly with no black console window.
 2. Uninstall cleanly anytime via Uninstall-LarkStudio.ps1 (strictly preserves %USERPROFILE%\.persona-lark-studio).
 EOF
 

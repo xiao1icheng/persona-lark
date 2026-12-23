@@ -26,3 +26,14 @@ func signalDrainPID(pid int) error {
 	}
 	return proc.Signal(syscall.SIGHUP)
 }
+
+func terminatePID(pid int) error {
+	if pid <= 0 {
+		return nil
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	return proc.Signal(syscall.SIGTERM)
+}

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -44,11 +45,11 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
 )
 
-var Version = "v2.4.0"
+var Version = "v2.4.1"
 
 func main() {
 	if len(os.Args) < 2 {
-		runStudio(nil)
+		handleNoArgLaunch()
 		return
 	}
 	sub := os.Args[1]
@@ -155,14 +156,14 @@ func printUsage() {
                                  跨云端团队知识库与本地索引按角色授权检索（附带原文链接与过期提醒）
   persona-lark-studio team-collab <status|init-base|feed|check-conflict|claim-work|post-pitfall|post-release> [flags]
                                  A2A 团队协同黑板（在改分支锁/踩坑速记/发版通告）与防撞车查询
-  persona-lark-studio doctor [--home <dir>] [--json]
-                                 运行 8 项端到端健康体检（含通气群只读隔离检查）
+  persona-lark-studio doctor [--home <dir>] [--json] [--test-card] [--lane command|digest]
+                                 运行 8 项端到端健康体检（或加 --test-card 直接发送飞书验收测试卡）
   persona-lark-studio cli-update [--id all|agy|codex|...] [--dry-run]
                                  执行 6-CLI 统一跟随更新（忙时跳过 deferred_busy）
   persona-lark-studio backup [--home <dir>]
                                  执行 Persona PostgreSQL 逻辑快照备份与轮转
-  persona-lark-studio service <install|uninstall|drain> [--home <dir>]
-                                 管理 macOS launchd / Linux systemd 后台服务
+  persona-lark-studio service <install|uninstall|stop|status|drain> [--home <dir>] [--json]
+                                 管理 macOS launchd / Linux systemd / Windows 无黑窗开机后台服务（Bridge + Studio API）
   persona-lark-studio leak-check [--dir .] [--deny word1,word2]
                                  构建期零泄露硬门禁扫描（命中即以非零状态阻断）
   persona-lark-studio version`)
@@ -187,6 +188,59 @@ func loadCore(homeFlag string) (*config.Config, *secrets.Vault, *store.Store) {
 		fatalf("打开状态库失败：%v", err)
 	}
 	return cfg, vault, st
+}
+
+func handleNoArgLaunch() {
+	if runtime.GOOS != "windows" {
+		runStudio(nil)
+		return
+	}
+	// On Windows, double-clicking the .exe should NEVER trap the user in a black console window
+	// that kills the daemon when closed. Prefer launching the zero-console native WinForms panel.
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		dir := filepath.Dir(exe)
+		vbs := filepath.Join(dir, "LarkStudio-Panel.vbs")
+		if _, err := os.Stat(vbs); err == nil {
+			_ = exec.Command("wscript.exe", "//B", "//NoLogo", vbs).Start()
+			return
+		}
+		ps1 := filepath.Join(dir, "LarkStudio-Panel.ps1")
+		if _, err := os.Stat(ps1); err == nil {
+			_ = exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-STA", "-File", ps1).Start()
+			return
+		}
+	}
+	// Standalone bare .exe fallback: start silent background daemons so closing this window never stops services.
+	cfg, _, _ := loadCore("")
+	binPath, _ := os.Executable()
+	ctx := context.Background()
+	_, sErr := service.InstallStudio(ctx, binPath, cfg.StudioHome, strings.TrimSpace(os.Getenv("STUDIO_INBOX_PROFILE")))
+	_, bErr := service.Install(ctx, binPath, cfg.StudioHome)
+	fmt.Printf("Persona Lark Studio %s（Windows 后台模式）\n", Version)
+	if sErr == nil && bErr == nil {
+		fmt.Println("✓ 已以无黑窗方式启动并注册开机后台服务（本地 API + 飞书桥接）。")
+		fmt.Println("  您可以放心关闭本窗口，后台服务将继续在后台稳定运行，不会中断。")
+	} else {
+		fmt.Printf("! 后台服务注册提示：studio=%v bridge=%v\n", sErr, bErr)
+	}
+	if !cfg.CommandBot.Enabled || strings.TrimSpace(cfg.CommandBot.AppID) == "" {
+		fmt.Println("")
+		fmt.Println("尚未检测到飞书机器人配置，正在进入 3 步交互式初始化向导...")
+		fmt.Println("")
+		if err := runInitWithIO(ctx, []string{"--home", cfg.StudioHome}, os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "初始化未完成：%v\n", err)
+		}
+	} else {
+		fmt.Println("")
+		fmt.Println("常用命令：")
+		fmt.Println("  persona-lark-studio.exe service status   查看后台运行状态")
+		fmt.Println("  persona-lark-studio.exe service stop     停止后台服务")
+		fmt.Println("  persona-lark-studio.exe init             重新配置飞书机器人")
+		fmt.Println("  persona-lark-studio.exe doctor           运行 8 项健康体检")
+	}
+	fmt.Print("\n按回车键关闭本窗口（后台服务不受影响）...")
+	var dummy string
+	_, _ = fmt.Scanln(&dummy)
 }
 
 func runStudio(args []string) {
@@ -1613,9 +1667,23 @@ func runDoctor(args []string) {
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
 	home := fs.String("home", "", "Studio 数据目录")
 	asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+	testCard := fs.Bool("test-card", false, "直接发送一张 Card 2.0 验收测试卡到飞书")
+	lane := fs.String("lane", "command", "测试卡通道：command 或 digest")
 	_ = fs.Parse(args)
 
 	cfg, vault, _ := loadCore(*home)
+	if *testCard {
+		mid, err := doctor.SendAcceptanceCard(context.Background(), cfg, *lane, Version)
+		if err != nil {
+			fatalf("发送验收测试卡失败：%v", redact.Text(err.Error()))
+		}
+		if *asJSON {
+			printJSON(map[string]any{"ok": true, "message_id": mid, "lane": *lane})
+			return
+		}
+		fmt.Printf("已发送飞书 Card 2.0 验收测试卡（message_id=%s），请在飞书中查收。\n", mid)
+		return
+	}
 	rep := doctor.Run(context.Background(), cfg, vault)
 	if *asJSON {
 		printJSON(rep)
@@ -1661,11 +1729,12 @@ func runBackup(args []string) {
 
 func runService(args []string) {
 	if len(args) < 1 {
-		fatalf("用法：persona-lark-studio service <install|uninstall|drain>")
+		fatalf("用法：persona-lark-studio service <install|uninstall|stop|status|drain>")
 	}
 	action := args[0]
 	fs := flag.NewFlagSet("service", flag.ExitOnError)
 	home := fs.String("home", "", "Studio 数据目录")
+	asJSON := fs.Bool("json", false, "以 JSON 输出状态")
 	_ = fs.Parse(args[1:])
 	cfg, _, _ := loadCore(*home)
 
@@ -1674,14 +1743,43 @@ func runService(args []string) {
 		binPath, _ := os.Executable()
 		p, err := service.Install(context.Background(), binPath, cfg.StudioHome)
 		if err != nil {
-			fatalf("注册后台服务失败：%v", err)
+			fatalf("注册桥接后台服务失败：%v", err)
 		}
-		fmt.Println("已注册并启动后台服务：", p)
+		sp, sErr := service.InstallStudio(context.Background(), binPath, cfg.StudioHome, strings.TrimSpace(os.Getenv("STUDIO_INBOX_PROFILE")))
+		if sErr != nil {
+			fmt.Fprintf(os.Stderr, "警告：注册本地 API 后台服务失败：%v\n", sErr)
+		}
+		if *asJSON {
+			printJSON(map[string]any{"ok": true, "bridge_unit": p, "studio_unit": sp, "runtime": service.RuntimeSummary(cfg.StudioHome)})
+			return
+		}
+		fmt.Println("已注册并启动无黑窗后台服务：")
+		fmt.Println("  Bridge:", p)
+		if sp != "" {
+			fmt.Println("  Studio:", sp)
+		}
 	case "uninstall":
 		if err := service.Uninstall(context.Background()); err != nil {
 			fatalf("卸载后台服务失败：%v", err)
 		}
 		fmt.Println("已停止并卸载后台自启服务，配置与数据完整保留。")
+	case "stop":
+		if err := service.Stop(context.Background(), cfg.StudioHome); err != nil {
+			fatalf("停止后台服务失败：%v", err)
+		}
+		if *asJSON {
+			printJSON(map[string]any{"ok": true, "runtime": service.RuntimeSummary(cfg.StudioHome)})
+			return
+		}
+		fmt.Println("已停止本地后台服务（Bridge + Studio API）。")
+	case "status":
+		sum := service.RuntimeSummary(cfg.StudioHome)
+		if *asJSON {
+			printJSON(sum)
+			return
+		}
+		fmt.Printf("Studio API: running=%v pid=%d url=%s\n", sum.StudioRunning, sum.StudioPID, sum.StudioURL)
+		fmt.Printf("Bridge:     running=%v pid=%d\n", sum.BridgeRunning, sum.BridgePID)
 	case "drain":
 		msg, err := service.TriggerDrain(cfg.StudioHome)
 		if err != nil {
