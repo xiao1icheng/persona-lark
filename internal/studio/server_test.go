@@ -78,6 +78,25 @@ func TestStudioSecurityGuardsAdversarial(t *testing.T) {
 	if r := doReq(h, "GET", "/api/overview", "127.0.0.1:18770", "", srv.SessionToken(), nil); r.Code != http.StatusOK {
 		t.Fatalf("expected 200 on valid overview, got %d: %s", r.Code, r.Body.String())
 	}
+	// 5. Standalone web UI is permanently removed -> 404 JSON on loopback, 403 on non-loopback host
+	for _, p := range []string{"/", "/index.html", "/assets/app.js"} {
+		r := doReq(h, "GET", p, "127.0.0.1:18770", "", "", nil)
+		if r.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for removed web path %s, got %d: %s", p, r.Code, r.Body.String())
+		}
+		if ct := r.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+			t.Fatalf("expected application/json for %s, got %q", p, ct)
+		}
+		if strings.Contains(strings.ToLower(r.Body.String()), "<html") {
+			t.Fatalf("unexpected HTML response on removed web path %s", p)
+		}
+	}
+	if r := doReq(h, "GET", "/", "127.0.0.1:18770", "", srv.SessionToken(), nil); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on / even with valid token, got %d", r.Code)
+	}
+	if r := doReq(h, "GET", "/", "evil.example.com:18770", "", "", nil); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on non-loopback /, got %d", r.Code)
+	}
 }
 
 func TestStudioEndToEndWorkflowsAndNoPlaintextLeak(t *testing.T) {

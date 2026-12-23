@@ -238,13 +238,9 @@ func (a *app) vipRadarView(ctx context.Context, r *ext.UIRequest) (*wire.View, e
 			Title:   "消息与老板雷达",
 			State:   ext.EncodeState(s),
 			NoCache: true,
-			Sections: []wire.Section{{
-				Title: "等待连接本地消息引擎",
-				Items: []wire.Component{
-					{Type: wire.ComponentEmpty, Title: "未连接到本地飞书协同消息引擎", Subtitle: "请确认 com.persona-lark-studio.inbox 后台服务已启动后点击刷新。", Icon: "warning"},
-					{Type: wire.ComponentButton, Title: "重新连接", Action: &wire.Action{ID: "refresh"}},
-				},
-			}},
+			Sections: []wire.Section{
+				offlineBackendSection("等待连接本地消息引擎", "未连接到本地飞书协同消息引擎", "refresh"),
+			},
 		}, nil
 	}
 	if inb.Disabled {
@@ -1667,6 +1663,13 @@ func (a *app) vipRadarAction(ctx context.Context, r *ext.UIRequest) (*wire.Actio
 	}
 
 	switch {
+	case r.Action == "start_studio":
+		msg, err := a.startLocalStudioBackend(ctx)
+		if err != nil {
+			return renderToast(err.Error())
+		}
+		return renderToast(msg)
+
 	case r.Action == "refresh":
 		r.State = ext.EncodeState(s)
 		return nil, nil

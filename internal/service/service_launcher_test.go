@@ -16,3 +16,18 @@ func TestRenderWindowsHiddenLauncher(t *testing.T) {
 		t.Fatalf("expected hidden WSH Run(..., 0, False), got: %s", vbs)
 	}
 }
+
+func TestRenderStudioDaemonUnits(t *testing.T) {
+	mac := RenderMacStudioPlist("/usr/local/bin/persona-lark-studio", "/tmp/demo-home", "cli_demo_profile")
+	if !strings.Contains(mac, MacStudioLabel) || !strings.Contains(mac, "<string>studio</string>") || !strings.Contains(mac, "STUDIO_INBOX_PROFILE") {
+		t.Fatalf("unexpected macOS studio plist: %s", mac)
+	}
+	lin := RenderSystemdStudioUnit("/usr/local/bin/persona-lark-studio", "/tmp/demo-home", "")
+	if !strings.Contains(lin, "studio --home /tmp/demo-home --port 18770") || strings.Contains(lin, "STUDIO_INBOX_PROFILE") {
+		t.Fatalf("unexpected systemd studio unit: %s", lin)
+	}
+	win := RenderWindowsStudioLauncherCmd(`C:\App\persona-lark-studio.exe`, `C:\Users\demo\.persona-lark-studio`)
+	if !strings.Contains(win, "studio --home") || !strings.Contains(win, "--port 18770") {
+		t.Fatalf("unexpected windows studio launcher: %s", win)
+	}
+}

@@ -104,7 +104,7 @@ function Invoke-StudioInstall {
         $desktop = [Environment]::GetFolderPath("Desktop")
         New-Shortcut -LinkPath (Join-Path $desktop "Persona Lark Studio.lnk") `
             -TargetPath $exePath -Arguments "studio --port 18770" -WorkingDir $TargetDir `
-            -Description "打开 Persona Lark Studio 本地控制面板"
+            -Description "启动 Persona Lark Studio 本地后台 API 服务"
     }
 
     if ($RegService) {
@@ -207,7 +207,7 @@ $chkService.Size = New-Object System.Drawing.Size(470, 24)
 $form.Controls.Add($chkService)
 
 $chkLaunch = New-Object System.Windows.Forms.CheckBox
-$chkLaunch.Text = "安装完成后立即打开 127.0.0.1 可视化控制面板"
+$chkLaunch.Text = "安装完成后立即启动 127.0.0.1 本地后台 API 服务"
 $chkLaunch.Checked = $true
 $chkLaunch.Location = New-Object System.Drawing.Point(24, 294)
 $chkLaunch.Size = New-Object System.Drawing.Size(470, 24)

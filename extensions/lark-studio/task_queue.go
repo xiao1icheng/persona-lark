@@ -105,13 +105,9 @@ func (a *app) taskQueueView(ctx context.Context, r *ext.UIRequest) (*wire.View, 
 			Title:   "任务队列看板",
 			State:   ext.EncodeState(s),
 			NoCache: true,
-			Sections: []wire.Section{{
-				Title: "等待连接本地飞书协同中枢",
-				Items: []wire.Component{
-					{Type: wire.ComponentEmpty, Title: "未连接到本地 Studio 服务", Subtitle: "请确认 persona-lark-studio 后台服务已启动后点击刷新。", Icon: "warning"},
-					{Type: wire.ComponentButton, Title: "重新连接", Action: &wire.Action{ID: "q_refresh"}},
-				},
-			}},
+			Sections: []wire.Section{
+				offlineBackendSection("等待连接本地飞书协同中枢", "未连接到本地飞书协同后台", "q_refresh"),
+			},
 		}, nil
 	}
 
@@ -507,6 +503,13 @@ func (a *app) taskQueueAction(ctx context.Context, r *ext.UIRequest) (*wire.Acti
 	}
 
 	switch {
+	case r.Action == "start_studio":
+		msg, err := a.startLocalStudioBackend(ctx)
+		if err != nil {
+			return renderToast(err.Error())
+		}
+		return renderToast(msg)
+
 	case r.Action == "q_refresh":
 		return renderToast("已刷新任务队列状态")
 

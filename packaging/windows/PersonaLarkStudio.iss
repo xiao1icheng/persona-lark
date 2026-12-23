@@ -47,7 +47,7 @@ Name: "{autodesktop}\Persona Lark Studio"; Filename: "{app}\persona-lark-studio.
 
 [Run]
 Filename: "{app}\persona-lark-studio.exe"; Parameters: "service install"; Flags: runhidden waituntilterminated; Tasks: autostart
-Filename: "{app}\persona-lark-studio.exe"; Parameters: "studio --port 18770"; Description: "Launch Persona Lark Studio Control Center"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\persona-lark-studio.exe"; Parameters: "studio --port 18770"; Description: "Start Persona Lark Studio Local API Daemon"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{app}\persona-lark-studio.exe"; Parameters: "service uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallBridgeTask"

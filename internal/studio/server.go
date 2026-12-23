@@ -4,12 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
-	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -48,10 +46,8 @@ import (
 	"github.com/xiao1icheng/persona-lark-studio/internal/triage"
 )
 
-//go:embed web/*
-var webFS embed.FS
-
-// Server hosts the 127.0.0.1 Studio console protected by a per-launch random session token and Host/Origin checks.
+// Server hosts the 127.0.0.1 loopback API backend for the Persona sidebar extension and bridge daemon,
+// protected by a per-launch random session token and Host/Origin checks.
 type Server struct {
 	Inbox        *inbox.Monitor
 	mu           sync.Mutex
@@ -90,17 +86,20 @@ func NewServer(version string, cfg *config.Config, vault *secrets.Vault, st *sto
 	}, nil
 }
 
-// SessionToken returns the transient launch token (only printed locally when launching the UI).
+// SessionToken returns the transient launch token written to studio-runtime.json for local clients.
 func (s *Server) SessionToken() string { return s.sessionToken }
 
 // Handler returns the hardened HTTP handler chain.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Static embedded SPA
-	subFS, _ := fs.Sub(webFS, "web")
-	fileServer := http.FileServer(http.FS(subFS))
-	mux.Handle("/", fileServer)
+	// Standalone web UI has been removed; reject non-API browser hits cleanly.
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"ok":    false,
+			"error": "独立网页控制台已下线，请通过 Persona 侧边栏「飞书协同」扩展操作",
+		})
+	})
 
 	// Protected API routes
 	mux.HandleFunc("/api/events", s.authed(s.handleEvents))
@@ -249,7 +248,7 @@ func (s *Server) authed(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		got := strings.TrimSpace(r.Header.Get("X-Studio-Token"))
 		if subtle.ConstantTimeCompare([]byte(got), []byte(s.sessionToken)) != 1 {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "会话令牌无效，请从启动链接重新打开控制台"})
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "会话令牌无效，请确认本地后台服务状态"})
 			return
 		}
 		next(w, r)
@@ -838,8 +837,13 @@ func (s *Server) handleServiceInstall(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	studioUnit, studioErr := service.InstallStudio(r.Context(), s.binPath, home, strings.TrimSpace(os.Getenv("STUDIO_INBOX_PROFILE")))
 	_ = s.store.AddAudit("service_install", "已注册并启动后台常驻服务："+unitPath)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "unit_path": unitPath})
+	resp := map[string]any{"ok": true, "unit_path": unitPath}
+	if studioErr == nil && studioUnit != "" {
+		resp["studio_unit_path"] = studioUnit
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleServiceUninstall(w http.ResponseWriter, r *http.Request) {

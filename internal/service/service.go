@@ -16,8 +16,11 @@ import (
 
 const (
 	MacBridgeLabel   = "com.persona-lark-studio.bridge"
+	MacStudioLabel   = "com.persona-lark-studio.inbox"
 	LinuxBridgeUnit  = "persona-lark-studio-bridge.service"
+	LinuxStudioUnit  = "persona-lark-studio-api.service"
 	WinBridgeTask    = "PersonaLarkStudioBridge"
+	WinStudioTask    = "PersonaLarkStudioAPI"
 	MacBackupLabel   = "com.persona-lark-studio.backup"
 	LinuxBackupTimer = "persona-lark-studio-backup.timer"
 )
@@ -173,6 +176,161 @@ func Install(ctx context.Context, binPath, studioHome string) (string, error) {
 			return vbsLauncher, fmt.Errorf("schtasks 注册失败：%v (%s)", err, strings.TrimSpace(string(out)))
 		}
 		_ = exec.CommandContext(ctx, "schtasks", "/Run", "/TN", WinBridgeTask).Run()
+		return vbsLauncher, nil
+	default:
+		return "", fmt.Errorf("当前系统 %s 暂未启用原生服务注册", runtime.GOOS)
+	}
+}
+
+// RenderMacStudioPlist builds a launchd LaunchAgent plist for the local loopback Studio API daemon.
+func RenderMacStudioPlist(binPath, studioHome, inboxProfile string) string {
+	logDir := filepath.Join(studioHome, "logs")
+	pathEnv := config.EnrichedPATH()
+	if pathEnv == "" {
+		pathEnv = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+	}
+	extraEnv := ""
+	if strings.TrimSpace(inboxProfile) != "" {
+		extraEnv = fmt.Sprintf("\n    <key>STUDIO_INBOX_PROFILE</key>\n    <string>%s</string>", strings.TrimSpace(inboxProfile))
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>%s</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>%s</string>
+    <string>studio</string>
+    <string>--home</string>
+    <string>%s</string>
+    <string>--port</string>
+    <string>18770</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>%s</string>
+    <key>PERSONA_LARK_STUDIO_HOME</key>
+    <string>%s</string>%s
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>%s</string>
+  <key>StandardErrorPath</key>
+  <string>%s</string>
+</dict>
+</plist>
+`, MacStudioLabel, binPath, studioHome, pathEnv, studioHome, extraEnv,
+		filepath.Join(logDir, "studio.out.log"),
+		filepath.Join(logDir, "studio.err.log"))
+}
+
+// RenderSystemdStudioUnit builds a Linux user systemd unit for the local loopback Studio API daemon.
+func RenderSystemdStudioUnit(binPath, studioHome, inboxProfile string) string {
+	extraEnv := ""
+	if strings.TrimSpace(inboxProfile) != "" {
+		extraEnv = fmt.Sprintf("Environment=STUDIO_INBOX_PROFILE=%s\n", strings.TrimSpace(inboxProfile))
+	}
+	return fmt.Sprintf(`[Unit]
+Description=Persona Lark Studio Local API Daemon
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%s studio --home %s --port 18770
+Environment=PERSONA_LARK_STUDIO_HOME=%s
+%sRestart=on-failure
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=default.target
+`, binPath, studioHome, studioHome, extraEnv)
+}
+
+// RenderWindowsStudioLauncherCmd builds the Windows cmd launcher for the local Studio API daemon.
+func RenderWindowsStudioLauncherCmd(binPath, studioHome string) string {
+	return fmt.Sprintf("@echo off\r\nsetlocal\r\nset PERSONA_LARK_STUDIO_HOME=%s\r\n\"%s\" studio --home \"%s\" --port 18770 >> \"%s\" 2>> \"%s\"\r\n",
+		studioHome, binPath, studioHome,
+		filepath.Join(studioHome, "logs", "studio.out.log"),
+		filepath.Join(studioHome, "logs", "studio.err.log"))
+}
+
+// InstallStudio registers the local loopback Studio API daemon for auto-start without overwriting
+// an existing customized user LaunchAgent/systemd unit.
+func InstallStudio(ctx context.Context, binPath, studioHome, inboxProfile string) (string, error) {
+	if err := os.MkdirAll(filepath.Join(studioHome, "logs"), 0o700); err != nil {
+		return "", err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		dir := filepath.Join(home, "Library", "LaunchAgents")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", err
+		}
+		plistPath := filepath.Join(dir, MacStudioLabel+".plist")
+		domain := fmt.Sprintf("gui/%d", os.Getuid())
+		if _, statErr := os.Stat(plistPath); statErr == nil {
+			// Preserve existing user-customized inbox/studio plist; ensure it is loaded without clobbering.
+			if exec.CommandContext(ctx, "launchctl", "print", domain+"/"+MacStudioLabel).Run() != nil {
+				_ = exec.CommandContext(ctx, "launchctl", "bootstrap", domain, plistPath).Run()
+			}
+			return plistPath, nil
+		}
+		content := RenderMacStudioPlist(binPath, studioHome, inboxProfile)
+		if err := os.WriteFile(plistPath, []byte(content), 0o600); err != nil {
+			return "", err
+		}
+		if out, err := exec.CommandContext(ctx, "launchctl", "bootstrap", domain, plistPath).CombinedOutput(); err != nil {
+			return plistPath, fmt.Errorf("launchctl bootstrap studio 失败：%v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return plistPath, nil
+	case "linux":
+		dir := filepath.Join(home, ".config", "systemd", "user")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", err
+		}
+		unitPath := filepath.Join(dir, LinuxStudioUnit)
+		if _, statErr := os.Stat(unitPath); statErr != nil {
+			if err := os.WriteFile(unitPath, []byte(RenderSystemdStudioUnit(binPath, studioHome, inboxProfile)), 0o644); err != nil {
+				return "", err
+			}
+		}
+		_ = exec.CommandContext(ctx, "systemctl", "--user", "daemon-reload").Run()
+		if out, err := exec.CommandContext(ctx, "systemctl", "--user", "enable", "--now", LinuxStudioUnit).CombinedOutput(); err != nil {
+			return unitPath, fmt.Errorf("systemctl enable studio 失败：%v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return unitPath, nil
+	case "windows":
+		launcher := filepath.Join(studioHome, "start-studio.cmd")
+		vbsLauncher := filepath.Join(studioHome, "start-studio.vbs")
+		if err := os.WriteFile(launcher, []byte(RenderWindowsStudioLauncherCmd(binPath, studioHome)), 0o600); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(vbsLauncher, []byte(RenderWindowsHiddenVBS(launcher)), 0o600); err != nil {
+			return "", err
+		}
+		_ = exec.CommandContext(ctx, "schtasks", "/Delete", "/TN", WinStudioTask, "/F").Run()
+		tr := fmt.Sprintf(`wscript.exe //B //NoLogo "%s"`, vbsLauncher)
+		if out, err := exec.CommandContext(ctx, "schtasks", "/Create", "/TN", WinStudioTask, "/TR", tr, "/SC", "ONLOGON", "/RL", "LIMITED", "/F").CombinedOutput(); err != nil {
+			return vbsLauncher, fmt.Errorf("schtasks 注册 studio 失败：%v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		_ = exec.CommandContext(ctx, "schtasks", "/Run", "/TN", WinStudioTask).Run()
 		return vbsLauncher, nil
 	default:
 		return "", fmt.Errorf("当前系统 %s 暂未启用原生服务注册", runtime.GOOS)

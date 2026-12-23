@@ -16,10 +16,12 @@ import (
 )
 
 type app struct {
-	name        string
-	studioHome  string
-	studioURL   string // optional override for tests
-	studioToken string // optional override for tests
+	name           string
+	studioHome     string
+	studioURL      string // optional override for tests
+	studioToken    string // optional override for tests
+	studioBin      string // optional override for tests
+	startBackendFn func(ctx context.Context) (string, error)
 }
 
 type kbEntry struct {
@@ -42,15 +44,21 @@ type roleModel struct {
 }
 
 type studioConfig struct {
-	PresetName string `json:"preset_name"`
-	CommandBot struct {
+	PresetName  string `json:"preset_name"`
+	OwnerOpenID string `json:"owner_open_id"`
+	CommandBot  struct {
 		Enabled bool   `json:"enabled"`
+		AppID   string `json:"app_id"`
+		Profile string `json:"profile"`
 		BotName string `json:"bot_name"`
 		Domain  string `json:"domain"`
 	} `json:"command_bot"`
 	DigestBot struct {
 		Enabled bool   `json:"enabled"`
+		AppID   string `json:"app_id"`
+		Profile string `json:"profile"`
 		BotName string `json:"bot_name"`
+		Domain  string `json:"domain"`
 	} `json:"digest_bot"`
 	Models struct {
 		Mode             string      `json:"mode"`
@@ -265,8 +273,10 @@ func (a *app) loadData() (studioConfig, studioState, studioMetrics, bool) {
 }
 
 type page struct {
-	Q    string `json:"q,omitempty"`
-	Open string `json:"open,omitempty"`
+	Q         string `json:"q,omitempty"`
+	Open      string `json:"open,omitempty"`
+	ShowSetup bool   `json:"show_setup,omitempty"`
+	ShowKBAdd bool   `json:"show_kb_add,omitempty"`
 }
 
 func (a *app) home(ctx context.Context, r *ext.UIRequest) (*wire.View, error) {
@@ -278,6 +288,7 @@ func (a *app) home(ctx context.Context, r *ext.UIRequest) (*wire.View, error) {
 	if s.Open != "" {
 		return a.detail(r, s, cfg)
 	}
+	online := a.isStudioOnline(ctx)
 
 	pendingDecisions := 0
 	for _, it := range st.TriageItems {
@@ -305,53 +316,107 @@ func (a *app) home(ctx context.Context, r *ext.UIRequest) (*wire.View, error) {
 		})
 	}
 	if len(kbRows) == 0 {
-		msg := "尚未配置 Lark 知识源，请打开桌面 Studio 向导编排。"
+		msg := "尚未配置 Lark 知识源，点下方「添加知识源」粘贴飞书链接即可接入。"
 		if qLower != "" {
 			msg = "没有匹配「" + s.Q + "」的知识源"
 		}
 		kbRows = append(kbRows, wire.Component{Type: wire.ComponentEmpty, Title: msg, Icon: "search"})
 	}
+	if online {
+		if s.ShowKBAdd {
+			kbRows = append(kbRows,
+				wire.Component{Type: wire.ComponentDivider},
+				wire.Component{
+					Type:        wire.ComponentField,
+					Name:        "kb_add_url",
+					Label:       "飞书 Wiki / Docx / 云盘文件夹链接",
+					Kind:        wire.FieldKindText,
+					Placeholder: "https://xxx.larksuite.com/wiki/...",
+				},
+				wire.Component{
+					Type:        wire.ComponentField,
+					Name:        "kb_add_title",
+					Label:       "显示标题（选填，留空自动命名）",
+					Kind:        wire.FieldKindText,
+					Placeholder: "例如：研发规范 Wiki",
+				},
+				wire.Component{
+					Type:  wire.ComponentField,
+					Name:  "kb_add_roles",
+					Label: "允许读取的 AI 角色",
+					Kind:  wire.FieldKindChoice,
+					Value: "all",
+					Choices: []wire.Choice{
+						{Value: "all", Title: "全部角色（main / worker / digest / observer）"},
+						{Value: "dev", Title: "仅研发主脑与执行（main / worker）"},
+						{Value: "main", Title: "仅主脑（main）"},
+					},
+				},
+				wire.Component{Type: wire.ComponentButton, Title: "解析并添加知识源", Action: &wire.Action{ID: "kb_add_source", Submit: true}},
+				wire.Component{Type: wire.ComponentButton, Title: "收起添加表单", Action: &wire.Action{ID: "toggle_kb_add"}},
+			)
+		} else {
+			kbRows = append(kbRows, wire.Component{
+				Type:   wire.ComponentButton,
+				Title:  "添加飞书知识源",
+				Action: &wire.Action{ID: "toggle_kb_add"},
+			})
+		}
+	}
 
-	botSummary := "双 Bot 未完成初始化"
-	if configured {
+	botSummary := "飞书机器人未完成初始化"
+	if configured && isBotInitialized(cfg) {
 		cmdLabel := "指挥 Bot"
 		if cfg.CommandBot.BotName != "" {
 			cmdLabel = cfg.CommandBot.BotName
 		}
-		digLabel := "只读日报 Bot"
-		if cfg.DigestBot.BotName != "" {
-			digLabel = cfg.DigestBot.BotName
+		if cfg.DigestBot.Enabled && strings.TrimSpace(cfg.DigestBot.AppID) != "" {
+			digLabel := "只读日报 Bot"
+			if cfg.DigestBot.BotName != "" {
+				digLabel = cfg.DigestBot.BotName
+			}
+			botSummary = fmt.Sprintf("%s（写） / %s（只读） · 模板：%s", cmdLabel, digLabel, nonEmpty(cfg.PresetName, "default"))
+		} else {
+			botSummary = fmt.Sprintf("%s（单 Bot 模式） · 模板：%s", cmdLabel, nonEmpty(cfg.PresetName, "default"))
 		}
-		botSummary = fmt.Sprintf("%s（写） / %s（只读） · 模板：%s", cmdLabel, digLabel, nonEmpty(cfg.PresetName, "default"))
 	}
 
 	botSummary = fmt.Sprintf("%s · 待拍板 %d · 累计任务 %d", botSummary, pendingDecisions, len(st.Tasks))
 
-	v := &wire.View{
-		Title: "飞书桥接与知识库",
-		State: ext.EncodeState(s),
-		Sections: []wire.Section{
-			{
-				Items: []wire.Component{
-					{
-						Type: wire.ComponentStatGrid,
-						Stats: []wire.Stat{
-							{Label: "路由策略", Value: cfg.Models.Mode},
-							{Label: "待确认草稿", Value: fmt.Sprint(met.PendingDrafts)},
-							{Label: "Outbox 队列", Value: fmt.Sprint(met.OutboxPending)},
-							{Label: "云端/本地知识", Value: fmt.Sprintf("%d 篇 / %d 片", met.CloudKBDocs, met.LocalKBChunks)},
-						},
+	if !online {
+		botSummary = "本地后台未运行（点下方「一键启动本地后台」即可自动拉起） · " + botSummary
+	}
+
+	sections := []wire.Section{
+		{
+			Items: []wire.Component{
+				{
+					Type: wire.ComponentStatGrid,
+					Stats: []wire.Stat{
+						{Label: "路由策略", Value: cfg.Models.Mode},
+						{Label: "待确认草稿", Value: fmt.Sprint(met.PendingDrafts)},
+						{Label: "Outbox 队列", Value: fmt.Sprint(met.OutboxPending)},
+						{Label: "云端/本地知识", Value: fmt.Sprintf("%d 篇 / %d 片", met.CloudKBDocs, met.LocalKBChunks)},
 					},
-					{Type: wire.ComponentText, Text: botSummary},
 				},
+				{Type: wire.ComponentText, Text: botSummary},
 			},
-			{
-				Title: "已授权 Lark 知识库",
-				Items: kbRows,
-			},
-			a.teamSection(cfg, met),
-			a.opsSection(ctx, r),
 		},
+		{
+			Title: "已授权 Lark 知识库",
+			Items: kbRows,
+		},
+		a.teamSection(cfg, met),
+		a.opsSection(ctx, r, cfg),
+	}
+	if guide := a.onboardingSection(ctx, r, s, cfg, online); guide != nil {
+		sections = append(sections, *guide)
+	}
+
+	v := &wire.View{
+		Title:    "飞书桥接与知识库",
+		State:    ext.EncodeState(s),
+		Sections: sections,
 	}
 
 	if r.UIVersion >= 3 {
@@ -369,7 +434,37 @@ func (a *app) detail(r *ext.UIRequest, s page, cfg studioConfig) (*wire.View, er
 		if k.ID == s.Open {
 			mdText := fmt.Sprintf("**%s**\n\n- **类型**：`%s`\n- **Token**：`%s`\n- **授权角色**：%s\n- **说明**：%s",
 				k.Title, k.Type, nonEmpty(k.Token, "-"), nonEmpty(strings.Join(k.Roles, " / "), "无"), nonEmpty(k.Notes, "无"))
-			items := []wire.Component{{Type: wire.ComponentMarkdown, Text: mdText}}
+			hasRole := func(role string) bool {
+				for _, rr := range k.Roles {
+					if rr == role {
+						return true
+					}
+				}
+				return false
+			}
+			items := []wire.Component{
+				{Type: wire.ComponentMarkdown, Text: mdText},
+				{Type: wire.ComponentText, Style: wire.TextStyleSecondary, Text: "点下方按钮可切换各 AI 角色对该知识源的读取权限："},
+			}
+			for _, role := range []string{"main", "worker", "digest", "observer"} {
+				lbl := "授权 " + role
+				if hasRole(role) {
+					lbl = "取消授权 " + role + " ✓"
+				}
+				items = append(items, wire.Component{
+					Type:   wire.ComponentButton,
+					Title:  lbl,
+					Action: &wire.Action{ID: "kb_role:" + role},
+				})
+			}
+			items = append(items, wire.Component{
+				Type:  wire.ComponentButton,
+				Title: "删除该知识源",
+				Action: &wire.Action{
+					ID:      "kb_delete_source",
+					Confirm: "确认从知识库编排中移除「" + k.Title + "」？（不会影响飞书云端原文档）",
+				},
+			})
 			if r.UIVersion < 3 {
 				items = append(items, wire.Component{Type: wire.ComponentButton, Title: "返回", Action: &wire.Action{ID: "back"}})
 			}
@@ -379,7 +474,7 @@ func (a *app) detail(r *ext.UIRequest, s page, cfg studioConfig) (*wire.View, er
 	return &wire.View{Title: "未找到", Sections: []wire.Section{{Items: []wire.Component{{Type: wire.ComponentEmpty, Title: "该知识源已移除"}}}}}, nil
 }
 
-func (a *app) opsSection(ctx context.Context, r *ext.UIRequest) wire.Section {
+func (a *app) opsSection(ctx context.Context, r *ext.UIRequest, cfg studioConfig) wire.Section {
 	var wgResp struct {
 		OK        bool `json:"ok"`
 		WriteGate struct {
@@ -460,7 +555,43 @@ func (a *app) opsSection(ctx context.Context, r *ext.UIRequest) wire.Section {
 			Icon:     "doc",
 			Action:   &wire.Action{ID: "ops_digest_preview"},
 		},
+		wire.Component{
+			Type:     wire.ComponentRow,
+			Key:      "ops_toggle_setup",
+			Title:    "飞书机器人与初始化引导",
+			Subtitle: "配置指挥/日报 Bot 凭据、注册开机常驻服务或发送验收测试卡",
+			Icon:     "plug",
+			Action:   &wire.Action{ID: "toggle_setup"},
+		},
 	)
+	if wgOnline {
+		modeVal := nonEmpty(cfg.Models.Mode, "auto")
+		items = append(items,
+			wire.Component{Type: wire.ComponentDivider},
+			wire.Component{
+				Type:  wire.ComponentField,
+				Name:  "model_mode",
+				Label: "全局模型路由策略",
+				Kind:  wire.FieldKindChoice,
+				Value: modeVal,
+				Choices: []wire.Choice{
+					{Value: "auto", Title: "智能混排（auto）"},
+					{Value: "agy", Title: "Gemini / AGY 优先（agy）"},
+					{Value: "codex", Title: "Codex 优先（codex）"},
+					{Value: "claude", Title: "Claude 优先（claude）"},
+				},
+			},
+			wire.Component{
+				Type:  wire.ComponentButton,
+				Title: "切换模型路由模式",
+				Action: &wire.Action{
+					ID:      "ops_switch_model_mode",
+					Submit:  true,
+					Confirm: "确认切换全局模型路由模式并同步至 Persona？",
+				},
+			},
+		)
+	}
 	if wgOnline && (wgResp.OutboxMetrics.Pending > 0 || wgResp.OutboxMetrics.Unknown > 0 || wgResp.OutboxMetrics.Dead > 0) {
 		items = append(items, wire.Component{
 			Type:      wire.ComponentRow,
@@ -491,12 +622,98 @@ func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionRes
 		}
 		return &wire.ActionResult{Toast: toast, View: v}, nil
 	}
-	switch r.Action {
-	case "search":
-		s.Q, s.Open = strings.TrimSpace(r.Values["q"]), ""
-	case "back":
+	switch {
+	case r.Action == "refresh":
+		return renderWithToast("已刷新状态")
+	case r.Action == "start_studio":
+		msg, err := a.startLocalStudioBackend(ctx)
+		if err != nil {
+			return renderWithToast(err.Error())
+		}
+		return renderWithToast(msg)
+	case r.Action == "toggle_setup":
+		s.ShowSetup = !s.ShowSetup
+		return renderWithToast("")
+	case r.Action == "toggle_kb_add":
+		s.ShowKBAdd = !s.ShowKBAdd
+		return renderWithToast("")
+	case r.Action == "setup_save_bots":
+		cfg, _, _, _ := a.loadData()
+		msg, err := a.handleSetupSaveBots(ctx, cfg, r.Values)
+		if err != nil {
+			return renderWithToast(err.Error())
+		}
+		return renderWithToast(msg)
+	case r.Action == "setup_install_service":
+		var resp struct {
+			OK             bool   `json:"ok"`
+			UnitPath       string `json:"unit_path"`
+			StudioUnitPath string `json:"studio_unit_path"`
+			Error          string `json:"error"`
+		}
+		if err := a.callStudioAPI(ctx, http.MethodPost, "/api/service/install", map[string]any{}, &resp); err != nil {
+			return renderWithToast("注册后台常驻服务失败：" + err.Error())
+		}
+		if !resp.OK {
+			return renderWithToast("注册后台常驻服务失败：" + nonEmpty(resp.Error, "未知错误"))
+		}
+		return renderWithToast("已注册开机常驻后台服务（Bridge + 本地 API）")
+	case r.Action == "setup_send_test_card":
+		var resp struct {
+			OK        bool   `json:"ok"`
+			MessageID string `json:"message_id"`
+			Error     string `json:"error"`
+		}
+		if err := a.callStudioAPI(ctx, http.MethodPost, "/api/doctor/test-card", map[string]any{"lane": "command"}, &resp); err != nil {
+			return renderWithToast("发送验收测试卡失败：" + err.Error())
+		}
+		if !resp.OK {
+			return renderWithToast("发送验收测试卡失败：" + nonEmpty(resp.Error, "请先填写你的飞书 Open ID"))
+		}
+		return renderWithToast("已向你的飞书发送 Card 2.0 验收测试卡（请查收）")
+	case r.Action == "kb_add_source":
+		msg, err := a.handleKBAddSource(ctx, r.Values)
+		if err != nil {
+			return renderWithToast(err.Error())
+		}
+		s.ShowKBAdd = false
+		return renderWithToast(msg)
+	case strings.HasPrefix(r.Action, "kb_role:"):
+		role := strings.TrimPrefix(r.Action, "kb_role:")
+		var resp struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}
+		if err := a.callStudioAPI(ctx, http.MethodPost, "/api/kb/toggle-role", map[string]any{"id": s.Open, "role": role}, &resp); err != nil {
+			return renderWithToast("更新角色授权失败：" + err.Error())
+		}
+		return renderWithToast("已更新角色 " + role + " 的读取权限")
+	case r.Action == "kb_delete_source":
+		msg, err := a.handleKBDeleteSource(ctx, s.Open)
+		if err != nil {
+			return renderWithToast(err.Error())
+		}
 		s.Open = ""
-	case "ops_toggle_write_gate":
+		return renderWithToast(msg)
+	case r.Action == "ops_switch_model_mode":
+		mode := strings.TrimSpace(r.Values["model_mode"])
+		var resp struct {
+			OK            bool   `json:"ok"`
+			PersonaSynced bool   `json:"persona_synced"`
+			Error         string `json:"error"`
+		}
+		if err := a.callStudioAPI(ctx, http.MethodPost, "/api/models/mode", map[string]any{"mode": mode, "confirmed": true}, &resp); err != nil {
+			return renderWithToast("切换模型路由失败：" + err.Error())
+		}
+		if !resp.OK {
+			return renderWithToast("切换模型路由失败：" + nonEmpty(resp.Error, "未知错误"))
+		}
+		return renderWithToast(fmt.Sprintf("已切换模型路由为 %s（Persona 同步=%v）", mode, resp.PersonaSynced))
+	case r.Action == "search":
+		s.Q, s.Open = strings.TrimSpace(r.Values["q"]), ""
+	case r.Action == "back":
+		s.Open = ""
+	case r.Action == "ops_toggle_write_gate":
 		var cur struct {
 			WriteGate struct {
 				Open bool `json:"open"`
@@ -509,7 +726,7 @@ func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionRes
 			return renderWithToast("切换写闸门失败：" + err.Error())
 		}
 		return renderWithToast(nonEmpty(resp.Message, "已更新外发写闸门状态"))
-	case "ops_kb_sync":
+	case r.Action == "ops_kb_sync":
 		var resp struct {
 			OK      bool   `json:"ok"`
 			Message string `json:"message"`
@@ -519,7 +736,7 @@ func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionRes
 			return renderWithToast("云端知识库同步失败：" + err.Error())
 		}
 		return renderWithToast(nonEmpty(resp.Message, fmt.Sprintf("云端知识库同步完成（共 %d 篇）", resp.Synced)))
-	case "ops_wal_verify":
+	case r.Action == "ops_wal_verify":
 		var resp struct {
 			Verify struct {
 				Valid   bool `json:"valid"`
@@ -534,7 +751,7 @@ func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionRes
 			return renderWithToast(fmt.Sprintf("SHA-256 审计链完整有效（核验 %d 条 / %d 个文件）", resp.Verify.Checked, resp.Verify.Files))
 		}
 		return renderWithToast("警告：审计链校验未通过，请立刻检查投递日志")
-	case "ops_doctor":
+	case r.Action == "ops_doctor":
 		var resp struct {
 			OK     bool `json:"ok"`
 			Checks []struct {
@@ -556,7 +773,7 @@ func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionRes
 			}
 		}
 		return renderWithToast(fmt.Sprintf("系统体检完成：通过 %d · 警告 %d · 异常 %d", passN, warnN, failN))
-	case "ops_digest_preview":
+	case r.Action == "ops_digest_preview":
 		var resp struct {
 			OK     bool `json:"ok"`
 			Result struct {

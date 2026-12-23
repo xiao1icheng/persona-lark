@@ -59,7 +59,7 @@ Quick Start (GUI Wizard):
    - Creates Desktop/Start Menu shortcuts and registers a zero-flash background bridge task.
 
 Quick Start (Portable):
-1. Double-click Start-Studio.bat to open http://127.0.0.1:18770 immediately.
+1. Double-click Start-Studio.bat to start the local loopback API daemon on 127.0.0.1:18770 for the Persona sidebar extension.
 2. Uninstall cleanly anytime via Uninstall-LarkStudio.ps1 (strictly preserves %USERPROFILE%\.persona-lark-studio).
 EOF
 

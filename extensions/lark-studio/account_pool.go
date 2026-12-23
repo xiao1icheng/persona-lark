@@ -226,13 +226,9 @@ func (a *app) accountPoolView(ctx context.Context, r *ext.UIRequest) (*wire.View
 			Title:   "多模型账号池",
 			State:   ext.EncodeState(s),
 			NoCache: true,
-			Sections: []wire.Section{{
-				Title: "等待连接本地飞书协同后台",
-				Items: []wire.Component{
-					{Type: wire.ComponentEmpty, Title: "未连接到本地飞书协同后台（127.0.0.1:18770）", Subtitle: "请确认 com.persona-lark-studio.inbox / studio 服务已启动后点击刷新。", Icon: "warning"},
-					{Type: wire.ComponentButton, Title: "重新连接", Action: &wire.Action{ID: "refresh"}},
-				},
-			}},
+			Sections: []wire.Section{
+				offlineBackendSection("等待连接本地飞书协同后台", "未连接到本地飞书协同后台", "refresh"),
+			},
 		}, nil
 	}
 
@@ -533,6 +529,13 @@ func (a *app) accountPoolAction(ctx context.Context, r *ext.UIRequest) (*wire.Ac
 	}
 
 	switch {
+	case r.Action == "start_studio":
+		msg, err := a.startLocalStudioBackend(ctx)
+		if err != nil {
+			return renderWithToast(err.Error(), "")
+		}
+		return renderWithToast(msg, "")
+
 	case r.Action == "refresh":
 		r.State = ext.EncodeState(s)
 		return nil, nil

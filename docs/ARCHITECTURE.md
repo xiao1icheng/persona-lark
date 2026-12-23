@@ -22,7 +22,7 @@ Layer 01 · 接入层（Access）
   └─ 只读日报 Bot ──────▶ 早晚报、周报、早间未读拍板卡、P0 告警（独立身份防串线）
 
 Layer 02 · 常驻服务与调度层（Runtime Services）
-  ├─ Studio Server     : 127.0.0.1 控制中枢 Web UI + REST API（随机 Session Token）
+  ├─ Studio Server     : 127.0.0.1 纯本地回环 REST API 与飞书监控服务（随机 Session Token，供 Persona 扩展与 Bridge 调用）
   ├─ Bridge Engine     : Command Bot 长连接消费 + 并发任务池 + 会话串行锁 + --drain 排空
   ├─ Triage Observer   : 未读消息/文档聚合 + Persona 实证核验 + 剔除已结案 + 拍板推送
   ├─ CLI Updater       : 6-CLI 版本体检 + 进程忙时跳过（deferred_busy）

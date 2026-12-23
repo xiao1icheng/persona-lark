@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -55,6 +54,8 @@ func main() {
 	sub := os.Args[1]
 	args := os.Args[2:]
 	switch sub {
+	case "init":
+		runInit(args)
 	case "studio":
 		runStudio(args)
 	case "bridge":
@@ -116,8 +117,10 @@ func printUsage() {
 	fmt.Println(`Persona Lark Studio — 把多模型 Persona AI 团队装进飞书 / Lark
 
 用法:
-  persona-lark-studio studio [--port 18770] [--home <dir>] [--no-open]
-                                 启动 127.0.0.1 可视化控制中枢与 6 步向导
+  persona-lark-studio init [--home <dir>] [--non-interactive ...]
+                                 3 步交互式初始化向导（环境检测 + 绑定飞书机器人 + 注册后台服务）
+  persona-lark-studio studio [--port 18770] [--home <dir>]
+                                 启动 127.0.0.1 本地后台 API 与飞书监控服务（供 Persona 侧边栏「飞书协同」扩展连接）
   persona-lark-studio bridge [--home <dir>]
                                  运行双 Bot 常驻桥接引擎（支持 SIGHUP/SIGTERM --drain 排空）
   persona-lark-studio triage [--home <dir>] [--push] [--heuristic-only]
@@ -189,8 +192,8 @@ func loadCore(homeFlag string) (*config.Config, *secrets.Vault, *store.Store) {
 func runStudio(args []string) {
 	fs := flag.NewFlagSet("studio", flag.ExitOnError)
 	home := fs.String("home", "", "Studio 数据目录（默认 ~/.persona-lark-studio）")
-	port := fs.Int("port", 18770, "仅监听 127.0.0.1 的本地端口")
-	noOpen := fs.Bool("no-open", false, "启动后不自动打开系统浏览器")
+	port := fs.Int("port", 18770, "仅监听 127.0.0.1 的本地 API 端口")
+	_ = fs.Bool("no-open", true, "已废弃（保留参数兼容，当前为纯 API 后台模式，不再提供独立网页）")
 	presetsDir := fs.String("presets", "", "外部预设模板目录（默认自动探测 templates/）")
 	_ = fs.Parse(args)
 
@@ -217,16 +220,10 @@ func runStudio(args []string) {
 	if err != nil {
 		fatalf("监听本地回环端口失败：%v", err)
 	}
-	launchURL := fmt.Sprintf("http://%s/#token=%s", addr, srv.SessionToken())
-	fmt.Printf("Persona Lark Studio %s 控制中枢已启动\n", Version)
-	fmt.Printf("本地回环地址：http://%s（已启用随机 Session Token 与 Host 校验）\n", addr)
-	if !*noOpen {
-		openBrowser(launchURL)
-	} else {
-		fmt.Printf("一次性授权打开链接：%s\n", launchURL)
-	}
+	fmt.Printf("Persona Lark Studio %s 本地后台 API 服务已启动\n", Version)
+	fmt.Printf("本地回环 API 地址：http://%s（纯 API 模式，已启用随机 Session Token 与 Host 校验；请通过 Persona 侧边栏「飞书协同」扩展使用）\n", addr)
 	<-ctx.Done()
-	fmt.Println("控制中枢已优雅关闭。")
+	fmt.Println("本地后台 API 服务已优雅关闭。")
 }
 
 func runBridge(args []string) {
@@ -1950,17 +1947,6 @@ func runJournal(args []string) {
 		return
 	}
 	printJSON(out)
-}
-
-func openBrowser(u string) {
-	switch runtime.GOOS {
-	case "darwin":
-		_ = exec.Command("open", u).Start()
-	case "linux":
-		_ = exec.Command("xdg-open", u).Start()
-	case "windows":
-		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", u).Start()
-	}
 }
 
 func printJSON(v any) {
