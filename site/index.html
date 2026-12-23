@@ -1169,7 +1169,7 @@ code {
         <div class="eyebrow"><span class="eyebrow-bar"></span> LOCAL-FIRST AI WORKSPACE FOR LARK / FEISHU</div>
         <h1>把飞书协同与 AI 团队，<br>原生装进 Persona。</h1>
         <p class="hero-lead">
-          9 MB 纯 Go 单二进制本地中枢 + Persona 原生侧边栏扩展「飞书协同」。<b>免拉 Bot 进群静默捕获老板全群需求与不满（P0 超时自动加急 DING）</b>、群聊 <code>@我</code> 自动拟稿或 0 LLM 点 OK、<b>四模型多账号池撞限流自动切备号</b>，密钥与数据永不出本机。
+          9 MB 纯 Go 单二进制本地中枢 + Persona 原生侧边栏扩展「飞书协同」。<b>免拉 Bot 进群静默捕获老板全群需求与不满（P0 超时自动加急 DING）</b>、<b>持久化待执行任务队列看板（页面实时热调并发槽位）</b>、群聊 <code>@我</code> 自动拟稿或 0 LLM 点 OK、<b>四模型多账号池撞限流自动切备号</b>，密钥与数据永不出本机。
         </p>
         <div class="hero-actions">
           <a href="#download" class="btn btn-primary">下载 macOS / Win / Linux</a>
@@ -1185,7 +1185,7 @@ code {
             <span>零依赖 · 免公网域名 · MIT</span>
           </div>
           <div class="spec-item">
-            <b>219 文件门禁</b>
+            <b>224 文件门禁</b>
             <span>构建期零泄露 + 哈希链审计</span>
           </div>
         </div>
@@ -1270,18 +1270,19 @@ code {
           </div>
         </article>
 
-        <!-- 04: Mobile Feishu Coding & Zero-Persona Standalone -->
+        <!-- 04: Task Queue Kanban, Mobile Feishu Coding & Zero-Persona Standalone -->
         <article class="cell c6">
           <div>
-            <div class="cell-idx"><span>04 · MOBILE DEV &amp; STANDALONE</span><em>30 MB 独立跑</em></div>
-            <h3>手机飞书指挥写代码 &amp; 零底座独立轻量模式</h3>
+            <div class="cell-idx"><span>04 · TASK QUEUE &amp; STANDALONE</span><em>热调并发 · 30 MB 独立跑</em></div>
+            <h3>持久化任务队列看板、并发热调节 &amp; 零底座独立跑</h3>
             <p>
-              手机飞书直接发需求、发截图、用 <code>/cwd</code> 切仓库、<code>/new</code> 开新会话。单行只读提问自动走硬只读 <code>@fast</code> 省 Token；涉及改代码或跑命令前必弹 <b>Card 2.0 强审批</b>。既可接 <b>Persona Hub</b> 多角色编排，也可切 <b>standalone 独立轻量模式</b>（只装 <code>claude</code> / <code>codex</code> / <code>agy</code> 任一 CLI，零 GLM 零 Persona 全链路可用），内置 <b>S/M/L 变更分级与异构只读代码二审</b>。
+              桌面 5 列可视化看板 + Persona 侧边栏原生队列页 + 飞书 <code>/queue</code> 指令三端打通。支持在页面实时热调<b>同时执行并发数（1–16 柔性缩容不强杀）</b>与<b>等待队列上限</b>（满员自动落暂存区不丢单），支持置顶插队、同目录写锁跳过防队头阻塞、等待拍板临时让槽与重启自动续跑；兼容 <b>Persona Hub</b> 与 <b>standalone 独立轻量模式</b>，内置 S/M/L 分级与异构二审。
             </p>
           </div>
           <div class="facts">
+            <span><b>热调槽位</b> 1–16 滑块/步进器 · 零重启生效</span>
+            <span><b>三端统一</b> 桌面看板 · Persona 侧边栏 · 飞书 /queue</span>
             <span><b>auto_fallback</b> Persona 离线无缝热降级</span>
-            <span><b>second-review</b> 240KB Diff 安全截断 + 异构二审</span>
           </div>
         </article>
 
@@ -1306,7 +1307,7 @@ code {
             <div class="cell-idx"><span>06 · ENGINEERING GUARDRAILS</span><em>生产级底线</em></div>
             <h3>防脑裂租约、写闸门、哈希链 WAL 与密钥隔离</h3>
             <p>
-              <b>双 Bot 物理读写分轨</b>且免公网域名；跨进程文件锁 + <b>单写者 Leader 租约代际围栏</b>防多开重发；6 态 Outbox 断线重试 + <b>Persona 一键运维自救</b>（紧急外发写闸门、知识库同步、8 项健康体检与 <b>SHA-256 哈希链 WAL</b> 验伪）。三端原生密钥库加密凭据，构建期强制过 <b>219 文件零泄露门禁</b>。
+              <b>双 Bot 物理读写分轨</b>且免公网域名；跨进程文件锁 + <b>单写者 Leader 租约代际围栏</b>防多开重发；6 态 Outbox 断线重试 + <b>Persona 一键运维自救</b>（紧急外发写闸门、知识库同步、8 项健康体检与 <b>SHA-256 哈希链 WAL</b> 验伪）。三端原生密钥库加密凭据，构建期强制过 <b>224 文件零泄露门禁</b>。
             </p>
           </div>
           <div class="facts">
@@ -1336,7 +1337,7 @@ code {
           <div class="eyebrow"><span class="eyebrow-bar"></span> 02 / Persona 原生界面实景</div>
           <h2>不用单开网页，直接融进 Persona 侧边栏与手机 App</h2>
         </div>
-        <p class="sec-note">点击左侧导航或顶部页签，直接体验真实扩展 <code>飞书协同 v2.2.0</code> 的交互结构：老板雷达、通讯录搜人、转总管排查、免打扰、风格管理与运维自救全部原生渲染。</p>
+        <p class="sec-note">点击左侧导航或顶部页签，直接体验真实扩展 <code>飞书协同 v2.3.0</code> 的交互结构：老板雷达、<b>任务队列看板（支持直接点 +/- 试调并发槽位）</b>、多模型号池与运维自救全部原生渲染。</p>
       </div>
 
       <div class="pui-shell">
@@ -1346,6 +1347,10 @@ code {
             <button type="button" class="pui-nav-btn active" data-page="radar">
               <span>消息与老板雷达</span>
               <span class="pui-pill danger">P0</span>
+            </button>
+            <button type="button" class="pui-nav-btn" data-page="queue">
+              <span>任务队列看板</span>
+              <span class="pui-pill ok" id="pui-nav-qbadge">2/3 · 3</span>
             </button>
             <button type="button" class="pui-nav-btn" data-page="pool">
               <span>多模型账号池</span>
@@ -1450,6 +1455,11 @@ code {
           <div class="ledger-fix"><b>隐身全群雷达</b>自动合并连发与截图、分 P0/P1 推红卡，同群已解决自动消警，10 分钟未回自动应用内 DING，支持一键转 Persona 总管排查或在侧边栏直回。</div>
         </div>
         <div class="ledger-row">
+          <div class="ledger-topic">一次要安排 5 个排查 / 研发任务</div>
+          <div class="ledger-pain">全丢出去容易撞并发/限额且重启丢排队；想调并发数还得手改配置并重启后台。</div>
+          <div class="ledger-fix"><b>持久化任务队列看板</b>按 P0/P1/P2 与手动顺位调度；页面滑块/步进器实时热调并发槽位（1–16 柔性缩容不强杀）与等待上限，waiting 自动让槽、同目录写锁跳过防阻塞、重启自动续跑。</div>
+        </div>
+        <div class="ledger-row">
           <div class="ledger-topic">长任务跑一半撞 429 / 额度 0%</div>
           <div class="ledger-pain">对话直接报错中断，得手动切号、重述背景，前功尽弃。</div>
           <div class="ledger-fix"><b>同族备号秒接力</b>，全耗尽自动抓取 <code>git status / diff</code> 交接包切其他模型原地续办。</div>
@@ -1486,7 +1496,7 @@ code {
           <div class="eyebrow"><span class="eyebrow-bar"></span> 05 / 下载与安装</div>
           <h2>选你的系统，验证校验和即刻上手</h2>
         </div>
-        <p class="sec-note">Release 安装包为已签发校验版本 <code>v2.0.2</code>；想体验最新老板全群雷达、Persona 原生「飞书协同」侧边栏扩展（v2.2.0）与四模型号池，可直接切到「源码编译 main」或「Persona 侧边栏扩展」。</p>
+        <p class="sec-note">Release 安装包为已签发校验版本 <code>v2.0.2</code>；想体验最新<b>任务队列看板（并发热调节）</b>、老板全群雷达、Persona 原生「飞书协同」侧边栏扩展（v2.3.0）与四模型号池，可直接切到「源码编译 main」或「Persona 侧边栏扩展」。</p>
       </div>
 
       <div class="dock">
@@ -1496,8 +1506,8 @@ code {
           <button type="button" class="dtab" data-plat="win-arm64">Windows ARM64</button>
           <button type="button" class="dtab" data-plat="linux-amd64">Linux amd64</button>
           <button type="button" class="dtab" data-plat="linux-arm64">Linux arm64</button>
-          <button type="button" class="dtab" data-plat="ext">Persona 侧边栏扩展「飞书协同」</button>
-          <button type="button" class="dtab" data-plat="source">源码编译 main（含老板雷达 + 四模型号池）</button>
+          <button type="button" class="dtab" data-plat="ext">Persona 侧边栏扩展「飞书协同」v2.3.0</button>
+          <button type="button" class="dtab" data-plat="source">源码编译 main（含任务队列看板 + 老板雷达）</button>
         </div>
 
         <div class="dock-body">
@@ -1699,7 +1709,7 @@ function renderStage() {
   }
 
   if (activeStage === 'sidebar') {
-    sid.textContent = 'ext 2.2.0';
+    sid.textContent = 'ext 2.3.0';
     const counts = { gemini: 2 + (sidebarMode === 'gemini' ? sidebarExtra : 0), codex: 2 + (sidebarMode === 'codex' ? sidebarExtra : 0), claude: 1 + (sidebarMode === 'claude' ? sidebarExtra : 0), glm: 1 + (sidebarMode === 'glm' ? sidebarExtra : 0) };
     const hint = sidebarExtra > 0
       ? `<div><span class="ok">[DONE]</span> 已自动创建 <code>backup${sidebarExtra + 1}</code> 并完成授权入池（无需手敲任何终端命令）。</div>`
@@ -1782,8 +1792,8 @@ const CAPS = {
     { title: '12s 防抖合并 & 群聊下拉治理', tag: '3h / 24 轮', desc: '私聊连发 12s 防抖、回溯引用与多模态附件；下拉勾选真实飞书群设核心/静音/排除，P2 保留 48h 备查。' }
   ],
   models: [
-    { title: '四平台统一多账号池', tag: '4 Providers', desc: 'Gemini (AGY)、Codex、Claude、智谱 GLM 统一调度，顺序优先或轮询均摊自由切换。' },
-    { title: '按错分级冷却退避', tag: '30m/60m/5m', desc: '区分额度耗尽、鉴权失效与上游过载分别冷却，避免误杀健康备号或无限死循环。' },
+    { title: '持久化任务队列与并发热调', tag: '1–16 槽位', desc: '桌面 5 列看板 + 侧边栏原生步进器 + 飞书 /queue 三端同步；柔性缩容不强杀、waiting 让槽、同目录跳过防阻塞。' },
+    { title: '四平台统一多账号池 & 冷却', tag: '4 Providers', desc: 'Gemini (AGY)、Codex、Claude、智谱 GLM 统一调度，按错分级冷却（30m/60m/5m），优先切同族备号。' },
     { title: '带 git 现场跨模型续办', tag: 'Task Handoff', desc: '同族账号全耗尽或底座离线时，自动打包 git status / diff 与未完成清单无缝续跑。' },
     { title: '五级拟稿降级链', tag: '高可用', desc: 'Codex → Gemini → Claude → GLM → 本地离线 Qwen 逐级接管，单平台波动不掉链。' },
     { title: '30MB 零 Persona 独立跑', tag: '纯 CLI 可用', desc: '本机只要有 claude / codex / agy 任一 CLI 即可在飞书直接派活，免 GLM 免 Persona。' },
@@ -1795,7 +1805,7 @@ const CAPS = {
     { title: 'Persona 一键运维自救', tag: '免开终端', desc: '在侧边栏直接切换紧急写闸门、同步知识库、SHA-256 审计验伪、8 项健康体检与早晚报预览。' },
     { title: 'Leader 租约 + SHA-256 WAL', tag: '防脑裂', desc: '单写者租约代际围栏防多开重发；每条外发写入不可篡改哈希链日志，按月归档随时验伪。' },
     { title: '三端原生系统密钥库', tag: '零明文', desc: 'macOS Keychain、Windows DPAPI、Linux AES-256-GCM 隔离凭据，本机接口配随机 Token。' },
-    { title: '219 文件零泄露构建门禁', tag: 'leak-check', desc: '每次打包与发版前强制全仓扫描真实 ID、路径、私钥与 API Key，并跑全量 -race 测试与扩展官检。' }
+    { title: '224 文件零泄露构建门禁', tag: 'leak-check', desc: '每次打包与发版前强制全仓扫描真实 ID、路径、私钥与 API Key，并跑全量 -race 测试与扩展官检。' }
   ]
 };
 let activeCap = 'radar';
@@ -1816,8 +1826,17 @@ renderCaps();
 // 02 Persona Native Workspace Interactive Preview
 let puiPage = 'radar';
 let puiRadarTab = 'inbox';
+let puiQueueConc = 3;
+let puiQueuePaused = false;
+let puiQueueBacklogEnqueued = false;
 function renderPersonaUI() {
   document.querySelectorAll('#pui-nav .pui-nav-btn').forEach(b => b.classList.toggle('active', b.dataset.page === puiPage));
+  const qBadge = document.getElementById('pui-nav-qbadge');
+  if (qBadge) {
+    const pend = puiQueueBacklogEnqueued ? 3 : 2;
+    qBadge.textContent = puiQueuePaused ? `暂停·${pend + (puiQueueBacklogEnqueued ? 0 : 1)}` : `2/${puiQueueConc} · 3`;
+    qBadge.className = 'pui-pill ' + (puiQueuePaused || 2 > puiQueueConc ? 'danger' : 'ok');
+  }
   const box = document.getElementById('pui-main');
   if (puiPage === 'radar') {
     const tabBar = `
@@ -1855,12 +1874,12 @@ function renderPersonaUI() {
           </div>
         </div>
         <div class="pui-composer">
-          <div class="pui-composer-quote"><b>点进详情 · 原生回复框（v2.2.0）：</b>单一「发送回复」自动区分原稿/改稿；需要真查代码或排障时点「转总管开工排查」，自动隔离外部消息并拉起 Persona 会话。</div>
+          <div class="pui-composer-quote"><b>点进详情 · 原生回复框（v2.3.0）：</b>单一「发送回复」自动区分原稿/改稿；需要查代码可直接点「转总管开工排查」或「加入任务队列」统一排期。</div>
           <div class="pui-composer-box">收到，截图里的筛选层级和导出入口我今晚按精简版改完，明早先给您看真机效果后再发版。</div>
           <div class="pui-composer-bar">
             <span class="pui-send">发送回复</span>
+            <span class="pui-ghost">加入任务队列</span>
             <span class="pui-ghost">转总管开工排查</span>
-            <span class="pui-ghost">精简重拟</span>
             <span class="pui-ghost">在 Lark 打开原群 ↗</span>
           </div>
         </div>`;
@@ -1917,6 +1936,59 @@ function renderPersonaUI() {
     return;
   }
 
+  if (puiPage === 'queue') {
+    const activeSlots = 2;
+    const shrinking = activeSlots > puiQueueConc;
+    const totalCells = Math.max(activeSlots, puiQueueConc);
+    let cells = '';
+    for (let i = 0; i < totalCells; i++) {
+      const bg = i < activeSlots ? (i >= puiQueueConc ? '#f59e0b' : '#16a34a') : 'var(--line)';
+      cells += `<span style="display:inline-block;width:16px;height:10px;border-radius:3px;background:${bg};opacity:${puiQueuePaused ? 0.45 : 1}"></span>`;
+    }
+    const statusPill = puiQueuePaused
+      ? '<span class="pui-pill danger">已暂停派发</span>'
+      : (shrinking ? `<span class="pui-pill danger">缩容收敛中 ${activeSlots}/${puiQueueConc}</span>` : `<span class="pui-pill ok">自动派发 · ${activeSlots}/${puiQueueConc} 占用</span>`);
+    box.innerHTML = `
+      <div class="pui-top">
+        <div class="pui-title">任务队列看板</div>
+        ${statusPill}
+      </div>
+      <div class="pui-row">
+        <div class="pui-row-text">
+          <div class="pui-row-title">同时执行并发槽位（实时热生效，缩容不强杀）</div>
+          <div class="pui-row-sub" style="display:flex;align-items:center;gap:6px;margin-top:4px">${cells}<span class="mono" style="margin-left:4px">${activeSlots} / ${puiQueueConc} 槽位 · 等待上限 20 条</span></div>
+        </div>
+        <div style="display:inline-flex;align-items:center;gap:6px">
+          <button type="button" class="pui-tab" id="pui-q-dec" style="padding:3px 9px;font-weight:800">−</button>
+          <span class="mono" style="min-width:22px;text-align:center;font-weight:800">${puiQueueConc}</span>
+          <button type="button" class="pui-tab" id="pui-q-inc" style="padding:3px 9px;font-weight:800">+</button>
+        </div>
+      </div>
+      <div class="pui-row">
+        <div class="pui-row-text">
+          <div class="pui-row-title">队列自动派发总开关</div>
+          <div class="pui-row-sub">${puiQueuePaused ? '已暂停从队列拉新任务，在途任务照常收尾；可自由调顺序与优先级' : '按 P0/P1/P2 + 手动顺位自动补位 · 同目录写锁自动跳过防阻塞'}</div>
+        </div>
+        <button type="button" class="pui-sw ${puiQueuePaused ? '' : 'on'}" id="pui-q-pause" aria-label="切换派发开关" style="border:0;cursor:pointer"></button>
+      </div>
+      <div class="pui-row">
+        <div class="pui-row-left"><div class="pui-avatar">P0</div><div class="pui-row-text"><div class="pui-row-title">[老板雷达] 结算页筛选层级精简与导出修复</div><div class="pui-row-sub">#1 排队中 · @dev · 等待空闲槽位开工</div></div></div>
+        <span class="pui-pill danger">P0 置顶</span>
+      </div>
+      <div class="pui-row">
+        <div class="pui-row-left"><div class="pui-avatar">P1</div><div class="pui-row-text"><div class="pui-row-title">排查异步对账日志延迟与重放边界</div><div class="pui-row-sub">${puiQueueBacklogEnqueued ? '#2 已入排队队列 · @fast · 下一个空位自动跑' : '暂存区（backlog）· 满员自动转存不丢单'}</div></div></div>
+        <button type="button" class="pui-tab ${puiQueueBacklogEnqueued ? 'active' : ''}" id="pui-q-enq">${puiQueueBacklogEnqueued ? '已在队列 ✓' : '一键入队'}</button>
+      </div>
+      <div class="pui-composer" style="margin-top:8px">
+        <div class="pui-composer-quote"><b>三端同步（v2.3.0）：</b>桌面 5 列看板、Persona 侧边栏原生步进器与飞书 <code>/queue size N</code> 共用同一套持久化队列；重启不丢单，waiting 拍板自动让槽。</div>
+      </div>`;
+    document.getElementById('pui-q-dec').onclick = () => { if (puiQueueConc > 1) { puiQueueConc--; renderPersonaUI(); } };
+    document.getElementById('pui-q-inc').onclick = () => { if (puiQueueConc < 8) { puiQueueConc++; renderPersonaUI(); } };
+    document.getElementById('pui-q-pause').onclick = () => { puiQueuePaused = !puiQueuePaused; renderPersonaUI(); };
+    document.getElementById('pui-q-enq').onclick = () => { puiQueueBacklogEnqueued = !puiQueueBacklogEnqueued; renderPersonaUI(); };
+    return;
+  }
+
   if (puiPage === 'pool') {
     box.innerHTML = `
       <div class="pui-top">
@@ -1959,7 +2031,7 @@ function renderPersonaUI() {
         <div class="pui-sw on" aria-label="写闸门放行"></div>
       </div>
       <div class="pui-composer" style="margin-top:8px">
-        <div class="pui-composer-quote"><b>一键运维自救（v2.2.0 免开终端）：</b>所有日常排查与验伪动作直接集成在 Persona 页面内。</div>
+        <div class="pui-composer-quote"><b>一键运维自救（v2.3.0 免开终端）：</b>所有日常排查与验伪动作直接集成在 Persona 页面内。</div>
         <div class="pui-composer-bar">
           <span class="pui-ghost">同步知识库</span>
           <span class="pui-ghost">SHA-256 审计验伪</span>
@@ -2017,20 +2089,20 @@ const PLATS = {
     sha: 'SHA-256: eda425d8647bf3ce937527f8f74d452a6c894656a7d25949dcb24dca3831db0f'
   },
   ext: {
-    title: 'Persona 官方侧边栏扩展「飞书协同」v2.2.0（extensions/lark-studio）',
-    sub: '在 Persona 左边栏新增「消息与老板雷达」（自动消警、通讯录搜人、一键转总管、免打扰与风格样本管理）、「多模型账号池」与「飞书桥接与知识库」（含一键运维自救）；通过 personad extension test 官检',
+    title: 'Persona 官方侧边栏扩展「飞书协同」v2.3.0（extensions/lark-studio）',
+    sub: '在 Persona 左边栏新增「消息与老板雷达」、「任务队列看板」（原生步进器热调并发 1–16、等待上限、暂停开关与 4 页签看板）、「多模型账号池」与「飞书桥接与知识库」；通过 personad extension test 与 CheckView 官检',
     href: `${REPO}/tree/main/extensions/lark-studio`,
     btn: '查看扩展目录',
-    cmd: 'cd extensions/lark-studio && go build -o bin/lark-studio-darwin-arm64 . && ~/.persona/bin/personad extension install dir:$(pwd) --yes',
+    cmd: 'cd extensions/lark-studio && go build -o bin/lark-studio-darwin-arm64 . && ~/.persona/bin/personad extension upgrade lark-studio dir:$(pwd) --yes',
     sha: '纯本地运行 · 不修改 Persona 本体 · Persona 升级零冲突'
   },
   source: {
-    title: '从 main 分支直接编译最新版（含老板全群雷达 + 免打扰 + 四模型切号 + Persona「飞书协同」v2.2.0）',
-    sub: '纯 Go 标准库零外部依赖，10 秒编译完成；完整包含老板全群雷达自动消警、通讯录搜人、免打扰时段、风格样本管理与四平台多账号号池',
+    title: '从 main 分支直接编译最新版（含任务队列看板 + 并发热调 + 老板雷达 + Persona「飞书协同」v2.3.0）',
+    sub: '纯 Go 标准库零外部依赖，10 秒编译完成；完整包含持久化任务队列与 5 列桌面看板、并发槽位实时热调、老板全群雷达、免打扰时段与四平台多账号号池',
     href: REPO,
     btn: '前往 GitHub main',
     cmd: `git clone ${REPO}.git && cd persona-lark && CGO_ENABLED=0 go build -trimpath -o persona-lark ./cmd/persona-lark-studio`,
-    sha: '需要 Go 1.22+ · 内置 leak-check 与全量 -race 测试'
+    sha: '需要 Go 1.22+ · 内置 224 文件 leak-check 与全量 -race 测试'
   }
 };
 
