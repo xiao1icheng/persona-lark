@@ -84,22 +84,36 @@ func printReconcilerStateSummary(state models.ReconcilerState) {
 			fmt.Printf("  - %-14s %s\n", k, state.LauncherSummary[k])
 		}
 	}
-	if len(state.Suspended) == 0 {
+	if len(state.Suspended) == 0 && len(state.SuspendedPurposes) == 0 {
 		fmt.Println("挂起待自动恢复：无")
 		return
 	}
-	keys := make([]string, 0, len(state.Suspended))
-	for k := range state.Suspended {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	fmt.Printf("挂起待自动恢复（共 %d 项，额度重置后自动加回原位）：\n", len(keys))
-	for _, k := range keys {
-		sc := state.Suspended[k]
-		primaryTag := ""
-		if sc.WasPrimary {
-			primaryTag = " [原首选]"
+	if len(state.Suspended) > 0 {
+		keys := make([]string, 0, len(state.Suspended))
+		for k := range state.Suspended {
+			keys = append(keys, k)
 		}
-		fmt.Printf("  - @%-10s %-14s idx=%d resets=%s%s\n", sc.RoleID, sc.Launcher, sc.OriginalIdx, sc.ResetsAt, primaryTag)
+		sort.Strings(keys)
+		fmt.Printf("角色候选挂起待自动恢复（共 %d 项，额度重置后按默认基线自动恢复）：\n", len(keys))
+		for _, k := range keys {
+			sc := state.Suspended[k]
+			primaryTag := ""
+			if sc.WasPrimary {
+				primaryTag = " [原首选]"
+			}
+			fmt.Printf("  - @%-10s %-14s idx=%d resets=%s%s\n", sc.RoleID, sc.Launcher, sc.OriginalIdx, sc.ResetsAt, primaryTag)
+		}
+	}
+	if len(state.SuspendedPurposes) > 0 {
+		pkeys := make([]string, 0, len(state.SuspendedPurposes))
+		for k := range state.SuspendedPurposes {
+			pkeys = append(pkeys, k)
+		}
+		sort.Strings(pkeys)
+		fmt.Printf("Persona 用途配置挂起待自动恢复（共 %d 项，额度重置后自动回切原配置）：\n", len(pkeys))
+		for _, k := range pkeys {
+			sp := state.SuspendedPurposes[k]
+			fmt.Printf("  - %-18s %s -> %s resets=%s\n", sp.PurposeID, sp.OriginalLauncher, sp.ReplacementLauncher, sp.ResetsAt)
+		}
 	}
 }

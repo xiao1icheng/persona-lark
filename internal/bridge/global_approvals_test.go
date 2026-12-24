@@ -478,3 +478,137 @@ func TestGlobalApprovalsExternalResolutionAndTransientErrorSafetyAndReminder(t *
 		t.Fatalf("expected resolved record pruned from persisted state, got %d", len(st.Items))
 	}
 }
+
+func TestGlobalApprovalsScreenInteractionNoiseFilterAndRealOptionResolve(t *testing.T) {
+	bot := &monitorFakeBot{}
+	p := newGlobalApprovalPersona()
+	eng, _, _ := newMonitorTestEngine(t, bot, p)
+	base := time.Date(2026, 12, 24, 17, 40, 0, 0, time.Local)
+
+	// Case A: Codex "Approaching rate limits / Switch to gpt-6-luna" screen prompt MUST be suppressed (0 cards).
+	p.interactions = []persona.Interaction{
+		{
+			ID:           "scr_codex_nag_1",
+			MachineID:    "xdeMacBook-Pro",
+			SessionID:    "c0de-289c",
+			SessionTitle: "01a2a765 DPSG-1012 涉钱只读终审",
+			TaskTitle:    "DPSG-1012后端Codex终审",
+			CWD:          "/Users/x/Tiger/worktrees/task-1012",
+			Kind:         "screen",
+			Dialog: &persona.InteractionDialog{
+				Question: "Approaching rate limits",
+				Detail:   "Switch to gpt-6-luna for lower credit usage?",
+				Rev:      "a37c27b9835a",
+				Options: []persona.InteractionDialogOption{
+					{Key: "1", Label: "Switch to gpt-6-luna", Detail: "Fast and affordable model for easier tasks."},
+					{Key: "2", Label: "Keep current model"},
+					{Key: "3", Label: "Keep current model (never show again)", Detail: "Hide future rate limit reminders about switching models"},
+				},
+			},
+		},
+	}
+	if sent := eng.RunMonitorTick(t.Context(), base); sent != 0 {
+		t.Fatalf("expected Codex rate-limit nag screen prompt suppressed (0 cards), got %d", sent)
+	}
+	if sent := eng.RunMonitorTick(t.Context(), base.Add(30*time.Second)); sent != 0 {
+		t.Fatalf("expected repeated tick still suppressed (0 cards), got %d", sent)
+	}
+
+	// Case B: Genuine selectable screen dialog MUST render task title + question + real options and resolve with {"option": key}.
+	p.interactions = []persona.Interaction{
+		{
+			ID:           "scr_real_1",
+			MachineID:    "xdeMacBook-Pro",
+			SessionID:    "c0de-real",
+			SessionTitle: "DB migration runner",
+			TaskTitle:    "执行库表变更确认",
+			CWD:          "/Users/x/Tiger/worktrees/db-mig",
+			Kind:         "screen",
+			Dialog: &persona.InteractionDialog{
+				Question: "Apply pending schema migration?",
+				Detail:   "2 tables will be altered.",
+				Options: []persona.InteractionDialogOption{
+					{Key: "1", Label: "Apply now", Detail: "Execute SQL DDL"},
+					{Key: "2", Label: "Skip"},
+				},
+			},
+		},
+	}
+	if sent := eng.RunMonitorTick(t.Context(), base.Add(1*time.Minute)); sent != 1 {
+		t.Fatalf("expected 1 real screen dialog card forwarded, got %d", sent)
+	}
+	bot.mu.Lock()
+	rawCard, _ := json.Marshal(bot.sentCards[0])
+	bot.mu.Unlock()
+	cardStr := string(rawCard)
+	for _, want := range []string{"执行库表变更确认", "Apply pending schema migration?", "2 tables will be altered.", "Apply now", "Skip"} {
+		if !strings.Contains(cardStr, want) {
+			t.Fatalf("real screen card missing %q: %s", want, cardStr)
+		}
+	}
+	if strings.Contains(cardStr, "允许继续") || strings.Contains(cardStr, "正在等待你的确认，请点击下方按钮拍板") {
+		t.Fatalf("real screen card must NOT fall back to generic blank template: %s", cardStr)
+	}
+
+	// Case C (Adversarial anti-loop): bogus button label MUST error, MUST NOT call ResolveInteraction, MUST keep tracking record!
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID:      "ev_scr_bad",
+		SenderOpenID: "ou_owner",
+		ChatID:       "oc_owner",
+		Kind:         "answer",
+		QuestionID:   "scr_real_1",
+		Label:        "允许继续",
+	}); err == nil {
+		t.Fatalf("expected unmatched screen option label to return error")
+	}
+	if _, called := p.resolvedIx["scr_real_1"]; called {
+		t.Fatalf("unmatched screen option MUST NOT call ResolveInteraction with bogus answers payload")
+	}
+	if st := eng.loadGlobalApprovalsState(); len(st.Items) != 1 {
+		t.Fatalf("failed screen resolve MUST NOT delete tracking record (anti-loop), got %d", len(st.Items))
+	}
+
+	// Valid button click resolves with exact Persona screen payload {"option": "1"} and clears tracking.
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID:      "ev_scr_ok",
+		SenderOpenID: "ou_owner",
+		ChatID:       "oc_owner",
+		Kind:         "answer",
+		QuestionID:   "scr_real_1",
+		Label:        "Apply now",
+	}); err != nil {
+		t.Fatalf("expected valid screen option resolve to succeed, got %v", err)
+	}
+	gotPayload := p.resolvedIx["scr_real_1"]
+	if gotPayload == nil || gotPayload["option"] != "1" {
+		t.Fatalf("expected screen resolve payload {\"option\": \"1\"}, got %+v", gotPayload)
+	}
+	if _, hasAnswers := gotPayload["answers"]; hasAnswers {
+		t.Fatalf("screen resolve must NOT send question answers payload: %+v", gotPayload)
+	}
+	if st := eng.loadGlobalApprovalsState(); len(st.Items) != 0 {
+		t.Fatalf("expected resolved screen record cleared, got %d", len(st.Items))
+	}
+
+	// Case D: Client-only screen (raw screen without dialog / secret / type_something) MUST emit informative alert card without fake buttons.
+	p.interactions = []persona.Interaction{
+		{
+			ID:        "scr_raw_only",
+			MachineID: "xdeMacBook-Pro",
+			SessionID: "ses_raw",
+			TaskTitle: "交互密码输入",
+			Kind:      "screen",
+			Secret:    true,
+			Screen:    "line 1\nEnter passphrase for SSH key:",
+		},
+	}
+	if sent := eng.RunMonitorTick(t.Context(), base.Add(2*time.Minute)); sent != 1 {
+		t.Fatalf("expected 1 client-only alert card sent, got %d", sent)
+	}
+	bot.mu.Lock()
+	rawAlert, _ := json.Marshal(bot.sentCards[len(bot.sentCards)-1])
+	bot.mu.Unlock()
+	if strings.Contains(string(rawAlert), "允许继续") || !strings.Contains(string(rawAlert), "交互密码输入") || !strings.Contains(string(rawAlert), "/s/xdeMacBook-Pro/ses_raw") {
+		t.Fatalf("expected informative client-only alert card without fake buttons, got: %s", rawAlert)
+	}
+}

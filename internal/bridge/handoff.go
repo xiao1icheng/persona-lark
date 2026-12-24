@@ -12,6 +12,7 @@ import (
 
 	"github.com/xiao1icheng/persona-lark/internal/accountpool"
 	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/models"
 	"github.com/xiao1icheng/persona-lark/internal/persona"
 	"github.com/xiao1icheng/persona-lark/internal/prompts"
 	"github.com/xiao1icheng/persona-lark/internal/redact"
@@ -231,6 +232,46 @@ func isPersonaLauncherExhausted(launcher string, usageMap map[string]persona.Usa
 		modelHint = "gemini"
 	}
 	return persona.EvaluateLauncherQuota(&acc, nil, modelHint, now).Exhausted
+}
+
+// isDegradedLauncherRecovered checks whether a launcher previously left via AutoHandoff has recovered
+// (not suspended in reconciler state, not held in active QuotaGuard failover, and not exhausted in live Persona usage).
+func (e *Engine) isDegradedLauncherRecovered(ctx context.Context, origLauncher string, guard models.FailoverState) bool {
+	want := strings.ToLower(strings.TrimSpace(origLauncher))
+	if want == "" {
+		return false
+	}
+	if guard.Active && strings.EqualFold(strings.TrimSpace(guard.LastProvider), want) {
+		return false
+	}
+	recState := models.LoadReconcilerState(e.store)
+	for _, sc := range recState.Suspended {
+		if strings.EqualFold(strings.TrimSpace(sc.Launcher), want) {
+			return false
+		}
+	}
+	if mp, ok := e.persona.(MultiAccountPersonaAPI); ok {
+		accs, accErr := mp.GetUsageAccounts(ctx)
+		if accErr == nil && len(accs) > 0 {
+			launchers, _ := mp.ListLaunchers(ctx)
+			userHome, _ := os.UserHomeDir()
+			extraCodexHomes := map[string]string{}
+			if e.cfg != nil {
+				if pools := e.cfg.EffectiveAccountPools(); pools.Codex != nil {
+					for _, a := range pools.Codex.Accounts {
+						if strings.TrimSpace(a.Launcher) != "" && strings.TrimSpace(a.Home) != "" {
+							extraCodexHomes[strings.ToLower(strings.TrimSpace(a.Launcher))] = a.Home
+						}
+					}
+				}
+			}
+			usageMap := persona.ResolveLauncherUsageMap(accs, launchers, userHome, extraCodexHomes)
+			if isPersonaLauncherExhausted(origLauncher, usageMap, e.now().UTC()) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // pickSameFamilyBackupLauncher looks for another healthy launcher in the same model family

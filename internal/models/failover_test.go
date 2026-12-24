@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
 )
 
 func TestQuotaFailoverDwellAndHysteresisAntiThrashing(t *testing.T) {
@@ -71,5 +72,60 @@ func TestSwitchModeClaudePresetAndValidation(t *testing.T) {
 	}
 	if err := SwitchMode(&cfg.Models, "unknown"); err == nil {
 		t.Fatal("expected invalid mode error")
+	}
+}
+
+func TestPrimaryRemainingQuotaMultiAccountAggregationAndRecovery(t *testing.T) {
+	cfg := config.Default(t.TempDir())
+	cfg.Models.Mode = "codex"
+	cfg.Models.AutoFailoverEnabled = true
+	cfg.Models.FallbackThreshold = 15
+	cfg.Models.RecoveryPct = 25
+	cfg.Models.MinDwellMin = 60
+
+	t0 := time.Date(2026, 12, 22, 4, 48, 0, 0, time.UTC)
+	dwell := t0.Add(60 * time.Minute)
+	prev := FailoverState{
+		Active:      true,
+		OriginMode:  "auto",
+		CurrentMode: "codex",
+		BackupMode:  "codex",
+		SwitchedAt:  &t0,
+		DwellUntil:  &dwell,
+	}
+
+	// Two exhausted AGY accounts (0%) + one healthy backup AGY account (79% remaining on Gemini, 100% on Claude)
+	// MUST yield 79% (NOT 0%) so failover auto-recovers once dwell expires.
+	usage := persona.UsageSummary{
+		LiveAvailable: true,
+		Windows: []persona.QuotaWindow{
+			{Provider: "agy", AccountKey: "acct-primary", Label: "7d", Model: "Gemini Models", RemainingPct: 0},
+			{Provider: "agy", AccountKey: "acct-backup1", Label: "7d", Model: "Gemini Models", RemainingPct: 0},
+			{Provider: "agy", AccountKey: "acct-backup2", Label: "5h", Model: "Gemini Models", RemainingPct: 79},
+			{Provider: "agy", AccountKey: "acct-backup2", Label: "7d", Model: "Gemini Models", RemainingPct: 84},
+			{Provider: "agy", AccountKey: "acct-backup2", Label: "7d", Model: "Claude and GPT models", RemainingPct: 0}, // Claude exhausted must not zero out Gemini!
+		},
+	}
+	rem, prov := PrimaryRemainingQuota(cfg, prev, usage)
+	if rem != 79 || prov != "agy" {
+		t.Fatalf("expected multi-account AGY remaining=79%%, got %d%% (%s)", rem, prov)
+	}
+	dec, next := EvaluateQuotaFailover(cfg.Models, prev, rem, prov, t0.Add(2*time.Hour))
+	if dec.Action != "recover" || dec.TargetMode != "auto" || next.Active {
+		t.Fatalf("expected failover auto-recover to auto, got dec=%+v next=%+v", dec, next)
+	}
+
+	// Adversarial: when ALL AGY accounts are 0%, remaining MUST still be 0% and hold hysteresis.
+	allEmpty := persona.UsageSummary{
+		LiveAvailable: true,
+		Windows: []persona.QuotaWindow{
+			{Provider: "agy", AccountKey: "acct-primary", Label: "7d", Model: "Gemini Models", RemainingPct: 0},
+			{Provider: "agy", AccountKey: "acct-backup1", Label: "7d", Model: "Gemini Models", RemainingPct: 0},
+			{Provider: "agy", AccountKey: "acct-backup2", Label: "7d", Model: "Gemini Models", RemainingPct: 0},
+		},
+	}
+	remEmpty, _ := PrimaryRemainingQuota(cfg, prev, allEmpty)
+	if remEmpty != 0 {
+		t.Fatalf("expected 0%% when all accounts exhausted, got %d%%", remEmpty)
 	}
 }

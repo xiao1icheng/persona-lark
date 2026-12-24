@@ -514,3 +514,84 @@ func TestPersonaAgyProfileAtSyntaxAndUnsignedSkip(t *testing.T) {
 		}
 	})
 }
+
+func TestAutoHandoffThreadAutoRecoversToDefaultRoleAfterQuotaReset(t *testing.T) {
+	p := &sameFamilyMockPersona{
+		registered: []persona.LauncherInfo{
+			{Name: "agy", Agent: "agy"},
+			{Name: "codex", Agent: "codex"},
+		},
+		failLaunchers: map[string]bool{"agy": true},
+		usageAccounts: []persona.UsageAccount{
+			{
+				ID:               "agy-1",
+				Provider:         "antigravity",
+				MachineLaunchers: map[string][]string{"m1": {"agy"}},
+				Windows:          []persona.UsageAccountWindow{{Label: "7d", UsedPercent: 100, Model: "Gemini Models"}},
+			},
+		},
+	}
+	eng, st, cfg := newMonitorTestEngine(t, &monitorFakeBot{}, p)
+	cfg.Execution.AutoHandoff = true
+	cfg.Execution.MaxHandoffs = 1
+
+	// Turn 1: agy hits quota -> AutoHandoff moves thread to codex and records DegradedFromLauncher="agy".
+	id1, err := eng.HandleMessage(t.Context(), InboundMessage{
+		MessageID: "m_rec_1", ChatID: "c1", ChatType: "p2p", SenderOpenID: "ou_owner", Text: "analyze module",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Drain(3 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	eng.draining.Store(false)
+	t1, _ := st.GetTask(id1)
+	if t1.Status != "done" || t1.DegradedFromLauncher != "agy" || t1.PersonaSessionID == "" {
+		t.Fatalf("expected degraded marker recorded after handoff, got %+v", t1)
+	}
+
+	// Turn 2 (while agy is STILL exhausted): follow-up stays on backup session AND propagates DegradedFromLauncher="agy".
+	startsBefore := p.startCount
+	id2, err := eng.HandleMessage(t.Context(), InboundMessage{
+		MessageID: "m_rec_2", RootMessageID: "m_rec_1", ChatID: "c1", ChatType: "p2p", SenderOpenID: "ou_owner", Text: "follow up while exhausted",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Drain(3 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	eng.draining.Store(false)
+	t2, _ := st.GetTask(id2)
+	if t2.Status != "done" || p.startCount != startsBefore || t2.PersonaSessionID != t1.PersonaSessionID || t2.DegradedFromLauncher != "agy" {
+		t.Fatalf("expected turn 2 to stay on backup while agy still exhausted and keep degraded marker, starts %d->%d t2=%+v", startsBefore, p.startCount, t2)
+	}
+
+	// Turn 3 (agy quota resets to 0% used!): follow-up MUST auto-recover back to default role on a fresh session and clear degraded marker.
+	p.failLaunchers["agy"] = false
+	p.usageAccounts[0].Windows[0].UsedPercent = 0
+	id3, err := eng.HandleMessage(t.Context(), InboundMessage{
+		MessageID: "m_rec_3", RootMessageID: "m_rec_1", ChatID: "c1", ChatType: "p2p", SenderOpenID: "ou_owner", Text: "follow up after reset",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Drain(3 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	t3, _ := st.GetTask(id3)
+	if t3.Status != "done" || t3.PersonaSessionID == t2.PersonaSessionID || t3.DegradedFromLauncher != "" || t3.Role != "main" {
+		t.Fatalf("expected turn 3 to auto-recover back to default role on new session, got t3=%+v t2_sid=%s", t3, t2.PersonaSessionID)
+	}
+	foundAudit := false
+	for _, a := range st.ListAudit(0) {
+		if a.Kind == "handoff_auto_recover" {
+			foundAudit = true
+			break
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("expected handoff_auto_recover audit recorded after automatic recovery")
+	}
+}

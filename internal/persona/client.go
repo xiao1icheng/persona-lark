@@ -172,18 +172,45 @@ type ItemsResponse struct {
 	Items   []Item `json:"items"`
 }
 
-// Interaction represents a pending question, permission, or plan approval.
+// InteractionDialogOption represents one selectable menu item inside a Persona kind=="screen" dialog.
+type InteractionDialogOption struct {
+	Key    string   `json:"key"`
+	Label  string   `json:"label"`
+	Detail string   `json:"detail,omitempty"`
+	Kind   string   `json:"kind,omitempty"`
+	Keys   []string `json:"keys,omitempty"`
+}
+
+// InteractionDialog carries structured prompt & menu options detected from a terminal screen interaction.
+type InteractionDialog struct {
+	Question string                    `json:"question,omitempty"`
+	Detail   string                    `json:"detail,omitempty"`
+	Multi    bool                      `json:"multi,omitempty"`
+	Rev      string                    `json:"rev,omitempty"`
+	Options  []InteractionDialogOption `json:"options,omitempty"`
+}
+
+// Interaction represents a pending question, permission, plan, or terminal screen approval.
 type Interaction struct {
-	ID        string           `json:"id"`
-	SessionID string           `json:"session_id"`
-	Kind      string           `json:"kind"` // question | permission | plan
-	Summary   string           `json:"summary"`
-	ToolTitle string           `json:"tool_title"`
-	ToolName  string           `json:"tool_name"`
-	Command   string           `json:"command"`
-	Reason    string           `json:"reason"`
-	Questions []map[string]any `json:"questions"`
-	ToolInput map[string]any   `json:"tool_input"`
+	ID            string             `json:"id"`
+	MachineID     string             `json:"machine_id,omitempty"`
+	SessionID     string             `json:"session_id"`
+	SessionTitle  string             `json:"session_title,omitempty"`
+	TaskTitle     string             `json:"task_title,omitempty"`
+	CWD           string             `json:"cwd,omitempty"`
+	Kind          string             `json:"kind"` // question | permission | plan | screen | elicitation
+	CreatedAt     string             `json:"created_at,omitempty"`
+	DecisionClass string             `json:"decision_class,omitempty"`
+	Summary       string             `json:"summary"`
+	ToolTitle     string             `json:"tool_title"`
+	ToolName      string             `json:"tool_name"`
+	Command       string             `json:"command"`
+	Reason        string             `json:"reason"`
+	Screen        string             `json:"screen,omitempty"`
+	Dialog        *InteractionDialog `json:"dialog,omitempty"`
+	Secret        bool               `json:"secret,omitempty"`
+	Questions     []map[string]any   `json:"questions"`
+	ToolInput     map[string]any     `json:"tool_input"`
 }
 
 // TaskPlan represents a multi-step plan waiting for owner confirmation.
@@ -900,6 +927,47 @@ func (c *Client) PutModelRole(ctx context.Context, roleID string, revision int, 
 		return resp.Revision, code, nil
 	}
 	return revision + 1, code, nil
+}
+
+// ModelPurpose mirrors one purpose entry from GET /api/v1/model-config.
+type ModelPurpose struct {
+	ID          string         `json:"id"`
+	Name        string         `json:"name,omitempty"`
+	Group       string         `json:"group,omitempty"`
+	Kind        string         `json:"kind,omitempty"`
+	Revision    int            `json:"revision"`
+	Fields      []string       `json:"fields,omitempty"`
+	ProviderIDs []string       `json:"provider_ids,omitempty"`
+	Override    map[string]any `json:"override,omitempty"`
+	Effective   map[string]any `json:"effective,omitempty"`
+}
+
+// GetModelConfigPurposes fetches all purpose bindings from GET /api/v1/model-config.
+func (c *Client) GetModelConfigPurposes(ctx context.Context) ([]ModelPurpose, error) {
+	var out struct {
+		Purposes []ModelPurpose `json:"purposes"`
+	}
+	_, err := c.doJSON(ctx, http.MethodGet, "/api/v1/model-config", nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out.Purposes, nil
+}
+
+// PatchModelConfigPurpose updates a single purpose override via PATCH /api/v1/model-config/purposes/{id}
+// with optimistic revision check. Returns (httpStatus, err).
+func (c *Client) PatchModelConfigPurpose(ctx context.Context, purposeID string, revision int, override map[string]any) (int, error) {
+	id := strings.TrimSpace(purposeID)
+	if id == "" {
+		return 0, errors.New("purpose id is required")
+	}
+	payload := make(map[string]any, len(override)+1)
+	for k, v := range override {
+		payload[k] = v
+	}
+	payload["revision"] = revision
+	path := fmt.Sprintf("/api/v1/model-config/purposes/%s", url.PathEscape(id))
+	return c.doJSON(ctx, http.MethodPatch, path, payload, nil)
 }
 
 func firstNonEmpty(m map[string]any, keys ...string) string {

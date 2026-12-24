@@ -1035,10 +1035,16 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 	}
 	// Re-lookup the thread's bound Persona session AFTER acquiring sessionLock so follow-ups
 	// enqueued while the first turn was still initializing Persona always continue the same session.
-	if !rec.FreshSession && rec.RootMessageID != "" && (rec.PersonaSessionID == "" || rec.PersonaMachineID == "") {
+	var prevThreadTask store.TaskRecord
+	var hasPrevThreadTask bool
+	if !rec.FreshSession && rec.RootMessageID != "" {
 		if prev, ok := e.store.FindLatestSessionForThread(rec.RootMessageID, rec.TaskID, rec.CreatedAt); ok {
-			rec.PersonaMachineID = prev.PersonaMachineID
-			rec.PersonaSessionID = prev.PersonaSessionID
+			prevThreadTask = prev
+			hasPrevThreadTask = true
+			if rec.PersonaSessionID == "" || rec.PersonaMachineID == "" {
+				rec.PersonaMachineID = prev.PersonaMachineID
+				rec.PersonaSessionID = prev.PersonaSessionID
+			}
 		}
 	}
 	if rec.ChatID == "" {
@@ -1114,15 +1120,61 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 	guard := models.LoadFailoverState(e.store)
 	tp, tiered := e.persona.(TieredPersonaAPI)
 	useBackup := tiered && (roleHandle == "" || roleHandle == "fast") && e.cfg.Models.AutoFailoverEnabled && guard.Active && guard.CurrentMode != ""
+	var sessionsSnap []persona.SessionSummary
+	var sessionsLoaded bool
+	loadSessionsOnce := func() []persona.SessionSummary {
+		if !sessionsLoaded {
+			sessionsSnap, _ = e.persona.ListSessions(ctx, 100)
+			sessionsLoaded = true
+		}
+		return sessionsSnap
+	}
 	if !wasNew && useBackup && execCfg.AutoHandoff && guard.LastProvider != "" && guard.LastProvider != guard.CurrentMode {
-		sessions, _ := e.persona.ListSessions(ctx, 100)
-		for _, s := range sessions {
+		for _, s := range loadSessionsOnce() {
 			if s.ResolvedID() == rec.PersonaSessionID && s.ResolvedMachine() == rec.PersonaMachineID &&
 				s.Launcher == guard.LastProvider && (s.Status == "idle" || s.Status == "done" || s.Status == "error") {
 				previousAnswer = e.previousThreadAnswer(rec)
 				wasNew = true
 				break
 			}
+		}
+	}
+	// If this thread previously degraded via AutoHandoff, automatically return to the default configured
+	// role/launcher on follow-up once the original launcher has recovered and the backup session is idle.
+	if !wasNew && !useBackup && hasPrevThreadTask && prevThreadTask.DegradedFromLauncher != "" && execCfg.AutoHandoff {
+		recovered := e.isDegradedLauncherRecovered(ctx, prevThreadTask.DegradedFromLauncher, guard)
+		if recovered {
+			sessIdle := false
+			for _, s := range loadSessionsOnce() {
+				if s.ResolvedID() == rec.PersonaSessionID && s.ResolvedMachine() == rec.PersonaMachineID {
+					stLow := strings.ToLower(strings.TrimSpace(s.Status))
+					sessIdle = stLow == "idle" || stLow == "done" || stLow == "error"
+					break
+				}
+			}
+			if sessIdle {
+				previousAnswer = e.previousThreadAnswer(rec)
+				wasNew = true
+				roleHandle = prevThreadTask.DegradedFromRole
+				rec.RoleHandle = roleHandle
+				if roleHandle != "" {
+					rec.Role = roleHandle
+					rec.EngineUsed = "persona/@" + strings.TrimPrefix(roleHandle, "@")
+				} else {
+					rec.Role = "main"
+					rec.EngineUsed = "persona"
+				}
+				rec.DegradedFromLauncher = ""
+				rec.DegradedFromRole = ""
+				_ = e.store.AddAudit("handoff_auto_recover", fmt.Sprintf("任务 %s：原默认引擎 `%s` 额度已恢复，续办自动切回默认配置", rec.TaskID, prevThreadTask.DegradedFromLauncher))
+			} else {
+				rec.DegradedFromLauncher = prevThreadTask.DegradedFromLauncher
+				rec.DegradedFromRole = prevThreadTask.DegradedFromRole
+			}
+		} else {
+			// Original launcher still exhausted: propagate degraded marker so a later follow-up can recover.
+			rec.DegradedFromLauncher = prevThreadTask.DegradedFromLauncher
+			rec.DegradedFromRole = prevThreadTask.DegradedFromRole
 		}
 	}
 	if wasNew {
@@ -1139,6 +1191,10 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 				}
 			}
 			rec.EngineUsed = "persona/" + targetLauncher
+			if orig := strings.TrimSpace(guard.LastProvider); orig != "" && !strings.EqualFold(orig, targetLauncher) {
+				rec.DegradedFromLauncher = orig
+				rec.DegradedFromRole = roleHandle
+			}
 			opts := persona.ConversationOptions{Launcher: targetLauncher}
 			rec.PersonaMachineID, rec.PersonaSessionID, err = tp.StartConversationWithOptions(ctx, fullPrompt, clientMsgID, opts)
 		} else {
@@ -1392,6 +1448,10 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 					continue
 				}
 				if hoErr == nil && newSid != "" {
+					if rec.DegradedFromLauncher == "" && strings.TrimSpace(launcher) != "" {
+						rec.DegradedFromLauncher = strings.TrimSpace(launcher)
+						rec.DegradedFromRole = roleHandle
+					}
 					rec.Role = switchedRole
 					rec.EngineUsed = switchedEngine
 					rec.PersonaMachineID = newMid
@@ -1459,8 +1519,29 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec store.TaskRe
 		if ix.ID == "" || ix.SessionID != rec.PersonaSessionID || handled[ix.ID] {
 			continue
 		}
+		if isNoiseScreenInteraction(ix) {
+			handled[ix.ID] = true
+			continue
+		}
 		handled[ix.ID] = true
 		title, displayPrompt, questionKey, opts := formatInteractionPrompt(ix)
+		if len(opts) == 0 {
+			// Client-only screen/elicitation prompt cannot be safely answered with fabricated buttons;
+			// surface a clear one-time notice card directing the owner to Persona client.
+			if e.commandBot != nil {
+				lines := []string{displayPrompt, "", "请打开 **Persona 客户端** 处理该终端/表单交互。"}
+				if base := strings.TrimRight(strings.TrimSpace(e.cfg.PersonaURL), "/"); base != "" && rec.PersonaMachineID != "" && rec.PersonaSessionID != "" {
+					lines = append(lines, fmt.Sprintf("直达路径：`%s/s/%s/%s`", base, rec.PersonaMachineID, rec.PersonaSessionID))
+				}
+				alertCard := cards.TaskAlertCard(title, "warn", lines, "")
+				if rec.RootMessageID != "" {
+					_, _ = e.commandBot.ReplyCard(ctx, rec.RootMessageID, alertCard, true)
+				} else if rec.ChatID != "" {
+					_, _ = e.commandBot.SendCard(ctx, rec.ChatID, alertCard)
+				}
+			}
+			continue
+		}
 		if currentSummary == "" {
 			if snap, sErr := e.persona.GetLatestTurnItems(ctx, rec.PersonaMachineID, rec.PersonaSessionID); sErr == nil {
 				currentSummary = persona.ExtractLatestTurnText(snap, "", "")
@@ -1481,6 +1562,14 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec store.TaskRe
 		case "plan":
 			approve := strings.HasPrefix(ans, "允许") || strings.HasPrefix(ans, "批准")
 			_ = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"approve": approve})
+		case "screen":
+			if key, dismiss, matched := resolveScreenOptionKey(ix, ans); matched {
+				if dismiss {
+					_ = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"dismiss": true})
+				} else {
+					_ = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"option": key})
+				}
+			}
 		default:
 			_ = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"answers": map[string]string{questionKey: ans}})
 		}
@@ -1634,7 +1723,16 @@ func (e *Engine) resolveDetachedAnswer(ctx context.Context, qid, ans string) err
 		case "plan":
 			approve := strings.HasPrefix(ans, "允许") || strings.HasPrefix(ans, "批准")
 			return e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"approve": approve})
-		default:
+		case "screen":
+			key, dismiss, matched := resolveScreenOptionKey(ix, ans)
+			if !matched {
+				return fmt.Errorf("未匹配到终端弹窗选项 %q，请在 Persona 客户端确认", ans)
+			}
+			if dismiss {
+				return e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"dismiss": true})
+			}
+			return e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"option": key})
+		case "question":
 			key := ix.Summary
 			if len(ix.Questions) > 0 {
 				if q, ok := ix.Questions[0]["question"].(string); ok && strings.TrimSpace(q) != "" {
@@ -1642,6 +1740,8 @@ func (e *Engine) resolveDetachedAnswer(ctx context.Context, qid, ans string) err
 				}
 			}
 			return e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"answers": map[string]string{key: ans}})
+		default:
+			return fmt.Errorf("暂不支持在飞书直接回写 `%s` 类型交互，请在 Persona 客户端确认", ix.Kind)
 		}
 	}
 	return nil

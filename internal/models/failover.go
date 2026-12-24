@@ -181,7 +181,11 @@ type QuotaGuardResult struct {
 	SyncedCount   int              `json:"synced_count"`
 }
 
-// PrimaryRemainingQuota picks the tightest live quota window for the primary/origin provider.
+// PrimaryRemainingQuota computes the effective remaining quota for the primary/origin provider family.
+// Within a single account it takes the tightest applicable window (ignoring auxiliary MCP windows and,
+// for Antigravity/AGY accounts, preferring Gemini windows when present); across multiple accounts of the
+// same provider family (e.g. agy, agy@backup1, agy@backup2) it takes the healthiest account's remaining
+// quota so one exhausted slot never locks failover permanently while a healthy backup slot has headroom.
 func PrimaryRemainingQuota(cfg *config.Config, prev FailoverState, usage persona.UsageSummary) (int, string) {
 	wantMode := cfg.Models.Mode
 	if prev.Active && prev.OriginMode != "" {
@@ -194,22 +198,62 @@ func PrimaryRemainingQuota(cfg *config.Config, prev FailoverState, usage persona
 	case "claude":
 		wantProvider = "claude"
 	}
-	var picked *persona.QuotaWindow
-	for i := range usage.Windows {
-		w := &usage.Windows[i]
-		if w.Provider == wantProvider {
-			if picked == nil || w.RemainingPct < picked.RemainingPct {
-				picked = w
+
+	isSameProvider := func(p string) bool {
+		pl := strings.ToLower(strings.TrimSpace(p))
+		if pl == wantProvider {
+			return true
+		}
+		return wantProvider == "agy" && pl == "antigravity"
+	}
+
+	// Group matching windows by AccountKey (empty AccountKey collapses into one legacy group).
+	byAccount := map[string][]persona.QuotaWindow{}
+	for _, w := range usage.Windows {
+		if !isSameProvider(w.Provider) {
+			continue
+		}
+		if strings.Contains(strings.ToLower(strings.TrimSpace(w.Model)), "mcp") {
+			continue
+		}
+		ak := strings.TrimSpace(w.AccountKey)
+		byAccount[ak] = append(byAccount[ak], w)
+	}
+
+	if len(byAccount) > 0 {
+		bestRemaining := -1
+		for _, wins := range byAccount {
+			applicable := wins
+			if wantProvider == "agy" {
+				var geminiOnly []persona.QuotaWindow
+				for _, w := range wins {
+					if strings.Contains(strings.ToLower(w.Model), "gemini") {
+						geminiOnly = append(geminiOnly, w)
+					}
+				}
+				if len(geminiOnly) > 0 {
+					applicable = geminiOnly
+				}
+			}
+			acctMin := -1
+			for _, w := range applicable {
+				if acctMin < 0 || w.RemainingPct < acctMin {
+					acctMin = w.RemainingPct
+				}
+			}
+			if acctMin > bestRemaining {
+				bestRemaining = acctMin
 			}
 		}
+		if bestRemaining >= 0 {
+			return bestRemaining, wantProvider
+		}
 	}
-	if picked == nil && len(usage.Windows) > 0 {
-		picked = &usage.Windows[0]
+
+	if len(usage.Windows) > 0 {
+		return usage.Windows[0].RemainingPct, usage.Windows[0].Provider
 	}
-	if picked == nil {
-		return -1, wantProvider
-	}
-	return picked.RemainingPct, picked.Provider
+	return -1, wantProvider
 }
 
 // RunQuotaGuard evaluates live Persona quota windows, applies mode failover/recovery with dwell protection,

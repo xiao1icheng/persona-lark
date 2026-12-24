@@ -70,12 +70,105 @@ func (e *Engine) saveGlobalApprovalsState(st globalApprovalsState) {
 	_ = e.store.SetJSON(globalApprovalsKVKey, st)
 }
 
+// isNoiseScreenInteraction returns true for non-blocking terminal CLI nag/upsell prompts
+// (such as Codex's "Approaching rate limits / Switch to <cheap model>") that must not spam Lark approval cards.
+func isNoiseScreenInteraction(ix persona.Interaction) bool {
+	if !strings.EqualFold(strings.TrimSpace(ix.Kind), "screen") {
+		return false
+	}
+	var parts []string
+	if ix.Dialog != nil {
+		parts = append(parts, ix.Dialog.Question, ix.Dialog.Detail)
+		for _, opt := range ix.Dialog.Options {
+			parts = append(parts, opt.Label, opt.Detail)
+		}
+	}
+	if len(parts) == 0 && strings.TrimSpace(ix.Screen) != "" {
+		parts = append(parts, tailNonEmptyLines(ix.Screen, 12))
+	}
+	combined := strings.ToLower(strings.Join(parts, "\n"))
+	if strings.Contains(combined, "approaching rate limits") &&
+		(strings.Contains(combined, "keep current model") ||
+			strings.Contains(combined, "lower credit usage") ||
+			strings.Contains(combined, "switch to ")) {
+		return true
+	}
+	if strings.Contains(combined, "hide future rate limit reminders about switching models") {
+		return true
+	}
+	return false
+}
+
+func tailNonEmptyLines(raw string, maxLines int) string {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	var clean []string
+	for _, l := range lines {
+		if t := strings.TrimSpace(l); t != "" {
+			clean = append(clean, t)
+		}
+	}
+	if len(clean) > maxLines {
+		clean = clean[len(clean)-maxLines:]
+	}
+	return strings.Join(clean, "\n")
+}
+
+func interactionContextHeader(ix persona.Interaction) string {
+	var parts []string
+	if t := strings.TrimSpace(ix.TaskTitle); t != "" {
+		parts = append(parts, fmt.Sprintf("**来源任务**：%s", redact.Text(t)))
+	}
+	if s := strings.TrimSpace(ix.SessionTitle); s != "" && !strings.EqualFold(s, strings.TrimSpace(ix.TaskTitle)) {
+		parts = append(parts, fmt.Sprintf("**会话**：%s", clipRunes(redact.Text(s), 60)))
+	}
+	if c := strings.TrimSpace(ix.CWD); c != "" {
+		parts = append(parts, fmt.Sprintf("**目录**：`%s`", cwdDisplayName(c)))
+	}
+	return strings.Join(parts, "\n")
+}
+
+func resolveScreenOptionKey(ix persona.Interaction, ans string) (key string, dismiss bool, ok bool) {
+	want := strings.TrimSpace(ans)
+	if want == "" {
+		return "", false, false
+	}
+	if want == "忽略" || want == "取消" || strings.EqualFold(want, "dismiss") {
+		return "", true, true
+	}
+	if ix.Dialog == nil {
+		return "", false, false
+	}
+	for _, opt := range ix.Dialog.Options {
+		lbl := strings.TrimSpace(opt.Label)
+		k := strings.TrimSpace(opt.Key)
+		if k == "" {
+			continue
+		}
+		if strings.EqualFold(want, lbl) || strings.EqualFold(want, k) || (lbl != "" && want == k+". "+lbl) {
+			return k, false, true
+		}
+	}
+	return "", false, false
+}
+
 // formatInteractionPrompt renders a Persona interaction into card title, markdown body, question key, and button options.
 func formatInteractionPrompt(ix persona.Interaction) (title, displayPrompt, questionKey string, opts []string) {
 	opts = []string{"允许继续", "拒绝"}
 	title = "Persona 请求确认"
 	questionKey = ix.Summary
 	displayPrompt = ix.Summary
+	ctxHdr := interactionContextHeader(ix)
+	prependCtx := func(body string) string {
+		body = strings.TrimSpace(body)
+		if ctxHdr == "" {
+			return body
+		}
+		if body == "" {
+			return ctxHdr
+		}
+		return ctxHdr + "\n\n" + body
+	}
+
 	if ix.Kind == "permission" {
 		title = "Persona 操作审批"
 		if displayPrompt == "" {
@@ -88,7 +181,79 @@ func formatInteractionPrompt(ix persona.Interaction) (title, displayPrompt, ques
 			displayPrompt = strings.TrimSpace(displayPrompt + "\n\n**说明**：" + ix.Reason)
 		}
 		questionKey = displayPrompt
-		return title, displayPrompt, questionKey, opts
+		return title, prependCtx(displayPrompt), questionKey, opts
+	}
+	if ix.Kind == "plan" {
+		title = "Persona 方案确认"
+		if displayPrompt == "" {
+			displayPrompt = "Agent 提交了执行方案等待确认。"
+		}
+		questionKey = displayPrompt
+		return title, prependCtx(displayPrompt), questionKey, []string{"批准执行", "拒绝"}
+	}
+	if ix.Kind == "screen" {
+		title = "Persona 终端确认"
+		if t := strings.TrimSpace(ix.TaskTitle); t != "" {
+			title = "Persona 终端确认 · " + clipTitle(redact.Text(t))
+		} else if s := strings.TrimSpace(ix.SessionTitle); s != "" {
+			title = "Persona 终端确认 · " + clipTitle(redact.Text(s))
+		}
+		var sb strings.Builder
+		if ix.Dialog != nil {
+			if q := strings.TrimSpace(ix.Dialog.Question); q != "" {
+				questionKey = q
+				sb.WriteString("**" + redact.Text(q) + "**")
+			}
+			if d := strings.TrimSpace(ix.Dialog.Detail); d != "" {
+				if sb.Len() > 0 {
+					sb.WriteString("\n\n")
+				}
+				sb.WriteString(redact.Text(d))
+			}
+			var selectable []string
+			var descLines []string
+			hasFreeTextOnly := false
+			for _, opt := range ix.Dialog.Options {
+				lbl := strings.TrimSpace(opt.Label)
+				if lbl == "" {
+					lbl = strings.TrimSpace(opt.Key)
+				}
+				if lbl == "" {
+					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(opt.Kind), "type_something") {
+					hasFreeTextOnly = true
+				} else if strings.TrimSpace(opt.Key) != "" {
+					selectable = append(selectable, lbl)
+				}
+				if det := strings.TrimSpace(opt.Detail); det != "" {
+					descLines = append(descLines, fmt.Sprintf("- **%s**：%s", redact.Text(lbl), redact.Text(det)))
+				} else {
+					descLines = append(descLines, fmt.Sprintf("- **%s**", redact.Text(lbl)))
+				}
+			}
+			if len(descLines) > 0 {
+				if sb.Len() > 0 {
+					sb.WriteString("\n\n**终端选项：**\n")
+				}
+				sb.WriteString(strings.Join(descLines, "\n"))
+			}
+			if !ix.Secret && !ix.Dialog.Multi && !hasFreeTextOnly && len(selectable) > 0 && len(selectable) <= 4 {
+				opts = selectable
+			} else {
+				// Requires typing, multi-select, or secret input -> guide owner to Persona client instead of fake buttons.
+				opts = nil
+			}
+		} else {
+			opts = nil
+			if tail := tailNonEmptyLines(redact.Text(ix.Screen), 10); tail != "" {
+				sb.WriteString("**终端最后输出：**\n```text\n" + clipRunes(tail, 600) + "\n```")
+			}
+		}
+		if sb.Len() == 0 {
+			sb.WriteString("后台终端会话出现交互提示，需要确认。")
+		}
+		return title, prependCtx(sb.String()), questionKey, opts
 	}
 	if ix.Kind == "question" && len(ix.Questions) > 0 {
 		q0 := ix.Questions[0]
@@ -135,8 +300,20 @@ func formatInteractionPrompt(ix persona.Interaction) (title, displayPrompt, ques
 		if sb.Len() > 0 {
 			displayPrompt = sb.String()
 		}
+		return title, prependCtx(displayPrompt), questionKey, opts
 	}
-	return title, displayPrompt, questionKey, opts
+	// Unknown interaction kind (e.g. elicitation) with no structured choices: never emit a contextless card with fake buttons.
+	if ix.Kind != "question" {
+		opts = nil
+		if strings.TrimSpace(displayPrompt) == "" {
+			kindLabel := strings.TrimSpace(ix.Kind)
+			if kindLabel == "" {
+				kindLabel = "unknown"
+			}
+			displayPrompt = fmt.Sprintf("后台会话收到 `%s` 类型交互请求，请打开 Persona 客户端查看并确认。", kindLabel)
+		}
+	}
+	return title, prependCtx(displayPrompt), questionKey, opts
 }
 
 // formatTaskPlanPrompt renders a pending Persona task plan with concrete subtask titles so the owner can approve safely on mobile.
@@ -224,6 +401,10 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			if strings.TrimSpace(ix.ID) == "" {
 				continue
 			}
+			// Suppress non-blocking CLI rate-limit/upsell terminal menus so they never spam Lark approval cards.
+			if isNoiseScreenInteraction(ix) {
+				continue
+			}
 			key := "ix:" + ix.ID
 			liveIx[key] = true
 
@@ -256,20 +437,35 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 
 			title, prompt, _, opts := formatInteractionPrompt(ix)
 			if strings.TrimSpace(prompt) == "" {
-				prompt = "Persona 后台会话正在等待你的确认，请点击下方按钮拍板。"
+				prompt = "Persona 后台会话正在等待你的确认，请打开 Persona 客户端查看详情。"
 			}
-			card := cards.ApprovalCard(title, "orange", ix.ID, prompt, opts)
+			var card map[string]any
+			requiresClientClick := len(opts) == 0
+			if requiresClientClick {
+				lines := []string{prompt, "", "请打开 **Persona 客户端** 处理该终端/表单交互；处理后本卡片会自动同步为已处理。"}
+				if base := strings.TrimRight(strings.TrimSpace(e.cfg.PersonaURL), "/"); base != "" && ix.MachineID != "" && ix.SessionID != "" {
+					lines = append(lines, fmt.Sprintf("直达路径：`%s/s/%s/%s`", base, ix.MachineID, ix.SessionID))
+				}
+				card = cards.TaskAlertCard(title, "warn", lines, "")
+			} else {
+				card = cards.ApprovalCard(title, "orange", ix.ID, prompt, opts)
+			}
 			if msgID, sendErr := e.commandBot.SendCard(ctx, targetChat, card); sendErr == nil {
+				taskTitle := strings.TrimSpace(ix.TaskTitle)
+				if taskTitle == "" {
+					taskTitle = title
+				}
 				state.Items[key] = globalApprovalRecord{
-					Key:        key,
-					Kind:       "interaction",
-					QuestionID: ix.ID,
-					Title:      title,
-					TaskTitle:  title,
-					ChatID:     targetChat,
-					CardMsgID:  msgID,
-					Options:    append([]string(nil), opts...),
-					SentAt:     now,
+					Key:                 key,
+					Kind:                "interaction",
+					QuestionID:          ix.ID,
+					Title:               title,
+					TaskTitle:           taskTitle,
+					ChatID:              targetChat,
+					CardMsgID:           msgID,
+					Options:             append([]string(nil), opts...),
+					RequiresClientClick: requiresClientClick,
+					SentAt:              now,
 				}
 				dirty = true
 				sent++

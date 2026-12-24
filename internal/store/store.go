@@ -43,10 +43,12 @@ type TaskRecord struct {
 	PlanDone         int       `json:"plan_done,omitempty"`
 	PersonaMachineID string    `json:"persona_machine_id,omitempty"`
 	PersonaSessionID string    `json:"persona_session_id,omitempty"`
-	EngineUsed       string    `json:"engine_used,omitempty"`
-	HandoffCount     int       `json:"handoff_count,omitempty"`
-	HandoffHistory   []string  `json:"handoff_history,omitempty"`
-	SteerFastLane    bool      `json:"steer_fast_lane,omitempty"`
+	EngineUsed           string    `json:"engine_used,omitempty"`
+	HandoffCount         int       `json:"handoff_count,omitempty"`
+	HandoffHistory       []string  `json:"handoff_history,omitempty"`
+	DegradedFromRole     string    `json:"degraded_from_role,omitempty"`
+	DegradedFromLauncher string    `json:"degraded_from_launcher,omitempty"`
+	SteerFastLane        bool      `json:"steer_fast_lane,omitempty"`
 	SteeredByTaskID  string    `json:"steered_by_task_id,omitempty"`
 	Status           string    `json:"status"` // backlog | queued | running | waiting | done | error | stopped | drained | interrupted | steered
 	LastSummary      string    `json:"last_summary,omitempty"`

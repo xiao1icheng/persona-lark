@@ -365,3 +365,285 @@ func TestPersonaLauncherReconcilerSafetyGuardrails(t *testing.T) {
 		t.Fatalf("expected seeded codex restored between agy and glm, got %s", got)
 	}
 }
+
+type fakePurposeReconcilerAPI struct {
+	fakeReconcilerAPI
+	purposes        []persona.ModelPurpose
+	purposePatches  int
+	purposeConflict bool
+}
+
+func (f *fakePurposeReconcilerAPI) GetModelConfigPurposes(context.Context) ([]persona.ModelPurpose, error) {
+	out := make([]persona.ModelPurpose, len(f.purposes))
+	for i, p := range f.purposes {
+		cp := p
+		cp.Override = cloneMap(p.Override)
+		cp.ProviderIDs = append([]string(nil), p.ProviderIDs...)
+		out[i] = cp
+	}
+	return out, nil
+}
+
+func (f *fakePurposeReconcilerAPI) PatchModelConfigPurpose(_ context.Context, purposeID string, rev int, patch map[string]any) (int, error) {
+	f.purposePatches++
+	if f.purposeConflict {
+		f.purposeConflict = false
+		for i := range f.purposes {
+			if f.purposes[i].ID == purposeID {
+				f.purposes[i].Revision++
+			}
+		}
+		return http.StatusConflict, errors.New("conflict")
+	}
+	for i := range f.purposes {
+		if f.purposes[i].ID == purposeID {
+			if f.purposes[i].Revision != rev {
+				return http.StatusConflict, errors.New("stale revision")
+			}
+			// Simulate real Persona Hub JSON PATCH semantics: merge keys, delete keys explicitly set to nil.
+			merged := cloneMap(f.purposes[i].Override)
+			if merged == nil {
+				merged = map[string]any{}
+			}
+			for k, v := range patch {
+				if k == "revision" {
+					continue
+				}
+				if v == nil {
+					delete(merged, k)
+				} else {
+					merged[k] = v
+				}
+			}
+			f.purposes[i].Override = merged
+			f.purposes[i].Revision++
+			return http.StatusOK, nil
+		}
+	}
+	return http.StatusNotFound, errors.New("not found")
+}
+
+func TestPersonaLauncherReconcilerChainedMultiLevelRecoveryNoPrimarySteal(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default(tmp)
+	cfg.Models.AutoFailoverEnabled = true
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	api := &fakeReconcilerAPI{
+		revision: 1,
+		launchers: []persona.LauncherInfo{
+			{Name: "agy", Agent: "agy"},
+			{Name: "agy@backup1", Agent: "agy"},
+			{Name: "agy@backup2", Agent: "agy"},
+			{Name: "codex-second", Agent: "codex"},
+			{Name: "codex", Agent: "codex"},
+		},
+		accounts: []persona.UsageAccount{
+			{ID: "a0", Provider: "antigravity", MachineLaunchers: map[string][]string{"m1": {"agy"}}, SampledAt: t0.Format(time.RFC3339), Windows: []persona.UsageAccountWindow{{Label: "7d", UsedPercent: 10, Model: "Gemini Models"}}},
+			{ID: "a1", Provider: "antigravity", MachineLaunchers: map[string][]string{"m1": {"agy@backup1"}}, SampledAt: t0.Format(time.RFC3339), Windows: []persona.UsageAccountWindow{{Label: "7d", UsedPercent: 10, Model: "Gemini Models"}}},
+			{ID: "a2", Provider: "antigravity", MachineLaunchers: map[string][]string{"m1": {"agy@backup2"}}, SampledAt: t0.Format(time.RFC3339), Windows: []persona.UsageAccountWindow{{Label: "7d", UsedPercent: 10, Model: "Gemini Models"}}},
+			{ID: "c1", Provider: "codex", MachineLaunchers: map[string][]string{"m1": {"codex-second"}}, SampledAt: t0.Format(time.RFC3339), Windows: []persona.UsageAccountWindow{{Label: "7d", UsedPercent: 10}}},
+			{ID: "c0", Provider: "codex", MachineLaunchers: map[string][]string{"m1": {"codex"}}, SampledAt: t0.Format(time.RFC3339), Windows: []persona.UsageAccountWindow{{Label: "7d", UsedPercent: 10}}},
+		},
+		roles: map[string]map[string]any{
+			"dev1": {
+				"launcher": "agy",
+				"model":    "gemini-4-neon-xhigh",
+				"candidates": []any{
+					map[string]any{"launcher": "agy", "model": "gemini-4-neon-xhigh"},
+					map[string]any{"launcher": "agy@backup1", "model": "gemini-4-neon-xhigh"},
+					map[string]any{"launcher": "agy@backup2", "model": "gemini-4-neon-xhigh"},
+				},
+			},
+			"dev3": {
+				"launcher": "codex-second",
+				"model":    "gpt-6.3-astra",
+				"effort":   "xhigh",
+				"candidates": []any{
+					map[string]any{"launcher": "codex-second", "model": "gpt-6.3-astra", "effort": "xhigh"},
+					map[string]any{"launcher": "codex", "model": "gpt-6.3-astra", "effort": "xhigh"},
+					map[string]any{"launcher": "agy@backup2", "model": "gemini-4-neon-xhigh"},
+				},
+			},
+		},
+	}
+
+	// Capture healthy initial baseline.
+	_ = RunPersonaLauncherReconciler(context.Background(), cfg, st, api, tmp, nil, t0)
+
+	// Step 1: agy exhausts -> dev1 degrades to agy@backup1; codex (non-primary!) exhausts on dev3.
+	api.accounts[0].Windows[0].UsedPercent = 100
+	api.accounts[4].Windows[0].UsedPercent = 100
+	_ = RunPersonaLauncherReconciler(context.Background(), cfg, st, api, tmp, nil, t0.Add(2*time.Minute))
+	if api.roles["dev1"]["launcher"] != "agy@backup1" {
+		t.Fatalf("expected dev1 degraded to agy@backup1, got %v", api.roles["dev1"]["launcher"])
+	}
+
+	// Step 2: agy@backup1 ALSO exhausts -> dev1 degrades to agy@backup2; codex-second ALSO exhausts -> dev3 degrades to agy@backup2 (cross-family!).
+	api.accounts[1].Windows[0].UsedPercent = 100
+	api.accounts[3].Windows[0].UsedPercent = 100
+	_ = RunPersonaLauncherReconciler(context.Background(), cfg, st, api, tmp, nil, t0.Add(4*time.Minute))
+	if api.roles["dev1"]["launcher"] != "agy@backup2" || api.roles["dev3"]["launcher"] != "agy@backup2" {
+		t.Fatalf("expected both roles on agy@backup2, got dev1=%v dev3=%v", api.roles["dev1"]["launcher"], api.roles["dev3"]["launcher"])
+	}
+
+	// Step 3 (Adversarial out-of-order recovery):
+	// - On dev1: original primary agy recovers FIRST -> MUST become primary.
+	// - On dev3: non-primary codex recovers BEFORE codex-second -> MUST auto-promote from Gemini back to codex!
+	api.accounts[0].Windows[0].UsedPercent = 5
+	api.accounts[4].Windows[0].UsedPercent = 5
+	_ = RunPersonaLauncherReconciler(context.Background(), cfg, st, api, tmp, nil, t0.Add(10*time.Minute))
+	if api.roles["dev1"]["launcher"] != "agy" {
+		t.Fatalf("expected dev1 restored to original primary agy, got %v", api.roles["dev1"]["launcher"])
+	}
+	if api.roles["dev3"]["launcher"] != "codex" || api.roles["dev3"]["model"] != "gpt-6.3-astra" || api.roles["dev3"]["effort"] != "xhigh" {
+		t.Fatalf("expected dev3 promoted back to same-family codex ahead of agy@backup2, got %+v", api.roles["dev3"])
+	}
+
+	// Step 4 (Adversarial secondary recovery):
+	// - On dev1: agy@backup1 recovers AFTER agy -> MUST NOT steal primary away from agy!
+	// - On dev3: original primary codex-second recovers -> MUST reclaim primary ahead of codex!
+	api.accounts[1].Windows[0].UsedPercent = 5
+	api.accounts[3].Windows[0].UsedPercent = 5
+	_ = RunPersonaLauncherReconciler(context.Background(), cfg, st, api, tmp, nil, t0.Add(12*time.Minute))
+	if api.roles["dev1"]["launcher"] != "agy" {
+		t.Fatalf("secondary backup agy@backup1 MUST NOT steal primary from original default agy, got %v", api.roles["dev1"]["launcher"])
+	}
+	if got := strings.Join(roleCandLaunchers(api.roles["dev1"]), ","); got != "agy,agy@backup1,agy@backup2" {
+		t.Fatalf("unexpected dev1 candidate order: %s", got)
+	}
+	if api.roles["dev3"]["launcher"] != "codex-second" {
+		t.Fatalf("expected dev3 original primary codex-second to reclaim primary, got %v", api.roles["dev3"]["launcher"])
+	}
+	if got := strings.Join(roleCandLaunchers(api.roles["dev3"]), ","); got != "codex-second,codex,agy@backup2" {
+		t.Fatalf("unexpected dev3 candidate order: %s", got)
+	}
+}
+
+func TestPersonaLauncherReconcilerLegacyStateBaselineReconstruction(t *testing.T) {
+	t0 := time.Date(2026, 12, 24, 2, 50, 0, 0, time.UTC)
+	liveCands := []map[string]any{
+		{"launcher": "agy@backup2", "model": "gemini-4-neon-xhigh"},
+		{"launcher": "codex-second", "model": "gpt-6.3-astra", "effort": "xhigh"},
+	}
+	roleSusp := []SuspendedCandidate{
+		{RoleID: "dev1", Launcher: "codex", Candidate: map[string]any{"launcher": "codex", "model": "gpt-6.3-astra"}, OriginalIdx: 3, AfterAnchor: "codex-second", BeforeAnchor: "glm", SuspendedAt: t0.Add(8 * time.Second)},
+		{RoleID: "dev1", Launcher: "agy", Candidate: map[string]any{"launcher": "agy", "model": "gemini-4-neon-xhigh"}, OriginalIdx: 1, AfterAnchor: "agy@backup1", BeforeAnchor: "codex-second", SuspendedAt: t0.Add(11 * time.Second)},
+		{RoleID: "dev1", Launcher: "agy@backup1", Candidate: map[string]any{"launcher": "agy@backup1", "model": "gemini-4-neon-xhigh"}, OriginalIdx: 0, BeforeAnchor: "agy@backup2", WasPrimary: true, PrimaryModel: "gemini-4-neon-xhigh", SuspendedAt: t0.Add(3 * time.Hour)},
+		{RoleID: "dev1", Launcher: "glm", Candidate: map[string]any{"launcher": "glm", "model": "glm-5.4"}, OriginalIdx: 2, AfterAnchor: "codex-second", SuspendedAt: t0.Add(6 * time.Hour)},
+	}
+	base := reconstructRoleBaseline(map[string]any{"launcher": "agy@backup2"}, liveCands, roleSusp, t0.Add(7*time.Hour))
+	var order []string
+	for _, c := range base.Candidates {
+		order = append(order, candidateLauncher(c))
+	}
+	if got := strings.Join(order, ","); got != "agy@backup1,agy,agy@backup2,codex-second,codex,glm" {
+		t.Fatalf("unexpected LIFO reconstructed baseline order: %s", got)
+	}
+	if base.PrimaryLauncher != "agy@backup1" || base.PrimaryModel != "gemini-4-neon-xhigh" {
+		t.Fatalf("unexpected reconstructed baseline primary: %+v", base)
+	}
+}
+
+func TestPersonaLauncherReconcilerModelConfigPurposesEvictAndAutoRestore(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default(tmp)
+	cfg.Models.AutoFailoverEnabled = true
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	api := &fakePurposeReconcilerAPI{
+		fakeReconcilerAPI: fakeReconcilerAPI{
+			revision: 1,
+			launchers: []persona.LauncherInfo{
+				{Name: "agy@backup1", Agent: "agy"},
+				{Name: "agy@backup2", Agent: "agy"},
+				{Name: "codex-second", Agent: "codex"},
+				{Name: "glm"},
+			},
+			accounts: []persona.UsageAccount{
+				{ID: "a1", Provider: "antigravity", MachineLaunchers: map[string][]string{"m1": {"agy@backup1"}}, SampledAt: t0.Format(time.RFC3339), Windows: []persona.UsageAccountWindow{{Label: "7d", UsedPercent: 100, Model: "Gemini Models", ResetsAt: t0.Add(24 * time.Hour).Format(time.RFC3339)}}},
+				{ID: "a2", Provider: "antigravity", MachineLaunchers: map[string][]string{"m1": {"agy@backup2"}}, SampledAt: t0.Format(time.RFC3339), Windows: []persona.UsageAccountWindow{{Label: "5h", UsedPercent: 20, Model: "Gemini Models"}}},
+				{ID: "c2", Provider: "codex", MachineLaunchers: map[string][]string{"m1": {"codex-second"}}, SampledAt: t0.Format(time.RFC3339), Windows: []persona.UsageAccountWindow{{Label: "7d", UsedPercent: 50}}},
+				{ID: "g1", Provider: "glm", SampledAt: t0.Format(time.RFC3339), Windows: []persona.UsageAccountWindow{{Label: "5h", UsedPercent: 100, ResetsAt: t0.Add(1 * time.Hour).Format(time.RFC3339)}}},
+			},
+			roles: map[string]map[string]any{
+				"dev1": {
+					"launcher": "agy@backup2",
+					"model":    "gemini-4-neon-xhigh",
+					"candidates": []any{
+						map[string]any{"launcher": "agy@backup2", "model": "gemini-4-neon-xhigh"},
+						map[string]any{"launcher": "codex-second", "model": "gpt-6.3-astra", "effort": "xhigh"},
+					},
+				},
+			},
+		},
+		purposeConflict: true, // verify 409 retry on purpose PATCH
+		purposes: []persona.ModelPurpose{
+			{
+				ID:          "assistant",
+				Revision:    6,
+				ProviderIDs: []string{"launcher.agy@backup1", "launcher.agy@backup2", "launcher.codex-second"},
+				Override:    map[string]any{"provider": "launcher.agy@backup1", "model": "gemini-4-neon-xhigh", "permission_mode": "bypassPermissions"},
+			},
+			{
+				ID:          "agent.new",
+				Revision:    3,
+				ProviderIDs: []string{"launcher.agy@backup1", "launcher.agy@backup2", "launcher.codex-second"},
+				Override:    map[string]any{"provider": "launcher.agy@backup1"},
+			},
+			{
+				ID:          "review.plan",
+				Revision:    1,
+				ProviderIDs: []string{"launcher.glm"}, // single allowed provider -> must NOT patch to unsupported provider
+				Override:    map[string]any{"provider": "launcher.glm", "model": "glm-5.4"},
+			},
+		},
+	}
+
+	// 1. agy@backup1 exhausted -> assistant & agent.new redirect to same-family agy@backup2; review.plan stays safely untouched.
+	res1 := RunPersonaLauncherReconciler(context.Background(), cfg, st, api, tmp, nil, t0)
+	if len(res1.Errors) != 0 {
+		t.Fatalf("unexpected errors: %v", res1.Errors)
+	}
+	if api.purposes[0].Override["provider"] != "launcher.agy@backup2" || api.purposes[0].Override["model"] != "gemini-4-neon-xhigh" || api.purposes[0].Override["permission_mode"] != "bypassPermissions" {
+		t.Fatalf("assistant not redirected cleanly to same-family agy@backup2: %+v", api.purposes[0].Override)
+	}
+	if api.purposes[1].Override["provider"] != "launcher.agy@backup2" || api.purposes[1].Override["model"] != nil {
+		t.Fatalf("agent.new should preserve no-model override on same-family redirect: %+v", api.purposes[1].Override)
+	}
+	if api.purposes[2].Override["provider"] != "launcher.glm" {
+		t.Fatalf("review.plan with single provider_id must NOT be mutated: %+v", api.purposes[2].Override)
+	}
+
+	// 2. Chained eviction: agy@backup2 ALSO exhausts -> assistant falls back to codex-second (with effort=xhigh), while preserving agy@backup1 as OriginalOverride!
+	api.accounts[1].Windows[0].UsedPercent = 100
+	_ = RunPersonaLauncherReconciler(context.Background(), cfg, st, api, tmp, nil, t0.Add(5*time.Minute))
+	if api.purposes[0].Override["provider"] != "launcher.codex-second" || api.purposes[0].Override["model"] != "gpt-6.3-astra" || api.purposes[0].Override["effort"] != "xhigh" {
+		t.Fatalf("expected chained fallback of assistant to codex-second with effort=xhigh, got %+v", api.purposes[0].Override)
+	}
+
+	// 3. Original agy@backup1 resets -> assistant & agent.new MUST auto-restore to exact original override,
+	//    and stale cross-family fields (e.g. effort=xhigh from codex-second) MUST be explicitly cleared via JSON null!
+	api.accounts[0].Windows[0].UsedPercent = 5
+	res3 := RunPersonaLauncherReconciler(context.Background(), cfg, st, api, tmp, nil, t0.Add(25*time.Hour))
+	if len(res3.State.SuspendedPurposes) != 0 {
+		t.Fatalf("expected all suspended purposes restored, remaining=%+v", res3.State.SuspendedPurposes)
+	}
+	if api.purposes[0].Override["provider"] != "launcher.agy@backup1" || api.purposes[0].Override["model"] != "gemini-4-neon-xhigh" || api.purposes[0].Override["permission_mode"] != "bypassPermissions" {
+		t.Fatalf("assistant did not auto-restore exact original override: %+v", api.purposes[0].Override)
+	}
+	if _, staleEffort := api.purposes[0].Override["effort"]; staleEffort {
+		t.Fatalf("stale effort from cross-family fallback MUST be cleared via JSON null on restore, got %+v", api.purposes[0].Override)
+	}
+	if api.purposes[1].Override["provider"] != "launcher.agy@backup1" || len(api.purposes[1].Override) != 1 {
+		t.Fatalf("agent.new did not auto-restore exact original override without stale fields: %+v", api.purposes[1].Override)
+	}
+}

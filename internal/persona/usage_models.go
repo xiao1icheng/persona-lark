@@ -16,8 +16,10 @@ import (
 // QuotaWindow represents one real, privacy-redacted provider quota window from ~/.persona/usage/windows.json.
 type QuotaWindow struct {
 	Provider      string  `json:"provider"`
+	AccountKey    string  `json:"account_key,omitempty"`
 	Plan          string  `json:"plan"`
 	Label         string  `json:"label"` // e.g. "5h" | "7d"
+	Model         string  `json:"model,omitempty"`
 	WindowMinutes int     `json:"window_minutes"`
 	UsedPercent   float64 `json:"used_percent"`
 	RemainingPct  int     `json:"remaining_pct"`
@@ -70,11 +72,13 @@ func ReadQuotaWindows(personaHome string) ([]QuotaWindow, error) {
 		return nil, err
 	}
 	var entries map[string]struct {
-		Provider  string `json:"provider"`
-		Plan      string `json:"plan"`
-		SampledAt string `json:"sampled_at"`
-		Windows   []struct {
+		Provider   string `json:"provider"`
+		AccountKey string `json:"account_key"`
+		Plan       string `json:"plan"`
+		SampledAt  string `json:"sampled_at"`
+		Windows    []struct {
 			Label         string  `json:"label"`
+			Model         string  `json:"model"`
 			WindowMinutes int     `json:"window_minutes"`
 			UsedPercent   float64 `json:"used_percent"`
 			ResetsAt      string  `json:"resets_at"`
@@ -84,7 +88,11 @@ func ReadQuotaWindows(personaHome string) ([]QuotaWindow, error) {
 		return nil, err
 	}
 	out := make([]QuotaWindow, 0, len(entries))
-	for _, entry := range entries {
+	for entryKey, entry := range entries {
+		acctKey := strings.TrimSpace(entry.AccountKey)
+		if acctKey == "" {
+			acctKey = strings.TrimSpace(entryKey)
+		}
 		for _, w := range entry.Windows {
 			rem := int(math.Round(100.0 - w.UsedPercent))
 			if rem < 0 {
@@ -95,8 +103,10 @@ func ReadQuotaWindows(personaHome string) ([]QuotaWindow, error) {
 			}
 			out = append(out, QuotaWindow{
 				Provider:      strings.ToLower(strings.TrimSpace(entry.Provider)),
+				AccountKey:    acctKey,
 				Plan:          strings.TrimSpace(entry.Plan),
 				Label:         strings.TrimSpace(w.Label),
+				Model:         strings.TrimSpace(w.Model),
 				WindowMinutes: w.WindowMinutes,
 				UsedPercent:   math.Round(w.UsedPercent*10) / 10,
 				RemainingPct:  rem,
@@ -378,15 +388,16 @@ func (c *Client) DeleteModelRoleFromPersona(ctx context.Context, roleID string) 
 	return true, nil
 }
 
-// SyncRoleModelsToPersona attempts to update matching roles in Persona Hub via PUT /api/v1/model-roles
-// while preserving Persona's existing prompts and non-matching fields. Supports both canonical and scaled custom roles (dev5+, review3+, etc.).
+// SyncRoleModelsToPersona attempts to update matching roles in Persona Hub via per-role PUT /api/v1/model-roles/{role}
+// while preserving Persona's existing prompts, multi-account candidate chains, and non-matching fields.
+// Roles that already declare explicit `candidates` are managed by RunPersonaLauncherReconciler and are left untouched
+// so coarse Studio presets never overwrite fine-grained multi-account Persona models.
 func (c *Client) SyncRoleModelsToPersona(ctx context.Context, studioRoles []config.RoleModel) (int, bool, error) {
-	var raw map[string]any
-	if _, err := c.doJSON(ctx, http.MethodGet, "/api/v1/model-roles", nil, &raw); err != nil {
+	rawRoles, err := c.GetModelRolesRaw(ctx)
+	if err != nil {
 		return 0, false, err
 	}
-	rolesMap, ok := raw["roles"].(map[string]any)
-	if !ok || len(rolesMap) == 0 {
+	if rawRoles == nil || len(rawRoles.Roles) == 0 {
 		return 0, false, nil
 	}
 	byID := map[string]config.RoleModel{}
@@ -401,11 +412,24 @@ func (c *Client) SyncRoleModelsToPersona(ctx context.Context, studioRoles []conf
 		"review1": "primary_review", "review2": "second_review",
 		"supervise": "observer",
 	}
+	roleIDs := make([]string, 0, len(rawRoles.Roles))
+	for k := range rawRoles.Roles {
+		roleIDs = append(roleIDs, k)
+	}
+	sort.Strings(roleIDs)
+
+	rev := rawRoles.Revision
 	changed := 0
-	for k, v := range rolesMap {
-		entry, ok := v.(map[string]any)
-		if !ok {
+	for _, k := range roleIDs {
+		entry := rawRoles.Roles[k]
+		if entry == nil {
 			continue
+		}
+		// Never clobber multi-account candidate-managed Persona roles with coarse Studio presets.
+		if rawCands, hasCands := entry["candidates"]; hasCands {
+			if list, ok := rawCands.([]any); ok && len(list) > 0 {
+				continue
+			}
 		}
 		target, found := byID[k]
 		if !found {
@@ -437,26 +461,20 @@ func (c *Client) SyncRoleModelsToPersona(ctx context.Context, studioRoles []conf
 		if !found || target.Provider == "" || target.Model == "" {
 			continue
 		}
-		if entry["launcher"] != target.Provider || entry["model"] != target.Model {
-			entry["launcher"] = target.Provider
-			entry["model"] = target.Model
-			changed++
+		if entry["launcher"] == target.Provider && entry["model"] == target.Model {
+			continue
 		}
-	}
-	if changed == 0 {
-		return 0, true, nil
-	}
-	payload := map[string]any{
-		"revision":     raw["revision"],
-		"default_role": raw["default_role"],
-		"roles":        rolesMap,
-	}
-	code, err := c.doJSON(ctx, http.MethodPut, "/api/v1/model-roles", payload, nil)
-	if err != nil {
-		if code == http.StatusMethodNotAllowed || code == http.StatusNotFound {
-			return 0, false, nil
+		entry["launcher"] = target.Provider
+		entry["model"] = target.Model
+		newRev, code, putErr := c.PutModelRole(ctx, k, rev, entry)
+		if putErr != nil {
+			if code == http.StatusMethodNotAllowed || code == http.StatusNotFound {
+				return changed, false, nil
+			}
+			return changed, false, putErr
 		}
-		return 0, false, err
+		rev = newRev
+		changed++
 	}
 	return changed, true, nil
 }
