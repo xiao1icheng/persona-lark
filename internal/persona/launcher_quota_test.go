@@ -94,6 +94,18 @@ func TestResolveLauncherUsageMapCodexAndGLM(t *testing.T) {
 	if got["glm"].ID != "glm-1" {
 		t.Fatalf("expected glm -> glm-1, got %+v", got["glm"])
 	}
+
+	// Regression: an unregistered backup dir (.codex-backup2) with the SAME email must never shadow "codex".
+	writeCodexAuth(t, filepath.Join(home, ".codex-backup2"), "primary@example.test")
+	for iter := 0; iter < 50; iter++ {
+		m := ResolveLauncherUsageMap(accounts, launchers, home, nil)
+		if m["codex"].ID != "codex-main" {
+			t.Fatalf("iter %d: duplicate backup dir shadowed codex: got %+v", iter, m)
+		}
+		if _, leaked := m["codex-backup2"]; leaked {
+			t.Fatalf("iter %d: unregistered .codex-backup2 should not appear when registered launchers are known", iter)
+		}
+	}
 }
 
 func TestEvaluateLauncherQuotaModelFilteringAndHysteresis(t *testing.T) {

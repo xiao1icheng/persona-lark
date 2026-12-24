@@ -76,13 +76,14 @@ func ResolveLauncherUsageMap(
 	// 2. Match Codex accounts via local CODEX_HOME/auth.json JWT email (strictly in memory).
 	if len(unmappedCodex) > 0 {
 		codexHomes := discoverCodexLauncherHomes(launchers, userHome, extraCodexHomes)
-		emailToLauncher := make(map[string]string, len(codexHomes))
+		// Map email -> ALL matching launcher names so duplicate backup dirs never hijack primary "codex".
+		emailToLaunchers := make(map[string][]string, len(codexHomes))
 		for lname, home := range codexHomes {
 			if _, exists := out[lname]; exists {
 				continue
 			}
 			if em := ReadCodexAuthEmail(home); em != "" {
-				emailToLauncher[em] = lname
+				emailToLaunchers[em] = append(emailToLaunchers[em], lname)
 			}
 		}
 		for _, acc := range unmappedCodex {
@@ -90,7 +91,7 @@ func ResolveLauncherUsageMap(
 			if label == "" {
 				continue
 			}
-			if lname, ok := emailToLauncher[label]; ok {
+			for _, lname := range emailToLaunchers[label] {
 				out[lname] = acc
 			}
 		}
@@ -195,8 +196,9 @@ func discoverCodexLauncherHomes(launchers []LauncherInfo, userHome string, extra
 		}
 	}
 
-	// Also scan ~/.codex-* directly when launchers list wasn't provided.
-	if userHome != "" {
+	// Only scan arbitrary ~/.codex-* directories when Persona's registered launchers list wasn't provided,
+	// so unregistered local backup folders (e.g. ~/.codex-backup2) never pollute or shadow registered launchers.
+	if len(launchers) == 0 && userHome != "" {
 		if entries, err := os.ReadDir(userHome); err == nil {
 			for _, e := range entries {
 				if !e.IsDir() || !strings.HasPrefix(e.Name(), ".codex-") {

@@ -649,6 +649,17 @@ func RunPersonaLauncherReconciler(
 		}
 	}
 
+	if len(res.SuspendedChanges) == 0 && len(res.RestoredChanges) == 0 && st != nil {
+		// Merge with latest persisted Suspended entries on noop runs so a manual CLI probe never
+		// clobbers concurrent suspend/restore writes from the background bridge leader.
+		latest := LoadReconcilerState(st)
+		state.Suspended = latest.Suspended
+		if latest.LastChangedAt != nil && (state.LastChangedAt == nil || latest.LastChangedAt.After(*state.LastChangedAt)) {
+			state.LastChangedAt = latest.LastChangedAt
+			state.LastSummary = latest.LastSummary
+		}
+	}
+
 	_ = SaveReconcilerState(st, state)
 	res.State = state
 	return res
