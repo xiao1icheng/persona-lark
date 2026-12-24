@@ -216,12 +216,12 @@ type TriageConfig struct {
 	RequireApproval bool     `json:"require_approval"`
 }
 
-// NotificationsConfig controls message receipts, periodic multi-task progress cards,
-// anomaly/approval reminders, and same-workspace write serialization.
+// NotificationsConfig controls message receipts, anomaly/approval reminders,
+// and same-workspace write serialization.
 type NotificationsConfig struct {
 	ReactionReceipt     bool   `json:"reaction_receipt"`
 	ReactionEmoji       string `json:"reaction_emoji,omitempty"`
-	ProgressIntervalMin int    `json:"progress_interval_min"` // 0 disables periodic card; default 10
+	ProgressIntervalMin int    `json:"progress_interval_min"` // deprecated: periodic progress card push is disabled (always 0)
 	StallWarnMin        int    `json:"stall_warn_min"`        // silent running task warning; default 10
 	ApprovalRemindMin   int    `json:"approval_remind_min"`   // unanswered approval re-reminder; default 10
 	TimeoutWarnMin      int    `json:"timeout_warn_min"`      // warning before turn_timeout_s; default 5
@@ -233,7 +233,7 @@ func DefaultNotifications() *NotificationsConfig {
 	return &NotificationsConfig{
 		ReactionReceipt:     true,
 		ReactionEmoji:       "OK",
-		ProgressIntervalMin: 10,
+		ProgressIntervalMin: 0,
 		StallWarnMin:        10,
 		ApprovalRemindMin:   10,
 		TimeoutWarnMin:      5,
@@ -252,11 +252,8 @@ func (c *Config) EffectiveNotifications() NotificationsConfig {
 	if strings.TrimSpace(n.ReactionEmoji) == "" {
 		n.ReactionEmoji = def.ReactionEmoji
 	}
-	if n.ProgressIntervalMin < 0 {
-		n.ProgressIntervalMin = 0
-	} else if n.ProgressIntervalMin > 120 {
-		n.ProgressIntervalMin = 120
-	}
+	// Periodic multi-task progress card push is retired; ignore any legacy non-zero config value.
+	n.ProgressIntervalMin = 0
 	if n.StallWarnMin < 0 {
 		n.StallWarnMin = 0
 	}

@@ -290,31 +290,37 @@ func TestPeriodicProgressStallTimeoutAndApprovalReminders(t *testing.T) {
 	}
 	eng.mu.Unlock()
 
-	// Tick 1: should emit 4 cards: periodic progress + stall warning + timeout warning + approval reminder.
+	// Even if a legacy config still carries progress_interval_min=10, periodic "任务进度" cards must never be pushed.
+	eng.cfg.Notifications.ProgressIntervalMin = 10
+
+	// Tick 1: should emit 3 alert cards only (stall warning + timeout warning + approval reminder), 0 periodic progress cards.
 	n1 := eng.RunMonitorTick(t.Context(), base)
-	if n1 != 4 {
-		t.Fatalf("expected 4 cards (periodic + stall + timeout + approval reminder), got %d", n1)
+	if n1 != 3 {
+		t.Fatalf("expected 3 alert cards (stall + timeout + approval reminder, no periodic progress), got %d", n1)
 	}
 
-	// Adversarial: Tick 2 30s later (same 10m bucket & inside 30m cooldown) must emit 0 duplicates!
+	// Adversarial: Tick 2 30s later (inside 30m cooldown) must emit 0 duplicates!
 	n2 := eng.RunMonitorTick(t.Context(), base.Add(30*time.Second))
 	if n2 != 0 {
-		t.Fatalf("expected 0 duplicate cards inside bucket/cooldown, got %d", n2)
+		t.Fatalf("expected 0 duplicate cards inside cooldown, got %d", n2)
 	}
 
-	// Next 10-min bucket: periodic card fires again (1 card), anomaly alerts remain in 30m cooldown!
+	// Next 10-min bucket: periodic progress card is disabled (0 cards), anomaly alerts remain in 30m cooldown!
 	n3 := eng.RunMonitorTick(t.Context(), base.Add(10*time.Minute))
-	if n3 != 1 {
-		t.Fatalf("expected 1 periodic progress card in next 10m bucket, got %d", n3)
+	if n3 != 0 {
+		t.Fatalf("expected 0 cards in next 10m bucket (periodic progress disabled), got %d", n3)
 	}
 
 	bot.mu.Lock()
 	allJSON, _ := json.Marshal(bot.sentCards)
 	bot.mu.Unlock()
 	s := string(allJSON)
-	for _, want := range []string{"任务进度", "子计划 3/8 步", "任务长时间无进展提醒", "任务即将触及单轮超时上限", "待拍板催办"} {
+	if strings.Contains(s, "任务进度") || strings.Contains(s, "自动进度汇报") {
+		t.Fatalf("periodic progress card must not be pushed, got %s", s)
+	}
+	for _, want := range []string{"任务长时间无进展提醒", "任务即将触及单轮超时上限", "待拍板催办"} {
 		if !strings.Contains(s, want) {
-			t.Fatalf("missing expected card fragment %q in %s", want, s)
+			t.Fatalf("missing expected alert card fragment %q in %s", want, s)
 		}
 	}
 }

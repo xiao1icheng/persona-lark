@@ -795,10 +795,9 @@ func MultiTaskProgressCard(stamp string, items []MultiTaskItem, st MultiTaskSumm
 		lines = append(lines, fmt.Sprintf("待拍板确认：**%d**　｜　Outbox 待重发：**%d**　｜　排空状态：%v", st.PendingAnswers, st.PendingOutbox, st.Draining))
 	}
 
-	footer := fmt.Sprintf("PersonaHub 自动进度汇报 · 每 %d 分钟 · 只读状态，不触发或取消任务", intervalMin)
-	if manual {
-		footer = "PersonaHub 实时进度查询 · 秒回不占并发槽，不触发或取消任务"
-	}
+	footer := "PersonaHub 实时进度查询 · 秒回不占并发槽，不触发或取消任务"
+	_ = manual
+	_ = intervalMin
 	elems := []map[string]any{
 		md(ClipCardMarkdown(strings.Join(lines, "\n"), MaxCardBytes-2000)),
 		md("<font color='grey'>" + footer + "</font>"),

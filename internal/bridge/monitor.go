@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -395,7 +394,7 @@ func (e *Engine) ReconcileOnStartup(ctx context.Context) int {
 	return len(reconciled)
 }
 
-// StartProgressMonitor runs periodic 10-minute multi-task progress cards plus stall/timeout/approval reminders.
+// StartProgressMonitor runs periodic stall/timeout/approval reminders and global Persona approval syncing.
 func (e *Engine) StartProgressMonitor(ctx context.Context, tickInterval time.Duration) {
 	if tickInterval <= 0 {
 		tickInterval = 30 * time.Second
@@ -412,7 +411,8 @@ func (e *Engine) StartProgressMonitor(ctx context.Context, tickInterval time.Dur
 	}
 }
 
-// RunMonitorTick executes one deterministic monitoring pass (periodic progress card, stall/timeout/approval alerts).
+// RunMonitorTick executes one deterministic monitoring pass (stall/timeout/approval alerts and global Persona approvals).
+// Periodic "任务进度" cards are intentionally disabled so task progress is viewed directly in Persona.
 func (e *Engine) RunMonitorTick(ctx context.Context, now time.Time) int {
 	if e.commandBot == nil {
 		return 0
@@ -421,22 +421,7 @@ func (e *Engine) RunMonitorTick(ctx context.Context, now time.Time) int {
 	active := e.store.ListActiveTasks()
 	sent := 0
 
-	// 1. Periodic multi-task progress card (strictly silent when 0 active tasks).
-	if ncfg.ProgressIntervalMin > 0 && len(active) > 0 {
-		bucket := now.Unix() / int64(ncfg.ProgressIntervalMin*60)
-		bucketStr := strconv.FormatInt(bucket, 10)
-		if e.store.GetKV("progress:last_bucket") != bucketStr {
-			if target := e.resolveProgressTargetChat(active); target != "" {
-				_ = e.store.SetKV("progress:last_bucket", bucketStr)
-				summary, items := e.buildMultiTaskView(now)
-				card := cards.MultiTaskProgressCard(now.Local().Format("01-02 15:04"), items, summary, false, ncfg.ProgressIntervalMin)
-				e.sendCardDurable(ctx, target, "progress:periodic:"+bucketStr, card)
-				sent++
-			}
-		}
-	}
-
-	// 2. Per-task silent stall & approaching-timeout alerts.
+	// 1. Per-task silent stall & approaching-timeout alerts.
 	stallDur := time.Duration(ncfg.StallWarnMin) * time.Minute
 	turnTimeout := time.Duration(e.cfg.TurnTimeoutS) * time.Second
 	if turnTimeout <= 0 {
