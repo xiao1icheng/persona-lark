@@ -234,6 +234,7 @@ func handleNoArgLaunch() {
 	// Standalone bare .exe fallback: start silent background daemons so closing this window never stops services.
 	cfg, _, _ := loadCore("")
 	_, _, _ = prompts.EnsurePersonaSteerSkill(cfg.PersonaHome)
+	_, _, _ = prompts.EnsurePersonaMainBrainGuard(cfg.PersonaHome)
 	binPath, _ := os.Executable()
 	ctx := context.Background()
 	_, sErr := service.InstallStudio(ctx, binPath, cfg.StudioHome, strings.TrimSpace(os.Getenv("STUDIO_INBOX_PROFILE")))
@@ -276,6 +277,7 @@ func runStudio(args []string) {
 
 	cfg, vault, st := loadCore(*home)
 	_, _, _ = prompts.EnsurePersonaSteerSkill(cfg.PersonaHome)
+	_, _, _ = prompts.EnsurePersonaMainBrainGuard(cfg.PersonaHome)
 	binPath, _ := os.Executable()
 	pDir := *presetsDir
 	if pDir == "" {
@@ -311,6 +313,7 @@ func runBridge(args []string) {
 
 	cfg, vault, st := loadCore(*home)
 	_, _, _ = prompts.EnsurePersonaSteerSkill(cfg.PersonaHome)
+	_, _, _ = prompts.EnsurePersonaMainBrainGuard(cfg.PersonaHome)
 	execCfg := cfg.EffectiveExecution()
 	var pc *persona.Client
 	if execCfg.Mode != "standalone" {
@@ -1788,6 +1791,7 @@ func runService(args []string) {
 	switch action {
 	case "install":
 		_, _, _ = prompts.EnsurePersonaSteerSkill(cfg.PersonaHome)
+		_, _, _ = prompts.EnsurePersonaMainBrainGuard(cfg.PersonaHome)
 		binPath, _ := os.Executable()
 		p, err := service.Install(context.Background(), binPath, cfg.StudioHome)
 		if err != nil {

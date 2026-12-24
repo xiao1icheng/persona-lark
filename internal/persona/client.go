@@ -595,13 +595,27 @@ func (c *Client) ResolveRoleExecution(ctx context.Context, roleHandle string) (l
 
 // SendMessage appends a follow-up turn to an existing Persona session.
 func (c *Client) SendMessage(ctx context.Context, machineID, sessionID, text, clientMsgID string) error {
+	_, err := c.SendMessageWithReceipt(ctx, machineID, sessionID, text, clientMsgID)
+	return err
+}
+
+// SendMessageWithReceipt appends a follow-up turn and reports whether Persona queued it
+// behind an already-working turn on the target session.
+func (c *Client) SendMessageWithReceipt(ctx context.Context, machineID, sessionID, text, clientMsgID string) (bool, error) {
 	body := map[string]any{
 		"text":          text,
 		"client_msg_id": clientMsgID,
 	}
 	path := fmt.Sprintf("/api/v1/sessions/%s/%s/messages", url.PathEscape(machineID), url.PathEscape(sessionID))
-	_, err := c.doJSON(ctx, http.MethodPost, path, body, nil)
-	return err
+	var out struct {
+		Queued        bool `json:"queued"`
+		QueuedDurable bool `json:"queued_durable"`
+	}
+	_, err := c.doJSON(ctx, http.MethodPost, path, body, &out)
+	if err != nil {
+		return false, err
+	}
+	return out.Queued || out.QueuedDurable, nil
 }
 
 // InterruptSession interrupts an in-flight Persona turn so clicking Stop actually halts execution.
@@ -637,6 +651,56 @@ func (c *Client) GetLatestTurnItems(ctx context.Context, machineID, sessionID st
 		return nil, err
 	}
 	return &out, nil
+}
+
+// IsMatchingUserItem reports whether an item represents the user prompt identified by
+// clientMsgID or sentText. When both clientMsgID and it.ClientMsgID are present, exact ID
+// matching is required so identical repeated prompts from older turns never false-match.
+func IsMatchingUserItem(it Item, clientMsgID, sentText string) bool {
+	if it.Role != "user" || it.Kind != "text" {
+		return false
+	}
+	if clientMsgID != "" && it.ClientMsgID != "" {
+		return it.ClientMsgID == clientMsgID
+	}
+	want := strings.TrimSpace(sentText)
+	utxt := strings.TrimSpace(it.Text)
+	if want != "" && utxt != "" && (utxt == want || strings.HasSuffix(utxt, want) || strings.Contains(utxt, want)) {
+		return true
+	}
+	return false
+}
+
+// HasMatchingUserTurn reports whether the latest turn snapshot already contains the user
+// message identified by clientMsgID or sentText.
+func HasMatchingUserTurn(resp *ItemsResponse, clientMsgID, sentText string) bool {
+	if resp == nil || len(resp.Items) == 0 {
+		return false
+	}
+	if clientMsgID != "" {
+		for i := len(resp.Items) - 1; i >= 0; i-- {
+			it := resp.Items[i]
+			if it.Role == "user" && it.Kind == "text" && it.ClientMsgID == clientMsgID {
+				return true
+			}
+		}
+	}
+	want := strings.TrimSpace(sentText)
+	if want == "" {
+		return false
+	}
+	for i := len(resp.Items) - 1; i >= 0; i-- {
+		it := resp.Items[i]
+		if it.Role != "user" || it.Kind != "text" {
+			continue
+		}
+		if clientMsgID != "" && it.ClientMsgID != "" {
+			return it.ClientMsgID == clientMsgID
+		}
+		utxt := strings.TrimSpace(it.Text)
+		return utxt != "" && (utxt == want || strings.HasSuffix(utxt, want) || strings.Contains(utxt, want))
+	}
+	return false
 }
 
 // ExtractLatestTurnText safely pulls the final assistant text for the matching clientMsgID or prompt,

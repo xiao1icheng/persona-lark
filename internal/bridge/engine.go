@@ -66,6 +66,12 @@ type SessionInterrupter interface {
 	InterruptSession(ctx context.Context, machineID, sessionID string) error
 }
 
+// QueueAwarePersonaAPI is an optional PersonaAPI capability implemented by *persona.Client
+// that reports whether SendMessage was queued behind an already-running turn on the session.
+type QueueAwarePersonaAPI interface {
+	SendMessageWithReceipt(ctx context.Context, machineID, sessionID, text, clientMsgID string) (queued bool, err error)
+}
+
 // InboundMessage is a normalized Lark message event routed into the Command Bot lane.
 type InboundMessage struct {
 	EventID          string
@@ -1116,6 +1122,8 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 	var previousAnswer string
 	lastSeq := 0
 	wasNew := rec.PersonaSessionID == "" || rec.PersonaMachineID == ""
+	sessionBusyBeforeSend := false
+	sentQueued := false
 	// A guarded follow-up must leave the exhausted launcher, but keep an existing healthy session.
 	guard := models.LoadFailoverState(e.store)
 	tp, tiered := e.persona.(TieredPersonaAPI)
@@ -1203,6 +1211,19 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 	} else {
 		if rec.SteerFastLane {
 			e.waitSessionInterruptSettle(ctx, rec.PersonaMachineID, rec.PersonaSessionID)
+			// Refresh session snapshot after interrupt settle so stale pre-interrupt "working" does not persist.
+			sessionsLoaded = false
+		}
+		// Check whether the bound Persona session is already running another turn so we do not
+		// misattribute the previous turn's tool calls or reply to this follow-up message.
+		for _, s := range loadSessionsOnce() {
+			if s.ResolvedID() == rec.PersonaSessionID &&
+				(rec.PersonaMachineID == "" || s.ResolvedMachine() == "" || s.ResolvedMachine() == rec.PersonaMachineID) {
+				if strings.EqualFold(strings.TrimSpace(s.Status), "working") {
+					sessionBusyBeforeSend = true
+				}
+				break
+			}
 		}
 		// Do not mistake a previous turn's quota error for this follow-up's result.
 		if prev, prevErr := e.persona.GetLatestTurnItems(ctx, rec.PersonaMachineID, rec.PersonaSessionID); prevErr == nil && prev != nil {
@@ -1212,7 +1233,11 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 				previousAnswer = e.previousThreadAnswer(rec)
 			}
 		}
-		err = e.persona.SendMessage(ctx, rec.PersonaMachineID, rec.PersonaSessionID, prompt, clientMsgID)
+		if qa, ok := e.persona.(QueueAwarePersonaAPI); ok {
+			sentQueued, err = qa.SendMessageWithReceipt(ctx, rec.PersonaMachineID, rec.PersonaSessionID, prompt, clientMsgID)
+		} else {
+			err = e.persona.SendMessage(ctx, rec.PersonaMachineID, rec.PersonaSessionID, prompt, clientMsgID)
+		}
 	}
 	if err != nil {
 		if e.isTaskSteered(rec.TaskID) {
@@ -1257,9 +1282,21 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 	handledPlans := map[string]bool{}
 	sawWorking := false
 	hadInteraction := false
+	waitingForTurnStart := !wasNew && (sentQueued || sessionBusyBeforeSend)
+	queuedWaitStartedAt := e.now()
+	lastQueuedNoticeAt := time.Time{}
+	queuedAuditLogged := false
 	var postInteractionGraceUntil time.Time
 	startedAt := time.Now()
 	streamer, setStep := e.newProgressStreamer(ctx, &rec)
+	if waitingForTurnStart {
+		msg := "主脑原会话正忙（上一轮收尾中），本条消息已入队等待；若急需回复请直接新发消息（勿重复回复本话题）"
+		rec.CurrentStep = msg
+		_ = e.store.UpsertTask(rec)
+		e.touchTaskActivity(rec.TaskID, msg)
+		e.patchProgress(ctx, rec, msg, "")
+		lastQueuedNoticeAt = e.now()
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -1300,6 +1337,16 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 					continue
 				}
 				seenItems[iid] = true
+				if waitingForTurnStart {
+					if persona.IsMatchingUserItem(it, clientMsgID, prompt) {
+						waitingForTurnStart = false
+						sawWorking = true
+						e.touchTaskActivity(rec.TaskID, "主脑已开始处理本条消息")
+						setStep("主脑已开始处理本条消息")
+					}
+					// Never leak tool calls or assistant replies from the previous still-running turn.
+					continue
+				}
 				if it.Role == "assistant" && it.Kind == "text" && strings.TrimSpace(it.Text) != "" {
 					lastText = strings.TrimSpace(it.Text)
 					e.touchTaskActivity(rec.TaskID, "生成回复中")
@@ -1316,10 +1363,14 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 		}
 
 		// Handle pending Persona interactions & task plans via Card 2.0.
-		// If an interaction or plan was resolved, give Persona a grace window to wake up and run
-		// the post-decision turn instead of exiting immediately on the pre-decision "done" status.
-		ixResolved := e.handlePendingInteractions(ctx, rec, handledIX, lastText)
-		planResolved := e.handlePendingPlans(ctx, &rec, handledPlans, lastText)
+		// While this follow-up is still queued behind an older turn, do not hijack that older
+		// turn's interactions/plans onto this task (global_approvals still forwards them safely).
+		ixResolved := false
+		planResolved := false
+		if !waitingForTurnStart {
+			ixResolved = e.handlePendingInteractions(ctx, rec, handledIX, lastText)
+			planResolved = e.handlePendingPlans(ctx, &rec, handledPlans, lastText)
+		}
 		if ixResolved || planResolved {
 			hadInteraction = true
 			sawWorking = false
@@ -1347,7 +1398,7 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 				if s.ResolvedID() == rec.PersonaSessionID {
 					status = strings.ToLower(s.Status)
 					launcher = s.Launcher
-					if status == "working" {
+					if status == "working" && !waitingForTurnStart {
 						if act := s.ResolvedActivity(); act != "" {
 							e.touchTaskActivity(rec.TaskID, act)
 							setStep(act)
@@ -1357,14 +1408,34 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 				}
 			}
 		}
-		if status == "working" {
+		if waitingForTurnStart {
+			if status == "idle" || status == "done" || status == "error" {
+				if snap, sErr := e.persona.GetLatestTurnItems(ctx, rec.PersonaMachineID, rec.PersonaSessionID); sErr == nil && persona.HasMatchingUserTurn(snap, clientMsgID, prompt) {
+					waitingForTurnStart = false
+					sawWorking = true
+				}
+			} else if status == "working" {
+				waited := e.now().Sub(queuedWaitStartedAt)
+				if waited >= 60*time.Second && !queuedAuditLogged {
+					queuedAuditLogged = true
+					_ = e.store.AddAudit("main_session_busy_queued", fmt.Sprintf("任务 %s：主脑会话 %s 已占线超过 %s，消息仍在队列等待", rec.TaskID, rec.PersonaSessionID, waited.Truncate(time.Second)))
+				}
+				if waited >= 30*time.Second && (lastQueuedNoticeAt.IsZero() || e.now().Sub(lastQueuedNoticeAt) >= 30*time.Second) {
+					lastQueuedNoticeAt = e.now()
+					msg := fmt.Sprintf("主脑原会话已占线 %s，本条消息仍在队列等待；若急需回复请直接新发消息（勿重复回复本话题）或点停止任务", waited.Truncate(time.Second))
+					e.touchTaskActivity(rec.TaskID, msg)
+					e.patchProgress(ctx, rec, msg, "")
+				}
+			}
+		}
+		if status == "working" && !waitingForTurnStart {
 			sawWorking = true
 			postInteractionGraceUntil = time.Time{}
 		}
 
 		inGrace := !postInteractionGraceUntil.IsZero() && time.Now().Before(postInteractionGraceUntil)
 		postGraceDone := hadInteraction && (postInteractionGraceUntil.IsZero() || !time.Now().Before(postInteractionGraceUntil))
-		progressed := !inGrace && (sawWorking || lastText != "" || (wasNew && !hadInteraction && time.Since(startedAt) >= 4*time.Second) || postGraceDone)
+		progressed := !waitingForTurnStart && !inGrace && (sawWorking || lastText != "" || (wasNew && !hadInteraction && time.Since(startedAt) >= 4*time.Second) || postGraceDone)
 		if progressed && (status == "idle" || status == "done" || status == "error") {
 			_ = streamer.Flush()
 			// Recover compacted/rotated final turn text if after_seq missed it.
@@ -1459,6 +1530,7 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 					roleHandle = switchedRole
 					clientMsgID = nextCID
 					wasNew = true
+					waitingForTurnStart = false
 					lastSeq = 0
 					lastText = ""
 					sawWorking = false
@@ -1821,6 +1893,8 @@ func (e *Engine) buildInitialPromptForRole(cwd, userPrompt, role string) string 
 		!strings.Contains(userPrompt, "【中途纠偏指令") &&
 		!strings.Contains(userPrompt, "【多任务中途纠偏调度指令") {
 		sb.WriteString("\n")
+		sb.WriteString(prompts.MainBrainDispatcherPolicy)
+		sb.WriteString("\n\n")
 		sb.WriteString(prompts.MidFlightSteerPolicy)
 		sb.WriteString("\n")
 	}

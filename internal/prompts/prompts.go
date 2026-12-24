@@ -95,6 +95,14 @@ const TriageSecurityPrefix = `请以【只读实证观察者】身份核验以�
 3. 拿不准是否已解决时保留为 decision 或 active，绝不误判为 resolved。
 `
 
+// MainBrainDispatcherPolicy keeps the main SuperAgent session strictly non-blocking so it only
+// decides, judges, dispatches WorkAgents via task_plan, and supervises instead of running heavy work.
+const MainBrainDispatcherPolicy = `【主脑轻量化分工铁律（严禁占线）】
+主脑只负责决策、判断、拆解、分发、督办、验收拍板与汇报，具体执行活一律交给独立 WorkAgent：
+1. 编码、改业务仓文件、编译/lint/测试/E2E、深查代码、Code Review 等具体活，一律调 task_plan 异步派发 WorkAgent，派完立刻结束本轮回复用户，保持主脑随时空闲可响应。
+2. 严禁调用原生 invoke_subagent / define_subagent / run_workflow / swarm / send_message / schedule（会锁死主脑会话导致飞书超时）；严禁在主脑跑重命令、sleep 阻塞等待或直接改业务仓文件。
+3. 遇确认卡异常或阻塞时绝不绕过流程在主脑硬干，直接用 ask_user 或同步用户处理。`
+
 // MidFlightSteerPolicy is the concise, low-token steering iron rule automatically embedded into
 // main SuperAgent sessions so mid-flight direction changes stop wasted WorkAgent turns immediately.
 const MidFlightSteerPolicy = `【并行任务中途纠偏铁律】

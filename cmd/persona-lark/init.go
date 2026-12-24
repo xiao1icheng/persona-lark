@@ -358,6 +358,9 @@ func runInitWithIO(ctx context.Context, args []string, in io.Reader, out io.Writ
 			fmt.Fprintf(out, "  ✓ 已自动写入 SuperAgent 并行任务中途纠偏技能：%s\n", sp)
 		}
 	}
+	if updated, gp, gErr := prompts.EnsurePersonaMainBrainGuard(next.PersonaHome); gErr == nil && len(gp) > 0 && updated {
+		fmt.Fprintf(out, "  ✓ 已自动安装主脑轻量化防占线守卫（%d 项配置与规则）\n", len(gp))
+	}
 
 	if !*skipCLISync {
 		if cmdSecret != "" {

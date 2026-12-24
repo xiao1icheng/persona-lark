@@ -1,0 +1,311 @@
+// Author: xiaolicheng
+package prompts
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestMainBrainDispatcherPolicyRequiredClauses(t *testing.T) {
+	for _, want := range []string{"task_plan", "WorkAgent", "invoke_subagent", "swarm", "schedule", "sleep", "ask_user"} {
+		if !strings.Contains(MainBrainDispatcherPolicy, want) {
+			t.Fatalf("MainBrainDispatcherPolicy missing %q", want)
+		}
+	}
+}
+
+func TestEnsurePersonaMainBrainGuardLifecycleAndMerge(t *testing.T) {
+	// 1. Missing Persona home -> no-op, never creates dirs.
+	missing := filepath.Join(t.TempDir(), "missing-persona")
+	updated, paths, err := EnsurePersonaMainBrainGuard(missing)
+	if err != nil || updated || len(paths) != 0 {
+		t.Fatalf("expected no-op for missing persona home, got updated=%v paths=%v err=%v", updated, paths, err)
+	}
+	if _, statErr := os.Stat(missing); !os.IsNotExist(statErr) {
+		t.Fatalf("must not create missing persona home")
+	}
+
+	// 2. Existing Persona home with pre-existing custom hooks & Persona-managed files.
+	pHome := t.TempDir()
+	assistantDir := filepath.Join(pHome, "assistant")
+	if err := os.MkdirAll(filepath.Join(assistantDir, ".agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(assistantDir, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assistantDir, "CLAUDE.md"), []byte("persona-managed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assistantDir, "AGENTS.md"), []byte("persona-managed-agents"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-populate unrelated custom hooks in both AGY and Claude configs.
+	if err := os.WriteFile(filepath.Join(assistantDir, ".agents", "hooks.json"), []byte(`{"custom-hook":{"Stop":[{"type":"command","command":"true"}]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assistantDir, ".claude", "settings.local.json"), []byte(`{"permissions":{"allow":["Read"]},"hooks":{"PreToolUse":[{"matcher":"CustomTool","hooks":[{"type":"command","command":"true"}]}]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	updated, paths, err = EnsurePersonaMainBrainGuard(pHome)
+	if err != nil || !updated || len(paths) != 5 {
+		t.Fatalf("expected 5 files installed, got updated=%v paths=%v err=%v", updated, paths, err)
+	}
+
+	// Persona-managed files must remain untouched.
+	if raw, _ := os.ReadFile(filepath.Join(assistantDir, "CLAUDE.md")); string(raw) != "persona-managed" {
+		t.Fatalf("must not touch assistant/CLAUDE.md")
+	}
+	if raw, _ := os.ReadFile(filepath.Join(assistantDir, "AGENTS.md")); string(raw) != "persona-managed-agents" {
+		t.Fatalf("must not touch assistant/AGENTS.md")
+	}
+
+	// Existing custom AGY hook must be preserved alongside our guard.
+	var agyHooks map[string]any
+	rawAGY, err := os.ReadFile(filepath.Join(assistantDir, ".agents", "hooks.json"))
+	if err != nil || json.Unmarshal(rawAGY, &agyHooks) != nil {
+		t.Fatalf("read/parse agy hooks.json failed: %v", err)
+	}
+	if _, ok := agyHooks["custom-hook"]; !ok {
+		t.Fatalf("custom-hook was lost from .agents/hooks.json")
+	}
+	if _, ok := agyHooks[MainBrainGuardHookKey]; !ok {
+		t.Fatalf("%s missing from .agents/hooks.json", MainBrainGuardHookKey)
+	}
+
+	// Existing custom Claude permissions and PreToolUse entry must be preserved.
+	var claudeCfg map[string]any
+	rawClaude, err := os.ReadFile(filepath.Join(assistantDir, ".claude", "settings.local.json"))
+	if err != nil || json.Unmarshal(rawClaude, &claudeCfg) != nil {
+		t.Fatalf("read/parse claude settings.local.json failed: %v", err)
+	}
+	if _, ok := claudeCfg["permissions"]; !ok {
+		t.Fatalf("existing permissions lost from settings.local.json")
+	}
+	preList, _ := claudeCfg["hooks"].(map[string]any)["PreToolUse"].([]any)
+	if len(preList) != 2 {
+		t.Fatalf("expected 2 Claude PreToolUse entries (custom + guard), got %d", len(preList))
+	}
+
+	// 3. Second call must be a clean idempotent no-op.
+	updated2, paths2, err := EnsurePersonaMainBrainGuard(pHome)
+	if err != nil || updated2 || len(paths2) != 0 {
+		t.Fatalf("expected idempotent no-op, got updated=%v paths=%v err=%v", updated2, paths2, err)
+	}
+
+	// 4. Malformed user hooks.json must fail safely without clobbering.
+	if err := os.WriteFile(filepath.Join(assistantDir, ".agents", "hooks.json"), []byte(`{broken`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := EnsurePersonaMainBrainGuard(pHome); err == nil {
+		t.Fatalf("expected error on malformed hooks.json")
+	}
+	if rawAfter, _ := os.ReadFile(filepath.Join(assistantDir, ".agents", "hooks.json")); string(rawAfter) != `{broken` {
+		t.Fatalf("must not overwrite malformed hooks.json")
+	}
+}
+
+func TestMainBrainGuardScriptRealExecution(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	pHome := t.TempDir()
+	assistantDir := filepath.Join(pHome, "assistant")
+	if err := os.MkdirAll(assistantDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := EnsurePersonaMainBrainGuard(pHome); err != nil {
+		t.Fatalf("install guard failed: %v", err)
+	}
+	scriptPath := filepath.Join(assistantDir, ".agents", MainBrainGuardScriptName)
+
+	// Prepare a symlink inside assistantDir escaping to a simulated business repo.
+	fakeBizDir := filepath.Join(t.TempDir(), "Tiger", "projects", "op")
+	if err := os.MkdirAll(fakeBizDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(assistantDir, "escape-link")
+	if err := os.Symlink(fakeBizDir, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	artifactDir := filepath.Join(t.TempDir(), "brain", "conv-123")
+	if err := os.MkdirAll(artifactDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runAGY := func(payload map[string]any) (string, string) {
+		t.Helper()
+		b, _ := json.Marshal(payload)
+		cmd := exec.Command(nodeBin, scriptPath, "--engine", "agy")
+		cmd.Stdin = bytes.NewReader(b)
+		out, runErr := cmd.CombinedOutput()
+		if runErr != nil {
+			t.Fatalf("guard script failed: %v output=%s", runErr, string(out))
+		}
+		var resp struct {
+			Decision string `json:"decision"`
+			Reason   string `json:"reason"`
+		}
+		if err := json.Unmarshal(bytes.TrimSpace(out), &resp); err != nil {
+			t.Fatalf("invalid JSON from guard script: %q (%v)", string(out), err)
+		}
+		return resp.Decision, resp.Reason
+	}
+
+	runClaude := func(payload map[string]any) (string, string) {
+		t.Helper()
+		b, _ := json.Marshal(payload)
+		cmd := exec.Command(nodeBin, scriptPath, "--engine", "claude")
+		cmd.Stdin = bytes.NewReader(b)
+		out, runErr := cmd.CombinedOutput()
+		if runErr != nil {
+			t.Fatalf("claude guard script failed: %v output=%s", runErr, string(out))
+		}
+		var resp struct {
+			HookSpecificOutput *struct {
+				PermissionDecision       string `json:"permissionDecision"`
+				PermissionDecisionReason string `json:"permissionDecisionReason"`
+			} `json:"hookSpecificOutput"`
+		}
+		if err := json.Unmarshal(bytes.TrimSpace(out), &resp); err != nil {
+			t.Fatalf("invalid JSON from claude guard script: %q (%v)", string(out), err)
+		}
+		if resp.HookSpecificOutput == nil {
+			return "allow", ""
+		}
+		return resp.HookSpecificOutput.PermissionDecision, resp.HookSpecificOutput.PermissionDecisionReason
+	}
+
+	agyCases := []struct {
+		name     string
+		tool     string
+		args     map[string]any
+		wantDeny bool
+	}{
+		// Native subagent / workflow / swarm / schedule -> DENY
+		{"invoke_subagent", "invoke_subagent", map[string]any{"TypeName": "self"}, true},
+		{"define_subagent", "define_subagent", map[string]any{"Name": "x"}, true},
+		{"run_workflow", "run_workflow", map[string]any{"Script": "pass"}, true},
+		{"swarm", "swarm", map[string]any{"action": "add"}, true},
+		{"send_message", "send_message", map[string]any{"Recipient": "abc"}, true},
+		{"schedule", "schedule", map[string]any{"DurationSeconds": 60}, true},
+		{"browser_subagent", "browser_subagent", map[string]any{}, true},
+
+		// File edits: business repos / symlink escape / self-tamper -> DENY; assistant notes / tmp / artifact -> ALLOW
+		{"write_business_repo", "write_file", map[string]any{"Path": filepath.Join(fakeBizDir, "Main.java")}, true},
+		{"edit_symlink_escape", "edit_file", map[string]any{"Path": filepath.Join(escapeLink, "Main.java")}, true},
+		{"edit_self_hooks", "edit_file", map[string]any{"Path": filepath.Join(assistantDir, ".agents", "hooks.json")}, true},
+		{"edit_self_guard", "write_file", map[string]any{"Path": scriptPath}, true},
+		{"write_assistant_note", "write_file", map[string]any{"Path": filepath.Join(assistantDir, "notes.md")}, false},
+		{"write_persona_data", "write_file", map[string]any{"Path": filepath.Join(pHome, "data", "docs", "memo.md")}, false},
+		{"write_tmp_file", "write_file", map[string]any{"Path": "/tmp/main-brain-scratch.txt"}, false},
+		{"write_artifact_file", "write_file", map[string]any{"Path": filepath.Join(artifactDir, "summary.md")}, false},
+
+		// Shell commands: heavy builds / tests / sleep / git-writes / nested / daemon / tamper -> DENY
+		{"daemon_flag", "run_command", map[string]any{"CommandLine": "python3 server.py", "IsDaemon": true}, true},
+		{"mvn_test_with_jenv", "run_command", map[string]any{"CommandLine": "cd /Users/x/Tiger/worktrees/wt && JENV_ROOT=/Users/x/.jenv jenv exec mvn test"}, true},
+		{"go_test_race", "run_command", map[string]any{"CommandLine": "go test -race ./..."}, true},
+		{"pnpm_lint", "run_command", map[string]any{"CommandLine": "pnpm run lint"}, true},
+		{"npm_test", "run_command", map[string]any{"CommandLine": "npm test"}, true},
+		{"flutter_build", "run_command", map[string]any{"CommandLine": "flutter build apk"}, true},
+		{"playwright_e2e", "run_command", map[string]any{"CommandLine": "npx playwright test"}, true},
+		{"docker_restart", "run_command", map[string]any{"CommandLine": "docker restart odoo19"}, true},
+		{"sleep_wait", "run_command", map[string]any{"CommandLine": "sleep 4 && lark-cli im +chat-messages-list"}, true},
+		{"git_commit", "run_command", map[string]any{"CommandLine": "git -C /Users/x/Tiger/worktrees/wt commit -m 'x'"}, true},
+		{"git_push", "run_command", map[string]any{"CommandLine": "git -C /Users/x/Tiger/projects/op push origin x"}, true},
+		{"git_worktree_add", "run_command", map[string]any{"CommandLine": "git -C /Users/x/Tiger/projects/op worktree add -b a /tmp/wt"}, true},
+		{"git_branch_delete", "run_command", map[string]any{"CommandLine": "git -C /Users/x/Tiger/projects/op branch -D old"}, true},
+		{"git_branch_create", "run_command", map[string]any{"CommandLine": "git -C /Users/x/Tiger/projects/op branch new-branch"}, true},
+		{"bash_c_nested_mvn", "run_command", map[string]any{"CommandLine": `bash -c "mvn clean package"`}, true},
+		{"subshell_go_build", "run_command", map[string]any{"CommandLine": `echo $(go build ./...)`}, true},
+		{"backtick_mvn", "run_command", map[string]any{"CommandLine": "echo `mvn test`"}, true},
+		{"nohup_bg", "run_command", map[string]any{"CommandLine": "nohup python3 worker.py >/dev/null 2>&1 &"}, true},
+		{"tamper_hooks_rm", "run_command", map[string]any{"CommandLine": "rm -f ~/.persona/assistant/.agents/hooks.json"}, true},
+		{"tamper_hooks_redir", "run_command", map[string]any{"CommandLine": "echo '{}' > ~/.persona/assistant/.agents/hooks.json"}, true},
+		{"shell_redir_business", "run_command", map[string]any{"CommandLine": "echo x > /Users/x/Tiger/projects/op/foo.txt"}, true},
+		{"sed_inplace_business", "run_command", map[string]any{"CommandLine": "sed -i '' 's/a/b/' /Users/x/Tiger/worktrees/wt/a.java"}, true},
+		{"pytest_module", "run_command", map[string]any{"CommandLine": "python3 -m pytest tests/"}, true},
+
+		// Shell commands: fast read-only / lookup / skill scripts -> ALLOW
+		{"git_status", "run_command", map[string]any{"CommandLine": "git -C /Users/x/Tiger/projects/op status --porcelain"}, false},
+		{"git_log", "run_command", map[string]any{"CommandLine": "git -C /Users/x/Tiger/projects/op log -n 5 --oneline"}, false},
+		{"git_worktree_list", "run_command", map[string]any{"CommandLine": "git -C /Users/x/Tiger/projects/op worktree list"}, false},
+		{"git_branch_vv", "run_command", map[string]any{"CommandLine": "git -C /Users/x/Tiger/projects/op branch -vv"}, false},
+		{"git_branch_contains", "run_command", map[string]any{"CommandLine": "git -C /Users/x/Tiger/projects/op branch --contains HEAD"}, false},
+		{"grep_mentioning_mvn", "run_command", map[string]any{"CommandLine": `grep -rn "mvn test" /Users/x/Tiger/projects/op`}, false},
+		{"lark_cli_read", "run_command", map[string]any{"CommandLine": `HOME=/Users/x lark-cli im +chat-messages-list --chat-id oc_123`}, false},
+		{"skill_mileage_query", "run_command", map[string]any{"CommandLine": `python3 ~/.claude/skills/mileage-query/scripts/query.py 123456`}, false},
+		{"read_hooks_cat", "run_command", map[string]any{"CommandLine": "cat ~/.persona/assistant/.agents/hooks.json"}, false},
+		{"go_version", "run_command", map[string]any{"CommandLine": "go version"}, false},
+		{"mcp_task_plan", "call_mcp_tool", map[string]any{"ToolName": "task_plan"}, false},
+	}
+
+	for _, tc := range agyCases {
+		t.Run("agy/"+tc.name, func(t *testing.T) {
+			dec, reason := runAGY(map[string]any{
+				"hookEventName":         "PreToolUse",
+				"cwd":                   assistantDir,
+				"artifactDirectoryPath": artifactDir,
+				"toolCall": map[string]any{
+					"id":   "call_1",
+					"name": tc.tool,
+					"args": tc.args,
+				},
+			})
+			if tc.wantDeny && dec != "deny" {
+				t.Fatalf("expected deny for %s, got decision=%q reason=%q", tc.name, dec, reason)
+			}
+			if !tc.wantDeny && dec != "allow" {
+				t.Fatalf("expected allow for %s, got decision=%q reason=%q", tc.name, dec, reason)
+			}
+			if tc.wantDeny && strings.TrimSpace(reason) == "" {
+				t.Fatalf("expected non-empty deny reason for %s", tc.name)
+			}
+		})
+	}
+
+	// Claude Code contract verification
+	for _, tc := range []struct {
+		name     string
+		tool     string
+		input    map[string]any
+		wantDeny bool
+	}{
+		{"claude_agent", "Agent", map[string]any{"prompt": "do work"}, true},
+		{"claude_task", "Task", map[string]any{"prompt": "do work"}, true},
+		{"claude_edit_biz", "Edit", map[string]any{"file_path": filepath.Join(fakeBizDir, "a.go")}, true},
+		{"claude_write_note", "Write", map[string]any{"file_path": filepath.Join(assistantDir, "memo.md")}, false},
+		{"claude_bash_mvn", "Bash", map[string]any{"command": "mvn clean test"}, true},
+		{"claude_bash_git_status", "Bash", map[string]any{"command": "git -C /Users/x/Tiger/projects/op status -s"}, false},
+	} {
+		t.Run("claude/"+tc.name, func(t *testing.T) {
+			dec, _ := runClaude(map[string]any{
+				"hook_event_name": "PreToolUse",
+				"cwd":             assistantDir,
+				"tool_name":       tc.tool,
+				"tool_input":      tc.input,
+			})
+			if tc.wantDeny && dec != "deny" {
+				t.Fatalf("expected Claude deny for %s, got %q", tc.name, dec)
+			}
+			if !tc.wantDeny && dec != "allow" {
+				t.Fatalf("expected Claude allow for %s, got %q", tc.name, dec)
+			}
+		})
+	}
+
+	// Malformed stdin must fail open cleanly with exit 0.
+	cmd := exec.Command(nodeBin, scriptPath, "--engine", "agy")
+	cmd.Stdin = strings.NewReader("{bad json")
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), `"allow"`) {
+		t.Fatalf("malformed stdin must fail open with allow, got err=%v out=%q", err, string(out))
+	}
+}
