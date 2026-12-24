@@ -188,9 +188,84 @@ type Interaction struct {
 
 // TaskPlan represents a multi-step plan waiting for owner confirmation.
 type TaskPlan struct {
-	ID    string           `json:"id"`
-	State string           `json:"state"`
-	Tasks []map[string]any `json:"tasks"`
+	ID             string           `json:"id"`
+	State          string           `json:"state"`
+	Title          string           `json:"title,omitempty"`
+	ConversationID string           `json:"conversation_id,omitempty"`
+	SessionID      string           `json:"session_id,omitempty"`
+	Tasks          []map[string]any `json:"tasks"`
+}
+
+// ResolvedConversationID returns the conversation/session ID associated with this plan, if present.
+func (p TaskPlan) ResolvedConversationID() string {
+	if s := strings.TrimSpace(p.ConversationID); s != "" {
+		return s
+	}
+	return strings.TrimSpace(p.SessionID)
+}
+
+// TaskNeeds describes why a Persona background task is waiting on the owner (phase == "needs_you").
+type TaskNeeds struct {
+	Kind  string `json:"kind"`
+	Since string `json:"since"`
+}
+
+// TaskSummary summarizes one task from GET /api/v1/tasks.
+type TaskSummary struct {
+	ID         string     `json:"id"`
+	Manager    string     `json:"manager,omitempty"`
+	Title      string     `json:"title"`
+	Phase      string     `json:"phase"`
+	UpdatedAt  string     `json:"updated_at,omitempty"`
+	AskPending bool       `json:"ask_pending,omitempty"`
+	Needs      *TaskNeeds `json:"needs,omitempty"`
+}
+
+// TaskReviewOption describes one owner decision choice inside a supervisor needs_user review.
+type TaskReviewOption struct {
+	Label         string `json:"label"`
+	LeadsTo       string `json:"leads_to,omitempty"`
+	GrantsExecute bool   `json:"grants_execute,omitempty"`
+}
+
+// TaskReview captures one supervisor review record from GET /api/v1/tasks/{id}.
+type TaskReview struct {
+	At             string             `json:"at,omitempty"`
+	Headline       string             `json:"headline,omitempty"`
+	Reason         string             `json:"reason,omitempty"`
+	EvidenceDetail string             `json:"evidence_detail,omitempty"`
+	CostOfWaiting  string             `json:"cost_of_waiting,omitempty"`
+	Recommend      string             `json:"recommend,omitempty"`
+	Verdict        string             `json:"verdict,omitempty"`
+	WhyOwner       string             `json:"why_owner,omitempty"`
+	Options        []TaskReviewOption `json:"options,omitempty"`
+}
+
+// TaskSupervision carries supervisor session metadata and review entries for a task.
+type TaskSupervision struct {
+	Supervisor string       `json:"supervisor,omitempty"`
+	State      string       `json:"state,omitempty"`
+	Reviews    []TaskReview `json:"reviews,omitempty"`
+}
+
+// TaskAgentRef identifies one worker session linked to a Persona task.
+type TaskAgentRef struct {
+	MachineID string `json:"machine_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+}
+
+// TaskDetail represents the detailed response from GET /api/v1/tasks/{id}.
+type TaskDetail struct {
+	Task struct {
+		ID          string           `json:"id"`
+		Title       string           `json:"title"`
+		Phase       string           `json:"phase"`
+		UpdatedAt   string           `json:"updated_at,omitempty"`
+		AskPending  bool             `json:"ask_pending,omitempty"`
+		Needs       *TaskNeeds       `json:"needs,omitempty"`
+		Supervision *TaskSupervision `json:"supervision,omitempty"`
+		Agents      []TaskAgentRef   `json:"agents,omitempty"`
+	} `json:"task"`
 }
 
 // Client talks to a local or HTTPS Persona Hub using official headers and no proxy hijacking.
@@ -607,17 +682,47 @@ func (c *Client) ResolveInteraction(ctx context.Context, ixID string, payload ma
 	return err
 }
 
-// ListTaskPlans returns task plans bound to a conversation.
+// ListTaskPlans returns task plans bound to a conversation, or all global plans when sessionID is empty.
 func (c *Client) ListTaskPlans(ctx context.Context, sessionID string) ([]TaskPlan, error) {
 	var out struct {
 		Plans []TaskPlan `json:"plans"`
 	}
-	path := fmt.Sprintf("/api/v1/task-plans?conversation=%s", url.QueryEscape(sessionID))
+	path := "/api/v1/task-plans"
+	if sid := strings.TrimSpace(sessionID); sid != "" {
+		path = fmt.Sprintf("/api/v1/task-plans?conversation=%s", url.QueryEscape(sid))
+	}
 	_, err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 	if err != nil {
 		return nil, err
 	}
 	return out.Plans, nil
+}
+
+// ListTasks fetches Persona Hub tasks from GET /api/v1/tasks.
+func (c *Client) ListTasks(ctx context.Context) ([]TaskSummary, error) {
+	var out struct {
+		Tasks []TaskSummary `json:"tasks"`
+	}
+	_, err := c.doJSON(ctx, http.MethodGet, "/api/v1/tasks", nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out.Tasks, nil
+}
+
+// GetTask fetches full details (including supervision reviews and options) for one task from GET /api/v1/tasks/{id}.
+func (c *Client) GetTask(ctx context.Context, taskID string) (*TaskDetail, error) {
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return nil, errors.New("task id is required")
+	}
+	var out TaskDetail
+	path := fmt.Sprintf("/api/v1/tasks/%s", url.PathEscape(id))
+	_, err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // StartTaskPlan approves and starts a pending task plan.

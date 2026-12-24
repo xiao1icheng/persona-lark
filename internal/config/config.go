@@ -473,7 +473,7 @@ func Default(studioHome string) *Config {
 		},
 		Notifications:  DefaultNotifications(),
 		Queue:          DefaultQueue(),
-		PromptTemplate: "这是通过飞书指挥 Bot 下发的任务。请先给出结论，内容简洁适合手机阅读；凡涉及对外发消息、生产写操作、合并主干或删除数据，必须通过交互确认卡征得确认后再执行。",
+		PromptTemplate: "这是通过飞书指挥 Bot 下发的任务。请先给出结论，内容简洁适合手机阅读；凡涉及对外发消息、生产写操作、合并主干或删除数据，必须通过交互确认卡征得确认后再执行；子任务遇缺额停机（out of credits / usage_limit）严禁对原会话发「继续」，须立刻换健康启动器重派；只读复审单独开只读子待办，不把原可写待办改为只读。",
 		PresetName:     "personal-minimal",
 	}
 }

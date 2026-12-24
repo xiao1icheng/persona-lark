@@ -551,6 +551,9 @@ func (e *Engine) RunMonitorTick(ctx context.Context, now time.Time) int {
 			sent++
 		}
 	}
+
+	// 4. Global Persona background approvals (detached supervisor interactions, pending task plans, needs_you tasks).
+	sent += e.syncGlobalPersonaApprovals(ctx, now)
 	return sent
 }
 

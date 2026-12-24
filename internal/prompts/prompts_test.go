@@ -16,7 +16,7 @@ func TestRoleDirectivesCoverAllFivePromptCategories(t *testing.T) {
 		{"fast", []string{"严格只读", "2~5 句"}},
 		{"pm", []string{"严禁修改业务源码", "实证先行", "Non-Goals", "Given / When / Then", "无原型页面交互交接闸门", "UUID"}},
 		{"design", []string{"严禁修改业务源码", "Tooltip", "空态", "≥90%", "无原型必先出 HTML 原型", "主题与体系强绑定"}},
-		{"dev1", []string{"无原型页面交互硬闸门", "@pm", "@design", "处理中", "开发完成", "已修复", "单向合入 test", "S 级小改", "M/L 级", "禁碰测试分支", "强制交付契约"}},
+		{"dev1", []string{"无原型页面交互硬闸门", "@pm", "@design", "处理中", "开发完成", "已修复", "单向合入 test", "S 级小改", "M/L 级", "禁碰测试分支", "缺额熔断", "只读隔离", "强制交付契约"}},
 		{"review1", []string{"严格只读", "不可信输入", "并发竞态", "触发输入/步骤", "返工复审闭环"}},
 	}
 	for _, tc := range cases {

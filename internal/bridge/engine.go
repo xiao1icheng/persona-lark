@@ -156,6 +156,9 @@ type Engine struct {
 	cancels              map[string]context.CancelFunc
 	steeredTasks         map[string]bool
 	pendingQ             map[string]*pendingQuestion
+	permFirstSeen        map[string]time.Time
+	resolvingQIDs        map[string]bool
+	globalApprovalsMu    sync.Mutex
 	shortcuts            ShortcutDeps
 	pendingInboundCheck  func(msgID string) bool
 	reactionBackoffUntil time.Time
@@ -186,6 +189,8 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 		cancels:         map[string]context.CancelFunc{},
 		steeredTasks:    map[string]bool{},
 		pendingQ:        map[string]*pendingQuestion{},
+		permFirstSeen:   map[string]time.Time{},
+		resolvingQIDs:   map[string]bool{},
 	}
 	if st != nil {
 		qc := st.GetQueueControl(maxConc, cfg.EffectiveQueue().MaxQueueSize)
@@ -826,9 +831,32 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			default:
 			}
 		} else if act.QuestionID != "" {
-			// Restart-safe fallback: if bridge restarted while an approval card was open,
-			// resolve directly against Persona Hub so mobile button taps never silently drop.
-			e.resolveDetachedAnswer(ctx, act.QuestionID, act.Label)
+			// Restart-safe & global-approval fallback: resolve directly against Persona Hub so
+			// both post-restart and background supervisor approval cards work cleanly on mobile.
+			gTitle, gMsgID, gOpts, resolveErr := e.resolveGlobalOrDetachedAnswer(ctx, act.QuestionID, act.Label)
+			if gTitle != "" {
+				cardTitle = gTitle
+			}
+			if patchMsgID == "" && gMsgID != "" {
+				patchMsgID = gMsgID
+			}
+			if resolveErr != nil {
+				_ = e.store.AddAudit("global_approval_error", fmt.Sprintf("飞书回写 Persona 确认项失败（%s）：%v", act.QuestionID, resolveErr))
+				if e.commandBot != nil && patchMsgID != "" {
+					errBody := fmt.Sprintf("⚠️ **回写失败，可直接重新点击按钮重试**（或在 Persona 客户端确认）\n\n- **你的选择**：%s\n- **失败原因**：%v", act.Label, resolveErr)
+					var errCard map[string]any
+					if len(gOpts) > 0 {
+						errCard = cards.ApprovalCard("拍板回写失败 · 请点击重试", "red", act.QuestionID, errBody, gOpts)
+					} else {
+						errCard = cards.TaskAlertCard("拍板回写失败 · 请重试或在 Persona 确认", "warn", []string{
+							fmt.Sprintf("**你的选择**：%s", act.Label),
+							fmt.Sprintf("**失败原因**：%v", resolveErr),
+						}, "")
+					}
+					_ = e.commandBot.PatchCard(ctx, patchMsgID, errCard)
+				}
+				return resolveErr
+			}
 		}
 		if e.commandBot != nil && patchMsgID != "" && act.Label != "" {
 			_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCard(cardTitle, act.Label))
@@ -1432,62 +1460,7 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec store.TaskRe
 			continue
 		}
 		handled[ix.ID] = true
-		opts := []string{"允许继续", "拒绝"}
-		title := "Persona 请求确认"
-		questionKey := ix.Summary
-		displayPrompt := ix.Summary
-		if ix.Kind == "permission" {
-			title = "Persona 操作审批"
-			if displayPrompt == "" {
-				displayPrompt = strings.TrimSpace(ix.ToolTitle + " " + ix.Command)
-			}
-			questionKey = displayPrompt
-		} else if ix.Kind == "question" && len(ix.Questions) > 0 {
-			q0 := ix.Questions[0]
-			title = "Persona 需要你拍板"
-			if h, ok := q0["header"].(string); ok && strings.TrimSpace(h) != "" {
-				title = "Persona 需要你拍板 · " + strings.TrimSpace(h)
-			}
-			if q, ok := q0["question"].(string); ok && strings.TrimSpace(q) != "" {
-				questionKey = strings.TrimSpace(q)
-			}
-			var sb strings.Builder
-			if questionKey != "" {
-				sb.WriteString("**" + questionKey + "**")
-			}
-			if body, ok := q0["body"].(string); ok && strings.TrimSpace(body) != "" {
-				if sb.Len() > 0 {
-					sb.WriteString("\n\n")
-				}
-				sb.WriteString(strings.TrimSpace(body))
-			}
-			if rawOpts, ok := q0["options"].([]any); ok && len(rawOpts) > 0 {
-				opts = opts[:0]
-				var descLines []string
-				for _, ro := range rawOpts {
-					if s, ok := ro.(string); ok && strings.TrimSpace(s) != "" {
-						opts = append(opts, strings.TrimSpace(s))
-					} else if m, ok := ro.(map[string]any); ok {
-						if l, ok := m["label"].(string); ok && strings.TrimSpace(l) != "" {
-							l = strings.TrimSpace(l)
-							opts = append(opts, l)
-							if d, ok := m["description"].(string); ok && strings.TrimSpace(d) != "" {
-								descLines = append(descLines, fmt.Sprintf("- **%s**：%s", l, strings.TrimSpace(d)))
-							}
-						}
-					}
-				}
-				if len(descLines) > 0 {
-					if sb.Len() > 0 {
-						sb.WriteString("\n\n**选项说明：**\n")
-					}
-					sb.WriteString(strings.Join(descLines, "\n"))
-				}
-			}
-			if sb.Len() > 0 {
-				displayPrompt = sb.String()
-			}
-		}
+		title, displayPrompt, questionKey, opts := formatInteractionPrompt(ix)
 		if currentSummary == "" {
 			if snap, sErr := e.persona.GetLatestTurnItems(ctx, rec.PersonaMachineID, rec.PersonaSessionID); sErr == nil {
 				currentSummary = persona.ExtractLatestTurnText(snap, "", "")
@@ -1528,8 +1501,8 @@ func (e *Engine) handlePendingPlans(ctx context.Context, rec *store.TaskRecord, 
 			continue
 		}
 		handled[pl.ID] = true
-		prompt := fmt.Sprintf("Persona 生成了包含 %d 个子任务的执行计划，是否启动？", len(pl.Tasks))
-		ans, ok, extResolved := e.askOwner(ctx, *rec, "Persona 执行计划待确认", "turquoise", "plan:"+pl.ID, prompt, currentSummary, []string{"确认启动（推荐）", "暂不启动"})
+		title, prompt := formatTaskPlanPrompt(pl)
+		ans, ok, extResolved := e.askOwner(ctx, *rec, title, "turquoise", "plan:"+pl.ID, prompt, currentSummary, []string{"确认启动（推荐）", "暂不启动"})
 		if extResolved {
 			resolvedAny = true
 			continue
@@ -1635,22 +1608,20 @@ func (e *Engine) askOwner(ctx context.Context, rec store.TaskRecord, title, tpl,
 	}
 }
 
-func (e *Engine) resolveDetachedAnswer(ctx context.Context, qid, ans string) {
+func (e *Engine) resolveDetachedAnswer(ctx context.Context, qid, ans string) error {
 	if e.persona == nil || strings.HasPrefix(qid, "sa-") {
-		return
+		return nil
 	}
 	if strings.HasPrefix(qid, "plan:") {
 		planID := strings.TrimPrefix(qid, "plan:")
 		if strings.HasPrefix(ans, "确认启动") {
-			_ = e.persona.StartTaskPlan(ctx, planID)
-		} else {
-			_ = e.persona.DismissTaskPlan(ctx, planID)
+			return e.persona.StartTaskPlan(ctx, planID)
 		}
-		return
+		return e.persona.DismissTaskPlan(ctx, planID)
 	}
 	ixList, err := e.persona.ListInteractions(ctx)
 	if err != nil {
-		return
+		return err
 	}
 	for _, ix := range ixList {
 		if ix.ID != qid {
@@ -1659,10 +1630,10 @@ func (e *Engine) resolveDetachedAnswer(ctx context.Context, qid, ans string) {
 		switch ix.Kind {
 		case "permission":
 			allow := strings.HasPrefix(ans, "允许")
-			_ = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"allow": allow, "always": false})
+			return e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"allow": allow, "always": false})
 		case "plan":
 			approve := strings.HasPrefix(ans, "允许") || strings.HasPrefix(ans, "批准")
-			_ = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"approve": approve})
+			return e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"approve": approve})
 		default:
 			key := ix.Summary
 			if len(ix.Questions) > 0 {
@@ -1670,10 +1641,10 @@ func (e *Engine) resolveDetachedAnswer(ctx context.Context, qid, ans string) {
 					key = strings.TrimSpace(q)
 				}
 			}
-			_ = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"answers": map[string]string{key: ans}})
+			return e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"answers": map[string]string{key: ans}})
 		}
-		return
 	}
+	return nil
 }
 
 func (e *Engine) hasPendingQuestionForTask(taskID string) bool {
