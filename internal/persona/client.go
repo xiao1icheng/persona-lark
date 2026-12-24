@@ -66,14 +66,46 @@ type UsageAccountWindow struct {
 	Model         string  `json:"model,omitempty"`
 }
 
-// UsageAccount represents one account entry from GET /api/v1/usage/windows (without leaking account emails).
+// UsageAccountUse reflects Persona's active/standby/cooling state for an account.
+type UsageAccountUse struct {
+	State        string `json:"state,omitempty"`
+	CoolingUntil string `json:"cooling_until,omitempty"`
+}
+
+// UsageAccount represents one account entry from GET /api/v1/usage/windows.
+// AccountLabel is kept strictly in memory for local Codex home matching and must never be persisted or shown to users.
 type UsageAccount struct {
 	ID               string               `json:"id"`
 	Provider         string               `json:"provider"`
 	Name             string               `json:"name"`
 	Plan             string               `json:"plan,omitempty"`
+	AccountLabel     string               `json:"account_label,omitempty"`
+	SampledAt        string               `json:"sampled_at,omitempty"`
+	StaleAt          string               `json:"stale_at,omitempty"`
+	Use              *UsageAccountUse     `json:"use,omitempty"`
 	Windows          []UsageAccountWindow `json:"windows"`
 	MachineLaunchers map[string][]string  `json:"machine_launchers,omitempty"`
+}
+
+// LauncherHealthRecord represents one launcher's runtime health record from GET /api/v1/launchers/health.
+type LauncherHealthRecord struct {
+	Machine     string   `json:"machine,omitempty"`
+	Launcher    string   `json:"launcher"`
+	State       string   `json:"state"`
+	Kind        string   `json:"kind,omitempty"`
+	Error       string   `json:"error,omitempty"`
+	Model       string   `json:"model,omitempty"`
+	ResetsAt    string   `json:"resets_at,omitempty"`
+	CheckedAt   string   `json:"checked_at,omitempty"`
+	LimitModels []string `json:"limit_models,omitempty"`
+}
+
+// ModelRolesRaw preserves the full unmodeled JSON fields of GET /api/v1/model-roles
+// so per-role PUT /api/v1/model-roles/{role} updates never drop prompts or Persona internal keys.
+type ModelRolesRaw struct {
+	Revision    int                       `json:"revision"`
+	DefaultRole string                    `json:"default_role"`
+	Roles       map[string]map[string]any `json:"roles"`
 }
 
 // SessionSummary describes a Persona session from GET /api/v1/sessions.
@@ -702,6 +734,67 @@ func (c *Client) GetUsageAccounts(ctx context.Context) ([]UsageAccount, error) {
 		return nil, err
 	}
 	return out.Accounts, nil
+}
+
+// RefreshUsageWindows triggers an upstream quota refresh on Persona Hub via POST /api/v1/usage/windows/refresh.
+func (c *Client) RefreshUsageWindows(ctx context.Context) error {
+	_, err := c.doJSON(ctx, http.MethodPost, "/api/v1/usage/windows/refresh", map[string]any{}, nil)
+	return err
+}
+
+// GetLauncherHealth fetches runtime launcher health records from GET /api/v1/launchers/health.
+func (c *Client) GetLauncherHealth(ctx context.Context) ([]LauncherHealthRecord, error) {
+	var out struct {
+		Records []LauncherHealthRecord `json:"records"`
+	}
+	_, err := c.doJSON(ctx, http.MethodGet, "/api/v1/launchers/health", nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out.Records, nil
+}
+
+// GetModelRolesRaw fetches the raw GET /api/v1/model-roles snapshot preserving every role field.
+func (c *Client) GetModelRolesRaw(ctx context.Context) (*ModelRolesRaw, error) {
+	var out ModelRolesRaw
+	_, err := c.doJSON(ctx, http.MethodGet, "/api/v1/model-roles", nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	if out.Roles == nil {
+		out.Roles = map[string]map[string]any{}
+	}
+	return &out, nil
+}
+
+// PutModelRole updates a single role via Persona Hub's per-role endpoint PUT /api/v1/model-roles/{role},
+// stripping read-only effective_resolved and passing optimistic revision. Returns (newRevision, httpStatus, err).
+func (c *Client) PutModelRole(ctx context.Context, roleID string, revision int, entry map[string]any) (int, int, error) {
+	id := strings.TrimSpace(roleID)
+	if id == "" {
+		return revision, 0, errors.New("role id is required")
+	}
+	payload := make(map[string]any, len(entry)+1)
+	for k, v := range entry {
+		if k == "effective_resolved" {
+			continue
+		}
+		payload[k] = v
+	}
+	payload["revision"] = revision
+
+	var resp struct {
+		Revision int `json:"revision"`
+	}
+	path := fmt.Sprintf("/api/v1/model-roles/%s", url.PathEscape(id))
+	code, err := c.doJSON(ctx, http.MethodPut, path, payload, &resp)
+	if err != nil {
+		return revision, code, err
+	}
+	if resp.Revision > 0 {
+		return resp.Revision, code, nil
+	}
+	return revision + 1, code, nil
 }
 
 func firstNonEmpty(m map[string]any, keys ...string) string {

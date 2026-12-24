@@ -76,6 +76,8 @@ func main() {
 		runAccountPool(args)
 	case "codex-pool":
 		runCodexPool(args)
+	case "quota-reconcile":
+		runQuotaReconcile(args)
 	case "archive-sync":
 		runArchiveSync(args)
 	case "second-review":
@@ -145,6 +147,8 @@ func printUsage() {
                                  管理四模型（Codex / Claude / Gemini / GLM）多账号自动切号池与分错冷却状态
   persona-lark-studio codex-pool [--home <dir>] [--reset <id|all>]
                                  查看或重置 Codex 多账号池轮转与分错冷却状态（兼容别名）
+  persona-lark-studio quota-reconcile [--home <dir>] [--status] [--run] [--json]
+                                 查看或立即执行 Persona 号池配额自动摘除与额度重置自动恢复
   persona-lark-studio archive-sync [--home <dir>] [--lookback 24h]
                                  增量归档关注群消息与修订历史，并自动投影至本地 Markdown 知识库
   persona-lark-studio second-review [--repo .] [--base <ref>] [--head <ref>] [--provider auto|codex|agy|gemini|claude|glm|codebuddy] [--force]
@@ -721,29 +725,51 @@ func runBridge(args []string) {
 	sched := scheduler.New(cfg, st, scheduler.DefaultHandlersWithDeps(cfg, st, digBot, morningJob, digestDeps))
 	go sched.Run(streamCtx)
 
-	// Background QuotaGuard loop: checks real Persona quota every 2m and executes dwell-protected failover/recovery.
+	// Background QuotaGuard + Persona launcher reconciler loop:
+	// checks real Persona quota every 2m (and once right after startup), executes dwell-protected failover/recovery,
+	// and automatically suspends exhausted launchers from Persona model-roles + restores them when quota resets.
 	go func() {
-		ticker := time.NewTicker(2 * time.Minute)
-		defer ticker.Stop()
 		notifyQuota := func(title, body string) {
 			if digBot == nil || strings.TrimSpace(cfg.OwnerChatID) == "" {
 				return
 			}
-			card := cards.IncidentAlertCard(title, "多模型配额熔断守护", body)
+			card := cards.IncidentAlertCard(title, "多模型配额自动守护", body)
 			idem := fmt.Sprintf("quota-guard:%s:%d", title, time.Now().UTC().Unix()/300)
 			_, _ = bridge.ReliableSendFenced(streamCtx, st, digBot, "digest", idem, "send_card", cfg.OwnerChatID, false, card, "", eng.LeaderEpoch())
 		}
+		userHome, _ := os.UserHomeDir()
+		runCycle := func() {
+			now := time.Now().UTC()
+			liveCfg := cfg
+			if latestCfg, loadErr := config.Load(cfg.StudioHome); loadErr == nil && latestCfg != nil {
+				liveCfg = latestCfg
+			} else {
+				cfgCopy := *cfg
+				liveCfg = &cfgCopy
+			}
+			models.RunQuotaGuard(streamCtx, liveCfg, st, pc, notifyQuota, now)
+			// Only the active leader reconciles Persona Hub model-roles so standby instances never race.
+			if pc != nil && eng.LeaderEpoch() != store.StandbyEpoch {
+				models.RunPersonaLauncherReconciler(streamCtx, liveCfg, st, pc, userHome, notifyQuota, now)
+			}
+		}
+
+		// Run an initial reconciliation shortly after startup so newly restored/exhausted launchers settle promptly.
+		select {
+		case <-streamCtx.Done():
+			return
+		case <-time.After(3 * time.Second):
+			runCycle()
+		}
+
+		ticker := time.NewTicker(2 * time.Minute)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-streamCtx.Done():
 				return
 			case <-ticker.C:
-				if latestCfg, loadErr := config.Load(cfg.StudioHome); loadErr == nil {
-					models.RunQuotaGuard(streamCtx, latestCfg, st, pc, notifyQuota, time.Now().UTC())
-				} else {
-					cfgCopy := *cfg
-					models.RunQuotaGuard(streamCtx, &cfgCopy, st, pc, notifyQuota, time.Now().UTC())
-				}
+				runCycle()
 			}
 		}
 	}()

@@ -4,6 +4,7 @@ package bridge
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -217,43 +218,19 @@ func LauncherFamily(name, agent string) string {
 	return ""
 }
 
-func isPersonaLauncherExhausted(launcher string, accounts []persona.UsageAccount, now time.Time) bool {
-	if launcher == "" || len(accounts) == 0 {
+func isPersonaLauncherExhausted(launcher string, usageMap map[string]persona.UsageAccount, now time.Time) bool {
+	if launcher == "" || len(usageMap) == 0 {
 		return false
 	}
-	for _, acc := range accounts {
-		matched := false
-		for _, ls := range acc.MachineLaunchers {
-			for _, l := range ls {
-				if strings.EqualFold(strings.TrimSpace(l), launcher) {
-					matched = true
-					break
-				}
-			}
-			if matched {
-				break
-			}
-		}
-		if !matched {
-			continue
-		}
-		for _, w := range acc.Windows {
-			if w.UsedPercent < 99.5 {
-				continue
-			}
-			if strings.TrimSpace(w.ResetsAt) != "" {
-				if rt, err := time.Parse(time.RFC3339, w.ResetsAt); err == nil && !rt.After(now) {
-					continue
-				}
-			}
-			// For Antigravity accounts, Gemini launcher only blocks on Gemini/all windows, not Claude/GPT-only windows.
-			if strings.EqualFold(acc.Provider, "antigravity") && strings.Contains(strings.ToLower(w.Model), "claude") {
-				continue
-			}
-			return true
-		}
+	acc, ok := usageMap[strings.ToLower(strings.TrimSpace(launcher))]
+	if !ok {
+		return false
 	}
-	return false
+	modelHint := ""
+	if LauncherFamily(launcher, "") == "gemini" {
+		modelHint = "gemini"
+	}
+	return persona.EvaluateLauncherQuota(&acc, nil, modelHint, now).Exhausted
 }
 
 // pickSameFamilyBackupLauncher looks for another healthy launcher in the same model family
@@ -319,8 +296,10 @@ func (e *Engine) pickSameFamilyBackupLauncher(ctx context.Context, machineID, cu
 
 	// 3. Discover additional same-family launchers directly from Persona Hub (if supported).
 	var usageAccounts []persona.UsageAccount
+	var registeredLaunchers []persona.LauncherInfo
 	if mp, ok := e.persona.(MultiAccountPersonaAPI); ok {
 		if launchers, err := mp.ListLaunchers(ctx); err == nil {
+			registeredLaunchers = launchers
 			for _, l := range launchers {
 				if LauncherFamily(l.Name, l.Agent) == family {
 					addCandidate(l.Name)
@@ -332,6 +311,19 @@ func (e *Engine) pickSameFamilyBackupLauncher(ctx context.Context, machineID, cu
 		}
 	}
 
+	userHome, _ := os.UserHomeDir()
+	extraCodexHomes := map[string]string{}
+	if e.cfg != nil {
+		if pools := e.cfg.EffectiveAccountPools(); pools.Codex != nil {
+			for _, a := range pools.Codex.Accounts {
+				if strings.TrimSpace(a.Launcher) != "" && strings.TrimSpace(a.Home) != "" {
+					extraCodexHomes[strings.ToLower(strings.TrimSpace(a.Launcher))] = a.Home
+				}
+			}
+		}
+	}
+	usageMap := persona.ResolveLauncherUsageMap(usageAccounts, registeredLaunchers, userHome, extraCodexHomes)
+
 	now := e.now().UTC()
 	for _, cand := range ordered {
 		if len(knownAgyProfiles) > 0 {
@@ -340,7 +332,7 @@ func (e *Engine) pickSameFamilyBackupLauncher(ctx context.Context, machineID, cu
 				continue
 			}
 		}
-		if isPersonaLauncherExhausted(cand, usageAccounts, now) {
+		if isPersonaLauncherExhausted(cand, usageMap, now) {
 			continue
 		}
 		return cand
