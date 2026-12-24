@@ -53,7 +53,10 @@ type globalApprovalPersona struct {
 	listPlanHook      func(sessionID string)
 	listPlanAfterSnap func(sessionID string) // called AFTER copying snapshot so stale-snapshot races are genuinely exercised
 	getTaskHook       func(taskID string)
+	getTaskFn         func(ctx context.Context, taskID string) (*persona.TaskDetail, error)
+	startConvFn       func(ctx context.Context, prompt, clientMsgID string) (string, string, error)
 	startPlanHook     func(planID string)
+	startPlanFn       func(ctx context.Context, planID string) error
 	resolveIxHook     func(ixID string)
 }
 
@@ -65,10 +68,14 @@ func newGlobalApprovalPersona() *globalApprovalPersona {
 	}
 }
 
-func (p *globalApprovalPersona) StartConversation(_ context.Context, _, _ string) (string, string, error) {
+func (p *globalApprovalPersona) StartConversation(ctx context.Context, prompt, clientMsgID string) (string, string, error) {
 	p.mu.Lock()
+	fn := p.startConvFn
 	err := p.startConvErr
 	p.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, prompt, clientMsgID)
+	}
 	if err != nil {
 		return "", "", err
 	}
@@ -157,12 +164,16 @@ func (p *globalApprovalPersona) ListTaskPlans(_ context.Context, sessionID strin
 	}
 	return snap, retErr
 }
-func (p *globalApprovalPersona) StartTaskPlan(_ context.Context, planID string) error {
+func (p *globalApprovalPersona) StartTaskPlan(ctx context.Context, planID string) error {
 	p.mu.Lock()
 	hook := p.startPlanHook
+	fn := p.startPlanFn
 	p.mu.Unlock()
 	if hook != nil {
 		hook(planID)
+	}
+	if fn != nil {
+		return fn(ctx, planID)
 	}
 
 	p.mu.Lock()
@@ -216,14 +227,18 @@ func (p *globalApprovalPersona) ListTasks(_ context.Context) ([]persona.TaskSumm
 	}
 	return append([]persona.TaskSummary(nil), p.tasks...), nil
 }
-func (p *globalApprovalPersona) GetTask(_ context.Context, taskID string) (*persona.TaskDetail, error) {
+func (p *globalApprovalPersona) GetTask(ctx context.Context, taskID string) (*persona.TaskDetail, error) {
 	p.mu.Lock()
 	hook := p.getTaskHook
+	fn := p.getTaskFn
 	p.getTaskCalls = append(p.getTaskCalls, taskID)
 	p.mu.Unlock()
 
 	if hook != nil {
 		hook(taskID)
+	}
+	if fn != nil {
+		return fn(ctx, taskID)
 	}
 
 	p.mu.Lock()
@@ -2140,5 +2155,497 @@ func TestGlobalApprovalsScreenInteractionNoiseFilterAndRealOptionResolve(t *test
 	bot.mu.Unlock()
 	if strings.Contains(string(rawAlert), "允许继续") || !strings.Contains(string(rawAlert), "交互密码输入") || !strings.Contains(string(rawAlert), "/s/xdeMacBook-Pro/ses_raw") {
 		t.Fatalf("expected informative client-only alert card without fake buttons, got: %s", rawAlert)
+	}
+}
+
+// Hardening 1 (plan-still-pending-409-marked-handled):
+// When StartTaskPlan returns 404/409 while the plan is still pending on its owning conversation,
+// HandleCardAction MUST return retryable ErrPlanStillPending (never ErrPlanAlreadyHandled),
+// keep tracking & render red retry buttons, and succeed on subsequent click.
+func TestHardeningPlanStillPending409ReturnsRetryableNotAlreadyHandled(t *testing.T) {
+	bot := &monitorFakeBot{
+		sentCh:    make(chan fakeCardEvent, 4),
+		patchedCh: make(chan fakeCardEvent, 4),
+	}
+	p := newGlobalApprovalPersona()
+	p.planErrByConv[""] = &persona.APIError{Kind: persona.ErrKindHTTP4xx, StatusCode: 400}
+	p.sessions = []persona.SessionSummary{{SessionID: "sup_pend", MachineID: "mac_1", Assistant: true}}
+	p.plansByConv = map[string][]persona.TaskPlan{
+		"sup_pend": {{ID: "plan_still_409", State: "pending", ConversationID: "sup_pend", Tasks: []map[string]any{{"title": "仍待启动任务"}}}},
+	}
+	p.startErr = &persona.APIError{Kind: persona.ErrKindConflict, StatusCode: 409, Cause: persona.ErrPlanAlreadyHandled}
+
+	eng, _, _ := newMonitorTestEngine(t, bot, p)
+	base := time.Date(2026, 12, 24, 18, 0, 0, 0, time.Local)
+	if sent := eng.RunMonitorTick(t.Context(), base); sent != 1 {
+		t.Fatalf("expected 1 plan card sent, got %d", sent)
+	}
+	_ = waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "initial plan card")
+
+	err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ev_409_pend_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		Kind: "answer", QuestionID: "plan:plan_still_409", Label: "确认启动（推荐）",
+	})
+	if !errors.Is(err, persona.ErrPlanStillPending) {
+		t.Fatalf("expected retryable ErrPlanStillPending when plan is still pending on 409, got %v", err)
+	}
+	if _, tracked := eng.snapshotGlobalApprovalsState().Items["plan:plan_still_409"]; !tracked {
+		t.Fatalf("still-pending 409 MUST keep tracking record for retry")
+	}
+	patchEv := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "retryable 409 patch")
+	patchRaw, _ := json.Marshal(patchEv.card)
+	if strings.Contains(string(patchRaw), "已在其他端处理") {
+		t.Fatalf("still-pending 409 must NOT mark card as handled elsewhere: %s", patchRaw)
+	}
+	btns := extractCardButtonActions(t, patchEv.card)
+	if len(btns) != 2 || btns[0].questionID != "plan:plan_still_409" {
+		t.Fatalf("still-pending 409 retry card must retain 2 actionable buttons, got %+v", btns)
+	}
+
+	// Retry once transient conflict clears -> succeeds and cleans up tracking!
+	p.mu.Lock()
+	p.startErr = nil
+	p.mu.Unlock()
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ev_409_pend_2", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		Kind: "answer", QuestionID: "plan:plan_still_409", Label: "确认启动（推荐）",
+	}); err != nil {
+		t.Fatalf("expected retry after transient 409 to succeed, got %v", err)
+	}
+	if len(eng.snapshotGlobalApprovalsState().Items) != 0 {
+		t.Fatalf("expected tracking record cleared after successful retry")
+	}
+}
+
+// Hardening 2 (pending-external-patch-unbounded-retry):
+// Permanent Lark message-gone/withdrawn errors clean up immediately; repeated transient errors
+// clean up cleanly upon hitting maxExternalPatchRetries.
+func TestHardeningPendingExternalPatchBoundedRetryAndMessageGoneCleanup(t *testing.T) {
+	t.Run("message_withdrawn_or_not_found_cleans_up_immediately", func(t *testing.T) {
+		bot := &monitorFakeBot{}
+		p := newGlobalApprovalPersona()
+		p.plans = []persona.TaskPlan{{ID: "plan_gone_msg", State: "pending", ConversationID: "sup_g1", Tasks: []map[string]any{{"title": "消息被撤回"}}}}
+		eng, _, _ := newMonitorTestEngine(t, bot, p)
+		base := time.Date(2026, 12, 24, 18, 10, 0, 0, time.Local)
+		if sent := eng.RunMonitorTick(t.Context(), base); sent != 1 {
+			t.Fatalf("expected 1 card sent, got %d", sent)
+		}
+
+		// Externally resolved, but Lark reports message withdrawn (230011).
+		p.plans = nil
+		bot.mu.Lock()
+		bot.failPatchErr = errors.New("lark api error 230011: message has been withdrawn")
+		bot.mu.Unlock()
+
+		_ = eng.RunMonitorTick(t.Context(), base.Add(1*time.Minute))
+		if items := eng.snapshotGlobalApprovalsState().Items; len(items) != 0 {
+			t.Fatalf("expected withdrawn-message external patch record deleted immediately, got %+v", items)
+		}
+	})
+
+	t.Run("transient_patch_error_pruned_at_retry_cap", func(t *testing.T) {
+		bot := &monitorFakeBot{}
+		p := newGlobalApprovalPersona()
+		p.plans = []persona.TaskPlan{{ID: "plan_retry_cap", State: "pending", ConversationID: "sup_g2", Tasks: []map[string]any{{"title": "补刷上限"}}}}
+		eng, _, _ := newMonitorTestEngine(t, bot, p)
+		base := time.Date(2026, 12, 24, 18, 20, 0, 0, time.Local)
+		if sent := eng.RunMonitorTick(t.Context(), base); sent != 1 {
+			t.Fatalf("expected 1 card sent, got %d", sent)
+		}
+
+		p.plans = nil
+		bot.mu.Lock()
+		bot.failPatchErr = errors.New("context deadline exceeded")
+		bot.mu.Unlock()
+
+		// Attempts 1 .. maxExternalPatchRetries-1 keep the pending-patch record with incrementing attempts.
+		for attempt := 1; attempt < maxExternalPatchRetries; attempt++ {
+			_ = eng.RunMonitorTick(t.Context(), base.Add(time.Duration(attempt)*time.Minute))
+			rec, ok := eng.snapshotGlobalApprovalsState().Items["plan:plan_retry_cap"]
+			if !ok || !rec.PendingExternalPatch || rec.ExternalPatchAttempts != attempt {
+				t.Fatalf("attempt %d: expected pending-patch record with attempts=%d, got ok=%v rec=%+v", attempt, attempt, ok, rec)
+			}
+		}
+		// Final attempt reaching maxExternalPatchRetries prunes the record cleanly.
+		_ = eng.RunMonitorTick(t.Context(), base.Add(time.Duration(maxExternalPatchRetries)*time.Minute))
+		if items := eng.snapshotGlobalApprovalsState().Items; len(items) != 0 {
+			t.Fatalf("expected record pruned after %d failed patch attempts, got %+v", maxExternalPatchRetries, items)
+		}
+	})
+}
+
+// Hardening 3 (gettask-transient-failure-persists-degraded-card):
+// Transient GetTask errors are NOT cached across phases within the same round and NEVER persist
+// a degraded client-only card; once GetTask recovers, the real interactive card is pushed.
+func TestHardeningGetTaskTransientFailureNotCachedAndDoesNotPersistDegradedCard(t *testing.T) {
+	t.Run("transient_error_in_plan_discovery_not_cached_and_recovers_same_tick", func(t *testing.T) {
+		bot := &monitorFakeBot{}
+		p := newGlobalApprovalPersona()
+		p.planErrByConv[""] = &persona.APIError{Kind: persona.ErrKindHTTP4xx, StatusCode: 400}
+		p.tasks = []persona.TaskSummary{
+			{ID: "todo_flaky_same", Title: "同轮恢复待拍板", Phase: "needs_you", UpdatedAt: "2026-12-24T18:00:00Z", Needs: &persona.TaskNeeds{Kind: "decision", Since: "2026-12-24T18:00:00Z"}},
+		}
+		p.sessions = []persona.SessionSummary{{SessionID: "sup_flaky_1", MachineID: "mac_flaky_1", Status: "idle"}}
+		goodDetail := &persona.TaskDetail{}
+		goodDetail.Task.ID = "todo_flaky_same"
+		goodDetail.Task.Supervision = &persona.TaskSupervision{
+			Supervisor: "sup_flaky_1",
+			Reviews:    []persona.TaskReview{{Verdict: "needs_user", Headline: "确认方案", Options: []persona.TaskReviewOption{{Label: "方案A"}, {Label: "方案B"}}}},
+		}
+		var calls atomic.Int32
+		p.getTaskFn = func(_ context.Context, taskID string) (*persona.TaskDetail, error) {
+			if taskID == "todo_flaky_same" && calls.Add(1) == 1 {
+				return nil, &persona.APIError{Kind: persona.ErrKindTimeout}
+			}
+			return goodDetail, nil
+		}
+
+		eng, _, _ := newMonitorTestEngine(t, bot, p)
+		base := time.Date(2026, 12, 24, 18, 30, 0, 0, time.Local)
+		if sent := eng.RunMonitorTick(t.Context(), base); sent != 1 {
+			t.Fatalf("expected 1 interactive card sent after same-tick GetTask recovery, got %d", sent)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected transient GetTask error NOT cached (2 calls: plan discovery + task_need retry), got %d", calls.Load())
+		}
+		rec, ok := eng.snapshotGlobalApprovalsState().Items["taskneed:todo_flaky_same@2026-12-24T18:00:00Z"]
+		if !ok || rec.RequiresClientClick || !rec.SupervisorTargetVerified || len(rec.Options) != 2 {
+			t.Fatalf("expected real verified interactive card (NOT degraded client-only), got ok=%v rec=%+v", ok, rec)
+		}
+	})
+
+	t.Run("persistent_transient_error_defers_without_persisting_degraded_card", func(t *testing.T) {
+		bot := &monitorFakeBot{}
+		p := newGlobalApprovalPersona()
+		p.planErrByConv[""] = &persona.APIError{Kind: persona.ErrKindHTTP4xx, StatusCode: 400}
+		p.tasks = []persona.TaskSummary{
+			{ID: "todo_flaky_next", Title: "下轮恢复待拍板", Phase: "needs_you", UpdatedAt: "2026-12-24T18:05:00Z", Needs: &persona.TaskNeeds{Kind: "decision", Since: "2026-12-24T18:05:00Z"}},
+		}
+		p.sessions = []persona.SessionSummary{{SessionID: "sup_flaky_2", MachineID: "mac_flaky_2", Status: "idle"}}
+		goodDetail := &persona.TaskDetail{}
+		goodDetail.Task.ID = "todo_flaky_next"
+		goodDetail.Task.Supervision = &persona.TaskSupervision{
+			Supervisor: "sup_flaky_2",
+			Reviews:    []persona.TaskReview{{Verdict: "needs_user", Headline: "选择分支", Options: []persona.TaskReviewOption{{Label: "继续"}}}},
+		}
+		var fail503 atomic.Bool
+		fail503.Store(true)
+		p.getTaskFn = func(_ context.Context, _ string) (*persona.TaskDetail, error) {
+			if fail503.Load() {
+				return nil, &persona.APIError{Kind: persona.ErrKindHTTP5xx, StatusCode: 503}
+			}
+			return goodDetail, nil
+		}
+
+		eng, _, _ := newMonitorTestEngine(t, bot, p)
+		base := time.Date(2026, 12, 24, 18, 35, 0, 0, time.Local)
+		if sent := eng.RunMonitorTick(t.Context(), base); sent != 0 {
+			t.Fatalf("transient 503 GetTask must defer instead of sending degraded card, got %d", sent)
+		}
+		if items := eng.snapshotGlobalApprovalsState().Items; len(items) != 0 {
+			t.Fatalf("transient 503 GetTask must NOT persist degraded card record, got %+v", items)
+		}
+
+		// Hub recovers on next tick -> real interactive card pushed cleanly!
+		fail503.Store(false)
+		if sent := eng.RunMonitorTick(t.Context(), base.Add(30*time.Second)); sent != 1 {
+			t.Fatalf("expected 1 real interactive card after Hub recovery, got %d", sent)
+		}
+		rec := eng.snapshotGlobalApprovalsState().Items["taskneed:todo_flaky_next@2026-12-24T18:05:00Z"]
+		if rec.RequiresClientClick || !rec.SupervisorTargetVerified || rec.SupervisorSessionID != "sup_flaky_2" {
+			t.Fatalf("expected recovered verified interactive card, got %+v", rec)
+		}
+	})
+}
+
+// Hardening 4 (manual-stop-summary-race):
+// Manual stop MUST persist Status=="stopped" and the owner's stop summary BEFORE canceling ctx
+// so the worker goroutine's cancellation branch can never overwrite it with generic cancellation text.
+func TestHardeningManualStopSummaryNeverOverwrittenByCancelRace(t *testing.T) {
+	bot := &monitorFakeBot{}
+	p := newGlobalApprovalPersona()
+	inStart := make(chan struct{})
+	p.startConvFn = func(ctx context.Context, _, _ string) (string, string, error) {
+		close(inStart)
+		<-ctx.Done()
+		return "", "", ctx.Err()
+	}
+
+	eng, st, _ := newMonitorTestEngine(t, bot, p)
+	rec := store.TaskRecord{
+		TaskID:        "tsk_stop_race",
+		RootMessageID: "om_stop_race",
+		ChatID:        "oc_owner",
+		Title:         "手动停止摘要防竞态",
+		Prompt:        "长耗时任务",
+		Status:        "queued",
+		CreatedAt:     time.Now(),
+	}
+	_ = st.UpsertTask(rec)
+	eng.wg.Add(1)
+	go eng.runDispatchedTask(rec)
+
+	select {
+	case <-inStart:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for task to enter StartConversation")
+	}
+
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ev_stop_race", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		Kind: "stop", TaskID: rec.TaskID,
+	}); err != nil {
+		t.Fatalf("stop card action failed: %v", err)
+	}
+	if err := eng.Drain(3 * time.Second); err != nil {
+		t.Fatalf("Drain failed: %v", err)
+	}
+
+	finalRec, ok := st.GetTask(rec.TaskID)
+	if !ok || finalRec.Status != "stopped" {
+		t.Fatalf("expected stopped status, got ok=%v rec=%+v", ok, finalRec)
+	}
+	if !strings.Contains(finalRec.LastSummary, "已由负责人在飞书手动停止") {
+		t.Fatalf("manual stop summary was overwritten by cancel race! got LastSummary=%q", finalRec.LastSummary)
+	}
+}
+
+// Hardening 5 (strict-decoding-fail-closed in bridge sync):
+// Malformed sibling item in a conversation's plan list logs a sanitized diagnostic and is skipped
+// without blocking valid sibling plans AND without falsely clearing previously tracked plans.
+func TestHardeningMalformedPlanSiblingSkippedInBridgeSyncAndKeepsTrackedAlive(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/interactions":
+			_, _ = w.Write([]byte(`{"interactions":[]}`))
+		case "/api/v1/tasks":
+			_, _ = w.Write([]byte(`{"tasks":[]}`))
+		case "/api/v1/sessions":
+			_, _ = w.Write([]byte(`{"sessions":[{"id":"sup_mix","machine_id":"mac_1","assistant":true,"status":"idle"}]}`))
+		case "/api/v1/task-plans":
+			if r.URL.Query().Get("conversation") == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"conversation required"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"plans":[
+				{"id":"plan_good_sib","state":"pending","conversation_id":"sup_mix","tasks":[{"title":"正常计划不被阻断"}]},
+				{"SYNTH_MALFORMED_KEY_SECRET":"bad"},
+				null,
+				{"id":"plan_future_sib","state":"brand_new_future_state"}
+			]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pc, err := persona.NewClient(srv.URL, "tok_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot := &monitorFakeBot{}
+	eng, st, _ := newMonitorTestEngine(t, bot, pc)
+	base := time.Date(2026, 12, 24, 18, 40, 0, 0, time.Local)
+
+	// Seed an existing tracked plan on sup_mix (simulating the malformed entry being a tracked plan).
+	eng.commitGlobalApprovalSent("plan:plan_tracked_before", globalApprovalRecord{
+		Key: "plan:plan_tracked_before", Kind: "plan", QuestionID: "plan:plan_tracked_before",
+		Title: "原已跟踪计划", ChatID: "oc_owner", CardMsgID: "om_old_mix",
+		ConversationID: "sup_mix", SentAt: base,
+	})
+
+	if sent := eng.RunMonitorTick(t.Context(), base); sent != 1 {
+		t.Fatalf("expected valid sibling plan_good_sib forwarded despite malformed siblings, got sent=%d", sent)
+	}
+	items := eng.snapshotGlobalApprovalsState().Items
+	if _, ok := items["plan:plan_good_sib"]; !ok {
+		t.Fatalf("expected valid sibling plan_good_sib tracked, got %+v", items)
+	}
+	if _, ok := items["plan:plan_tracked_before"]; !ok {
+		t.Fatalf("existing tracked plan on conversation with skipped malformed items MUST stay alive, got %+v", items)
+	}
+	audits := countAuditsByKind(st, "global_plan_schema_diag")
+	foundSkippedDiag := false
+	for _, a := range audits {
+		if strings.Contains(a.Message, "SYNTH_MALFORMED_KEY_SECRET") {
+			t.Fatalf("malformed plan diagnostic leaked raw key: %s", a.Message)
+		}
+		if strings.Contains(a.Message, "kind=malformed_item_skipped") && strings.Contains(a.Message, "skipped=2") {
+			foundSkippedDiag = true
+		}
+	}
+	if !foundSkippedDiag {
+		t.Fatalf("expected sanitized malformed_item_skipped diagnostic audit, got %+v", audits)
+	}
+}
+
+// Hardening 6 (card-callback-serial-blocking):
+// Slow Hub writeback on Card A must NOT block Card B (stop) or Card C (another answer),
+// and Card A must time out independently via cardActionTimeout and patch a red retry card.
+func TestHardeningCardCallbackConcurrentNonBlockingAndIndependentTimeout(t *testing.T) {
+	bot := &monitorFakeBot{
+		sentCh:    make(chan fakeCardEvent, 8),
+		patchedCh: make(chan fakeCardEvent, 8),
+	}
+	p := newGlobalApprovalPersona()
+	p.plans = []persona.TaskPlan{{ID: "plan_hang_hub", State: "pending", ConversationID: "sup_hang", Tasks: []map[string]any{{"title": "卡住的Hub"}}}}
+	p.interactions = []persona.Interaction{{ID: "ix_fast_ok", SessionID: "sup_fast", Kind: "question", Summary: "快速放行"}}
+
+	inHangStart := make(chan struct{})
+	var blockHub atomic.Bool
+	blockHub.Store(true)
+	p.startPlanFn = func(ctx context.Context, planID string) error {
+		if planID == "plan_hang_hub" && blockHub.Load() {
+			select {
+			case <-inHangStart:
+			default:
+				close(inHangStart)
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	}
+	inTask := make(chan struct{})
+	p.startConvFn = func(ctx context.Context, _, _ string) (string, string, error) {
+		close(inTask)
+		<-ctx.Done()
+		return "", "", ctx.Err()
+	}
+
+	eng, st, _ := newMonitorTestEngine(t, bot, p)
+	eng.cardActionTimeout = 150 * time.Millisecond
+	base := time.Date(2026, 12, 24, 18, 50, 0, 0, time.Local)
+	if sent := eng.RunMonitorTick(t.Context(), base); sent != 2 {
+		t.Fatalf("expected 2 cards sent, got %d", sent)
+	}
+
+	// Start a running task that we will stop while Card A is hung in Hub!
+	rec := store.TaskRecord{
+		TaskID: "tsk_stop_concurrent", RootMessageID: "om_sc", ChatID: "oc_owner",
+		Title: "并发停止目标", Prompt: "run", Status: "queued", CreatedAt: base,
+	}
+	_ = st.UpsertTask(rec)
+	eng.wg.Add(1)
+	go eng.runDispatchedTask(rec)
+	select {
+	case <-inTask:
+	case <-time.After(2 * time.Second):
+		t.Fatal("task did not enter StartConversation")
+	}
+
+	cardADone := make(chan error, 1)
+	eng.DispatchCardActionAsync(context.Background(), CardAction{
+		EventID: "ev_hang_A", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		Kind: "answer", QuestionID: "plan:plan_hang_hub", Label: "确认启动（推荐）",
+	}, func(err error) { cardADone <- err })
+
+	select {
+	case <-inHangStart:
+	case <-time.After(1 * time.Second):
+		t.Fatal("Card A did not reach hung StartTaskPlan")
+	}
+
+	// Immediately dispatch Stop (Card B) and fast Answer (Card C) while Card A is blocked!
+	fastStart := time.Now()
+	stopDone := make(chan error, 1)
+	fastAnsDone := make(chan error, 1)
+	eng.DispatchCardActionAsync(context.Background(), CardAction{
+		EventID: "ev_stop_B", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		Kind: "stop", TaskID: rec.TaskID,
+	}, func(err error) { stopDone <- err })
+	eng.DispatchCardActionAsync(context.Background(), CardAction{
+		EventID: "ev_fast_C", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		Kind: "answer", QuestionID: "ix_fast_ok", Label: "允许继续",
+	}, func(err error) { fastAnsDone <- err })
+
+	// Both Stop and Fast Answer MUST complete quickly without waiting for Card A!
+	deadline := time.Now().Add(120 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		r, _ := st.GetTask(rec.TaskID)
+		p.mu.Lock()
+		_, ixResolved := p.resolvedIx["ix_fast_ok"]
+		p.mu.Unlock()
+		if r.Status == "stopped" && ixResolved {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	rStop, _ := st.GetTask(rec.TaskID)
+	p.mu.Lock()
+	_, ixResolved := p.resolvedIx["ix_fast_ok"]
+	p.mu.Unlock()
+	if rStop.Status != "stopped" || !ixResolved {
+		t.Fatalf("Card B (stop) and Card C (fast answer) were blocked by hung Card A! elapsed=%v stop=%q ixResolved=%v", time.Since(fastStart), rStop.Status, ixResolved)
+	}
+
+	// Card A MUST time out independently and retain tracking record + allow clean retry!
+	select {
+	case errA := <-cardADone:
+		if !errors.Is(errA, context.DeadlineExceeded) {
+			t.Fatalf("expected Card A to time out with DeadlineExceeded, got %v", errA)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Card A did not time out independently!")
+	}
+	if _, tracked := eng.snapshotGlobalApprovalsState().Items["plan:plan_hang_hub"]; !tracked {
+		t.Fatalf("timed-out Card A must retain tracking record for retry")
+	}
+
+	// Retry Card A once Hub recovers -> succeeds!
+	blockHub.Store(false)
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ev_hang_A_retry", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		Kind: "answer", QuestionID: "plan:plan_hang_hub", Label: "确认启动（推荐）",
+	}); err != nil {
+		t.Fatalf("expected Card A retry after Hub recovery to succeed, got %v", err)
+	}
+	_ = eng.Drain(3 * time.Second)
+}
+
+// Hardening 7 (legacy-task-need-click-message):
+// Clicking a pre-upgrade persisted task_need record patches a clear "需在 Persona 客户端处理"
+// notice card with zero retry buttons and refuses Persona writeback.
+func TestHardeningLegacyTaskNeedClickMessageClearClientGuidance(t *testing.T) {
+	bot := &monitorFakeBot{patchedCh: make(chan fakeCardEvent, 4)}
+	p := newGlobalApprovalPersona()
+	eng, _, _ := newMonitorTestEngine(t, bot, p)
+	base := time.Date(2026, 12, 24, 18, 55, 0, 0, time.Local)
+
+	eng.commitGlobalApprovalSent("legacy_msg_check", globalApprovalRecord{
+		Key:                      "taskneed:todo_legacy_msg@2026-12-24T01:00:00Z",
+		Kind:                     "task_need",
+		QuestionID:               "taskask:todo_legacy_msg",
+		Title:                    "旧版待拍板记录",
+		TaskTitle:                "旧版待拍板记录",
+		ChatID:                   "oc_owner",
+		CardMsgID:                "om_legacy_card_msg",
+		TaskID:                   "todo_legacy_msg",
+		SupervisorSessionID:      "agy-old",
+		SupervisorMachineID:      "mac_old",
+		SupervisorTargetVerified: false,
+		Options:                  []string{"批准"},
+		SentAt:                   base,
+	})
+
+	err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ev_legacy_msg", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		Kind: "answer", QuestionID: "taskask:todo_legacy_msg", Label: "批准",
+	})
+	if !errors.Is(err, errLegacyTaskNeedClientClick) || !errors.Is(err, errSupervisorUnavailable) {
+		t.Fatalf("expected errLegacyTaskNeedClientClick wrapping errSupervisorUnavailable, got %v", err)
+	}
+	if len(p.sentMsgs) != 0 {
+		t.Fatalf("legacy unverified record must NEVER call SendMessage, got %v", p.sentMsgs)
+	}
+	patchEv := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "legacy client guidance patch")
+	patchRaw, _ := json.Marshal(patchEv.card)
+	if !strings.Contains(string(patchRaw), "需在 Persona 客户端处理") {
+		t.Fatalf("expected clear '需在 Persona 客户端处理' guidance card, got: %s", patchRaw)
+	}
+	if btns := extractCardButtonActions(t, patchEv.card); len(btns) != 0 {
+		t.Fatalf("legacy client-only guidance card must NOT render misleading retry buttons, got %+v", btns)
 	}
 }

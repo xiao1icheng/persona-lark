@@ -357,16 +357,26 @@ func (e *Engine) buildMultiTaskView(now time.Time) (cards.MultiTaskSummary, []ca
 }
 
 func (e *Engine) resolveProgressTargetChat(items []store.TaskRecord) string {
-	if p2p := e.resolveGlobalApprovalTargetChat(); strings.HasPrefix(p2p, "oc_") {
+	// 1. Prefer verified owner private P2P chat (auto-learned P2P or configured OwnerChatID).
+	if p2p := e.resolveGlobalApprovalTargetChat(); p2p != "" {
 		return p2p
 	}
+	// 2. Next prefer any non-group chat among the tasks.
 	for _, t := range items {
 		cid := strings.TrimSpace(t.ChatID)
 		if strings.HasPrefix(cid, "oc_") && !e.isKnownGroupChat(cid) {
 			return cid
 		}
 	}
-	return e.resolveGlobalApprovalTargetChat()
+	// 3. Fallback for group-allowlist deployments without a private chat: route back to the task's
+	// own chat (never leaking into read-only team feed chats).
+	for _, t := range items {
+		cid := strings.TrimSpace(t.ChatID)
+		if strings.HasPrefix(cid, "oc_") && (e.cfg == nil || !e.cfg.IsTeamFeedChat(cid)) {
+			return cid
+		}
+	}
+	return ""
 }
 
 func (e *Engine) sendCardDurable(ctx context.Context, chatID, idemKey string, card map[string]any) {

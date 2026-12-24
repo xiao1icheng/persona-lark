@@ -292,37 +292,58 @@ func (e *Engine) finishTaskTracking(taskID string) {
 }
 
 func (e *Engine) cancelTaskByID(ctx context.Context, taskID, summary string) {
+	if summary == "" {
+		summary = "已手动停止"
+	}
+	// Persist the stopped state and manual-stop summary BEFORE canceling the task context
+	// so the worker goroutine's cancellation branch observes Status=="stopped" and never overwrites
+	// the owner's stop summary with a generic cancellation or timeout error.
+	var rec store.TaskRecord
+	var ok, shouldStop, wasActive bool
+	var machineID, sessionID string
+	if rec, ok = e.store.GetTask(taskID); ok {
+		wasActive = rec.Status == "running" || rec.Status == "waiting"
+		machineID = rec.PersonaMachineID
+		sessionID = rec.PersonaSessionID
+		if rec.Status != "done" && rec.Status != "stopped" {
+			shouldStop = true
+			rec.Status = "stopped"
+			rec.QueuePos = 0
+			rec.CancelRequested = false
+			rec.LastSummary = summary
+			_ = e.store.UpsertTask(rec)
+		} else {
+			e.store.ClearCancelRequested(taskID)
+		}
+	}
+
 	e.mu.Lock()
 	cancel := e.cancels[taskID]
 	e.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	if rec, ok := e.store.GetTask(taskID); ok {
+
+	if ok {
 		interrupted := false
-		if (rec.Status == "running" || rec.Status == "waiting") && rec.PersonaMachineID != "" && rec.PersonaSessionID != "" {
-			if si, ok := e.persona.(SessionInterrupter); ok {
-				if err := si.InterruptSession(ctx, rec.PersonaMachineID, rec.PersonaSessionID); err == nil {
+		if wasActive && machineID != "" && sessionID != "" {
+			if si, hasSI := e.persona.(SessionInterrupter); hasSI {
+				intCtx, intCancel := context.WithTimeout(ctx, 5*time.Second)
+				err := si.InterruptSession(intCtx, machineID, sessionID)
+				intCancel()
+				if err == nil {
 					interrupted = true
 				}
 			}
 		}
-		if rec.Status != "done" && rec.Status != "stopped" {
-			rec.Status = "stopped"
-			rec.QueuePos = 0
-			rec.CancelRequested = false
-			if summary == "" {
-				summary = "已手动停止"
-			}
+		if shouldStop {
 			if interrupted {
 				rec.LastSummary = summary + "（已向 Persona 发送中断信号）"
-			} else {
-				rec.LastSummary = summary
+				_ = e.store.UpsertTask(rec)
 			}
-			_ = e.store.UpsertTask(rec)
-			e.deliverFinalCard(ctx, rec, rec.LastSummary)
-		} else {
-			e.store.ClearCancelRequested(taskID)
+			cardCtx, cardCancel := context.WithTimeout(ctx, 10*time.Second)
+			e.deliverFinalCard(cardCtx, rec, rec.LastSummary)
+			cardCancel()
 		}
 	}
 }

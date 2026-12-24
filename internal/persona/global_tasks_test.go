@@ -583,3 +583,212 @@ func TestTaskSupervisorVsDiscoverySeparation(t *testing.T) {
 		t.Fatalf("PlanDiscoveryConversations = %v", got)
 	}
 }
+
+func TestPlanConflictStillPendingReturnsRetryableError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/task-plans":
+			_, _ = w.Write([]byte(`{"plans":[
+				{"id":"plan_still_pend","state":"pending","tasks":[{"title":"等待中"}]},
+				{"id":"plan_dup_started","state":"pending","tasks":[{"title":"旧副本"}]},
+				{"id":"plan_dup_started","state":"started","tasks":[{"title":"新副本"}]}
+			]}`))
+		case "/api/v1/task-plans/plan_still_pend/start",
+			"/api/v1/task-plans/plan_still_pend/dismiss",
+			"/api/v1/task-plans/plan_dup_started/start",
+			"/api/v1/task-plans/plan_dup_started/dismiss":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":"lock busy"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(srv.URL, "tok_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Still-pending 409 MUST return retryable ErrPlanStillPending (never ErrPlanAlreadyHandled).
+	errStart := c.StartTaskPlan(context.Background(), "plan_still_pend")
+	if !errors.Is(errStart, ErrPlanStillPending) || errors.Is(errStart, ErrPlanAlreadyHandled) || errors.Is(errStart, ErrPlanStateConflict) {
+		t.Fatalf("expected ErrPlanStillPending on still-pending start 409, got %v", errStart)
+	}
+	if kind, code := ClassifyError(errStart); kind != ErrKindConflict || code != http.StatusConflict {
+		t.Fatalf("expected ErrKindConflict/409, got kind=%q code=%d", kind, code)
+	}
+
+	errDismiss := c.DismissTaskPlan(context.Background(), "plan_still_pend")
+	if !errors.Is(errDismiss, ErrPlanStillPending) || errors.Is(errDismiss, ErrPlanAlreadyHandled) {
+		t.Fatalf("expected ErrPlanStillPending on still-pending dismiss 409, got %v", errDismiss)
+	}
+
+	// Duplicate pending+started entries: started evidence MUST still win over pending!
+	if err := c.StartTaskPlan(context.Background(), "plan_dup_started"); err != nil {
+		t.Fatalf("expected idempotent nil when started copy coexists with stale pending copy, got %v", err)
+	}
+	if err := c.DismissTaskPlan(context.Background(), "plan_dup_started"); !errors.Is(err, ErrPlanStateConflict) {
+		t.Fatalf("expected ErrPlanStateConflict when dismissing plan with started copy, got %v", err)
+	}
+}
+
+func TestListTaskPlansSkipsMalformedSiblingAndPreservesValidAndUnknownState(t *testing.T) {
+	const secretLeak = "SYNTH_MALFORMED_SECRET_778"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("conversation") {
+		case "conv-mixed":
+			_, _ = w.Write([]byte(`{"plans":[
+				{"id":"plan_valid_1","state":"pending","tasks":[{"title":"正常任务"}]},
+				{"` + secretLeak + `":"bad"},
+				null,
+				"corrupt_scalar",
+				{"id":"plan_future_keep","state":"brand_new_state","unknown_col":42}
+			]}`))
+		case "conv-arr-mixed":
+			_, _ = w.Write([]byte(`[{"id":"plan_arr_ok","state":"awaiting_start","tasks":[{"title":"数组正常"}]}, {}]`))
+		case "conv-all-bad":
+			_, _ = w.Write([]byte(`{"plans":[{"foo":"bar"}, null, {}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(srv.URL, "tok_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plans, err := c.ListTaskPlans(context.Background(), "conv-mixed")
+	if err != nil {
+		t.Fatalf("mixed list with valid siblings must NOT fail whole batch, got err=%v", err)
+	}
+	if len(plans) != 2 {
+		t.Fatalf("expected 2 valid/keepalive plans decoded (3 malformed skipped), got %d (%+v)", len(plans), plans)
+	}
+	if plans[0].ResolvedID() != "plan_valid_1" || !plans[0].NeedsStartApproval() || plans[0].SkippedMalformedInBatch != 3 {
+		t.Fatalf("unexpected first plan: %+v", plans[0])
+	}
+	if plans[1].ResolvedID() != "plan_future_keep" || !plans[1].HasUnrecognizedState() || plans[1].UnknownKeyCount != 1 || plans[1].SkippedMalformedInBatch != 3 {
+		t.Fatalf("unknown-state sibling must retain keep-alive & unknown key count: %+v", plans[1])
+	}
+
+	arrPlans, err := c.ListTaskPlans(context.Background(), "conv-arr-mixed")
+	if err != nil || len(arrPlans) != 1 || arrPlans[0].ResolvedID() != "plan_arr_ok" || arrPlans[0].SkippedMalformedInBatch != 1 {
+		t.Fatalf("top-level mixed array failed: plans=%+v err=%v", arrPlans, err)
+	}
+
+	// All-malformed list MUST still fail closed with ErrKindDecodeSchema!
+	if _, err := c.ListTaskPlans(context.Background(), "conv-all-bad"); err == nil {
+		t.Fatalf("all-malformed list must fail closed")
+	} else if kind, _ := ClassifyError(err); kind != ErrKindDecodeSchema {
+		t.Fatalf("expected ErrKindDecodeSchema for all-malformed list, got %q (%v)", kind, err)
+	}
+}
+
+func TestTaskPlanFlatAndNestedPayloadPermutations(t *testing.T) {
+	cases := []struct {
+		name      string
+		rawJSON   string
+		wantID    string
+		wantConv  string
+		wantStart bool
+		wantClose bool
+		wantUnk   bool
+	}{
+		{
+			name:      "flat_standard_pending",
+			rawJSON:   `{"id":"flat_1","state":"pending","conversation_id":"conv_f1","tasks":[{"title":"步骤1"}]}`,
+			wantID:    "flat_1",
+			wantConv:  "conv_f1",
+			wantStart: true,
+		},
+		{
+			name:      "flat_camelCase_bool_true",
+			rawJSON:   `{"planId":"flat_2","needsStart":true,"conversationId":"conv_f2","tasks":[{"name":"步骤2"}]}`,
+			wantID:    "flat_2",
+			wantConv:  "conv_f2",
+			wantStart: true,
+		},
+		{
+			name:      "flat_explicit_false_overrides_open",
+			rawJSON:   `{"id":"flat_3","state":"open","needs_start":false,"tasks":[{"title":"无需启动"}]}`,
+			wantID:    "flat_3",
+			wantStart: false,
+		},
+		{
+			name:      "nested_outer_null_nested_true",
+			rawJSON:   `{"conversation_id":"conv_n1","needs_start":null,"plan":{"id":"nest_1","needs_start":true,"tasks":[{"title":"嵌套待启"}]}}`,
+			wantID:    "nest_1",
+			wantConv:  "conv_n1",
+			wantStart: true,
+		},
+		{
+			name:      "nested_outer_true_nested_false_conservative_false_wins",
+			rawJSON:   `{"id":"nest_2","needs_start":true,"plan":{"id":"nest_2","needs_start":false,"tasks":[{"title":"内层已否决"}]}}`,
+			wantID:    "nest_2",
+			wantStart: false,
+		},
+		{
+			name:      "nested_outer_false_nested_true_conservative_false_wins",
+			rawJSON:   `{"id":"nest_3","needs_start":false,"plan":{"id":"nest_3","needs_start":true,"tasks":[{"title":"外层已否决"}]}}`,
+			wantID:    "nest_3",
+			wantStart: false,
+		},
+		{
+			name:      "nested_outer_true_nested_omitted_stays_true",
+			rawJSON:   `{"id":"nest_4","needs_start":true,"conversation":"conv_n4","plan":{"title":"标题在内层","tasks":[{"title":"子任务"}]}}`,
+			wantID:    "nest_4",
+			wantConv:  "conv_n4",
+			wantStart: true,
+		},
+		{
+			name:      "nested_outer_pending_nested_started_at_wins",
+			rawJSON:   `{"id":"nest_5","state":"pending","needs_start":true,"plan":{"id":"nest_5","started_at":"2026-12-24T10:00:00Z","tasks":[{"title":"已启动"}]}}`,
+			wantID:    "nest_5",
+			wantStart: false,
+		},
+		{
+			name:      "nested_outer_pending_nested_withdrawn_wins",
+			rawJSON:   `{"id":"nest_6","state":"pending","plan":{"id":"nest_6","status":"withdrawn","tasks":[{"title":"已撤回"}]}}`,
+			wantID:    "nest_6",
+			wantStart: false,
+			wantClose: true,
+		},
+		{
+			name:      "nested_unknown_state_keeps_alive",
+			rawJSON:   `{"conversation_id":"conv_n7","plan":{"id":"nest_7","state":"future_review_gate"}}`,
+			wantID:    "nest_7",
+			wantConv:  "conv_n7",
+			wantStart: false,
+			wantUnk:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var pl TaskPlan
+			if err := pl.UnmarshalJSON([]byte(tc.rawJSON)); err != nil {
+				t.Fatalf("unmarshal failed: %v", err)
+			}
+			if got := pl.ResolvedID(); got != tc.wantID {
+				t.Fatalf("ResolvedID() = %q, want %q", got, tc.wantID)
+			}
+			if tc.wantConv != "" && pl.ResolvedConversationID() != tc.wantConv {
+				t.Fatalf("ResolvedConversationID() = %q, want %q", pl.ResolvedConversationID(), tc.wantConv)
+			}
+			if got := pl.NeedsStartApproval(); got != tc.wantStart {
+				t.Fatalf("NeedsStartApproval() = %v, want %v (plan=%+v)", got, tc.wantStart, pl)
+			}
+			if got := pl.IsClosed(); got != tc.wantClose {
+				t.Fatalf("IsClosed() = %v, want %v", got, tc.wantClose)
+			}
+			if got := pl.HasUnrecognizedState(); got != tc.wantUnk {
+				t.Fatalf("HasUnrecognizedState() = %v, want %v", got, tc.wantUnk)
+			}
+		})
+	}
+}

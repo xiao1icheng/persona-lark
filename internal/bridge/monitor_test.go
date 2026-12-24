@@ -687,3 +687,64 @@ func TestWaitPeriodPlanWithdrawalSyncsCountsBeforeSubsequentNetworkError(t *test
 		t.Fatalf("expected counts to stay 0/0 on subsequent network error, stored=%d view=%d", storedErr.PlanTotal, viewErr[0].PlanTotal)
 	}
 }
+
+// Hardening 8 (progress-card-routing-change):
+// Restart reconciliation & progress target routing prefers owner P2P chat first,
+// falls back to the task's allowed group chat when no P2P chat is configured/learned,
+// never leaks into read-only team feed chats, and keeps global background approvals strictly P2P-only.
+func TestResolveProgressTargetChatPrivateFirstAndGroupAllowlistFallback(t *testing.T) {
+	t.Run("prefers_owner_p2p_over_group_task_chat", func(t *testing.T) {
+		bot := &monitorFakeBot{}
+		eng, st, cfg := newMonitorTestEngine(t, bot, newBlockingPersona(""))
+		cfg.OwnerChatID = "oc_owner_p2p"
+		cfg.AllowedGroupIDs = []string{"oc_allowed_grp"}
+		_ = st.SetKV(commandP2PChatIDKey, "oc_owner_p2p")
+
+		items := []store.TaskRecord{{TaskID: "tsk_g1", ChatID: "oc_allowed_grp", Status: "running"}}
+		if got := eng.resolveProgressTargetChat(items); got != "oc_owner_p2p" {
+			t.Fatalf("expected owner P2P preferred, got %q", got)
+		}
+	})
+
+	t.Run("group_allowlist_deployment_without_p2p_falls_back_to_task_chat_for_reconcile", func(t *testing.T) {
+		bot := &monitorFakeBot{}
+		eng, st, cfg := newMonitorTestEngine(t, bot, newBlockingPersona(""))
+		cfg.OwnerChatID = ""
+		cfg.AllowGroupAt = true
+		cfg.AllowedGroupIDs = []string{"oc_allowed_grp"}
+		cfg.TeamCollab = &config.TeamCollabConfig{FeedChatID: "oc_team_feed_ro"}
+		_ = st.SetKV(commandP2PChatIDKey, "")
+
+		// Global background approvals MUST remain strictly P2P-only (never leak to group chat).
+		if got := eng.resolveGlobalApprovalTargetChat(); got != "" {
+			t.Fatalf("global approvals must NOT fall back to group chat, got %q", got)
+		}
+
+		// Stale task in allowed group chat -> ReconcileOnStartup falls back cleanly to oc_allowed_grp.
+		_ = st.UpsertTask(store.TaskRecord{
+			TaskID: "tsk_grp_zombie", RootMessageID: "om_gz", ChatID: "oc_allowed_grp",
+			Title: "群白名单遗留任务", CWD: "/tmp/op", Status: "running",
+			CreatedAt: time.Now().Add(-15 * time.Minute),
+		})
+		if n := eng.ReconcileOnStartup(t.Context()); n != 1 {
+			t.Fatalf("expected 1 reconciled task, got %d", n)
+		}
+		bot.mu.Lock()
+		chats := append([]string(nil), bot.sentChatIDs...)
+		bot.mu.Unlock()
+		foundGroupReconcile := false
+		for _, c := range chats {
+			if c == "oc_allowed_grp" {
+				foundGroupReconcile = true
+			}
+		}
+		if !foundGroupReconcile {
+			t.Fatalf("expected startup reconciliation card to fall back to oc_allowed_grp, got sentChatIDs=%v", chats)
+		}
+
+		// Read-only team feed chat MUST still be excluded from fallback!
+		if got := eng.resolveProgressTargetChat([]store.TaskRecord{{TaskID: "tsk_tf", ChatID: "oc_team_feed_ro"}}); got != "" {
+			t.Fatalf("read-only team feed chat must never be used as progress/reconcile target, got %q", got)
+		}
+	})
+}

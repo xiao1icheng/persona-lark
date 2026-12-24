@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"sort"
 	"strings"
@@ -29,10 +30,12 @@ const (
 	recentStoreSessionWindow     = 24 * time.Hour
 	globalApprovalSyncTimeout    = 25 * time.Second
 	recentlyResolvedTTL          = 2 * time.Minute
+	maxExternalPatchRetries      = 10
 )
 
 var (
 	errSupervisorUnavailable      = errors.New("未找到对应督办会话，请在 Persona 客户端确认")
+	errLegacyTaskNeedClientClick  = fmt.Errorf("该待拍板记录需在 Persona 客户端处理：%w", errSupervisorUnavailable)
 	errScreenOptionUnmatched      = errors.New("未匹配到终端弹窗选项，请在 Persona 客户端确认")
 	errUnsupportedInteractionKind = errors.New("暂不支持在飞书直接回写该类型交互，请在 Persona 客户端确认")
 )
@@ -68,6 +71,7 @@ type globalApprovalRecord struct {
 	RequiresClientClick      bool      `json:"requires_client_click,omitempty"`      // true when grants_execute or unverified target requires Persona client
 	SupervisorTargetVerified bool      `json:"supervisor_target_verified,omitempty"` // true only when explicit supervisor + machine ownership passed verification
 	PendingExternalPatch     bool      `json:"pending_external_patch,omitempty"`     // true after external resolution until PatchCard succeeds
+	ExternalPatchAttempts    int       `json:"external_patch_attempts,omitempty"`    // bounded retry counter for pending external-resolution PatchCard
 	TaskID                   string    `json:"task_id,omitempty"`                    // Persona todo_xxx id
 	SupervisorSessionID      string    `json:"supervisor_session_id,omitempty"`      // explicit supervisor session id for non-escalation reply
 	SupervisorMachineID      string    `json:"supervisor_machine_id,omitempty"`      // verified machine id matching SupervisorSessionID
@@ -458,6 +462,9 @@ func formatSafeApprovalFailureReason(err error) string {
 	if err == nil {
 		return ""
 	}
+	if errors.Is(err, errLegacyTaskNeedClientClick) {
+		return "该旧版待拍板记录或权限确认项需在 Persona 客户端处理，请打开 Persona 客户端完成确认"
+	}
 	if errors.Is(err, errSupervisorUnavailable) {
 		return errSupervisorUnavailable.Error()
 	}
@@ -466,6 +473,9 @@ func formatSafeApprovalFailureReason(err error) string {
 	}
 	if errors.Is(err, errUnsupportedInteractionKind) {
 		return errUnsupportedInteractionKind.Error()
+	}
+	if errors.Is(err, persona.ErrPlanStillPending) {
+		return "该计划仍处于待启动状态（可能发生短暂冲突），请直接点击按钮重试"
 	}
 	if errors.Is(err, persona.ErrPlanStateConflict) {
 		return "该计划已在 Persona 客户端进入相反终态，请以客户端状态为准"
@@ -514,9 +524,14 @@ func (e *Engine) patchApprovalWritebackFailure(ctx context.Context, patchMsgID, 
 		return
 	}
 	safeReason := formatSafeApprovalFailureReason(err)
-	errBody := fmt.Sprintf("⚠️ **回写失败，可直接重新点击按钮重试**（或在 Persona 客户端确认）\n\n- **你的选择**：%s\n- **失败原因**：%s", label, safeReason)
 	var errCard map[string]any
-	if len(retryOpts) > 0 && !errors.Is(err, errSupervisorUnavailable) {
+	if errors.Is(err, errLegacyTaskNeedClientClick) {
+		errCard = cards.TaskAlertCard("需在 Persona 客户端处理", "warn", []string{
+			fmt.Sprintf("**你的选择**：%s", label),
+			"**说明**：该旧版持久化待拍板记录无法在飞书直接回写，请打开 **Persona 客户端 → 待你处理** 完成确认。",
+		}, "")
+	} else if len(retryOpts) > 0 && !errors.Is(err, errSupervisorUnavailable) {
+		errBody := fmt.Sprintf("⚠️ **回写失败，可直接重新点击按钮重试**（或在 Persona 客户端确认）\n\n- **你的选择**：%s\n- **失败原因**：%s", label, safeReason)
 		errCard = cards.ApprovalCard("拍板回写失败 · 请点击重试", "red", qid, errBody, retryOpts)
 	} else {
 		errCard = cards.TaskAlertCard("拍板回写失败 · 请重试或在 Persona 确认", "warn", []string{
@@ -570,10 +585,11 @@ func (e *Engine) finalizeApprovalCardPatch(ctx context.Context, patchMsgID, base
 	return nil
 }
 
-// refinePlanConflictError verifies a 404/409 ErrPlanAlreadyHandled against the owning conversation's
-// task-plan list when available, distinguishing idempotent success from contradictory terminal states.
+// refinePlanConflictError verifies a 404/409 ErrPlanAlreadyHandled or ErrPlanStillPending against
+// the owning conversation's task-plan list when available, distinguishing idempotent success,
+// contradictory terminal states, and retryable still-pending conflicts.
 func (e *Engine) refinePlanConflictError(ctx context.Context, convID, planID string, wantStart bool, err error) error {
-	if !errors.Is(err, persona.ErrPlanAlreadyHandled) || e.persona == nil {
+	if (!errors.Is(err, persona.ErrPlanAlreadyHandled) && !errors.Is(err, persona.ErrPlanStillPending)) || e.persona == nil {
 		return err
 	}
 	cid := strings.TrimSpace(convID)
@@ -585,27 +601,119 @@ func (e *Engine) refinePlanConflictError(ctx context.Context, convID, planID str
 		return err
 	}
 	plans = dedupeAndMergePlans(plans)
+	_, statusCode := persona.ClassifyError(err)
 	for _, pl := range plans {
 		if pl.ResolvedID() != planID {
 			continue
 		}
 		if wantStart {
 			if pl.IsClosed() {
-				return &persona.APIError{Kind: persona.ErrKindConflict, Cause: persona.ErrPlanStateConflict}
+				return &persona.APIError{Kind: persona.ErrKindConflict, StatusCode: statusCode, Cause: persona.ErrPlanStateConflict}
 			}
 			if pl.HasStartedOrTerminalEvidence() {
 				return nil
+			}
+			if pl.NeedsStartApproval() {
+				return &persona.APIError{Kind: persona.ErrKindConflict, StatusCode: statusCode, Cause: persona.ErrPlanStillPending}
 			}
 		} else {
 			if pl.IsClosed() {
 				return nil
 			}
 			if pl.HasStartedOrTerminalEvidence() {
-				return &persona.APIError{Kind: persona.ErrKindConflict, Cause: persona.ErrPlanStateConflict}
+				return &persona.APIError{Kind: persona.ErrKindConflict, StatusCode: statusCode, Cause: persona.ErrPlanStateConflict}
+			}
+			if pl.NeedsStartApproval() {
+				return &persona.APIError{Kind: persona.ErrKindConflict, StatusCode: statusCode, Cause: persona.ErrPlanStillPending}
 			}
 		}
 	}
 	return err
+}
+
+func maxSkippedMalformedInBatch(plans []persona.TaskPlan) int {
+	maxSkipped := 0
+	for _, pl := range plans {
+		if pl.SkippedMalformedInBatch > maxSkipped {
+			maxSkipped = pl.SkippedMalformedInBatch
+		}
+	}
+	return maxSkipped
+}
+
+// recordMalformedPlanSkippedDiagnostic logs a rate-limited, strictly sanitized diagnostic when
+// ListTaskPlans skipped one or more malformed sibling entries without aborting valid entries.
+func (e *Engine) recordMalformedPlanSkippedDiagnostic(source string, skipped, valid int, now time.Time) {
+	if skipped <= 0 {
+		return
+	}
+	if now.IsZero() {
+		now = e.now()
+	}
+	safeSource := sanitizePollSource(source)
+	throttleKey := "plan_schema:" + safeSource + ":malformed_item_skipped"
+
+	e.mu.Lock()
+	if e.pollErrLastLogged == nil {
+		e.pollErrLastLogged = map[string]time.Time{}
+	}
+	if last, ok := e.pollErrLastLogged[throttleKey]; ok && now.Sub(last) < pollErrorLogCooldown {
+		e.mu.Unlock()
+		return
+	}
+	e.pollErrLastLogged[throttleKey] = now
+	e.mu.Unlock()
+
+	msg := fmt.Sprintf("Persona 计划结构诊断（source=%s kind=malformed_item_skipped skipped=%d valid=%d）",
+		safeSource, skipped, valid)
+	if e.store != nil {
+		_ = e.store.AddAudit("global_plan_schema_diag", msg)
+	}
+	fmt.Fprintf(os.Stderr, "[bridge] %s\n", msg)
+}
+
+func isPermanentLarkMessageGoneError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	if strings.Contains(low, "230001") && strings.Contains(low, "message") {
+		return true
+	}
+	for _, marker := range []string{
+		"230011",
+		"231003",
+		"230072",
+		"not found",
+		"does not exist",
+		"withdrawn",
+		"recalled",
+		"deleted",
+		"消息不存在",
+		"消息已撤回",
+		"消息已被撤回",
+		"消息已删除",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTransientGetTaskError(err error) bool {
+	if err == nil {
+		return false
+	}
+	kind, code := persona.ClassifyError(err)
+	switch kind {
+	case persona.ErrKindNetwork, persona.ErrKindTimeout, persona.ErrKindCanceled, persona.ErrKindHTTP5xx:
+		return true
+	case persona.ErrKindHTTP4xx:
+		return code == http.StatusTooManyRequests || code == http.StatusRequestTimeout
+	default:
+		return false
+	}
 }
 
 // recordGlobalPollError logs a strictly sanitized, fixed-cardinality diagnostic entry (no upstream free text)
@@ -1126,7 +1234,11 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				continue
 			}
 
-			rec, card := e.buildTaskNeedCard(syncCtx, inspector, t, targetChat, key, since, now, fetchedTaskDetails, &cachedSessions, &hasCachedSessions)
+			rec, card, skip := e.buildTaskNeedCard(syncCtx, inspector, t, targetChat, key, since, now, fetchedTaskDetails, &cachedSessions, &hasCachedSessions)
+			if skip {
+				e.releaseApprovalClaim(key)
+				continue
+			}
 			msgID, sendErr := e.commandBot.SendCard(syncCtx, targetChat, card)
 			if sendErr != nil {
 				e.releaseApprovalClaim(key)
@@ -1180,7 +1292,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 		if !stillLive {
 			// Atomically mark PendingExternalPatch=true (or delete immediately if no CardMsgID) BEFORE PatchCard
 			// so a timeout/transient PatchCard error is durably retried and buttons can never re-write to Persona.
-			var toPatchMsgID, toPatchTitle string
+			var patchRec globalApprovalRecord
 			shouldPatch := false
 
 			e.globalApprovalsMu.Lock()
@@ -1208,20 +1320,15 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 						curRec.PendingExternalPatch = true
 						st.Items[k] = curRec
 						e.saveGlobalApprovalsState(st)
-						toPatchMsgID = curRec.CardMsgID
-						toPatchTitle = curRec.Title
+						patchRec = curRec
 						shouldPatch = true
 					}
 				}
 			}
 			e.globalApprovalsMu.Unlock()
 
-			if shouldPatch && toPatchMsgID != "" {
-				if err := e.commandBot.PatchCard(syncCtx, toPatchMsgID, cards.AnsweredCard(toPatchTitle+" · 已处理", "已在 Persona 客户端完成确认")); err == nil {
-					e.deleteTrackedApprovalRecord(k)
-				} else {
-					e.recordGlobalPollError("PatchCard(external)", err, now)
-				}
+			if shouldPatch {
+				e.retryExternalResolutionPatch(syncCtx, k, patchRec, now)
 			}
 			continue
 		}
@@ -1258,10 +1365,14 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				chat := targetChat
 				remindIdemKey := fmt.Sprintf("remind:global-approval:%s:%d", safeAuditRef(k), now.Unix()/1800)
 				if remindRec.RequiresClientClick || len(remindRec.Options) == 0 {
+					clientHint := "该项涉及权限解锁，请打开 **Persona 客户端** 在对应待办卡片上直接点选确认按钮。"
+					if remindRec.Kind == "interaction" {
+						clientHint = "该项需在 **Persona 客户端** 处理，请打开 Persona 客户端完成确认。"
+					}
 					lines := []string{
 						fmt.Sprintf("**任务**：%s", remindRec.TaskTitle),
 						fmt.Sprintf("**等待时长**：已等你拍板 **%s**。", fmtDurSimple(waited)),
-						"该项涉及权限解锁，请打开 **Persona 客户端** 在对应待办卡片上直接点选确认按钮。",
+						clientHint,
 					}
 					card := cards.TaskAlertCard("待拍板催办 · "+remindRec.Title, "warn", lines, "")
 					e.sendCardDurable(syncCtx, chat, remindIdemKey, card)
@@ -1295,11 +1406,30 @@ func (e *Engine) retryExternalResolutionPatch(ctx context.Context, key string, r
 		e.deleteTrackedApprovalRecord(key)
 		return
 	}
-	if err := e.commandBot.PatchCard(ctx, rec.CardMsgID, cards.AnsweredCard(rec.Title+" · 已处理", "已在 Persona 客户端完成确认")); err == nil {
+	err := e.commandBot.PatchCard(ctx, rec.CardMsgID, cards.AnsweredCard(rec.Title+" · 已处理", "已在 Persona 客户端完成确认"))
+	if err == nil {
 		e.deleteTrackedApprovalRecord(key)
-	} else {
-		e.recordGlobalPollError("PatchCard(external)", err, now)
+		return
 	}
+	e.recordGlobalPollError("PatchCard(external)", err, now)
+	if isPermanentLarkMessageGoneError(err) {
+		e.deleteTrackedApprovalRecord(key)
+		return
+	}
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	st := e.loadGlobalApprovalsState()
+	cur, ok := st.Items[key]
+	if !ok || !cur.PendingExternalPatch {
+		return
+	}
+	cur.ExternalPatchAttempts++
+	if cur.ExternalPatchAttempts >= maxExternalPatchRetries {
+		delete(st.Items, key)
+	} else {
+		st.Items[key] = cur
+	}
+	e.saveGlobalApprovalsState(st)
 }
 
 type planPollResult struct {
@@ -1549,18 +1679,23 @@ func (e *Engine) collectGlobalTaskPlans(
 		res.plans = append(res.plans, pl)
 	}
 
+	globalHasMalformed := false
 	globalPlans, globalErr := e.persona.ListTaskPlans(ctx, "")
 	if globalErr != nil {
 		e.recordGlobalPollError("ListTaskPlans(global)", globalErr, now)
 	} else {
 		res.globalOK = true
+		if skipped := maxSkippedMalformedInBatch(globalPlans); skipped > 0 {
+			globalHasMalformed = true
+			e.recordMalformedPlanSkippedDiagnostic("ListTaskPlans(global)", skipped, len(globalPlans), now)
+		}
 		for _, pl := range globalPlans {
 			if cid := pl.ResolvedConversationID(); cid != "" {
 				seenGlobalConvs[cid] = true
 			}
 			upsertPlan(pl, false)
 		}
-		if len(seenGlobalConvs) >= 2 {
+		if len(seenGlobalConvs) >= 2 && !globalHasMalformed {
 			res.globalMultiConv = true
 		}
 	}
@@ -1678,7 +1813,7 @@ func (e *Engine) collectGlobalTaskPlans(
 			newCacheEntries := map[string]cachedTaskSupervisor{}
 			for _, t := range selectedDetailTasks {
 				detail, err := inspector.GetTask(ctx, t.ID)
-				if fetchedTaskDetails != nil {
+				if fetchedTaskDetails != nil && (err == nil || !isTransientGetTaskError(err)) {
 					fetchedTaskDetails[t.ID] = roundTaskDetailFetch{detail: detail, err: err}
 				}
 				if err != nil {
@@ -1803,7 +1938,7 @@ func (e *Engine) collectGlobalTaskPlans(
 		truncated = true
 	}
 
-	anyFallbackErr := false
+	anyFallbackErr := globalHasMalformed
 	for _, convID := range candidates {
 		cPlans, cErr := e.persona.ListTaskPlans(ctx, convID)
 		if cErr != nil {
@@ -1812,7 +1947,13 @@ func (e *Engine) collectGlobalTaskPlans(
 			e.recordGlobalPollError("ListTaskPlans(conversation)", cErr, now)
 			continue
 		}
-		res.queriedConvOK[convID] = true
+		if skipped := maxSkippedMalformedInBatch(cPlans); skipped > 0 {
+			anyFallbackErr = true
+			res.queriedConvErr[convID] = true
+			e.recordMalformedPlanSkippedDiagnostic("ListTaskPlans(conversation)", skipped, len(cPlans), now)
+		} else {
+			res.queriedConvOK[convID] = true
+		}
 		for _, pl := range cPlans {
 			if pl.ResolvedConversationID() == "" {
 				pl.ConversationID = convID
@@ -1836,7 +1977,7 @@ func (e *Engine) buildTaskNeedCard(
 	fetchedTaskDetails map[string]roundTaskDetailFetch,
 	cachedSessions *[]persona.SessionSummary,
 	hasCachedSessions *bool,
-) (globalApprovalRecord, map[string]any) {
+) (globalApprovalRecord, map[string]any, bool) {
 	taskTitle := strings.TrimSpace(t.Title)
 	if taskTitle == "" {
 		taskTitle = t.ID
@@ -1855,13 +1996,20 @@ func (e *Engine) buildTaskNeedCard(
 		detail = fetched.detail
 	} else {
 		d, err := inspector.GetTask(ctx, t.ID)
-		if fetchedTaskDetails != nil {
-			fetchedTaskDetails[t.ID] = roundTaskDetailFetch{detail: d, err: err}
-		}
 		if err == nil && d != nil {
 			detail = d
+			if fetchedTaskDetails != nil {
+				fetchedTaskDetails[t.ID] = roundTaskDetailFetch{detail: d}
+			}
 		} else if err != nil {
 			e.recordGlobalPollError("GetTask", err, now)
+			if isTransientGetTaskError(err) {
+				// Never cache transient GetTask errors or persist a degraded client-only card for the whole round.
+				return globalApprovalRecord{}, nil, true
+			}
+			if fetchedTaskDetails != nil {
+				fetchedTaskDetails[t.ID] = roundTaskDetailFetch{detail: nil, err: err}
+			}
 		}
 	}
 
@@ -1934,6 +2082,9 @@ func (e *Engine) buildTaskNeedCard(
 				*hasCachedSessions = true
 			} else {
 				e.recordGlobalPollError("ListSessions", err, now)
+				if machineID == "" && isTransientGetTaskError(err) {
+					return globalApprovalRecord{}, nil, true
+				}
 			}
 		}
 		var sessions []persona.SessionSummary
@@ -1984,7 +2135,7 @@ func (e *Engine) buildTaskNeedCard(
 		if base := strings.TrimRight(strings.TrimSpace(e.cfg.PersonaURL), "/"); base != "" {
 			lines = append(lines, fmt.Sprintf("直达路径：`%s/todos/%s`", base, t.ID))
 		}
-		return rec, cards.TaskAlertCard(cardTitle, "critical", lines, "")
+		return rec, cards.TaskAlertCard(cardTitle, "critical", lines, ""), false
 	}
 
 	roundToken := strings.TrimSpace(since)
@@ -1995,7 +2146,7 @@ func (e *Engine) buildTaskNeedCard(
 	rec.QuestionID = qid
 	rec.SupervisorTargetVerified = true
 	rec.Options = append([]string(nil), opts...)
-	return rec, cards.ApprovalCard(cardTitle, "orange", qid, strings.Join(lines, "\n"), opts)
+	return rec, cards.ApprovalCard(cardTitle, "orange", qid, strings.Join(lines, "\n"), opts), false
 }
 
 // resolveGlobalOrDetachedAnswer handles Lark Card 2.0 button callbacks that are not bound to an active
@@ -2050,9 +2201,11 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans str
 
 	var writeErr error
 	if strings.HasPrefix(qid, "taskask:") {
-		// Refuse writeback for legacy unverified records or client-click-only escalations.
-		if matched == nil || matched.RequiresClientClick || !matched.SupervisorTargetVerified ||
-			matched.SupervisorSessionID == "" || matched.SupervisorMachineID == "" {
+		// Refuse writeback for legacy unverified records or client-click-only escalations with a clear client-action hint.
+		if matched != nil && (matched.RequiresClientClick || !matched.SupervisorTargetVerified) {
+			return baseTitle, patchMsgID, nil, false, errLegacyTaskNeedClientClick
+		}
+		if matched == nil || matched.SupervisorSessionID == "" || matched.SupervisorMachineID == "" {
 			return baseTitle, patchMsgID, nil, false, errSupervisorUnavailable
 		}
 		replyText := fmt.Sprintf("我在飞书确认卡上对任务「%s」选择了：%s。请按此决定直接推进，无需再发确认卡。", matched.TaskTitle, ans)

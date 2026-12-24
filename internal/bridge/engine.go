@@ -180,6 +180,8 @@ type Engine struct {
 	pendingInboundCheck     func(msgID string) bool
 	reactionBackoffUntil    time.Time
 	nowFn                   func() time.Time
+	cardActionTimeout       time.Duration
+	cardActionSem           chan struct{}
 }
 
 // NewEngine creates a Dual-Bot bridge engine.
@@ -212,6 +214,7 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 		recentlyResolved:    map[string]time.Time{},
 		pollErrLastLogged:   map[string]time.Time{},
 		taskSupervisorCache: map[string]cachedTaskSupervisor{},
+		cardActionSem:       make(chan struct{}, 16),
 	}
 	if st != nil {
 		qc := st.GetQueueControl(maxConc, cfg.EffectiveQueue().MaxQueueSize)
@@ -798,6 +801,48 @@ func (e *Engine) HandleMessageBatch(ctx context.Context, msgs []InboundMessage) 
 	return taskID, nil
 }
 
+const (
+	defaultCardActionWritebackTimeout = 15 * time.Second
+	defaultCardPatchTimeout           = 10 * time.Second
+)
+
+func (e *Engine) effectiveCardActionTimeout() time.Duration {
+	if e.cardActionTimeout > 0 {
+		return e.cardActionTimeout
+	}
+	return defaultCardActionWritebackTimeout
+}
+
+// DispatchCardActionAsync executes a Lark Card 2.0 callback without blocking the EventStream reader.
+// Stop actions execute immediately without waiting behind slow Hub writebacks; other actions run
+// with bounded concurrency so one hung upstream request cannot stall unrelated card clicks.
+func (e *Engine) DispatchCardActionAsync(ctx context.Context, act CardAction, onErr func(error)) {
+	run := func() {
+		if err := e.HandleCardAction(ctx, act); err != nil && onErr != nil {
+			onErr(err)
+		}
+	}
+	if act.Kind == "stop" {
+		go run()
+		return
+	}
+	sem := e.cardActionSem
+	go func() {
+		if sem != nil {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				if onErr != nil {
+					onErr(ctx.Err())
+				}
+				return
+			}
+		}
+		run()
+	}()
+}
+
 // HandleCardAction handles button callbacks on Card 2.0 (stop task, answer interaction, approve triage).
 func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 	if act.EventID != "" {
@@ -888,13 +933,17 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			default:
 			}
 			if pqDeferPatch && pqWritebackCh != nil {
+				wbCtx, wbCancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())
 				var writeErr error
 				select {
 				case writeErr = <-pqWritebackCh:
-				case <-ctx.Done():
-					writeErr = ctx.Err()
+				case <-wbCtx.Done():
+					writeErr = wbCtx.Err()
 				}
-				return e.finalizeApprovalCardPatch(ctx, patchMsgID, baseTitle, act.QuestionID, act.Label, pqOpts, writeErr)
+				wbCancel()
+				patchCtx, patchCancel := context.WithTimeout(ctx, defaultCardPatchTimeout)
+				defer patchCancel()
+				return e.finalizeApprovalCardPatch(patchCtx, patchMsgID, baseTitle, act.QuestionID, act.Label, pqOpts, writeErr)
 			}
 			if e.commandBot != nil && patchMsgID != "" && act.Label != "" {
 				cardTitle := baseTitle
@@ -908,9 +957,11 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			if e.isRecentlyResolved(act.QuestionID, e.now()) && !e.isGlobalApprovalTracked(act.QuestionID) {
 				return nil
 			}
-			// Restart-safe & global-approval fallback: resolve directly against Persona Hub so
-			// both post-restart and background supervisor approval cards work cleanly on mobile.
-			gTitle, gMsgID, gOpts, handledExternally, resolveErr := e.resolveGlobalOrDetachedAnswer(ctx, act.QuestionID, act.Label)
+			// Restart-safe & global-approval fallback: resolve directly against Persona Hub with
+			// an independent timeout so a stalled Hub call cannot hang card callbacks indefinitely.
+			wbCtx, wbCancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())
+			gTitle, gMsgID, gOpts, handledExternally, resolveErr := e.resolveGlobalOrDetachedAnswer(wbCtx, act.QuestionID, act.Label)
+			wbCancel()
 			if gTitle != "" {
 				baseTitle = gTitle
 			}
@@ -920,7 +971,9 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			if handledExternally {
 				return nil
 			}
-			return e.finalizeApprovalCardPatch(ctx, patchMsgID, baseTitle, act.QuestionID, act.Label, gOpts, resolveErr)
+			patchCtx, patchCancel := context.WithTimeout(ctx, defaultCardPatchTimeout)
+			defer patchCancel()
+			return e.finalizeApprovalCardPatch(patchCtx, patchMsgID, baseTitle, act.QuestionID, act.Label, gOpts, resolveErr)
 		}
 		return nil
 
@@ -1125,6 +1178,9 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 	e.mu.Unlock()
 	defer cancel()
 
+	if latest, ok := e.store.GetTask(rec.TaskID); ok && (latest.Status == "stopped" || latest.Status == "steered" || latest.CancelRequested) {
+		return
+	}
 	rec.Status = "running"
 	rec.QueuePos = 0
 	rec.CancelRequested = false
@@ -1330,6 +1386,16 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 	if e.isTaskSteered(rec.TaskID) {
 		return
 	}
+	if latest, ok := e.store.GetTask(rec.TaskID); ok && (latest.Status == "stopped" || latest.Status == "steered") {
+		if latest.Status == "stopped" && rec.PersonaMachineID != "" && rec.PersonaSessionID != "" {
+			if si, hasSI := e.persona.(SessionInterrupter); hasSI {
+				intCtx, intCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = si.InterruptSession(intCtx, rec.PersonaMachineID, rec.PersonaSessionID)
+				intCancel()
+			}
+		}
+		return
+	}
 	_ = e.store.UpsertTask(rec)
 
 	pollInterval := time.Duration(e.cfg.PollIntervalS * float64(time.Second))
@@ -1371,8 +1437,13 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 			if latest, ok := e.store.GetTask(rec.TaskID); ok && (latest.Status == "stopped" || latest.Status == "steered") {
 				return
 			}
-			rec.Status = "error"
-			rec.LastSummary = "任务等待超时或被取消"
+			if errors.Is(ctx.Err(), context.Canceled) {
+				rec.Status = "stopped"
+				rec.LastSummary = "任务已取消"
+			} else {
+				rec.Status = "error"
+				rec.LastSummary = "任务等待超时或被取消"
+			}
 			_ = e.store.UpsertTask(rec)
 			e.deliverFinalCard(ctx, rec, rec.LastSummary)
 			return
@@ -1747,6 +1818,9 @@ func (e *Engine) handlePendingPlans(ctx context.Context, rec *store.TaskRecord, 
 		e.recordGlobalPollError("ListTaskPlans(turn)", err, e.now())
 		return false
 	}
+	if skipped := maxSkippedMalformedInBatch(plans); skipped > 0 {
+		e.recordMalformedPlanSkippedDiagnostic("ListTaskPlans(turn)", skipped, len(plans), e.now())
+	}
 	plans = dedupeAndMergePlans(plans)
 	e.recordTaskPlanCounts(rec, plans)
 	resolvedAny := false
@@ -1937,6 +2011,10 @@ func (e *Engine) askOwnerWithOptions(ctx context.Context, rec *store.TaskRecord,
 					e.recordGlobalPollError("ListTaskPlans(wait)", err, e.now())
 					continue
 				}
+				skippedMalformed := maxSkippedMalformedInBatch(plans)
+				if skippedMalformed > 0 {
+					e.recordMalformedPlanSkippedDiagnostic("ListTaskPlans(wait)", skippedMalformed, len(plans), e.now())
+				}
 				plans = dedupeAndMergePlans(plans)
 				// Immediately sync credible plan counts back to rec, store, and taskMeta while waiting.
 				e.recordTaskPlanCounts(rec, plans)
@@ -1954,6 +2032,10 @@ func (e *Engine) askOwnerWithOptions(ctx context.Context, rec *store.TaskRecord,
 						stillPending = true
 						break
 					}
+				}
+				if !stillPending && skippedMalformed > 0 {
+					// Preserve waiting card if sibling malformed items were skipped in this response.
+					stillPending = true
 				}
 				if !stillPending {
 					if cid, won := claimExternal(); won {
@@ -2088,15 +2170,17 @@ func (e *Engine) tryAnswerPendingByTask(taskID, text string) bool {
 	default:
 	}
 	if deferPatch && writebackCh != nil {
-		wbCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
+		wbCtx, cancel := context.WithTimeout(context.Background(), e.effectiveCardActionTimeout())
 		var writeErr error
 		select {
 		case writeErr = <-writebackCh:
 		case <-wbCtx.Done():
 			writeErr = wbCtx.Err()
 		}
-		_ = e.finalizeApprovalCardPatch(wbCtx, cardMsgID, cardTitle, matchedQID, text, opts, writeErr)
+		cancel()
+		patchCtx, patchCancel := context.WithTimeout(context.Background(), defaultCardPatchTimeout)
+		defer patchCancel()
+		_ = e.finalizeApprovalCardPatch(patchCtx, cardMsgID, cardTitle, matchedQID, text, opts, writeErr)
 		return true
 	}
 	if e.commandBot != nil && cardMsgID != "" {

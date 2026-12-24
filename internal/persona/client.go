@@ -43,6 +43,10 @@ var (
 	// ErrPlanStateConflict indicates the requested action contradicts the plan's actual terminal state
 	// (e.g., Start requested on a dismissed/withdrawn plan, or Dismiss requested on a started/completed plan).
 	ErrPlanStateConflict = errors.New("计划状态已变更，当前操作与实际终态不一致")
+
+	// ErrPlanStillPending indicates a 404/409 conflict occurred while the plan is still waiting
+	// for start approval (e.g., transient lock/revision conflict), so the owner can retry safely.
+	ErrPlanStillPending = errors.New("计划仍处于待启动状态，请稍后重试")
 )
 
 func normalizeErrorKind(k ErrorKind) ErrorKind {
@@ -74,6 +78,9 @@ func (e *APIError) Error() string {
 	}
 	if errors.Is(e.Cause, ErrPlanStateConflict) {
 		return ErrPlanStateConflict.Error()
+	}
+	if errors.Is(e.Cause, ErrPlanStillPending) {
+		return ErrPlanStillPending.Error()
 	}
 	if errors.Is(e.Cause, ErrPlanAlreadyHandled) {
 		return ErrPlanAlreadyHandled.Error()
@@ -146,7 +153,7 @@ func ClassifyError(err error) (ErrorKind, int) {
 	if errors.As(err, &apiErr) && apiErr != nil {
 		return normalizeErrorKind(apiErr.Kind), apiErr.StatusCode
 	}
-	if errors.Is(err, ErrPlanStateConflict) || errors.Is(err, ErrPlanAlreadyHandled) {
+	if errors.Is(err, ErrPlanStateConflict) || errors.Is(err, ErrPlanAlreadyHandled) || errors.Is(err, ErrPlanStillPending) {
 		return ErrKindConflict, 0
 	}
 	var netErr net.Error
@@ -386,34 +393,35 @@ type Interaction struct {
 
 // TaskPlan represents a multi-step plan waiting for owner confirmation.
 type TaskPlan struct {
-	ID               string           `json:"id"`
-	PlanID           string           `json:"plan_id,omitempty"`
-	State            string           `json:"state"`
-	Status           string           `json:"status,omitempty"`
-	Phase            string           `json:"phase,omitempty"`
-	Title            string           `json:"title,omitempty"`
-	ConversationID   string           `json:"conversation_id,omitempty"`
-	Conversation     string           `json:"conversation,omitempty"`
-	SessionID        string           `json:"session_id,omitempty"`
-	NeedsStart       *bool            `json:"needs_start,omitempty"`
-	AwaitingStart    *bool            `json:"awaiting_start,omitempty"`
-	WaitingForStart  *bool            `json:"waiting_for_start,omitempty"`
-	RequiresApproval *bool            `json:"requires_approval,omitempty"`
-	CanStart         *bool            `json:"can_start,omitempty"`
-	Pending          *bool            `json:"pending,omitempty"`
-	StartedAt        string           `json:"started_at,omitempty"`
-	DismissedAt      string           `json:"dismissed_at,omitempty"`
-	WithdrawnAt      string           `json:"withdrawn_at,omitempty"`
-	CancelledAt      string           `json:"cancelled_at,omitempty"`
-	RejectedAt       string           `json:"rejected_at,omitempty"`
-	ExpiredAt        string           `json:"expired_at,omitempty"`
-	CompletedAt      string           `json:"completed_at,omitempty"`
-	UpdatedAt        string           `json:"updated_at,omitempty"`
-	Tasks            []map[string]any `json:"tasks"`
-	KnownKeys        []string         `json:"-"`
-	UnknownKeyCount  int              `json:"-"`
-	ExtraStates      []string         `json:"-"` // preserves nested/merged state values so terminal states are never shadowed
-	NestedHasStarted bool             `json:"-"` // preserves nested subtask started/terminal evidence when outer also has tasks
+	ID                      string           `json:"id"`
+	PlanID                  string           `json:"plan_id,omitempty"`
+	State                   string           `json:"state"`
+	Status                  string           `json:"status,omitempty"`
+	Phase                   string           `json:"phase,omitempty"`
+	Title                   string           `json:"title,omitempty"`
+	ConversationID          string           `json:"conversation_id,omitempty"`
+	Conversation            string           `json:"conversation,omitempty"`
+	SessionID               string           `json:"session_id,omitempty"`
+	NeedsStart              *bool            `json:"needs_start,omitempty"`
+	AwaitingStart           *bool            `json:"awaiting_start,omitempty"`
+	WaitingForStart         *bool            `json:"waiting_for_start,omitempty"`
+	RequiresApproval        *bool            `json:"requires_approval,omitempty"`
+	CanStart                *bool            `json:"can_start,omitempty"`
+	Pending                 *bool            `json:"pending,omitempty"`
+	StartedAt               string           `json:"started_at,omitempty"`
+	DismissedAt             string           `json:"dismissed_at,omitempty"`
+	WithdrawnAt             string           `json:"withdrawn_at,omitempty"`
+	CancelledAt             string           `json:"cancelled_at,omitempty"`
+	RejectedAt              string           `json:"rejected_at,omitempty"`
+	ExpiredAt               string           `json:"expired_at,omitempty"`
+	CompletedAt             string           `json:"completed_at,omitempty"`
+	UpdatedAt               string           `json:"updated_at,omitempty"`
+	Tasks                   []map[string]any `json:"tasks"`
+	KnownKeys               []string         `json:"-"`
+	UnknownKeyCount         int              `json:"-"`
+	ExtraStates             []string         `json:"-"` // preserves nested/merged state values so terminal states are never shadowed
+	NestedHasStarted        bool             `json:"-"` // preserves nested subtask started/terminal evidence when outer also has tasks
+	SkippedMalformedInBatch int              `json:"-"` // count of malformed sibling entries skipped in the same ListTaskPlans batch
 }
 
 var knownTaskPlanKeys = map[string]bool{
@@ -1621,24 +1629,50 @@ func (c *Client) ResolveInteraction(ctx context.Context, ixID string, payload ma
 	return err
 }
 
-func decodeTaskPlansResponse(raw json.RawMessage) ([]TaskPlan, error) {
+func decodeTaskPlanSlice(rawArray []byte) ([]TaskPlan, int, error) {
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(rawArray, &rawItems); err != nil {
+		return nil, 0, &APIError{Kind: ErrKindDecodeSchema}
+	}
+	if len(rawItems) == 0 {
+		return []TaskPlan{}, 0, nil
+	}
+	out := make([]TaskPlan, 0, len(rawItems))
+	skipped := 0
+	for _, itemRaw := range rawItems {
+		var pl TaskPlan
+		if err := json.Unmarshal(itemRaw, &pl); err != nil {
+			skipped++
+			continue
+		}
+		out = append(out, pl)
+	}
+	// Fail closed if EVERY element in a non-empty array was malformed (unrecognized schema).
+	if len(out) == 0 && skipped > 0 {
+		return nil, skipped, &APIError{Kind: ErrKindDecodeSchema}
+	}
+	if skipped > 0 {
+		for i := range out {
+			out[i].SkippedMalformedInBatch = skipped
+		}
+	}
+	return out, skipped, nil
+}
+
+func decodeTaskPlansResponse(raw json.RawMessage) ([]TaskPlan, int, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return nil, &APIError{Kind: ErrKindDecodeSchema}
+		return nil, 0, &APIError{Kind: ErrKindDecodeSchema}
 	}
 	if trimmed[0] == '[' {
-		var list []TaskPlan
-		if err := json.Unmarshal(trimmed, &list); err != nil {
-			return nil, &APIError{Kind: ErrKindDecodeSchema}
-		}
-		return list, nil
+		return decodeTaskPlanSlice(trimmed)
 	}
 	if trimmed[0] != '{' {
-		return nil, &APIError{Kind: ErrKindDecodeSchema}
+		return nil, 0, &APIError{Kind: ErrKindDecodeSchema}
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
-		return nil, &APIError{Kind: ErrKindDecodeSchema}
+		return nil, 0, &APIError{Kind: ErrKindDecodeSchema}
 	}
 	for _, listKey := range []string{"plans", "task_plans", "items"} {
 		b, ok := obj[listKey]
@@ -1647,35 +1681,31 @@ func decodeTaskPlansResponse(raw json.RawMessage) ([]TaskPlan, error) {
 		}
 		tb := bytes.TrimSpace(b)
 		if len(tb) == 0 || bytes.Equal(tb, []byte("null")) {
-			return []TaskPlan{}, nil
+			return []TaskPlan{}, 0, nil
 		}
 		if tb[0] != '[' {
-			return nil, &APIError{Kind: ErrKindDecodeSchema}
+			return nil, 0, &APIError{Kind: ErrKindDecodeSchema}
 		}
-		var list []TaskPlan
-		if err := json.Unmarshal(tb, &list); err != nil {
-			return nil, &APIError{Kind: ErrKindDecodeSchema}
-		}
-		return list, nil
+		return decodeTaskPlanSlice(tb)
 	}
 	if b, ok := obj["plan"]; ok {
 		tb := bytes.TrimSpace(b)
 		if len(tb) == 0 || bytes.Equal(tb, []byte("null")) {
-			return []TaskPlan{}, nil
+			return []TaskPlan{}, 0, nil
 		}
 		if tb[0] != '{' {
-			return nil, &APIError{Kind: ErrKindDecodeSchema}
+			return nil, 0, &APIError{Kind: ErrKindDecodeSchema}
 		}
 		var pl TaskPlan
 		if err := json.Unmarshal(tb, &pl); err != nil {
-			return nil, &APIError{Kind: ErrKindDecodeSchema}
+			return nil, 0, &APIError{Kind: ErrKindDecodeSchema}
 		}
 		if pl.ResolvedID() == "" && len(pl.Tasks) == 0 {
-			return nil, &APIError{Kind: ErrKindDecodeSchema}
+			return nil, 0, &APIError{Kind: ErrKindDecodeSchema}
 		}
-		return []TaskPlan{pl}, nil
+		return []TaskPlan{pl}, 0, nil
 	}
-	return nil, &APIError{Kind: ErrKindDecodeSchema}
+	return nil, 0, &APIError{Kind: ErrKindDecodeSchema}
 }
 
 // ListTaskPlans returns task plans bound to a conversation, or all global plans when sessionID is empty.
@@ -1690,9 +1720,12 @@ func (c *Client) ListTaskPlans(ctx context.Context, sessionID string) ([]TaskPla
 	if err != nil {
 		return nil, err
 	}
-	plans, err := decodeTaskPlansResponse(raw)
+	plans, skipped, err := decodeTaskPlansResponse(raw)
 	if err != nil {
 		return nil, &APIError{Kind: ErrKindDecodeSchema, StatusCode: code}
+	}
+	if skipped > 0 {
+		fmt.Fprintf(os.Stderr, "[persona] skipped malformed task-plan item(s) while decoding list (skipped=%d valid=%d)\n", skipped, len(plans))
 	}
 	for i := range plans {
 		if plans[i].ID == "" {
@@ -1734,25 +1767,35 @@ func (c *Client) GetTask(ctx context.Context, taskID string) (*TaskDetail, error
 
 func (c *Client) classifyPlanConflict(ctx context.Context, planID string, wantStart bool, code int) error {
 	if plans, err := c.ListTaskPlans(ctx, ""); err == nil {
+		foundClosed := false
+		foundStarted := false
+		foundPending := false
 		for _, pl := range plans {
 			if pl.ResolvedID() != planID {
 				continue
 			}
-			if wantStart {
-				if pl.IsClosed() {
-					return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrPlanStateConflict}
-				}
-				if pl.HasStartedOrTerminalEvidence() {
-					return nil
-				}
-			} else {
-				if pl.IsClosed() {
-					return nil
-				}
-				if pl.HasStartedOrTerminalEvidence() {
-					return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrPlanStateConflict}
-				}
+			if pl.IsClosed() {
+				foundClosed = true
+			} else if pl.HasStartedOrTerminalEvidence() {
+				foundStarted = true
+			} else if pl.NeedsStartApproval() {
+				foundPending = true
 			}
+		}
+		if foundClosed {
+			if wantStart {
+				return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrPlanStateConflict}
+			}
+			return nil
+		}
+		if foundStarted {
+			if wantStart {
+				return nil
+			}
+			return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrPlanStateConflict}
+		}
+		if foundPending {
+			return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrPlanStillPending}
 		}
 	}
 	return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrPlanAlreadyHandled}

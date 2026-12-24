@@ -440,9 +440,9 @@ func runBridge(args []string) {
 		go func() {
 			_ = cardStream.Run(streamCtx, func(ev map[string]any) {
 				if act, ok := parseCardAction(ev); ok {
-					if err := eng.HandleCardAction(streamCtx, act); err != nil {
+					eng.DispatchCardActionAsync(streamCtx, act, func(err error) {
 						fmt.Fprintf(os.Stderr, "[bridge] card action %s rejected: %v\n", act.Kind, err)
-					}
+					})
 				}
 			})
 		}()
@@ -2004,14 +2004,14 @@ func parseCardAction(ev map[string]any) (bridge.CardAction, bool) {
 					SenderOpenID:  str(ev, "operator_id"),
 					SenderUnionID: str(ev, "operator_union_id"),
 					MessageID:     str(ev, "message_id"),
-					ChatID:       str(ev, "chat_id"),
-					Kind:         kind,
-					TaskID:       str(val, "task_id"),
-					QuestionID:   str(val, "id"),
-					TriageID:     str(val, "triage_id"),
-					TodoID:       str(val, "todo_id"),
-					TodoSource:   str(val, "source"),
-					Label:        str(val, "label"),
+					ChatID:        str(ev, "chat_id"),
+					Kind:          kind,
+					TaskID:        str(val, "task_id"),
+					QuestionID:    str(val, "id"),
+					TriageID:      str(val, "triage_id"),
+					TodoID:        str(val, "todo_id"),
+					TodoSource:    str(val, "source"),
+					Label:         str(val, "label"),
 				}, true
 			}
 		}
@@ -2041,14 +2041,14 @@ func parseCardAction(ev map[string]any) (bridge.CardAction, bool) {
 		SenderOpenID:  str(operator, "open_id"),
 		SenderUnionID: str(operator, "union_id"),
 		MessageID:     str(ctxObj, "open_message_id"),
-		ChatID:       str(ctxObj, "open_chat_id"),
-		Kind:         kind,
-		TaskID:       str(val, "task_id"),
-		QuestionID:   str(val, "id"),
-		TriageID:     str(val, "triage_id"),
-		TodoID:       str(val, "todo_id"),
-		TodoSource:   str(val, "source"),
-		Label:        str(val, "label"),
+		ChatID:        str(ctxObj, "open_chat_id"),
+		Kind:          kind,
+		TaskID:        str(val, "task_id"),
+		QuestionID:    str(val, "id"),
+		TriageID:      str(val, "triage_id"),
+		TodoID:        str(val, "todo_id"),
+		TodoSource:    str(val, "source"),
+		Label:         str(val, "label"),
 	}, true
 }
 
