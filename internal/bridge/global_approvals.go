@@ -4,8 +4,11 @@ package bridge
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -16,9 +19,34 @@ import (
 )
 
 const (
-	globalApprovalsKVKey  = "bridge:global_approvals_v1"
-	permissionGracePeriod = 35 * time.Second
+	globalApprovalsKVKey         = "bridge:global_approvals_v1"
+	permissionGracePeriod        = 35 * time.Second
+	pollErrorLogCooldown         = 10 * time.Minute
+	maxTaskSupervisorInspect     = 8
+	maxPlanFallbackSessions      = 12
+	minNewCandidateRotationSlots = 2
+	taskSupervisorCacheTTL       = 5 * time.Minute
+	recentStoreSessionWindow     = 24 * time.Hour
+	globalApprovalSyncTimeout    = 25 * time.Second
+	recentlyResolvedTTL          = 2 * time.Minute
 )
+
+var (
+	errSupervisorUnavailable      = errors.New("未找到对应督办会话，请在 Persona 客户端确认")
+	errScreenOptionUnmatched      = errors.New("未匹配到终端弹窗选项，请在 Persona 客户端确认")
+	errUnsupportedInteractionKind = errors.New("暂不支持在飞书直接回写该类型交互，请在 Persona 客户端确认")
+)
+
+type cachedTaskSupervisor struct {
+	updatedAt      string
+	discoveryConvs []string
+	cachedAt       time.Time
+}
+
+type roundTaskDetailFetch struct {
+	detail *persona.TaskDetail
+	err    error
+}
 
 // GlobalTaskInspector is an optional PersonaAPI capability implemented by *persona.Client
 // to discover background Persona tasks waiting on owner decisions (phase == "needs_you").
@@ -28,20 +56,23 @@ type GlobalTaskInspector interface {
 }
 
 type globalApprovalRecord struct {
-	Key                 string    `json:"key"`                             // ix:<id> | plan:<id> | taskneed:<id>@<since>
-	Kind                string    `json:"kind"`                            // interaction | plan | task_need
-	QuestionID          string    `json:"question_id,omitempty"`           // card button id (ixID, plan:<id>, taskask:<id>)
-	Title               string    `json:"title"`                           // human-readable card title
-	TaskTitle           string    `json:"task_title,omitempty"`            // reminder summary title
-	ChatID              string    `json:"chat_id"`                         // Lark chat where the card was sent
-	CardMsgID           string    `json:"card_msg_id,omitempty"`           // Lark message_id for in-place PatchCard
-	Options             []string  `json:"options,omitempty"`               // interactive choices (empty when client-only)
-	RequiresClientClick bool      `json:"requires_client_click,omitempty"` // true when grants_execute requires native Persona button
-	TaskID              string    `json:"task_id,omitempty"`               // Persona todo_xxx id
-	SupervisorSessionID string    `json:"supervisor_session_id,omitempty"` // supervisor session id for non-escalation reply
-	SupervisorMachineID string    `json:"supervisor_machine_id,omitempty"` // machine id for SendMessage
-	SentAt              time.Time `json:"sent_at"`
-	LastRemindedAt      time.Time `json:"last_reminded_at,omitempty"`
+	Key                      string    `json:"key"`                                  // ix:<id> | plan:<id> | taskneed:<id>@<since>
+	Kind                     string    `json:"kind"`                                 // interaction | plan | task_need
+	QuestionID               string    `json:"question_id,omitempty"`                // card button id (ixID, plan:<id>, taskask:<id>@<since>)
+	Title                    string    `json:"title"`                                // human-readable card title
+	TaskTitle                string    `json:"task_title,omitempty"`                 // reminder summary title
+	ChatID                   string    `json:"chat_id"`                              // Lark chat where the card was sent
+	CardMsgID                string    `json:"card_msg_id,omitempty"`                // Lark message_id for in-place PatchCard
+	ConversationID           string    `json:"conversation_id,omitempty"`            // Persona conversation/session owning this plan
+	Options                  []string  `json:"options,omitempty"`                    // interactive choices (empty when client-only)
+	RequiresClientClick      bool      `json:"requires_client_click,omitempty"`      // true when grants_execute or unverified target requires Persona client
+	SupervisorTargetVerified bool      `json:"supervisor_target_verified,omitempty"` // true only when explicit supervisor + machine ownership passed verification
+	PendingExternalPatch     bool      `json:"pending_external_patch,omitempty"`     // true after external resolution until PatchCard succeeds
+	TaskID                   string    `json:"task_id,omitempty"`                    // Persona todo_xxx id
+	SupervisorSessionID      string    `json:"supervisor_session_id,omitempty"`      // explicit supervisor session id for non-escalation reply
+	SupervisorMachineID      string    `json:"supervisor_machine_id,omitempty"`      // verified machine id matching SupervisorSessionID
+	SentAt                   time.Time `json:"sent_at"`
+	LastRemindedAt           time.Time `json:"last_reminded_at,omitempty"`
 }
 
 type globalApprovalsState struct {
@@ -149,6 +180,517 @@ func resolveScreenOptionKey(ix persona.Interaction, ans string) (key string, dis
 		}
 	}
 	return "", false, false
+}
+
+func (e *Engine) snapshotGlobalApprovalsState() globalApprovalsState {
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	st := e.loadGlobalApprovalsState()
+	cp := globalApprovalsState{Items: make(map[string]globalApprovalRecord, len(st.Items))}
+	for k, v := range st.Items {
+		v.Options = append([]string(nil), v.Options...)
+		cp.Items[k] = v
+	}
+	return cp
+}
+
+func (e *Engine) isGlobalApprovalTracked(key string) bool {
+	if strings.TrimSpace(key) == "" {
+		return false
+	}
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	st := e.loadGlobalApprovalsState()
+	if _, exists := st.Items[key]; exists {
+		return true
+	}
+	for _, rec := range st.Items {
+		if rec.QuestionID == key {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) pruneRecentlyResolvedLocked(now time.Time) {
+	if len(e.recentlyResolved) == 0 {
+		return
+	}
+	for k, ts := range e.recentlyResolved {
+		if now.Sub(ts) >= recentlyResolvedTTL {
+			delete(e.recentlyResolved, k)
+		}
+	}
+}
+
+func (e *Engine) isRecentlyResolvedLocked(key string, now time.Time) bool {
+	k := strings.TrimSpace(key)
+	if k == "" || len(e.recentlyResolved) == 0 {
+		return false
+	}
+	ts, ok := e.recentlyResolved[k]
+	return ok && now.Sub(ts) < recentlyResolvedTTL
+}
+
+// markRecentlyResolved records round-qualified/unique approval keys (NEVER bare taskask:<id>)
+// so slow background snapshots cannot resurrect recently completed cards and late callbacks cannot double-patch.
+func (e *Engine) markRecentlyResolved(now time.Time, keys ...string) {
+	if now.IsZero() {
+		now = e.now()
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.recentlyResolved == nil {
+		e.recentlyResolved = map[string]time.Time{}
+	}
+	e.pruneRecentlyResolvedLocked(now)
+	for _, raw := range keys {
+		k := strings.TrimSpace(raw)
+		if k == "" {
+			continue
+		}
+		// Guard against ever storing bare taskask:<id> without round suffix so consecutive rounds are never swallowed.
+		if strings.HasPrefix(k, "taskask:") && !strings.Contains(k, "@") {
+			continue
+		}
+		e.recentlyResolved[k] = now
+	}
+}
+
+func (e *Engine) isRecentlyResolved(qid string, now time.Time) bool {
+	k := strings.TrimSpace(qid)
+	if k == "" {
+		return false
+	}
+	if now.IsZero() {
+		now = e.now()
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.pruneRecentlyResolvedLocked(now)
+	if e.isRecentlyResolvedLocked(k, now) {
+		return true
+	}
+	if !strings.HasPrefix(k, "ix:") && !strings.HasPrefix(k, "plan:") && !strings.HasPrefix(k, "taskask:") && !strings.HasPrefix(k, "taskneed:") {
+		if e.isRecentlyResolvedLocked("ix:"+k, now) {
+			return true
+		}
+	}
+	return false
+}
+
+// tryClaimApprovalSend atomically verifies that neither globalApprovalsState, pendingQ,
+// claimingQIDs, resolvingQIDs, nor recentlyResolved already own/resolved this approval item,
+// and claims claimKey in-flight. Lock order strictly follows globalApprovalsMu -> mu.
+func (e *Engine) tryClaimApprovalSend(claimKey, pendingQKey, globalStateKey string) bool {
+	if strings.TrimSpace(claimKey) == "" {
+		return false
+	}
+	now := e.now()
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	st := e.loadGlobalApprovalsState()
+	if globalStateKey != "" {
+		if _, exists := st.Items[globalStateKey]; exists {
+			return false
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.pruneRecentlyResolvedLocked(now)
+	if e.claimingQIDs == nil {
+		e.claimingQIDs = map[string]bool{}
+	}
+	if e.claimingQIDs[claimKey] {
+		return false
+	}
+	if e.isRecentlyResolvedLocked(claimKey, now) ||
+		(pendingQKey != "" && e.isRecentlyResolvedLocked(pendingQKey, now)) ||
+		(globalStateKey != "" && e.isRecentlyResolvedLocked(globalStateKey, now)) {
+		return false
+	}
+	if pendingQKey != "" {
+		if _, exists := e.pendingQ[pendingQKey]; exists {
+			return false
+		}
+		if e.resolvingQIDs[pendingQKey] {
+			return false
+		}
+	}
+	if globalStateKey != "" && e.resolvingQIDs[globalStateKey] {
+		return false
+	}
+	e.claimingQIDs[claimKey] = true
+	return true
+}
+
+func (e *Engine) releaseApprovalClaim(claimKey string) {
+	if strings.TrimSpace(claimKey) == "" {
+		return
+	}
+	e.mu.Lock()
+	delete(e.claimingQIDs, claimKey)
+	e.mu.Unlock()
+}
+
+func (e *Engine) commitGlobalApprovalSent(claimKey string, rec globalApprovalRecord) {
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	st := e.loadGlobalApprovalsState()
+	st.Items[rec.Key] = rec
+	e.saveGlobalApprovalsState(st)
+	e.mu.Lock()
+	delete(e.claimingQIDs, claimKey)
+	e.mu.Unlock()
+}
+
+func (e *Engine) backfillTrackedPlanConversation(key, convID string) {
+	if strings.TrimSpace(key) == "" || strings.TrimSpace(convID) == "" {
+		return
+	}
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	st := e.loadGlobalApprovalsState()
+	existing, ok := st.Items[key]
+	if !ok || existing.PendingExternalPatch || strings.TrimSpace(existing.ConversationID) != "" {
+		return
+	}
+	existing.ConversationID = strings.TrimSpace(convID)
+	st.Items[key] = existing
+	e.saveGlobalApprovalsState(st)
+}
+
+func (e *Engine) clearResolvingQID(qid string) {
+	if strings.TrimSpace(qid) == "" {
+		return
+	}
+	e.mu.Lock()
+	delete(e.resolvingQIDs, qid)
+	e.mu.Unlock()
+}
+
+// isKnownGroupChat reports whether chatID is a configured group chat or read-only team feed chat.
+func (e *Engine) isKnownGroupChat(chatID string) bool {
+	cid := strings.TrimSpace(chatID)
+	if cid == "" || e.cfg == nil {
+		return false
+	}
+	if e.cfg.IsTeamFeedChat(cid) {
+		return true
+	}
+	for _, gid := range e.cfg.AllowedGroupIDs {
+		if strings.TrimSpace(gid) == cid {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveGlobalApprovalTargetChat returns ONLY the verified owner private P2P chat ID
+// (auto-learned commandP2PChatIDKey from p2p messages, or configured OwnerChatID).
+// It NEVER borrows chat IDs from activeTasks so group tasks can never leak private background approvals.
+func (e *Engine) resolveGlobalApprovalTargetChat() string {
+	if e.store != nil {
+		if cached := strings.TrimSpace(e.store.GetKV(commandP2PChatIDKey)); strings.HasPrefix(cached, "oc_") && !e.isKnownGroupChat(cached) {
+			return cached
+		}
+	}
+	if e.cfg != nil {
+		if owner := strings.TrimSpace(e.cfg.OwnerChatID); owner != "" && !e.isKnownGroupChat(owner) {
+			return owner
+		}
+	}
+	return ""
+}
+
+// safeAuditRef hashes an arbitrary upstream identifier into a fixed 12-hex-char token
+// so audit records stay correlatable without ever writing raw upstream IDs or free text.
+func safeAuditRef(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "empty"
+	}
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:6])
+}
+
+func approvalRefKind(qid string) string {
+	q := strings.TrimSpace(qid)
+	switch {
+	case strings.HasPrefix(q, "plan:"):
+		return "plan"
+	case strings.HasPrefix(q, "taskask:"):
+		return "taskask"
+	case strings.HasPrefix(q, "taskneed:"):
+		return "taskneed"
+	case strings.HasPrefix(q, "ix:"):
+		return "interaction"
+	case q != "":
+		return "interaction"
+	default:
+		return "other"
+	}
+}
+
+func sanitizePollSource(source string) string {
+	switch strings.TrimSpace(source) {
+	case "ListInteractions", "ListTasks", "GetTask", "ListSessions",
+		"ListTaskPlans(global)", "ListTaskPlans(conversation)", "ListTaskPlans(turn)", "ListTaskPlans(wait)",
+		"StartTaskPlan(turn)", "DismissTaskPlan(turn)", "ResolveInteraction(turn)",
+		"SendApprovalCard", "PatchCard(external)",
+		"syncGlobalPersonaApprovals", "handlePendingPlans", "askOwner":
+		return strings.TrimSpace(source)
+	default:
+		return "unknown"
+	}
+}
+
+func safeInteractionKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "question", "permission", "plan", "screen", "elicitation":
+		return strings.ToLower(strings.TrimSpace(kind))
+	default:
+		return "other"
+	}
+}
+
+func formatSafeApprovalFailureReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, errSupervisorUnavailable) {
+		return errSupervisorUnavailable.Error()
+	}
+	if errors.Is(err, errScreenOptionUnmatched) {
+		return errScreenOptionUnmatched.Error()
+	}
+	if errors.Is(err, errUnsupportedInteractionKind) {
+		return errUnsupportedInteractionKind.Error()
+	}
+	if errors.Is(err, persona.ErrPlanStateConflict) {
+		return "该计划已在 Persona 客户端进入相反终态，请以客户端状态为准"
+	}
+	if errors.Is(err, persona.ErrPlanAlreadyHandled) {
+		return "该计划已在 Persona 客户端处理"
+	}
+	kind, code := persona.ClassifyError(err)
+	switch kind {
+	case persona.ErrKindAuth:
+		return "Persona 鉴权失败，请检查令牌配置"
+	case persona.ErrKindHTTP4xx, persona.ErrKindHTTP5xx:
+		if code > 0 {
+			return fmt.Sprintf("Persona 服务返回错误（HTTP %d）", code)
+		}
+		return fmt.Sprintf("Persona 服务返回错误（%s）", kind)
+	case persona.ErrKindTimeout:
+		return "连接 Persona 超时，请稍后重试"
+	case persona.ErrKindCanceled:
+		return "操作已取消"
+	case persona.ErrKindNetwork:
+		return "连接 Persona 网络异常，请稍后重试"
+	case persona.ErrKindConflict:
+		return "状态已变更，请在 Persona 客户端核对"
+	case persona.ErrKindDecodeSchema:
+		return "Persona 响应结构异常，请在客户端核对"
+	default:
+		return "Persona 写回失败，请稍后重试或在 Persona 客户端确认"
+	}
+}
+
+func (e *Engine) auditGlobalApprovalError(qid string, err error) {
+	if e.store == nil || err == nil {
+		return
+	}
+	kind, code := persona.ClassifyError(err)
+	msg := fmt.Sprintf("飞书回写 Persona 确认项失败（type=%s ref=%s kind=%s）", approvalRefKind(qid), safeAuditRef(qid), kind)
+	if code > 0 {
+		msg = fmt.Sprintf("飞书回写 Persona 确认项失败（type=%s ref=%s kind=%s status=%d）", approvalRefKind(qid), safeAuditRef(qid), kind, code)
+	}
+	_ = e.store.AddAudit("global_approval_error", msg)
+}
+
+func (e *Engine) patchApprovalWritebackFailure(ctx context.Context, patchMsgID, qid, label string, retryOpts []string, err error) {
+	if e.commandBot == nil || strings.TrimSpace(patchMsgID) == "" {
+		return
+	}
+	safeReason := formatSafeApprovalFailureReason(err)
+	errBody := fmt.Sprintf("⚠️ **回写失败，可直接重新点击按钮重试**（或在 Persona 客户端确认）\n\n- **你的选择**：%s\n- **失败原因**：%s", label, safeReason)
+	var errCard map[string]any
+	if len(retryOpts) > 0 && !errors.Is(err, errSupervisorUnavailable) {
+		errCard = cards.ApprovalCard("拍板回写失败 · 请点击重试", "red", qid, errBody, retryOpts)
+	} else {
+		errCard = cards.TaskAlertCard("拍板回写失败 · 请重试或在 Persona 确认", "warn", []string{
+			fmt.Sprintf("**你的选择**：%s", label),
+			fmt.Sprintf("**失败原因**：%s", safeReason),
+		}, "")
+	}
+	_ = e.commandBot.PatchCard(ctx, patchMsgID, errCard)
+}
+
+// finalizeApprovalCardPatch applies the final card state according to the real Persona writeback outcome:
+//   - nil: green confirmed card
+//   - ErrPlanAlreadyHandled: neutral already-handled card (returns nil)
+//   - ErrPlanStateConflict: neutral conflict notice card (returns writeErr; never lies green)
+//   - other error: sanitized audit + red retry card retaining real buttons (returns writeErr)
+func (e *Engine) finalizeApprovalCardPatch(ctx context.Context, patchMsgID, baseTitle, qid, label string, retryOpts []string, writeErr error) error {
+	if baseTitle == "" {
+		baseTitle = "Persona 确认项"
+	}
+	if errors.Is(writeErr, persona.ErrPlanAlreadyHandled) {
+		if e.commandBot != nil && patchMsgID != "" {
+			_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.TaskAlertCard(baseTitle+" · 已在其他端处理", "warn", []string{
+				"该计划已在 Persona 客户端处理，本次操作已自动收口（无需重复操作）。",
+			}, ""))
+		}
+		return nil
+	}
+	if errors.Is(writeErr, persona.ErrPlanStateConflict) {
+		e.auditGlobalApprovalError(qid, writeErr)
+		if e.commandBot != nil && patchMsgID != "" {
+			_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.TaskAlertCard(baseTitle+" · 状态已变更", "warn", []string{
+				"该计划已在 Persona 客户端进入相反终态，本次操作未生效，请以 Persona 客户端为准。",
+			}, ""))
+		}
+		return writeErr
+	}
+	if writeErr != nil {
+		e.auditGlobalApprovalError(qid, writeErr)
+		if e.commandBot != nil && patchMsgID != "" {
+			e.patchApprovalWritebackFailure(ctx, patchMsgID, qid, label, retryOpts, writeErr)
+		}
+		return writeErr
+	}
+	if e.commandBot != nil && patchMsgID != "" && label != "" {
+		cardTitle := baseTitle
+		if !strings.HasSuffix(cardTitle, "已确认") && cardTitle != "已收到拍板结果" {
+			cardTitle += " · 已确认"
+		}
+		_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCard(cardTitle, label))
+	}
+	return nil
+}
+
+// refinePlanConflictError verifies a 404/409 ErrPlanAlreadyHandled against the owning conversation's
+// task-plan list when available, distinguishing idempotent success from contradictory terminal states.
+func (e *Engine) refinePlanConflictError(ctx context.Context, convID, planID string, wantStart bool, err error) error {
+	if !errors.Is(err, persona.ErrPlanAlreadyHandled) || e.persona == nil {
+		return err
+	}
+	cid := strings.TrimSpace(convID)
+	if cid == "" {
+		return err
+	}
+	plans, lErr := e.persona.ListTaskPlans(ctx, cid)
+	if lErr != nil {
+		return err
+	}
+	plans = dedupeAndMergePlans(plans)
+	for _, pl := range plans {
+		if pl.ResolvedID() != planID {
+			continue
+		}
+		if wantStart {
+			if pl.IsClosed() {
+				return &persona.APIError{Kind: persona.ErrKindConflict, Cause: persona.ErrPlanStateConflict}
+			}
+			if pl.HasStartedOrTerminalEvidence() {
+				return nil
+			}
+		} else {
+			if pl.IsClosed() {
+				return nil
+			}
+			if pl.HasStartedOrTerminalEvidence() {
+				return &persona.APIError{Kind: persona.ErrKindConflict, Cause: persona.ErrPlanStateConflict}
+			}
+		}
+	}
+	return err
+}
+
+// recordGlobalPollError logs a strictly sanitized, fixed-cardinality diagnostic entry (no upstream free text)
+// rate-limited per (fixed source, fixed error classification) over pollErrorLogCooldown.
+func (e *Engine) recordGlobalPollError(source string, err error, now time.Time) {
+	if err == nil {
+		return
+	}
+	if now.IsZero() {
+		now = e.now()
+	}
+	safeSource := sanitizePollSource(source)
+	kind, statusCode := persona.ClassifyError(err)
+	if kind == "" {
+		kind = persona.ErrKindUnknown
+	}
+	throttleKey := "poll_err:" + safeSource + ":" + string(kind)
+
+	e.mu.Lock()
+	if e.pollErrLastLogged == nil {
+		e.pollErrLastLogged = map[string]time.Time{}
+	}
+	if last, ok := e.pollErrLastLogged[throttleKey]; ok && now.Sub(last) < pollErrorLogCooldown {
+		e.mu.Unlock()
+		return
+	}
+	e.pollErrLastLogged[throttleKey] = now
+	e.mu.Unlock()
+
+	msg := fmt.Sprintf("Persona 后台审批轮询失败（source=%s kind=%s）", safeSource, kind)
+	if statusCode > 0 {
+		msg = fmt.Sprintf("Persona 后台审批轮询失败（source=%s kind=%s status=%d）", safeSource, kind, statusCode)
+	}
+	if e.store != nil {
+		_ = e.store.AddAudit("global_approval_poll_error", msg)
+	}
+	fmt.Fprintf(os.Stderr, "[bridge] %s\n", msg)
+}
+
+// recordPlanSchemaDiagnostic logs a strictly sanitized schema diagnostic containing ONLY fixed
+// categories, numeric counts, and whitelisted field names (never raw unknown state strings or unknown keys).
+func (e *Engine) recordPlanSchemaDiagnostic(source string, pl persona.TaskPlan, now time.Time) {
+	if now.IsZero() {
+		now = e.now()
+	}
+	safeSource := sanitizePollSource(source)
+	diagKind := "unknown_state"
+	if pl.ResolvedID() == "" {
+		diagKind = "missing_id"
+	} else if pl.ResolvedState() == "" {
+		diagKind = "missing_state"
+	}
+	throttleKey := "plan_schema:" + safeSource + ":" + diagKind
+
+	e.mu.Lock()
+	if e.pollErrLastLogged == nil {
+		e.pollErrLastLogged = map[string]time.Time{}
+	}
+	if last, ok := e.pollErrLastLogged[throttleKey]; ok && now.Sub(last) < pollErrorLogCooldown {
+		e.mu.Unlock()
+		return
+	}
+	e.pollErrLastLogged[throttleKey] = now
+	e.mu.Unlock()
+
+	knownKeys := persona.FilterKnownTaskPlanKeys(pl.KnownKeys)
+	keysStr := strings.Join(knownKeys, ",")
+	if keysStr == "" {
+		keysStr = "none"
+	}
+	msg := fmt.Sprintf("Persona 计划结构诊断（source=%s kind=%s has_id=%v tasks=%d known_keys=[%s] unknown_keys=%d）",
+		safeSource, diagKind, pl.ResolvedID() != "", len(pl.Tasks), keysStr, pl.UnknownKeyCount)
+	if e.store != nil {
+		_ = e.store.AddAudit("global_plan_schema_diag", msg)
+	}
+	fmt.Fprintf(os.Stderr, "[bridge] %s\n", msg)
+}
+
+func isTerminalTaskPhase(phase string) bool {
+	switch strings.ToLower(strings.TrimSpace(phase)) {
+	case "done", "closed", "completed", "cancelled", "canceled", "archived":
+		return true
+	default:
+		return false
+	}
 }
 
 // formatInteractionPrompt renders a Persona interaction into card title, markdown body, question key, and button options.
@@ -336,6 +878,9 @@ func formatTaskPlanPrompt(pl persona.TaskPlan) (title, prompt string) {
 		if strings.TrimSpace(tTitle) == "" {
 			tTitle, _ = t["summary"].(string)
 		}
+		if strings.TrimSpace(tTitle) == "" {
+			tTitle, _ = t["goal"].(string)
+		}
 		tTitle = strings.TrimSpace(tTitle)
 		if tTitle == "" {
 			tTitle = fmt.Sprintf("子任务 #%d", i+1)
@@ -352,49 +897,44 @@ func formatTaskPlanPrompt(pl persona.TaskPlan) (title, prompt string) {
 
 // syncGlobalPersonaApprovals polls Persona Hub globally for pending interactions, pending task plans,
 // and background tasks in phase == "needs_you" across ALL sessions (including detached/supervisor threads
-// whose original Lark turn already finished). It forwards unseen items to Lark immediately, syncs external
-// resolutions done in Persona Desktop/Mobile back to Lark cards, and re-reminds unanswered cards.
+// whose original Lark turn already finished). Network I/O runs strictly outside globalApprovalsMu so
+// concurrent Lark button callbacks are never blocked by slow upstream calls.
 func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) int {
 	if e.persona == nil || e.commandBot == nil {
 		return 0
 	}
-	if !e.globalApprovalsMu.TryLock() {
+	if !e.globalApprovalsSyncMu.TryLock() {
 		return 0
 	}
-	defer e.globalApprovalsMu.Unlock()
+	defer e.globalApprovalsSyncMu.Unlock()
 
-	activeTasks := e.store.ListActiveTasks()
-	targetChat := e.resolveProgressTargetChat(activeTasks)
+	syncCtx, cancel := context.WithTimeout(ctx, globalApprovalSyncTimeout)
+	defer cancel()
+
+	targetChat := e.resolveGlobalApprovalTargetChat()
 	if targetChat == "" {
 		return 0
 	}
 
-	// Collect sessions & question IDs already handled live by an active Lark turn so we never double-send.
+	activeTasks := e.store.ListActiveTasks()
 	activeSessions := map[string]bool{}
 	for _, rec := range activeTasks {
 		if (rec.Status == "running" || rec.Status == "waiting") && strings.TrimSpace(rec.PersonaSessionID) != "" {
 			activeSessions[strings.TrimSpace(rec.PersonaSessionID)] = true
 		}
 	}
-	activePendingQ := map[string]bool{}
-	e.mu.Lock()
-	for qid := range e.pendingQ {
-		activePendingQ[qid] = true
-	}
-	e.mu.Unlock()
 
-	state := e.loadGlobalApprovalsState()
-	dirty := false
+	initialState := e.snapshotGlobalApprovalsState()
 	sent := 0
 
 	// Track which keys are still live per source so we only clear resolved records when that source succeeded.
 	liveIx := map[string]bool{}
 	livePlan := map[string]bool{}
 	liveTaskNeed := map[string]bool{}
-	ixOK, planOK, taskOK := false, false, false
+	ixOK, taskOK := false, false
 
 	// 1. Global pending interactions (ask_user / plan / long-stuck permission).
-	if ixList, err := e.persona.ListInteractions(ctx); err == nil {
+	if ixList, err := e.persona.ListInteractions(syncCtx); err == nil {
 		ixOK = true
 		seenPermIDs := map[string]bool{}
 		for _, ix := range ixList {
@@ -408,10 +948,10 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			key := "ix:" + ix.ID
 			liveIx[key] = true
 
-			if activePendingQ[ix.ID] || (ix.SessionID != "" && activeSessions[ix.SessionID]) {
+			if ix.SessionID != "" && activeSessions[ix.SessionID] {
 				continue
 			}
-			if _, exists := state.Items[key]; exists {
+			if e.isGlobalApprovalTracked(key) {
 				continue
 			}
 			// Internal worker permissions are usually auto-approved by Persona's supervisor within seconds.
@@ -435,6 +975,9 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				}
 			}
 
+			if !e.tryClaimApprovalSend(key, ix.ID, key) {
+				continue
+			}
 			title, prompt, _, opts := formatInteractionPrompt(ix)
 			if strings.TrimSpace(prompt) == "" {
 				prompt = "Persona 后台会话正在等待你的确认，请打开 Persona 客户端查看详情。"
@@ -450,27 +993,29 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			} else {
 				card = cards.ApprovalCard(title, "orange", ix.ID, prompt, opts)
 			}
-			if msgID, sendErr := e.commandBot.SendCard(ctx, targetChat, card); sendErr == nil {
-				taskTitle := strings.TrimSpace(ix.TaskTitle)
-				if taskTitle == "" {
-					taskTitle = title
-				}
-				state.Items[key] = globalApprovalRecord{
-					Key:                 key,
-					Kind:                "interaction",
-					QuestionID:          ix.ID,
-					Title:               title,
-					TaskTitle:           taskTitle,
-					ChatID:              targetChat,
-					CardMsgID:           msgID,
-					Options:             append([]string(nil), opts...),
-					RequiresClientClick: requiresClientClick,
-					SentAt:              now,
-				}
-				dirty = true
-				sent++
-				_ = e.store.AddAudit("global_approval_push", fmt.Sprintf("转发 Persona 后台确认卡到飞书：%s (%s)", redact.Text(title), ix.ID))
+			msgID, sendErr := e.commandBot.SendCard(syncCtx, targetChat, card)
+			if sendErr != nil {
+				e.releaseApprovalClaim(key)
+				continue
 			}
+			taskTitle := strings.TrimSpace(ix.TaskTitle)
+			if taskTitle == "" {
+				taskTitle = title
+			}
+			e.commitGlobalApprovalSent(key, globalApprovalRecord{
+				Key:                 key,
+				Kind:                "interaction",
+				QuestionID:          ix.ID,
+				Title:               title,
+				TaskTitle:           taskTitle,
+				ChatID:              targetChat,
+				CardMsgID:           msgID,
+				Options:             append([]string(nil), opts...),
+				RequiresClientClick: requiresClientClick,
+				SentAt:              now,
+			})
+			sent++
+			_ = e.store.AddAudit("global_approval_push", fmt.Sprintf("转发 Persona 后台确认卡到飞书（kind=%s ref=%s）", safeInteractionKind(ix.Kind), safeAuditRef(ix.ID)))
 		}
 		// Prune stale entries from permFirstSeen so the map stays bounded.
 		e.mu.Lock()
@@ -480,98 +1025,142 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			}
 		}
 		e.mu.Unlock()
+	} else {
+		e.recordGlobalPollError("ListInteractions", err, now)
 	}
 
-	// 2. Global pending task plans (e.g. "Start" approval cards emitted by background supervisor sessions).
-	if plans, err := e.persona.ListTaskPlans(ctx, ""); err == nil {
-		planOK = true
-		for _, pl := range plans {
-			if strings.TrimSpace(pl.ID) == "" || pl.State != "pending" {
-				continue
-			}
-			qid := "plan:" + pl.ID
-			key := qid
-			livePlan[key] = true
-
-			if activePendingQ[qid] {
-				continue
-			}
-			if convID := pl.ResolvedConversationID(); convID != "" && activeSessions[convID] {
-				continue
-			}
-			if _, exists := state.Items[key]; exists {
-				continue
-			}
-
-			title, prompt := formatTaskPlanPrompt(pl)
-			opts := []string{"确认启动（推荐）", "暂不启动"}
-			card := cards.ApprovalCard(title, "turquoise", qid, prompt, opts)
-			if msgID, sendErr := e.commandBot.SendCard(ctx, targetChat, card); sendErr == nil {
-				state.Items[key] = globalApprovalRecord{
-					Key:        key,
-					Kind:       "plan",
-					QuestionID: qid,
-					Title:      title,
-					TaskTitle:  title,
-					ChatID:     targetChat,
-					CardMsgID:  msgID,
-					Options:    opts,
-					SentAt:     now,
-				}
-				dirty = true
-				sent++
-				_ = e.store.AddAudit("global_plan_push", fmt.Sprintf("转发 Persona 待启动计划卡到飞书：%s (%s)", redact.Text(title), pl.ID))
-			}
+	// Fetch tasks once so both task-plan fallback (discovering candidate sessions) and needs_you forwarding share it.
+	inspector, hasInspector := e.persona.(GlobalTaskInspector)
+	var allTasks []persona.TaskSummary
+	if hasInspector {
+		if tasks, err := inspector.ListTasks(syncCtx); err == nil {
+			taskOK = true
+			allTasks = tasks
+		} else {
+			e.recordGlobalPollError("ListTasks", err, now)
 		}
+	}
+
+	// Shared per-round TaskDetail cache (caches BOTH success and failure outcomes by taskID).
+	fetchedTaskDetails := map[string]roundTaskDetailFetch{}
+
+	// 2. Global + per-conversation fallback pending task plans.
+	planRes, cachedSessions, hasCachedSessions := e.collectGlobalTaskPlans(
+		syncCtx, now, initialState, activeSessions, allTasks, taskOK, inspector, hasInspector, fetchedTaskDetails,
+	)
+	for _, pl := range planRes.plans {
+		planID := pl.ResolvedID()
+		if pl.HasUnrecognizedState() {
+			e.recordPlanSchemaDiagnostic("syncGlobalPersonaApprovals", pl, now)
+			// Keep already-tracked plan cards alive so unrecognized future hub states never falsely clear them.
+			if planID != "" {
+				livePlan["plan:"+planID] = true
+			}
+			continue
+		}
+		if planID == "" || !pl.NeedsStartApproval() {
+			continue
+		}
+		qid := "plan:" + planID
+		key := qid
+		livePlan[key] = true
+
+		convID := pl.ResolvedConversationID()
+		if convID != "" && activeSessions[convID] {
+			continue
+		}
+		if e.isGlobalApprovalTracked(key) {
+			if convID != "" {
+				e.backfillTrackedPlanConversation(key, convID)
+			}
+			continue
+		}
+		if !e.tryClaimApprovalSend(qid, qid, key) {
+			continue
+		}
+
+		title, prompt := formatTaskPlanPrompt(pl)
+		opts := []string{"确认启动（推荐）", "暂不启动"}
+		card := cards.ApprovalCard(title, "turquoise", qid, prompt, opts)
+		msgID, sendErr := e.commandBot.SendCard(syncCtx, targetChat, card)
+		if sendErr != nil {
+			e.releaseApprovalClaim(qid)
+			continue
+		}
+		e.commitGlobalApprovalSent(qid, globalApprovalRecord{
+			Key:            key,
+			Kind:           "plan",
+			QuestionID:     qid,
+			Title:          title,
+			TaskTitle:      title,
+			ChatID:         targetChat,
+			CardMsgID:      msgID,
+			ConversationID: convID,
+			Options:        opts,
+			SentAt:         now,
+		})
+		sent++
+		_ = e.store.AddAudit("global_plan_push", fmt.Sprintf("转发 Persona 待启动计划卡到飞书（ref=%s tasks=%d）", safeAuditRef(planID), len(pl.Tasks)))
 	}
 
 	// 3. Global background tasks waiting on owner decision (phase == "needs_you").
-	if inspector, ok := e.persona.(GlobalTaskInspector); ok {
-		if tasks, err := inspector.ListTasks(ctx); err == nil {
-			taskOK = true
-			for _, t := range tasks {
-				if strings.TrimSpace(t.ID) == "" || strings.ToLower(strings.TrimSpace(t.Phase)) != "needs_you" {
-					continue
-				}
-				since := ""
-				if t.Needs != nil {
-					since = strings.TrimSpace(t.Needs.Since)
-				}
-				if since == "" {
-					since = strings.TrimSpace(t.UpdatedAt)
-				}
-				key := "taskneed:" + t.ID + "@" + since
-				liveTaskNeed[key] = true
-
-				if _, exists := state.Items[key]; exists {
-					continue
-				}
-
-				rec, card := e.buildTaskNeedCard(ctx, inspector, t, targetChat, key, now)
-				if msgID, sendErr := e.commandBot.SendCard(ctx, targetChat, card); sendErr == nil {
-					rec.CardMsgID = msgID
-					state.Items[key] = rec
-					dirty = true
-					sent++
-					_ = e.store.AddAudit("global_task_need_push", fmt.Sprintf("转发 Persona 后台待拍板任务到飞书：%s (%s)", redact.Text(t.Title), t.ID))
-				}
+	if hasInspector && taskOK {
+		for _, t := range allTasks {
+			if strings.TrimSpace(t.ID) == "" || strings.ToLower(strings.TrimSpace(t.Phase)) != "needs_you" {
+				continue
 			}
+			since := ""
+			if t.Needs != nil {
+				since = strings.TrimSpace(t.Needs.Since)
+			}
+			if since == "" {
+				since = strings.TrimSpace(t.UpdatedAt)
+			}
+			key := "taskneed:" + t.ID + "@" + since
+			liveTaskNeed[key] = true
+
+			if e.isGlobalApprovalTracked(key) {
+				continue
+			}
+			if !e.tryClaimApprovalSend(key, "", key) {
+				continue
+			}
+
+			rec, card := e.buildTaskNeedCard(syncCtx, inspector, t, targetChat, key, since, now, fetchedTaskDetails, &cachedSessions, &hasCachedSessions)
+			msgID, sendErr := e.commandBot.SendCard(syncCtx, targetChat, card)
+			if sendErr != nil {
+				e.releaseApprovalClaim(key)
+				continue
+			}
+			rec.CardMsgID = msgID
+			e.commitGlobalApprovalSent(key, rec)
+			sent++
+			_ = e.store.AddAudit("global_task_need_push", fmt.Sprintf("转发 Persona 后台待拍板任务到飞书（ref=%s client_click=%v）", safeAuditRef(t.ID), rec.RequiresClientClick))
 		}
 	}
 
-	// 4. Sync external resolutions (owner already clicked in Persona Desktop/Mobile) & re-remind unanswered cards.
+	// 4. Sync external resolutions (with durable pending-patch retry) & re-remind unanswered cards.
+	// Re-snapshot latest state under lock so we never clobber concurrent HandleCardAction mutations.
 	ncfg := e.cfg.EffectiveNotifications()
 	remindDur := time.Duration(ncfg.ApprovalRemindMin) * time.Minute
 	const remindCooldown = 30 * time.Minute
 
-	keys := make([]string, 0, len(state.Items))
-	for k := range state.Items {
+	latestSnap := e.snapshotGlobalApprovalsState()
+	keys := make([]string, 0, len(latestSnap.Items))
+	for k := range latestSnap.Items {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 
 	for _, k := range keys {
-		rec := state.Items[k]
+		rec := latestSnap.Items[k]
+
+		// Pending external-resolution patch retry: skip liveness/reminders, retry PatchCard until it succeeds.
+		if rec.PendingExternalPatch {
+			e.retryExternalResolutionPatch(syncCtx, k, rec, now)
+			continue
+		}
+
 		stillLive := true
 		switch rec.Kind {
 		case "interaction":
@@ -579,7 +1168,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				stillLive = false
 			}
 		case "plan":
-			if planOK && !livePlan[k] {
+			if canClearTrackedPlan(rec, planRes) && !livePlan[k] {
 				stillLive = false
 			}
 		case "task_need":
@@ -589,67 +1178,699 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 		}
 
 		if !stillLive {
-			// Skip patching if a Lark button callback is currently resolving this exact card in-flight.
-			e.mu.Lock()
-			inFlightResolve := e.resolvingQIDs[rec.QuestionID] || e.resolvingQIDs[k]
-			e.mu.Unlock()
-			if inFlightResolve {
-				continue
+			// Atomically mark PendingExternalPatch=true (or delete immediately if no CardMsgID) BEFORE PatchCard
+			// so a timeout/transient PatchCard error is durably retried and buttons can never re-write to Persona.
+			var toPatchMsgID, toPatchTitle string
+			shouldPatch := false
+
+			e.globalApprovalsMu.Lock()
+			st := e.loadGlobalApprovalsState()
+			curRec, stillPresent := st.Items[k]
+			if stillPresent {
+				e.mu.Lock()
+				inFlightResolve := e.resolvingQIDs[curRec.QuestionID] || e.resolvingQIDs[k]
+				if !inFlightResolve {
+					if e.recentlyResolved == nil {
+						e.recentlyResolved = map[string]time.Time{}
+					}
+					e.pruneRecentlyResolvedLocked(now)
+					e.recentlyResolved[k] = now
+					if curRec.QuestionID != "" && (!strings.HasPrefix(curRec.QuestionID, "taskask:") || strings.Contains(curRec.QuestionID, "@")) {
+						e.recentlyResolved[curRec.QuestionID] = now
+					}
+				}
+				e.mu.Unlock()
+				if !inFlightResolve {
+					if curRec.CardMsgID == "" {
+						delete(st.Items, k)
+						e.saveGlobalApprovalsState(st)
+					} else {
+						curRec.PendingExternalPatch = true
+						st.Items[k] = curRec
+						e.saveGlobalApprovalsState(st)
+						toPatchMsgID = curRec.CardMsgID
+						toPatchTitle = curRec.Title
+						shouldPatch = true
+					}
+				}
 			}
-			if rec.CardMsgID != "" {
-				_ = e.commandBot.PatchCard(ctx, rec.CardMsgID, cards.AnsweredCard(rec.Title+" · 已处理", "已在 Persona 客户端完成确认"))
+			e.globalApprovalsMu.Unlock()
+
+			if shouldPatch && toPatchMsgID != "" {
+				if err := e.commandBot.PatchCard(syncCtx, toPatchMsgID, cards.AnsweredCard(toPatchTitle+" · 已处理", "已在 Persona 客户端完成确认")); err == nil {
+					e.deleteTrackedApprovalRecord(k)
+				} else {
+					e.recordGlobalPollError("PatchCard(external)", err, now)
+				}
 			}
-			delete(state.Items, k)
-			dirty = true
 			continue
 		}
 
 		if remindDur > 0 && !rec.SentAt.IsZero() {
 			waited := now.Sub(rec.SentAt)
 			if waited >= remindDur && (rec.LastRemindedAt.IsZero() || now.Sub(rec.LastRemindedAt) >= remindCooldown) {
-				rec.LastRemindedAt = now
-				state.Items[k] = rec
-				dirty = true
-				chat := strings.TrimSpace(rec.ChatID)
-				if chat == "" {
-					chat = targetChat
+				// Re-verify record still exists & isn't resolving/pending-patch before persisting LastRemindedAt.
+				// Always migrate ChatID to the verified private P2P targetChat (never reuse legacy group ChatID).
+				var remindRec globalApprovalRecord
+				shouldRemind := false
+				e.globalApprovalsMu.Lock()
+				st := e.loadGlobalApprovalsState()
+				if curRec, ok := st.Items[k]; ok && !curRec.PendingExternalPatch {
+					e.mu.Lock()
+					inFlightResolve := e.resolvingQIDs[curRec.QuestionID] || e.resolvingQIDs[k]
+					e.mu.Unlock()
+					if !inFlightResolve && (curRec.LastRemindedAt.IsZero() || now.Sub(curRec.LastRemindedAt) >= remindCooldown) {
+						curRec.LastRemindedAt = now
+						curRec.ChatID = targetChat
+						st.Items[k] = curRec
+						e.saveGlobalApprovalsState(st)
+						remindRec = curRec
+						shouldRemind = true
+					}
 				}
-				if rec.RequiresClientClick || len(rec.Options) == 0 {
+				e.globalApprovalsMu.Unlock()
+
+				if !shouldRemind {
+					continue
+				}
+				// Strictly route all global approval reminders to verified owner P2P targetChat.
+				// Hash key in idempotency token so outbox_sent audits never record raw upstream IDs.
+				chat := targetChat
+				remindIdemKey := fmt.Sprintf("remind:global-approval:%s:%d", safeAuditRef(k), now.Unix()/1800)
+				if remindRec.RequiresClientClick || len(remindRec.Options) == 0 {
 					lines := []string{
-						fmt.Sprintf("**任务**：%s", rec.TaskTitle),
+						fmt.Sprintf("**任务**：%s", remindRec.TaskTitle),
 						fmt.Sprintf("**等待时长**：已等你拍板 **%s**。", fmtDurSimple(waited)),
 						"该项涉及权限解锁，请打开 **Persona 客户端** 在对应待办卡片上直接点选确认按钮。",
 					}
-					card := cards.TaskAlertCard("待拍板催办 · "+rec.Title, "warn", lines, "")
-					e.sendCardDurable(ctx, chat, fmt.Sprintf("remind:global-approval:%s:%d", k, now.Unix()/1800), card)
+					card := cards.TaskAlertCard("待拍板催办 · "+remindRec.Title, "warn", lines, "")
+					e.sendCardDurable(syncCtx, chat, remindIdemKey, card)
 				} else {
-					card := cards.ApprovalReminderCard(rec.Title, rec.QuestionID, rec.TaskTitle, waited, rec.Options)
-					e.sendCardDurable(ctx, chat, fmt.Sprintf("remind:global-approval:%s:%d", k, now.Unix()/1800), card)
+					card := cards.ApprovalReminderCard(remindRec.Title, remindRec.QuestionID, remindRec.TaskTitle, waited, remindRec.Options)
+					e.sendCardDurable(syncCtx, chat, remindIdemKey, card)
 				}
 				sent++
 			}
 		}
 	}
 
-	if dirty {
-		e.saveGlobalApprovalsState(state)
-	}
 	return sent
 }
 
-func (e *Engine) buildTaskNeedCard(ctx context.Context, inspector GlobalTaskInspector, t persona.TaskSummary, targetChat, key string, now time.Time) (globalApprovalRecord, map[string]any) {
+func (e *Engine) deleteTrackedApprovalRecord(key string) {
+	if strings.TrimSpace(key) == "" {
+		return
+	}
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	st := e.loadGlobalApprovalsState()
+	if _, ok := st.Items[key]; ok {
+		delete(st.Items, key)
+		e.saveGlobalApprovalsState(st)
+	}
+}
+
+func (e *Engine) retryExternalResolutionPatch(ctx context.Context, key string, rec globalApprovalRecord, now time.Time) {
+	if rec.CardMsgID == "" {
+		e.deleteTrackedApprovalRecord(key)
+		return
+	}
+	if err := e.commandBot.PatchCard(ctx, rec.CardMsgID, cards.AnsweredCard(rec.Title+" · 已处理", "已在 Persona 客户端完成确认")); err == nil {
+		e.deleteTrackedApprovalRecord(key)
+	} else {
+		e.recordGlobalPollError("PatchCard(external)", err, now)
+	}
+}
+
+type planPollResult struct {
+	plans            []persona.TaskPlan
+	globalOK         bool
+	globalMultiConv  bool
+	fallbackRan      bool
+	fallbackComplete bool
+	queriedConvOK    map[string]bool
+	queriedConvErr   map[string]bool
+}
+
+func canClearTrackedPlan(rec globalApprovalRecord, res planPollResult) bool {
+	convID := strings.TrimSpace(rec.ConversationID)
+	if convID != "" {
+		if res.queriedConvErr[convID] {
+			return false
+		}
+		if res.queriedConvOK[convID] {
+			return true
+		}
+		if res.globalOK && res.globalMultiConv {
+			return true
+		}
+		return false
+	}
+	// Legacy/unowned tracked plan without ConversationID:
+	// Never clear when global query failed, or when fallback queried 0 background conversations / skipped active sessions.
+	if !res.globalOK {
+		return false
+	}
+	if res.globalMultiConv {
+		return true
+	}
+	return res.fallbackRan && res.fallbackComplete
+}
+
+func planLifecycleRank(p persona.TaskPlan) int {
+	switch {
+	case p.IsClosed():
+		return 5
+	case p.IsCompleted():
+		return 4
+	case p.HasStartedOrTerminalEvidence():
+		return 3
+	case p.HasExplicitNoStart():
+		return 2
+	case p.NeedsStartApproval():
+		return 1
+	default:
+		return 0
+	}
+}
+
+func comparePlanTimestamp(a, b string) int {
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return 0
+	}
+	parse := func(s string) (time.Time, bool) {
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return t, true
+		}
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			return t, true
+		}
+		return time.Time{}, false
+	}
+	ta, oka := parse(a)
+	tb, okb := parse(b)
+	if oka && okb {
+		if ta.After(tb) {
+			return 1
+		}
+		if ta.Before(tb) {
+			return -1
+		}
+		return 0
+	}
+	if a > b {
+		return 1
+	}
+	if a < b {
+		return -1
+	}
+	return 0
+}
+
+// mergeTaskPlan merges two snapshots of the same plan.ID (e.g., global list vs fresher scoped conversation query),
+// prioritizing terminal/started lifecycle state, explicit needs_start=false over stale pending, newer timestamps,
+// and scoped freshness while backfilling missing metadata.
+func mergeTaskPlan(prev, next persona.TaskPlan, nextIsScoped bool) persona.TaskPlan {
+	prevRank := planLifecycleRank(prev)
+	nextRank := planLifecycleRank(next)
+
+	chooseNext := false
+	switch {
+	case prevRank >= 3 || nextRank >= 3:
+		// Monotonic terminal/started states always beat non-terminal states regardless of timestamp.
+		if nextRank > prevRank {
+			chooseNext = true
+		} else if prevRank > nextRank {
+			chooseNext = false
+		} else if cmp := comparePlanTimestamp(next.UpdatedAt, prev.UpdatedAt); cmp != 0 {
+			chooseNext = cmp > 0
+		} else {
+			chooseNext = nextIsScoped || len(next.Tasks) > len(prev.Tasks)
+		}
+	case prevRank != nextRank:
+		// Between explicit no-start (2), pending (1), and unknown (0): honor strictly newer timestamp if both present,
+		// otherwise prefer the higher rank (e.g., explicit needs_start=false beats stale pending).
+		if cmp := comparePlanTimestamp(next.UpdatedAt, prev.UpdatedAt); cmp != 0 && prevRank > 0 && nextRank > 0 {
+			chooseNext = cmp > 0
+		} else {
+			chooseNext = nextRank > prevRank
+		}
+	default:
+		if cmp := comparePlanTimestamp(next.UpdatedAt, prev.UpdatedAt); cmp > 0 {
+			chooseNext = true
+		} else if cmp < 0 {
+			chooseNext = false
+		} else if nextIsScoped {
+			chooseNext = true
+		} else if len(next.Tasks) > len(prev.Tasks) {
+			chooseNext = true
+		}
+	}
+
+	winner, fallback := prev, next
+	if chooseNext {
+		winner, fallback = next, prev
+	}
+
+	if strings.TrimSpace(winner.ID) == "" {
+		winner.ID = fallback.ResolvedID()
+	}
+	if strings.TrimSpace(winner.PlanID) == "" {
+		winner.PlanID = fallback.PlanID
+	}
+	if strings.TrimSpace(winner.Title) == "" {
+		winner.Title = fallback.Title
+	}
+	if winner.ResolvedConversationID() == "" {
+		winner.ConversationID = fallback.ResolvedConversationID()
+	}
+	if strings.TrimSpace(winner.UpdatedAt) == "" {
+		winner.UpdatedAt = fallback.UpdatedAt
+	}
+	if len(winner.Tasks) == 0 && len(fallback.Tasks) > 0 {
+		winner.Tasks = fallback.Tasks
+	}
+	// Monotonically preserve closed/completed/started timestamps and nested evidence if present on fallback.
+	if strings.TrimSpace(winner.DismissedAt) == "" {
+		winner.DismissedAt = fallback.DismissedAt
+	}
+	if strings.TrimSpace(winner.WithdrawnAt) == "" {
+		winner.WithdrawnAt = fallback.WithdrawnAt
+	}
+	if strings.TrimSpace(winner.CancelledAt) == "" {
+		winner.CancelledAt = fallback.CancelledAt
+	}
+	if strings.TrimSpace(winner.RejectedAt) == "" {
+		winner.RejectedAt = fallback.RejectedAt
+	}
+	if strings.TrimSpace(winner.ExpiredAt) == "" {
+		winner.ExpiredAt = fallback.ExpiredAt
+	}
+	if strings.TrimSpace(winner.CompletedAt) == "" {
+		winner.CompletedAt = fallback.CompletedAt
+	}
+	if strings.TrimSpace(winner.StartedAt) == "" {
+		winner.StartedAt = fallback.StartedAt
+	}
+	if fallback.NestedHasStarted {
+		winner.NestedHasStarted = true
+	}
+	if fallback.HasStartedOrTerminalEvidence() {
+		winner.ExtraStates = append(append([]string(nil), winner.ExtraStates...), fallback.ExtraStates...)
+		for _, st := range []string{fallback.State, fallback.Status, fallback.Phase} {
+			if s := strings.TrimSpace(st); s != "" {
+				winner.ExtraStates = append(winner.ExtraStates, s)
+			}
+		}
+	}
+	winner.KnownKeys = persona.FilterKnownTaskPlanKeys(append(winner.KnownKeys, fallback.KnownKeys...))
+	if fallback.UnknownKeyCount > winner.UnknownKeyCount {
+		winner.UnknownKeyCount = fallback.UnknownKeyCount
+	}
+	return winner
+}
+
+// dedupeAndMergePlans merges duplicate plan IDs inside a single ListTaskPlans slice before processing or counting.
+func dedupeAndMergePlans(plans []persona.TaskPlan) []persona.TaskPlan {
+	if len(plans) <= 1 {
+		return plans
+	}
+	out := make([]persona.TaskPlan, 0, len(plans))
+	indexByID := make(map[string]int, len(plans))
+	for _, pl := range plans {
+		pid := pl.ResolvedID()
+		if pid == "" {
+			out = append(out, pl)
+			continue
+		}
+		if idx, exists := indexByID[pid]; exists {
+			out[idx] = mergeTaskPlan(out[idx], pl, true)
+			continue
+		}
+		indexByID[pid] = len(out)
+		out = append(out, pl)
+	}
+	return out
+}
+
+// collectGlobalTaskPlans polls Persona task plans globally and falls back to bounded per-conversation
+// polling (tracked plans, open-task discovery candidates, recent assistant sessions, recent Lark sessions)
+// when the bare /api/v1/task-plans endpoint errors, returns empty, or only covers one conversation.
+func (e *Engine) collectGlobalTaskPlans(
+	ctx context.Context,
+	now time.Time,
+	state globalApprovalsState,
+	activeSessions map[string]bool,
+	allTasks []persona.TaskSummary,
+	taskOK bool,
+	inspector GlobalTaskInspector,
+	hasInspector bool,
+	fetchedTaskDetails map[string]roundTaskDetailFetch,
+) (planPollResult, []persona.SessionSummary, bool) {
+	res := planPollResult{
+		queriedConvOK:  map[string]bool{},
+		queriedConvErr: map[string]bool{},
+	}
+	planIndexByID := map[string]int{}
+	seenGlobalConvs := map[string]bool{}
+
+	upsertPlan := func(pl persona.TaskPlan, fromConv bool) {
+		pid := pl.ResolvedID()
+		if pid == "" {
+			res.plans = append(res.plans, pl)
+			return
+		}
+		if idx, exists := planIndexByID[pid]; exists {
+			res.plans[idx] = mergeTaskPlan(res.plans[idx], pl, fromConv)
+			return
+		}
+		planIndexByID[pid] = len(res.plans)
+		res.plans = append(res.plans, pl)
+	}
+
+	globalPlans, globalErr := e.persona.ListTaskPlans(ctx, "")
+	if globalErr != nil {
+		e.recordGlobalPollError("ListTaskPlans(global)", globalErr, now)
+	} else {
+		res.globalOK = true
+		for _, pl := range globalPlans {
+			if cid := pl.ResolvedConversationID(); cid != "" {
+				seenGlobalConvs[cid] = true
+			}
+			upsertPlan(pl, false)
+		}
+		if len(seenGlobalConvs) >= 2 {
+			res.globalMultiConv = true
+		}
+	}
+
+	if res.globalOK && res.globalMultiConv {
+		return res, nil, false
+	}
+
+	// Build Priority 1 (active tracked plan conversations, excluding already-resolved pending-patch rows)
+	// and deduplicated rotation pool for remaining candidates.
+	var trackedConvs []string
+	trackedSet := map[string]bool{}
+	var trackedKeys []string
+	for k, rec := range state.Items {
+		if rec.Kind == "plan" && !rec.PendingExternalPatch && strings.TrimSpace(rec.ConversationID) != "" {
+			trackedKeys = append(trackedKeys, k)
+		}
+	}
+	sort.Strings(trackedKeys)
+	for _, k := range trackedKeys {
+		cid := strings.TrimSpace(state.Items[k].ConversationID)
+		if cid != "" && !trackedSet[cid] {
+			trackedSet[cid] = true
+			trackedConvs = append(trackedConvs, cid)
+		}
+	}
+
+	var pool []string
+	poolSet := map[string]bool{}
+	skippedActive := false
+	addPool := func(cid string) {
+		cid = strings.TrimSpace(cid)
+		if cid == "" || trackedSet[cid] || poolSet[cid] {
+			return
+		}
+		if activeSessions[cid] {
+			skippedActive = true
+			return
+		}
+		poolSet[cid] = true
+		pool = append(pool, cid)
+	}
+
+	discoveryOK := true
+	truncated := false
+
+	// Priority 2: open Persona tasks split into:
+	//   Pass 2A: zero-cost inline/cached discovery conversations across ALL open tasks (deduplicated).
+	//            Tasks that only carry origin Conversation (no ExplicitSupervisor) STILL enter Pass 2B so their
+	//            real supervision.supervisor is not missed!
+	//   Pass 2B: separate GetTask detail budget (maxTaskSupervisorInspect) with rotation.
+	if hasInspector {
+		if !taskOK {
+			discoveryOK = false
+		} else {
+			openTasks := make([]persona.TaskSummary, 0, len(allTasks))
+			for _, t := range allTasks {
+				if strings.TrimSpace(t.ID) == "" || isTerminalTaskPhase(t.Phase) {
+					continue
+				}
+				openTasks = append(openTasks, t)
+			}
+			sort.Slice(openTasks, func(i, j int) bool {
+				if openTasks[i].UpdatedAt != openTasks[j].UpdatedAt {
+					return openTasks[i].UpdatedAt > openTasks[j].UpdatedAt
+				}
+				return openTasks[i].ID < openTasks[j].ID
+			})
+
+			e.globalApprovalsMu.Lock()
+			if e.taskSupervisorCache == nil {
+				e.taskSupervisorCache = map[string]cachedTaskSupervisor{}
+			}
+			cacheSnap := make(map[string]cachedTaskSupervisor, len(e.taskSupervisorCache))
+			for tid, c := range e.taskSupervisorCache {
+				cacheSnap[tid] = c
+			}
+			e.globalApprovalsMu.Unlock()
+
+			var needDetailTasks []persona.TaskSummary
+			for _, t := range openTasks {
+				// Always harvest any inline discovery conversations (supervisor + origin) first.
+				for _, cid := range t.PlanDiscoveryConversations() {
+					addPool(cid)
+				}
+				// If summary already carries an explicit supervisor, no GetTask needed for discovery.
+				if t.ExplicitSupervisor() != "" {
+					continue
+				}
+				if cached, ok := cacheSnap[t.ID]; ok &&
+					cached.updatedAt == t.UpdatedAt &&
+					now.Sub(cached.cachedAt) < taskSupervisorCacheTTL {
+					for _, cid := range cached.discoveryConvs {
+						addPool(cid)
+					}
+					continue
+				}
+				needDetailTasks = append(needDetailTasks, t)
+			}
+
+			// Pass 2B: apply GetTask detail budget strictly to tasks lacking an explicit inline/cached supervisor.
+			selectedDetailTasks := needDetailTasks
+			if len(needDetailTasks) > maxTaskSupervisorInspect {
+				truncated = true
+				e.globalApprovalsMu.Lock()
+				offset := e.taskDetailCursor % len(needDetailTasks)
+				e.taskDetailCursor = (offset + maxTaskSupervisorInspect) % len(needDetailTasks)
+				e.globalApprovalsMu.Unlock()
+				selectedDetailTasks = make([]persona.TaskSummary, 0, maxTaskSupervisorInspect)
+				for i := 0; i < maxTaskSupervisorInspect; i++ {
+					selectedDetailTasks = append(selectedDetailTasks, needDetailTasks[(offset+i)%len(needDetailTasks)])
+				}
+			}
+
+			newCacheEntries := map[string]cachedTaskSupervisor{}
+			for _, t := range selectedDetailTasks {
+				detail, err := inspector.GetTask(ctx, t.ID)
+				if fetchedTaskDetails != nil {
+					fetchedTaskDetails[t.ID] = roundTaskDetailFetch{detail: detail, err: err}
+				}
+				if err != nil {
+					discoveryOK = false
+					e.recordGlobalPollError("GetTask", err, now)
+					continue
+				}
+				convs := detail.PlanDiscoveryConversations()
+				newCacheEntries[t.ID] = cachedTaskSupervisor{
+					updatedAt:      t.UpdatedAt,
+					discoveryConvs: convs,
+					cachedAt:       now,
+				}
+				for _, cid := range convs {
+					addPool(cid)
+				}
+			}
+
+			if len(newCacheEntries) > 0 {
+				e.globalApprovalsMu.Lock()
+				if e.taskSupervisorCache == nil {
+					e.taskSupervisorCache = map[string]cachedTaskSupervisor{}
+				}
+				for tid, entry := range newCacheEntries {
+					e.taskSupervisorCache[tid] = entry
+				}
+				if len(e.taskSupervisorCache) > 200 {
+					for tid, c := range e.taskSupervisorCache {
+						if now.Sub(c.cachedAt) >= taskSupervisorCacheTTL {
+							delete(e.taskSupervisorCache, tid)
+						}
+					}
+				}
+				e.globalApprovalsMu.Unlock()
+			}
+		}
+	}
+
+	// Priority 3: recent assistant sessions from ListSessions.
+	var cachedSessions []persona.SessionSummary
+	hasCachedSessions := false
+	if sessions, err := e.persona.ListSessions(ctx, 50); err == nil {
+		cachedSessions = sessions
+		hasCachedSessions = true
+		var assistantSessions []persona.SessionSummary
+		for _, s := range sessions {
+			if s.Assistant && strings.TrimSpace(s.ResolvedID()) != "" {
+				assistantSessions = append(assistantSessions, s)
+			}
+		}
+		sort.Slice(assistantSessions, func(i, j int) bool {
+			if assistantSessions[i].UpdatedAt != assistantSessions[j].UpdatedAt {
+				return assistantSessions[i].UpdatedAt > assistantSessions[j].UpdatedAt
+			}
+			return assistantSessions[i].ResolvedID() < assistantSessions[j].ResolvedID()
+		})
+		for _, s := range assistantSessions {
+			addPool(s.ResolvedID())
+		}
+	} else {
+		discoveryOK = false
+		e.recordGlobalPollError("ListSessions", err, now)
+	}
+
+	// Priority 4: recent Lark-bound Persona sessions from local store.
+	if e.store != nil {
+		for _, rec := range e.store.ListTasks(40) {
+			sid := strings.TrimSpace(rec.PersonaSessionID)
+			if sid == "" {
+				continue
+			}
+			ts := rec.UpdatedAt
+			if ts.IsZero() {
+				ts = rec.CreatedAt
+			}
+			if !ts.IsZero() && now.Sub(ts) > recentStoreSessionWindow {
+				continue
+			}
+			addPool(sid)
+		}
+	}
+
+	// Select up to maxPlanFallbackSessions (12) candidates while reserving at least 1-2 rotation slots
+	// for new pool candidates even when trackedConvs >= 12 (prevents permanent 13th-session starvation).
+	candidates := make([]string, 0, maxPlanFallbackSessions)
+	poolReserve := 0
+	if len(pool) > 0 {
+		poolReserve = minNewCandidateRotationSlots
+		if len(pool) < poolReserve {
+			poolReserve = len(pool)
+		}
+	}
+	trackedLimit := maxPlanFallbackSessions - poolReserve
+	if len(trackedConvs) <= trackedLimit {
+		candidates = append(candidates, trackedConvs...)
+	} else {
+		truncated = true
+		e.globalApprovalsMu.Lock()
+		offset := e.trackedFallbackCursor % len(trackedConvs)
+		e.trackedFallbackCursor = (offset + trackedLimit) % len(trackedConvs)
+		e.globalApprovalsMu.Unlock()
+		for i := 0; i < trackedLimit; i++ {
+			candidates = append(candidates, trackedConvs[(offset+i)%len(trackedConvs)])
+		}
+	}
+
+	rem := maxPlanFallbackSessions - len(candidates)
+	if rem > 0 && len(pool) > 0 {
+		if len(pool) <= rem {
+			candidates = append(candidates, pool...)
+		} else {
+			truncated = true
+			e.globalApprovalsMu.Lock()
+			offset := e.planFallbackCursor % len(pool)
+			e.planFallbackCursor = (offset + rem) % len(pool)
+			e.globalApprovalsMu.Unlock()
+			for i := 0; i < rem; i++ {
+				candidates = append(candidates, pool[(offset+i)%len(pool)])
+			}
+		}
+	} else if len(pool) > 0 {
+		truncated = true
+	}
+
+	anyFallbackErr := false
+	for _, convID := range candidates {
+		cPlans, cErr := e.persona.ListTaskPlans(ctx, convID)
+		if cErr != nil {
+			anyFallbackErr = true
+			res.queriedConvErr[convID] = true
+			e.recordGlobalPollError("ListTaskPlans(conversation)", cErr, now)
+			continue
+		}
+		res.queriedConvOK[convID] = true
+		for _, pl := range cPlans {
+			if pl.ResolvedConversationID() == "" {
+				pl.ConversationID = convID
+			}
+			upsertPlan(pl, true)
+		}
+	}
+
+	res.fallbackRan = true
+	// Require actual coverage of >=1 background conversation with zero active-session skips and zero truncation.
+	res.fallbackComplete = res.globalOK && discoveryOK && !anyFallbackErr && !truncated && !skippedActive && len(res.queriedConvOK) > 0
+	return res, cachedSessions, hasCachedSessions
+}
+
+func (e *Engine) buildTaskNeedCard(
+	ctx context.Context,
+	inspector GlobalTaskInspector,
+	t persona.TaskSummary,
+	targetChat, key, since string,
+	now time.Time,
+	fetchedTaskDetails map[string]roundTaskDetailFetch,
+	cachedSessions *[]persona.SessionSummary,
+	hasCachedSessions *bool,
+) (globalApprovalRecord, map[string]any) {
 	taskTitle := strings.TrimSpace(t.Title)
 	if taskTitle == "" {
 		taskTitle = t.ID
 	}
 	cardTitle := "Persona 任务待拍板 · " + taskTitle
 	var latestReview *persona.TaskReview
-	supervisorID := ""
+
+	// Strictly separate writeback target from read-only origin discovery:
+	// ONLY accept explicit supervision.supervisor / review.supervisor (or summary explicit supervisor).
+	// NEVER fall back to brief.conversation / t.Conversation and NEVER steal an unrelated worker's machine_id.
+	supervisorID := t.ExplicitSupervisor()
 	machineID := ""
 
-	if detail, err := inspector.GetTask(ctx, t.ID); err == nil && detail != nil {
+	var detail *persona.TaskDetail
+	if fetched, ok := fetchedTaskDetails[t.ID]; ok {
+		detail = fetched.detail
+	} else {
+		d, err := inspector.GetTask(ctx, t.ID)
+		if fetchedTaskDetails != nil {
+			fetchedTaskDetails[t.ID] = roundTaskDetailFetch{detail: d, err: err}
+		}
+		if err == nil && d != nil {
+			detail = d
+		} else if err != nil {
+			e.recordGlobalPollError("GetTask", err, now)
+		}
+	}
+
+	if detail != nil {
+		if dSup, dMach := detail.ExplicitSupervisorTarget(); dSup != "" {
+			supervisorID = dSup
+			machineID = dMach
+		}
 		if detail.Task.Supervision != nil {
-			supervisorID = strings.TrimSpace(detail.Task.Supervision.Supervisor)
 			for i := len(detail.Task.Supervision.Reviews) - 1; i >= 0; i-- {
 				rv := detail.Task.Supervision.Reviews[i]
 				if rv.Verdict == "needs_user" || rv.Headline != "" || len(rv.Options) > 0 {
@@ -657,12 +1878,6 @@ func (e *Engine) buildTaskNeedCard(ctx context.Context, inspector GlobalTaskInsp
 					latestReview = &cp
 					break
 				}
-			}
-		}
-		for _, ag := range detail.Task.Agents {
-			if strings.TrimSpace(ag.MachineID) != "" {
-				machineID = strings.TrimSpace(ag.MachineID)
-				break
 			}
 		}
 	}
@@ -709,14 +1924,35 @@ func (e *Engine) buildTaskNeedCard(ctx context.Context, inspector GlobalTaskInsp
 		lines = append(lines, optDesc...)
 	}
 
-	// Resolve supervisor machine ID lazily if we plan to allow direct Lark button reply.
-	if !requiresClientClick && supervisorID != "" && machineID == "" {
-		if sessions, err := e.persona.ListSessions(ctx, 50); err == nil {
-			for _, s := range sessions {
-				if s.ResolvedID() == supervisorID && s.ResolvedMachine() != "" {
-					machineID = s.ResolvedMachine()
-					break
+	// Verify or resolve supervisor machine ownership strictly matching supervisorID via Persona sessions.
+	if !requiresClientClick && supervisorID != "" {
+		if hasCachedSessions != nil && !*hasCachedSessions {
+			if s, err := e.persona.ListSessions(ctx, 50); err == nil {
+				if cachedSessions != nil {
+					*cachedSessions = s
 				}
+				*hasCachedSessions = true
+			} else {
+				e.recordGlobalPollError("ListSessions", err, now)
+			}
+		}
+		var sessions []persona.SessionSummary
+		if cachedSessions != nil {
+			sessions = *cachedSessions
+		}
+		for _, s := range sessions {
+			if s.ResolvedID() == supervisorID {
+				sessMach := strings.TrimSpace(s.ResolvedMachine())
+				if sessMach != "" {
+					if machineID == "" {
+						machineID = sessMach
+					} else if machineID != sessMach {
+						// Machine ownership conflict between task detail and session registry:
+						// do not guess — degrade cleanly to native Persona client click.
+						machineID = ""
+					}
+				}
+				break
 			}
 		}
 	}
@@ -735,9 +1971,11 @@ func (e *Engine) buildTaskNeedCard(ctx context.Context, inspector GlobalTaskInsp
 	}
 
 	// If this decision involves read-only -> execute permission escalation (grants_execute=true),
-	// Persona enforces clicking the native card button in the Persona client (text replies cannot escalate).
+	// or if explicit supervisor session + verified machine ownership cannot be determined,
+	// degrade cleanly to guiding the owner to click in Persona Client.
 	if requiresClientClick || supervisorID == "" || machineID == "" || len(opts) == 0 {
 		rec.RequiresClientClick = true
+		rec.SupervisorTargetVerified = false
 		if requiresClientClick {
 			lines = append(lines, "", "⚠️ **涉及只读权限解锁**：Persona 安全校验要求直接打开 **Persona 客户端 → 待你处理** 点击原卡片按钮确认（在聊天里回复文字无法解锁）。")
 		} else {
@@ -749,30 +1987,38 @@ func (e *Engine) buildTaskNeedCard(ctx context.Context, inspector GlobalTaskInsp
 		return rec, cards.TaskAlertCard(cardTitle, "critical", lines, "")
 	}
 
-	qid := "taskask:" + t.ID
+	roundToken := strings.TrimSpace(since)
+	if roundToken == "" {
+		roundToken = fmt.Sprintf("%d", now.UnixNano())
+	}
+	qid := "taskask:" + t.ID + "@" + roundToken
 	rec.QuestionID = qid
+	rec.SupervisorTargetVerified = true
 	rec.Options = append([]string(nil), opts...)
 	return rec, cards.ApprovalCard(cardTitle, "orange", qid, strings.Join(lines, "\n"), opts)
 }
 
 // resolveGlobalOrDetachedAnswer handles Lark Card 2.0 button callbacks that are not bound to an active
 // in-memory askOwner waiter (e.g. globally forwarded background approvals or post-restart callbacks).
-func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans string) (cardTitle, patchMsgID string, retryOpts []string, err error) {
+func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans string) (baseTitle, patchMsgID string, retryOpts []string, handledExternally bool, err error) {
 	if e.persona == nil || strings.HasPrefix(qid, "sa-") {
-		return "", "", nil, nil
+		return "", "", nil, false, nil
 	}
 
+	// Acquire resolvingQIDs defensively if caller invoked resolveGlobalOrDetachedAnswer directly.
 	e.mu.Lock()
 	if e.resolvingQIDs == nil {
 		e.resolvingQIDs = map[string]bool{}
 	}
-	e.resolvingQIDs[qid] = true
+	ownedHere := false
+	if !e.resolvingQIDs[qid] {
+		e.resolvingQIDs[qid] = true
+		ownedHere = true
+	}
 	e.mu.Unlock()
-	defer func() {
-		e.mu.Lock()
-		delete(e.resolvingQIDs, qid)
-		e.mu.Unlock()
-	}()
+	if ownedHere {
+		defer e.clearResolvingQID(qid)
+	}
 
 	// Look up matching globally tracked approval record (if any) without holding the lock across HTTP I/O.
 	var matched *globalApprovalRecord
@@ -790,33 +2036,62 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans str
 	e.globalApprovalsMu.Unlock()
 
 	if matched != nil {
-		cardTitle = matched.Title + " · 已确认"
+		baseTitle = matched.Title
 		patchMsgID = matched.CardMsgID
 		retryOpts = append([]string(nil), matched.Options...)
+
+		// If Persona already resolved this card externally and only PatchCard retry is pending,
+		// forbid re-executing any Persona writeback and complete the external-resolved card patch instead.
+		if matched.PendingExternalPatch {
+			e.retryExternalResolutionPatch(ctx, matchedKey, *matched, e.now())
+			return baseTitle, patchMsgID, nil, true, nil
+		}
 	}
 
+	var writeErr error
 	if strings.HasPrefix(qid, "taskask:") {
-		if matched == nil || matched.SupervisorSessionID == "" || matched.SupervisorMachineID == "" {
-			return cardTitle, patchMsgID, retryOpts, errors.New("未找到对应督办会话，请在 Persona 客户端确认")
+		// Refuse writeback for legacy unverified records or client-click-only escalations.
+		if matched == nil || matched.RequiresClientClick || !matched.SupervisorTargetVerified ||
+			matched.SupervisorSessionID == "" || matched.SupervisorMachineID == "" {
+			return baseTitle, patchMsgID, nil, false, errSupervisorUnavailable
 		}
 		replyText := fmt.Sprintf("我在飞书确认卡上对任务「%s」选择了：%s。请按此决定直接推进，无需再发确认卡。", matched.TaskTitle, ans)
 		msgID := fmt.Sprintf("lark-taskask-%s-%d", matched.TaskID, e.now().UnixNano())
-		if err := e.persona.SendMessage(ctx, matched.SupervisorMachineID, matched.SupervisorSessionID, replyText, msgID); err != nil {
-			return cardTitle, patchMsgID, retryOpts, err
-		}
+		writeErr = e.persona.SendMessage(ctx, matched.SupervisorMachineID, matched.SupervisorSessionID, replyText, msgID)
 	} else {
-		if err := e.resolveDetachedAnswer(ctx, qid, ans); err != nil {
-			return cardTitle, patchMsgID, retryOpts, err
+		writeErr = e.resolveDetachedAnswer(ctx, qid, ans)
+		if strings.HasPrefix(qid, "plan:") {
+			planID := strings.TrimPrefix(qid, "plan:")
+			wantStart := strings.HasPrefix(ans, "确认启动")
+			convID := ""
+			if matched != nil {
+				convID = matched.ConversationID
+			}
+			writeErr = e.refinePlanConflictError(ctx, convID, planID, wantStart, writeErr)
 		}
 	}
 
-	if matchedKey != "" {
-		e.globalApprovalsMu.Lock()
-		latest := e.loadGlobalApprovalsState()
-		delete(latest.Items, matchedKey)
-		e.saveGlobalApprovalsState(latest)
-		e.globalApprovalsMu.Unlock()
+	terminalOutcome := writeErr == nil || errors.Is(writeErr, persona.ErrPlanAlreadyHandled) || errors.Is(writeErr, persona.ErrPlanStateConflict)
+	if !terminalOutcome {
+		return baseTitle, patchMsgID, retryOpts, false, writeErr
 	}
-	_ = e.store.AddAudit("global_approval_resolved", fmt.Sprintf("飞书按钮已回写 Persona 确认项 %s → %s", qid, redact.Text(ans)))
-	return cardTitle, patchMsgID, retryOpts, nil
+
+	// Mark resolved BEFORE deleting from persisted state so slow background snapshots cannot resurrect the card.
+	var resolvedKeys []string
+	if matchedKey != "" {
+		resolvedKeys = append(resolvedKeys, matchedKey)
+	}
+	if matched != nil && matched.QuestionID != "" {
+		resolvedKeys = append(resolvedKeys, matched.QuestionID)
+	}
+	resolvedKeys = append(resolvedKeys, qid)
+	e.markRecentlyResolved(e.now(), resolvedKeys...)
+
+	if matchedKey != "" {
+		e.deleteTrackedApprovalRecord(matchedKey)
+	}
+	if writeErr == nil {
+		_ = e.store.AddAudit("global_approval_resolved", fmt.Sprintf("飞书按钮已回写 Persona 确认项（type=%s ref=%s）", approvalRefKind(qid), safeAuditRef(qid)))
+	}
+	return baseTitle, patchMsgID, retryOpts, false, writeErr
 }

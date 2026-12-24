@@ -95,14 +95,14 @@ type CardAction struct {
 	SenderOpenID  string
 	SenderUnionID string
 	MessageID     string
-	ChatID       string
-	Kind         string // stop | answer | triage_approve | triage_dismiss | complete_todo | inbox_pause | inbox_resume
-	TaskID       string
-	QuestionID   string
-	TriageID     string
-	TodoID       string
-	TodoSource   string
-	Label        string
+	ChatID        string
+	Kind          string // stop | answer | triage_approve | triage_dismiss | complete_todo | inbox_pause | inbox_resume
+	TaskID        string
+	QuestionID    string
+	TriageID      string
+	TodoID        string
+	TodoSource    string
+	Label         string
 }
 
 // RuntimeStatus reports live bridge telemetry for Studio Dashboard.
@@ -131,6 +131,9 @@ type pendingQuestion struct {
 	askedAt        time.Time
 	lastRemindedAt time.Time
 	answerCh       chan string
+	deferPatch     bool       // when true, HandleCardAction waits for writebackCh before patching card
+	writebackCh    chan error // buffered(1): writeback outcome for deferred-patch plan cards
+	claimed        bool       // guarded by e.mu: arbitrates between Lark click, thread reply, and external poll
 }
 
 // Engine coordinates the Dual-Bot write/read lanes, worker concurrency, session locks, approvals, and --drain.
@@ -142,33 +145,41 @@ type Engine struct {
 	commandBot Messenger
 	digestBot  Messenger // read-only lane for digests/alerts; falls back to commandBot only when digestBot is nil
 
-	slotPool             *DynamicSlotPool
-	draining             atomic.Bool
-	queuePaused          atomic.Bool
-	maxQueueSize         atomic.Int64
+	slotPool                *DynamicSlotPool
+	draining                atomic.Bool
+	queuePaused             atomic.Bool
+	maxQueueSize            atomic.Int64
 	lastConfigMod           atomic.Int64
 	leaderEpoch             atomic.Int64
 	activeSteerCoordinators atomic.Int64
 	wg                      sync.WaitGroup
-	mu                   sync.Mutex
-	sessionLocks         map[string]*sync.Mutex
-	cwdLocks             map[string]chan struct{}
-	cwdOwners            map[string]string
-	inFlight             map[string]bool
-	inFlightCWD          map[string]string
-	inFlightThread       map[string]string
-	taskHoldingSlot      map[string]bool
-	taskMeta             map[string]*taskRuntimeMeta
-	cancels              map[string]context.CancelFunc
-	steeredTasks         map[string]bool
-	pendingQ             map[string]*pendingQuestion
-	permFirstSeen        map[string]time.Time
-	resolvingQIDs        map[string]bool
-	globalApprovalsMu    sync.Mutex
-	shortcuts            ShortcutDeps
-	pendingInboundCheck  func(msgID string) bool
-	reactionBackoffUntil time.Time
-	nowFn                func() time.Time
+	mu                      sync.Mutex
+	sessionLocks            map[string]*sync.Mutex
+	cwdLocks                map[string]chan struct{}
+	cwdOwners               map[string]string
+	inFlight                map[string]bool
+	inFlightCWD             map[string]string
+	inFlightThread          map[string]string
+	taskHoldingSlot         map[string]bool
+	taskMeta                map[string]*taskRuntimeMeta
+	cancels                 map[string]context.CancelFunc
+	steeredTasks            map[string]bool
+	pendingQ                map[string]*pendingQuestion
+	claimingQIDs            map[string]bool
+	permFirstSeen           map[string]time.Time
+	resolvingQIDs           map[string]bool
+	recentlyResolved        map[string]time.Time
+	pollErrLastLogged       map[string]time.Time
+	taskSupervisorCache     map[string]cachedTaskSupervisor
+	planFallbackCursor      int
+	trackedFallbackCursor   int
+	taskDetailCursor        int
+	globalApprovalsSyncMu   sync.Mutex
+	globalApprovalsMu       sync.Mutex
+	shortcuts               ShortcutDeps
+	pendingInboundCheck     func(msgID string) bool
+	reactionBackoffUntil    time.Time
+	nowFn                   func() time.Time
 }
 
 // NewEngine creates a Dual-Bot bridge engine.
@@ -178,25 +189,29 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 		maxConc = 3
 	}
 	eng := &Engine{
-		cfg:             cfg,
-		store:           st,
-		persona:         p,
-		commandBot:      commandBot,
-		digestBot:       digestBot,
-		slotPool:        NewDynamicSlotPool(maxConc),
-		sessionLocks:    map[string]*sync.Mutex{},
-		cwdLocks:        map[string]chan struct{}{},
-		cwdOwners:       map[string]string{},
-		inFlight:        map[string]bool{},
-		inFlightCWD:     map[string]string{},
-		inFlightThread:  map[string]string{},
-		taskHoldingSlot: map[string]bool{},
-		taskMeta:        map[string]*taskRuntimeMeta{},
-		cancels:         map[string]context.CancelFunc{},
-		steeredTasks:    map[string]bool{},
-		pendingQ:        map[string]*pendingQuestion{},
-		permFirstSeen:   map[string]time.Time{},
-		resolvingQIDs:   map[string]bool{},
+		cfg:                 cfg,
+		store:               st,
+		persona:             p,
+		commandBot:          commandBot,
+		digestBot:           digestBot,
+		slotPool:            NewDynamicSlotPool(maxConc),
+		sessionLocks:        map[string]*sync.Mutex{},
+		cwdLocks:            map[string]chan struct{}{},
+		cwdOwners:           map[string]string{},
+		inFlight:            map[string]bool{},
+		inFlightCWD:         map[string]string{},
+		inFlightThread:      map[string]string{},
+		taskHoldingSlot:     map[string]bool{},
+		taskMeta:            map[string]*taskRuntimeMeta{},
+		cancels:             map[string]context.CancelFunc{},
+		steeredTasks:        map[string]bool{},
+		pendingQ:            map[string]*pendingQuestion{},
+		claimingQIDs:        map[string]bool{},
+		permFirstSeen:       map[string]time.Time{},
+		resolvingQIDs:       map[string]bool{},
+		recentlyResolved:    map[string]time.Time{},
+		pollErrLastLogged:   map[string]time.Time{},
+		taskSupervisorCache: map[string]cachedTaskSupervisor{},
 	}
 	if st != nil {
 		qc := st.GetQueueControl(maxConc, cfg.EffectiveQueue().MaxQueueSize)
@@ -722,21 +737,21 @@ func (e *Engine) HandleMessageBatch(ctx context.Context, msgs []InboundMessage) 
 		ChatID:              first.ChatID,
 		CoalescedMessageIDs: coalescedIDs,
 		Title:               title,
-		Prompt:           cleanPrompt,
-		CWD:              cwd,
-		Role:             roleName,
-		RoleHandle:       roleHandle,
-		ReadOnly:         readOnly,
-		FreshSession:     freshSession,
-		Priority:         "P1",
-		Source:           "lark",
-		CurrentStep:      initStep,
-		QueuePos:         qPos,
-		PersonaMachineID: resumeMid,
-		PersonaSessionID: resumeSid,
-		Status:           "queued",
-		LastActivityAt:   now,
-		CreatedAt:        now,
+		Prompt:              cleanPrompt,
+		CWD:                 cwd,
+		Role:                roleName,
+		RoleHandle:          roleHandle,
+		ReadOnly:            readOnly,
+		FreshSession:        freshSession,
+		Priority:            "P1",
+		Source:              "lark",
+		CurrentStep:         initStep,
+		QueuePos:            qPos,
+		PersonaMachineID:    resumeMid,
+		PersonaSessionID:    resumeSid,
+		Status:              "queued",
+		LastActivityAt:      now,
+		CreatedAt:           now,
 	}
 	created, overflowed, err := e.store.CreateQueuedTask(rec, qc.MaxQueueSize)
 	if err != nil {
@@ -820,52 +835,92 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 
 	case "answer":
 		e.mu.Lock()
+		if e.resolvingQIDs == nil {
+			e.resolvingQIDs = map[string]bool{}
+		}
+		if act.QuestionID != "" && e.resolvingQIDs[act.QuestionID] {
+			e.mu.Unlock()
+			return nil
+		}
 		pq := e.pendingQ[act.QuestionID]
-		delete(e.pendingQ, act.QuestionID)
+		var pqCardTitle, pqCardMsgID string
+		var pqAnswerCh chan string
+		var pqWritebackCh chan error
+		var pqDeferPatch bool
+		var pqOpts []string
+		heldResolving := false
+		if pq != nil && !pq.claimed {
+			pq.claimed = true
+			delete(e.pendingQ, act.QuestionID)
+			pqCardTitle = pq.cardTitle
+			pqCardMsgID = pq.cardMsgID
+			pqAnswerCh = pq.answerCh
+			pqWritebackCh = pq.writebackCh
+			pqDeferPatch = pq.deferPatch
+			pqOpts = append([]string(nil), pq.options...)
+			if pqDeferPatch && act.QuestionID != "" {
+				e.resolvingQIDs[act.QuestionID] = true
+				heldResolving = true
+			}
+		} else {
+			pq = nil
+			if act.QuestionID != "" && !strings.HasPrefix(act.QuestionID, "sa-") {
+				e.resolvingQIDs[act.QuestionID] = true
+				heldResolving = true
+			}
+		}
 		e.mu.Unlock()
-		cardTitle := "已收到拍板结果"
+		if heldResolving {
+			defer e.clearResolvingQID(act.QuestionID)
+		}
+
+		baseTitle := "已收到拍板结果"
 		patchMsgID := act.MessageID
-		if pq != nil {
-			if pq.cardTitle != "" {
-				cardTitle = pq.cardTitle + " · 已确认"
+		if pqAnswerCh != nil {
+			if pqCardTitle != "" {
+				baseTitle = pqCardTitle
 			}
 			if patchMsgID == "" {
-				patchMsgID = pq.cardMsgID
+				patchMsgID = pqCardMsgID
 			}
 			select {
-			case pq.answerCh <- act.Label:
+			case pqAnswerCh <- act.Label:
 			default:
 			}
+			if pqDeferPatch && pqWritebackCh != nil {
+				var writeErr error
+				select {
+				case writeErr = <-pqWritebackCh:
+				case <-ctx.Done():
+					writeErr = ctx.Err()
+				}
+				return e.finalizeApprovalCardPatch(ctx, patchMsgID, baseTitle, act.QuestionID, act.Label, pqOpts, writeErr)
+			}
+			if e.commandBot != nil && patchMsgID != "" && act.Label != "" {
+				cardTitle := baseTitle
+				if pqCardTitle != "" {
+					cardTitle = pqCardTitle + " · 已确认"
+				}
+				_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCard(cardTitle, act.Label))
+			}
+			return nil
 		} else if act.QuestionID != "" {
+			if e.isRecentlyResolved(act.QuestionID, e.now()) && !e.isGlobalApprovalTracked(act.QuestionID) {
+				return nil
+			}
 			// Restart-safe & global-approval fallback: resolve directly against Persona Hub so
 			// both post-restart and background supervisor approval cards work cleanly on mobile.
-			gTitle, gMsgID, gOpts, resolveErr := e.resolveGlobalOrDetachedAnswer(ctx, act.QuestionID, act.Label)
+			gTitle, gMsgID, gOpts, handledExternally, resolveErr := e.resolveGlobalOrDetachedAnswer(ctx, act.QuestionID, act.Label)
 			if gTitle != "" {
-				cardTitle = gTitle
+				baseTitle = gTitle
 			}
 			if patchMsgID == "" && gMsgID != "" {
 				patchMsgID = gMsgID
 			}
-			if resolveErr != nil {
-				_ = e.store.AddAudit("global_approval_error", fmt.Sprintf("飞书回写 Persona 确认项失败（%s）：%v", act.QuestionID, resolveErr))
-				if e.commandBot != nil && patchMsgID != "" {
-					errBody := fmt.Sprintf("⚠️ **回写失败，可直接重新点击按钮重试**（或在 Persona 客户端确认）\n\n- **你的选择**：%s\n- **失败原因**：%v", act.Label, resolveErr)
-					var errCard map[string]any
-					if len(gOpts) > 0 {
-						errCard = cards.ApprovalCard("拍板回写失败 · 请点击重试", "red", act.QuestionID, errBody, gOpts)
-					} else {
-						errCard = cards.TaskAlertCard("拍板回写失败 · 请重试或在 Persona 确认", "warn", []string{
-							fmt.Sprintf("**你的选择**：%s", act.Label),
-							fmt.Sprintf("**失败原因**：%v", resolveErr),
-						}, "")
-					}
-					_ = e.commandBot.PatchCard(ctx, patchMsgID, errCard)
-				}
-				return resolveErr
+			if handledExternally {
+				return nil
 			}
-		}
-		if e.commandBot != nil && patchMsgID != "" && act.Label != "" {
-			_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCard(cardTitle, act.Label))
+			return e.finalizeApprovalCardPatch(ctx, patchMsgID, baseTitle, act.QuestionID, act.Label, gOpts, resolveErr)
 		}
 		return nil
 
@@ -1243,9 +1298,19 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 		if e.isTaskSteered(rec.TaskID) {
 			return
 		}
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+			if latest, ok := e.store.GetTask(rec.TaskID); ok && (latest.Status == "stopped" || latest.Status == "steered") {
+				return
+			}
+			rec.Status = "stopped"
+			rec.LastSummary = "任务已取消"
+			_ = e.store.UpsertTask(rec)
+			e.deliverFinalCard(ctx, rec, rec.LastSummary)
+			return
+		}
 		// Automatic hot-fallback to standalone CLI runner when Persona Hub is unreachable/overloaded.
 		isQuota, qReason := IsRecoverableQuotaOrProviderError("error", "", err)
-		if e.standaloneRunner() != nil && execCfg.Mode == "auto_fallback" && (IsPersonaUnavailableError(err) || isQuota) {
+		if ctx.Err() == nil && e.standaloneRunner() != nil && execCfg.Mode == "auto_fallback" && (IsPersonaUnavailableError(err) || isQuota) {
 			reason := "Persona 暂不可用，已自动无缝降级至独立轻量引擎兜底"
 			if qReason != "" {
 				reason = qReason + "，已自动降级至独立轻量引擎兜底"
@@ -1365,10 +1430,12 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 		// Handle pending Persona interactions & task plans via Card 2.0.
 		// While this follow-up is still queued behind an older turn, do not hijack that older
 		// turn's interactions/plans onto this task (global_approvals still forwards them safely).
+		// If an interaction or plan was resolved, give Persona a grace window to wake up and run
+		// the post-decision turn instead of exiting immediately on the pre-decision "done" status.
 		ixResolved := false
 		planResolved := false
 		if !waitingForTurnStart {
-			ixResolved = e.handlePendingInteractions(ctx, rec, handledIX, lastText)
+			ixResolved = e.handlePendingInteractions(ctx, &rec, handledIX, lastText)
 			planResolved = e.handlePendingPlans(ctx, &rec, handledPlans, lastText)
 		}
 		if ixResolved || planResolved {
@@ -1581,7 +1648,7 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 	}
 }
 
-func (e *Engine) handlePendingInteractions(ctx context.Context, rec store.TaskRecord, handled map[string]bool, currentSummary string) bool {
+func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskRecord, handled map[string]bool, currentSummary string) bool {
 	ixList, err := e.persona.ListInteractions(ctx)
 	if err != nil {
 		return false
@@ -1595,11 +1662,16 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec store.TaskRe
 			handled[ix.ID] = true
 			continue
 		}
-		handled[ix.ID] = true
+		claimKey := "ix:" + ix.ID
+		if !e.tryClaimApprovalSend(claimKey, ix.ID, claimKey) {
+			continue
+		}
 		title, displayPrompt, questionKey, opts := formatInteractionPrompt(ix)
 		if len(opts) == 0 {
 			// Client-only screen/elicitation prompt cannot be safely answered with fabricated buttons;
 			// surface a clear one-time notice card directing the owner to Persona client.
+			handled[ix.ID] = true
+			e.releaseApprovalClaim(claimKey)
 			if e.commandBot != nil {
 				lines := []string{displayPrompt, "", "请打开 **Persona 客户端** 处理该终端/表单交互。"}
 				if base := strings.TrimRight(strings.TrimSpace(e.cfg.PersonaURL), "/"); base != "" && rec.PersonaMachineID != "" && rec.PersonaSessionID != "" {
@@ -1619,33 +1691,52 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec store.TaskRe
 				currentSummary = persona.ExtractLatestTurnText(snap, "", "")
 			}
 		}
-		ans, ok, extResolved := e.askOwner(ctx, rec, title, "orange", ix.ID, displayPrompt, currentSummary, opts)
+		ans, ok, extResolved, wbCh := e.askOwnerWithOptions(ctx, rec, title, "orange", ix.ID, claimKey, displayPrompt, currentSummary, opts, true)
 		if extResolved {
+			handled[ix.ID] = true
 			resolvedAny = true
 			continue
 		}
 		if !ok {
+			delete(handled, ix.ID)
 			return resolvedAny
 		}
+		var writeErr error
 		switch ix.Kind {
 		case "permission":
 			allow := strings.HasPrefix(ans, "允许")
-			_ = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"allow": allow, "always": false})
+			writeErr = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"allow": allow, "always": false})
 		case "plan":
 			approve := strings.HasPrefix(ans, "允许") || strings.HasPrefix(ans, "批准")
-			_ = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"approve": approve})
+			writeErr = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"approve": approve})
 		case "screen":
-			if key, dismiss, matched := resolveScreenOptionKey(ix, ans); matched {
-				if dismiss {
-					_ = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"dismiss": true})
-				} else {
-					_ = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"option": key})
-				}
+			key, dismiss, matched := resolveScreenOptionKey(ix, ans)
+			if !matched {
+				writeErr = errScreenOptionUnmatched
+			} else if dismiss {
+				writeErr = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"dismiss": true})
+			} else {
+				writeErr = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"option": key})
 			}
+		case "question", "":
+			writeErr = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"answers": map[string]string{questionKey: ans}})
 		default:
-			_ = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"answers": map[string]string{questionKey: ans}})
+			writeErr = errUnsupportedInteractionKind
 		}
-		resolvedAny = true
+		if writeErr == nil {
+			e.markRecentlyResolved(e.now(), claimKey, ix.ID)
+			handled[ix.ID] = true
+			resolvedAny = true
+		} else {
+			e.recordGlobalPollError("ResolveInteraction(turn)", writeErr, e.now())
+			delete(handled, ix.ID)
+		}
+		if wbCh != nil {
+			select {
+			case wbCh <- writeErr:
+			default:
+			}
+		}
 	}
 	return resolvedAny
 }
@@ -1653,74 +1744,152 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec store.TaskRe
 func (e *Engine) handlePendingPlans(ctx context.Context, rec *store.TaskRecord, handled map[string]bool, currentSummary string) bool {
 	plans, err := e.persona.ListTaskPlans(ctx, rec.PersonaSessionID)
 	if err != nil {
+		e.recordGlobalPollError("ListTaskPlans(turn)", err, e.now())
 		return false
 	}
+	plans = dedupeAndMergePlans(plans)
 	e.recordTaskPlanCounts(rec, plans)
 	resolvedAny := false
 	for _, pl := range plans {
-		if pl.ID == "" || pl.State != "pending" || handled[pl.ID] {
+		if pl.HasUnrecognizedState() {
+			e.recordPlanSchemaDiagnostic("handlePendingPlans", pl, e.now())
+		}
+		planID := pl.ResolvedID()
+		if planID == "" || !pl.NeedsStartApproval() || handled[planID] {
 			continue
 		}
-		handled[pl.ID] = true
+		qid := "plan:" + planID
+		if !e.tryClaimApprovalSend(qid, qid, qid) {
+			continue
+		}
 		title, prompt := formatTaskPlanPrompt(pl)
-		ans, ok, extResolved := e.askOwner(ctx, *rec, title, "turquoise", "plan:"+pl.ID, prompt, currentSummary, []string{"确认启动（推荐）", "暂不启动"})
+		opts := []string{"确认启动（推荐）", "暂不启动"}
+		ans, ok, extResolved, wbCh := e.askOwnerWithOptions(ctx, rec, title, "turquoise", qid, qid, prompt, currentSummary, opts, true)
 		if extResolved {
+			handled[planID] = true
 			resolvedAny = true
 			continue
 		}
 		if !ok {
+			delete(handled, planID)
 			return resolvedAny
 		}
-		if strings.HasPrefix(ans, "确认启动") {
-			_ = e.persona.StartTaskPlan(ctx, pl.ID)
+		wantStart := strings.HasPrefix(ans, "确认启动")
+		var writeErr error
+		errSource := "StartTaskPlan(turn)"
+		if wantStart {
+			writeErr = e.persona.StartTaskPlan(ctx, planID)
 		} else {
-			_ = e.persona.DismissTaskPlan(ctx, pl.ID)
+			errSource = "DismissTaskPlan(turn)"
+			writeErr = e.persona.DismissTaskPlan(ctx, planID)
 		}
-		resolvedAny = true
+		writeErr = e.refinePlanConflictError(ctx, rec.PersonaSessionID, planID, wantStart, writeErr)
+
+		terminalOutcome := writeErr == nil || errors.Is(writeErr, persona.ErrPlanAlreadyHandled) || errors.Is(writeErr, persona.ErrPlanStateConflict)
+		if terminalOutcome {
+			e.markRecentlyResolved(e.now(), qid)
+			handled[planID] = true
+			resolvedAny = true
+		} else {
+			e.recordGlobalPollError(errSource, writeErr, e.now())
+			delete(handled, planID)
+		}
+		if wbCh != nil {
+			select {
+			case wbCh <- writeErr:
+			default:
+			}
+		}
 	}
 	return resolvedAny
 }
 
 func (e *Engine) askOwner(ctx context.Context, rec store.TaskRecord, title, tpl, qid, prompt, progressBody string, opts []string) (ans string, ok bool, externallyResolved bool) {
+	cp := rec
+	ans, ok, externallyResolved, _ = e.askOwnerWithOptions(ctx, &cp, title, tpl, qid, "", prompt, progressBody, opts, false)
+	return ans, ok, externallyResolved
+}
+
+func (e *Engine) askOwnerWithOptions(ctx context.Context, rec *store.TaskRecord, title, tpl, qid, claimKey, prompt, progressBody string, opts []string, deferPatch bool) (ans string, ok bool, externallyResolved bool, writebackCh chan error) {
 	ch := make(chan string, 1)
-	pq := &pendingQuestion{
-		taskID:    rec.TaskID,
-		taskTitle: rec.Title,
-		chatID:    rec.ChatID,
-		cardTitle: title,
-		options:   append([]string(nil), opts...),
-		askedAt:   e.now(),
-		answerCh:  ch,
+	var wbCh chan error
+	if deferPatch {
+		wbCh = make(chan error, 1)
 	}
+	pq := &pendingQuestion{
+		taskID:      rec.TaskID,
+		taskTitle:   rec.Title,
+		chatID:      rec.ChatID,
+		cardTitle:   title,
+		options:     append([]string(nil), opts...),
+		askedAt:     e.now(),
+		answerCh:    ch,
+		deferPatch:  deferPatch,
+		writebackCh: wbCh,
+	}
+	// Atomically promote from claimingQIDs -> pendingQ so there is zero gap for concurrent senders.
 	e.mu.Lock()
+	if e.pendingQ == nil {
+		e.pendingQ = map[string]*pendingQuestion{}
+	}
 	e.pendingQ[qid] = pq
+	if claimKey != "" {
+		delete(e.claimingQIDs, claimKey)
+	}
 	e.mu.Unlock()
 	defer func() {
 		e.mu.Lock()
+		pq.claimed = true
 		delete(e.pendingQ, qid)
 		e.mu.Unlock()
 	}()
 
 	rec.Status = "waiting"
-	_ = e.store.UpsertTask(rec)
+	_ = e.store.UpsertTask(*rec)
 	// Yield global concurrency slot while awaiting human confirmation (same-CWD write lock remains held).
 	e.suspendTaskSlot(rec.TaskID)
-	e.patchProgress(ctx, rec, "等待你在下方卡片拍板确认", progressBody)
+	e.patchProgress(ctx, *rec, "等待你在下方卡片拍板确认", progressBody)
 	if e.commandBot != nil {
 		c := cards.ApprovalCard(title, tpl, qid, prompt, opts)
+		var cardID string
+		var sendErr error
 		if rec.RootMessageID != "" {
-			if cardID, err := e.commandBot.ReplyCard(ctx, rec.RootMessageID, c, true); err == nil && cardID != "" {
-				e.mu.Lock()
-				pq.cardMsgID = cardID
-				e.mu.Unlock()
-			}
+			cardID, sendErr = e.commandBot.ReplyCard(ctx, rec.RootMessageID, c, true)
 		} else if rec.ChatID != "" {
-			if cardID, err := e.commandBot.SendCard(ctx, rec.ChatID, c); err == nil && cardID != "" {
-				e.mu.Lock()
-				pq.cardMsgID = cardID
-				e.mu.Unlock()
-			}
+			cardID, sendErr = e.commandBot.SendCard(ctx, rec.ChatID, c)
 		}
+		if sendErr != nil {
+			// Card delivery failed: abort waiting immediately instead of hanging up to 30m with no card in Lark.
+			e.recordGlobalPollError("SendApprovalCard", sendErr, e.now())
+			e.resumeTaskSlot(rec.TaskID)
+			rec.Status = "running"
+			_ = e.store.UpsertTask(*rec)
+			return "", false, false, nil
+		}
+		if cardID != "" {
+			e.mu.Lock()
+			pq.cardMsgID = cardID
+			e.mu.Unlock()
+		}
+	}
+
+	claimExternal := func() (cid string, won bool) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if pq.claimed {
+			return "", false
+		}
+		pq.claimed = true
+		delete(e.pendingQ, qid)
+		if e.recentlyResolved == nil {
+			e.recentlyResolved = map[string]time.Time{}
+		}
+		now := e.now()
+		e.recentlyResolved[qid] = now
+		if claimKey != "" {
+			e.recentlyResolved[claimKey] = now
+		}
+		return pq.cardMsgID, true
 	}
 
 	checkInterval := 3 * time.Second
@@ -1735,8 +1904,8 @@ func (e *Engine) askOwner(ctx context.Context, rec store.TaskRecord, title, tpl,
 		case ans := <-ch:
 			e.resumeTaskSlot(rec.TaskID)
 			rec.Status = "running"
-			_ = e.store.UpsertTask(rec)
-			return ans, true, false
+			_ = e.store.UpsertTask(*rec)
+			return ans, true, false, wbCh
 		case <-ticker.C:
 			// Detect if the owner answered directly in Persona desktop/mobile client instead of Lark.
 			// Skip when running in zero-Persona standalone mode or for local standalone ("sa-") approval cards.
@@ -1750,21 +1919,67 @@ func (e *Engine) askOwner(ctx context.Context, rec store.TaskRecord, title, tpl,
 						}
 					}
 					if !stillPending {
-						e.mu.Lock()
-						cid := pq.cardMsgID
-						e.mu.Unlock()
+						if cid, won := claimExternal(); won {
+							if e.commandBot != nil && cid != "" {
+								_ = e.commandBot.PatchCard(ctx, cid, cards.AnsweredCard(title+" · 已处理", "已在 Persona 客户端完成确认"))
+							}
+							e.resumeTaskSlot(rec.TaskID)
+							rec.Status = "running"
+							_ = e.store.UpsertTask(*rec)
+							return "", false, true, nil
+						}
+					}
+				}
+			} else if e.persona != nil && strings.HasPrefix(qid, "plan:") && strings.TrimSpace(rec.PersonaSessionID) != "" {
+				planID := strings.TrimPrefix(qid, "plan:")
+				plans, err := e.persona.ListTaskPlans(ctx, rec.PersonaSessionID)
+				if err != nil {
+					e.recordGlobalPollError("ListTaskPlans(wait)", err, e.now())
+					continue
+				}
+				plans = dedupeAndMergePlans(plans)
+				// Immediately sync credible plan counts back to rec, store, and taskMeta while waiting.
+				e.recordTaskPlanCounts(rec, plans)
+				stillPending := false
+				for _, pl := range plans {
+					if pl.ResolvedID() != planID {
+						continue
+					}
+					if pl.NeedsStartApproval() {
+						stillPending = true
+						break
+					}
+					if pl.HasUnrecognizedState() {
+						e.recordPlanSchemaDiagnostic("askOwner", pl, e.now())
+						stillPending = true
+						break
+					}
+				}
+				if !stillPending {
+					if cid, won := claimExternal(); won {
 						if e.commandBot != nil && cid != "" {
 							_ = e.commandBot.PatchCard(ctx, cid, cards.AnsweredCard(title+" · 已处理", "已在 Persona 客户端完成确认"))
 						}
 						e.resumeTaskSlot(rec.TaskID)
 						rec.Status = "running"
-						_ = e.store.UpsertTask(rec)
-						return "", false, true
+						_ = e.store.UpsertTask(*rec)
+						return "", false, true, nil
 					}
 				}
 			}
 		case <-ctx.Done():
-			return "", false, false
+			e.mu.Lock()
+			wasClaimed := pq.claimed
+			pq.claimed = true
+			delete(e.pendingQ, qid)
+			e.mu.Unlock()
+			if wasClaimed && wbCh != nil {
+				select {
+				case wbCh <- ctx.Err():
+				default:
+				}
+			}
+			return "", false, false, nil
 		}
 	}
 }
@@ -1798,13 +2013,13 @@ func (e *Engine) resolveDetachedAnswer(ctx context.Context, qid, ans string) err
 		case "screen":
 			key, dismiss, matched := resolveScreenOptionKey(ix, ans)
 			if !matched {
-				return fmt.Errorf("未匹配到终端弹窗选项 %q，请在 Persona 客户端确认", ans)
+				return errScreenOptionUnmatched
 			}
 			if dismiss {
 				return e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"dismiss": true})
 			}
 			return e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"option": key})
-		case "question":
+		case "question", "":
 			key := ix.Summary
 			if len(ix.Questions) > 0 {
 				if q, ok := ix.Questions[0]["question"].(string); ok && strings.TrimSpace(q) != "" {
@@ -1813,7 +2028,7 @@ func (e *Engine) resolveDetachedAnswer(ctx context.Context, qid, ans string) err
 			}
 			return e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"answers": map[string]string{key: ans}})
 		default:
-			return fmt.Errorf("暂不支持在飞书直接回写 `%s` 类型交互，请在 Persona 客户端确认", ix.Kind)
+			return errUnsupportedInteractionKind
 		}
 	}
 	return nil
@@ -1835,28 +2050,61 @@ func (e *Engine) hasPendingQuestionForTask(taskID string) bool {
 
 func (e *Engine) tryAnswerPendingByTask(taskID, text string) bool {
 	e.mu.Lock()
-	var matched *pendingQuestion
+	if e.resolvingQIDs == nil {
+		e.resolvingQIDs = map[string]bool{}
+	}
+	var matchedQID string
+	var matchedCh chan string
+	var writebackCh chan error
+	var deferPatch bool
+	var cardMsgID, cardTitle string
+	var opts []string
 	for qid, pq := range e.pendingQ {
-		if pq.taskID == taskID {
+		if pq.taskID == taskID && !pq.claimed && !e.resolvingQIDs[qid] {
+			pq.claimed = true
 			delete(e.pendingQ, qid)
-			matched = pq
+			matchedQID = qid
+			matchedCh = pq.answerCh
+			writebackCh = pq.writebackCh
+			deferPatch = pq.deferPatch
+			cardMsgID = pq.cardMsgID
+			cardTitle = pq.cardTitle
+			opts = append([]string(nil), pq.options...)
+			if deferPatch {
+				e.resolvingQIDs[qid] = true
+			}
 			break
 		}
 	}
 	e.mu.Unlock()
-	if matched == nil {
+	if matchedCh == nil {
 		return false
 	}
+	if deferPatch {
+		defer e.clearResolvingQID(matchedQID)
+	}
 	select {
-	case matched.answerCh <- text:
+	case matchedCh <- text:
 	default:
 	}
-	if e.commandBot != nil && matched.cardMsgID != "" {
-		ct := matched.cardTitle
+	if deferPatch && writebackCh != nil {
+		wbCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		var writeErr error
+		select {
+		case writeErr = <-writebackCh:
+		case <-wbCtx.Done():
+			writeErr = wbCtx.Err()
+		}
+		_ = e.finalizeApprovalCardPatch(wbCtx, cardMsgID, cardTitle, matchedQID, text, opts, writeErr)
+		return true
+	}
+	if e.commandBot != nil && cardMsgID != "" {
+		ct := cardTitle
 		if ct != "" {
 			ct += " · 已回复"
 		}
-		_ = e.commandBot.PatchCard(context.Background(), matched.cardMsgID, cards.AnsweredCard(ct, text))
+		_ = e.commandBot.PatchCard(context.Background(), cardMsgID, cards.AnsweredCard(ct, text))
 	}
 	return true
 }

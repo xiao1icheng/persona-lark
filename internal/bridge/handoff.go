@@ -3,6 +3,7 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -44,6 +45,14 @@ var retryableHTTPCode = regexp.MustCompile(`\b(429|502|503|504)\b`)
 // IsRecoverableQuotaOrProviderError identifies mid-flight quota/rate-limit/provider outage failures
 // that warrant automatic cross-engine handoff (never matching owner cancels or normal responses).
 func IsRecoverableQuotaOrProviderError(status, text string, err error) (bool, string) {
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return false, ""
+		}
+		if kind, _ := persona.ClassifyError(err); kind == persona.ErrKindCanceled {
+			return false, ""
+		}
+	}
 	// An idle session can return a provider diagnostic as a normal assistant item.
 	diagnostic := err != nil || status == "error" || standalone.IsAPIError(text)
 	if !diagnostic && len(text) >= 900 {
@@ -87,9 +96,15 @@ func IsRecoverableQuotaOrProviderError(status, text string, err error) (bool, st
 }
 
 // IsPersonaUnavailableError returns true when Persona Hub itself is unreachable or offline.
+// Active caller cancellation (context.Canceled) is NEVER treated as Persona unavailability.
 func IsPersonaUnavailableError(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return false
+	}
+	if kind, code := persona.ClassifyError(err); kind == persona.ErrKindCanceled {
+		return false
+	} else if kind == persona.ErrKindNetwork || kind == persona.ErrKindTimeout || code == 502 || code == 503 || code == 504 {
+		return true
 	}
 	low := strings.ToLower(err.Error())
 	for _, kw := range []string{
@@ -439,6 +454,9 @@ func BuildHandoffPacket(ctx context.Context, rec store.TaskRecord, origPrompt, l
 // runStandaloneTask executes a task directly via the zero-Persona lightweight CLI runner,
 // enforcing read-only safety by default unless the owner explicitly confirms workspace execution.
 func (e *Engine) runStandaloneTask(ctx context.Context, rec *store.TaskRecord, prompt, notice string) {
+	if ctx.Err() != nil {
+		return
+	}
 	runner := e.standaloneRunner()
 	if runner == nil {
 		rec.Status = "error"
@@ -471,6 +489,9 @@ func (e *Engine) runStandaloneTask(ctx context.Context, rec *store.TaskRecord, p
 		}
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
 	rec.Status = "running"
 	rec.EngineUsed = "standalone"
 	rec.CurrentStep = notice

@@ -22,20 +22,21 @@ type ReactionMessenger interface {
 }
 
 type taskRuntimeMeta struct {
-	taskID             string
-	chatID             string
-	title              string
-	role               string
-	cwd                string
-	readOnly           bool
-	sameCWDWait        bool
-	startedAt          time.Time
-	lastActivityAt     time.Time
-	currentStep        string
-	planDone           int
-	planTotal          int
-	lastStallAlertAt   time.Time
-	timeoutWarned      bool
+	taskID           string
+	chatID           string
+	title            string
+	role             string
+	cwd              string
+	readOnly         bool
+	sameCWDWait      bool
+	startedAt        time.Time
+	lastActivityAt   time.Time
+	currentStep      string
+	planDone         int
+	planTotal        int
+	planTracked      bool
+	lastStallAlertAt time.Time
+	timeoutWarned    bool
 }
 
 func normalizeCWDKey(cwd string) string {
@@ -231,20 +232,24 @@ func (e *Engine) setTaskSameCWDWait(taskID string, waiting bool, step string) {
 func (e *Engine) updateTaskPlanProgress(taskID string, done, total int) {
 	e.mu.Lock()
 	if m, ok := e.taskMeta[taskID]; ok {
+		changed := m.planDone != done || m.planTotal != total
 		m.planDone = done
 		m.planTotal = total
-		m.lastActivityAt = e.now()
+		m.planTracked = true
+		if changed {
+			m.lastActivityAt = e.now()
+		}
 	}
 	e.mu.Unlock()
 }
 
 func (e *Engine) recordTaskPlanCounts(rec *store.TaskRecord, plans []persona.TaskPlan) {
-	if len(plans) == 0 {
+	if rec == nil {
 		return
 	}
 	total, done := 0, 0
 	for _, pl := range plans {
-		if pl.State == "dismissed" || pl.State == "cancelled" {
+		if pl.IsClosed() {
 			continue
 		}
 		for _, t := range pl.Tasks {
@@ -259,11 +264,13 @@ func (e *Engine) recordTaskPlanCounts(rec *store.TaskRecord, plans []persona.Tas
 			}
 		}
 	}
-	if total > 0 && (rec.PlanTotal != total || rec.PlanDone != done) {
+	e.updateTaskPlanProgress(rec.TaskID, done, total)
+	if rec.PlanTotal != total || rec.PlanDone != done {
 		rec.PlanTotal = total
 		rec.PlanDone = done
-		e.updateTaskPlanProgress(rec.TaskID, done, total)
-		_ = e.store.UpsertTask(*rec)
+		if e.store != nil {
+			_ = e.store.UpsertTask(*rec)
+		}
 	}
 }
 
@@ -319,7 +326,7 @@ func (e *Engine) buildMultiTaskView(now time.Time) (cards.MultiTaskSummary, []ca
 				}
 			}
 			sameCWDWait = m.sameCWDWait
-			if m.planTotal > 0 {
+			if m.planTracked || m.planTotal > 0 {
 				planDone, planTotal = m.planDone, m.planTotal
 			}
 		} else if !rec.LastActivityAt.IsZero() {
@@ -350,15 +357,16 @@ func (e *Engine) buildMultiTaskView(now time.Time) (cards.MultiTaskSummary, []ca
 }
 
 func (e *Engine) resolveProgressTargetChat(items []store.TaskRecord) string {
+	if p2p := e.resolveGlobalApprovalTargetChat(); strings.HasPrefix(p2p, "oc_") {
+		return p2p
+	}
 	for _, t := range items {
-		if strings.HasPrefix(strings.TrimSpace(t.ChatID), "oc_") {
-			return strings.TrimSpace(t.ChatID)
+		cid := strings.TrimSpace(t.ChatID)
+		if strings.HasPrefix(cid, "oc_") && !e.isKnownGroupChat(cid) {
+			return cid
 		}
 	}
-	if cached := strings.TrimSpace(e.store.GetKV(commandP2PChatIDKey)); cached != "" {
-		return cached
-	}
-	return strings.TrimSpace(e.cfg.OwnerChatID)
+	return e.resolveGlobalApprovalTargetChat()
 }
 
 func (e *Engine) sendCardDurable(ctx context.Context, chatID, idemKey string, card map[string]any) {

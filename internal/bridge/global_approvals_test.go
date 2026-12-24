@@ -1,49 +1,77 @@
 // Package bridge tests for global Persona background approval forwarding, writeback,
-// deduplication, restart persistence, permission grace period, and needs_you routing.
+// deduplication, restart persistence, permission grace period, needs_you routing,
+// fallback caps/rotation, privacy routing, concurrency arbitration, and sanitized auditing.
 // Author: xiaolicheng
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"github.com/xiao1icheng/persona-lark/internal/standalone"
 	"github.com/xiao1icheng/persona-lark/internal/store"
 )
 
 type globalApprovalPersona struct {
-	mu           sync.Mutex
-	interactions []persona.Interaction
-	ixErr        error
-	plans        []persona.TaskPlan
-	planErr      error
-	tasks        []persona.TaskSummary
-	taskDetails  map[string]*persona.TaskDetail
-	taskErr      error
-	sessions     []persona.SessionSummary
+	mu            sync.Mutex
+	interactions  []persona.Interaction
+	ixErr         error
+	plans         []persona.TaskPlan
+	planErr       error
+	plansByConv   map[string][]persona.TaskPlan
+	planErrByConv map[string]error
+	tasks         []persona.TaskSummary
+	taskDetails   map[string]*persona.TaskDetail
+	taskErr       error
+	sessions      []persona.SessionSummary
+	sessErr       error
 
-	resolvedIx  map[string]map[string]any
-	startedPlan []string
-	dismissed   []string
-	sentMsgs    []string
-	startErr    error
-	resolveErr  error
-	sendErr     error
+	listPlanCalls     []string
+	getTaskCalls      []string
+	resolvedIx        map[string]map[string]any
+	startedPlan       []string
+	dismissed         []string
+	sentMsgs          []string
+	startConvErr      error
+	startErr          error
+	dismissErr        error
+	resolveErr        error
+	sendErr           error
+	listPlanHook      func(sessionID string)
+	listPlanAfterSnap func(sessionID string) // called AFTER copying snapshot so stale-snapshot races are genuinely exercised
+	getTaskHook       func(taskID string)
+	startPlanHook     func(planID string)
+	resolveIxHook     func(ixID string)
 }
 
 func newGlobalApprovalPersona() *globalApprovalPersona {
 	return &globalApprovalPersona{
-		taskDetails: map[string]*persona.TaskDetail{},
-		resolvedIx:  map[string]map[string]any{},
+		taskDetails:   map[string]*persona.TaskDetail{},
+		resolvedIx:    map[string]map[string]any{},
+		planErrByConv: map[string]error{},
 	}
 }
 
 func (p *globalApprovalPersona) StartConversation(_ context.Context, _, _ string) (string, string, error) {
+	p.mu.Lock()
+	err := p.startConvErr
+	p.mu.Unlock()
+	if err != nil {
+		return "", "", err
+	}
 	return "mac_1", "ses_new", nil
 }
 func (p *globalApprovalPersona) SendMessage(_ context.Context, mid, sid, text, _ string) error {
@@ -64,6 +92,9 @@ func (p *globalApprovalPersona) GetLatestTurnItems(_ context.Context, _, _ strin
 func (p *globalApprovalPersona) ListSessions(_ context.Context, _ int) ([]persona.SessionSummary, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.sessErr != nil {
+		return nil, p.sessErr
+	}
 	return append([]persona.SessionSummary(nil), p.sessions...), nil
 }
 func (p *globalApprovalPersona) ListInteractions(_ context.Context) ([]persona.Interaction, error) {
@@ -76,12 +107,17 @@ func (p *globalApprovalPersona) ListInteractions(_ context.Context) ([]persona.I
 }
 func (p *globalApprovalPersona) ResolveInteraction(_ context.Context, ixID string, payload map[string]any) error {
 	p.mu.Lock()
+	hook := p.resolveIxHook
+	p.mu.Unlock()
+	if hook != nil {
+		hook(ixID)
+	}
+	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.resolveErr != nil {
 		return p.resolveErr
 	}
 	p.resolvedIx[ixID] = payload
-	// Simulate Persona removing resolved interaction from pending list.
 	kept := p.interactions[:0]
 	for _, ix := range p.interactions {
 		if ix.ID != ixID {
@@ -91,15 +127,44 @@ func (p *globalApprovalPersona) ResolveInteraction(_ context.Context, ixID strin
 	p.interactions = kept
 	return nil
 }
-func (p *globalApprovalPersona) ListTaskPlans(_ context.Context, _ string) ([]persona.TaskPlan, error) {
+func (p *globalApprovalPersona) ListTaskPlans(_ context.Context, sessionID string) ([]persona.TaskPlan, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.planErr != nil {
-		return nil, p.planErr
+	hook := p.listPlanHook
+	afterSnap := p.listPlanAfterSnap
+	p.listPlanCalls = append(p.listPlanCalls, sessionID)
+	p.mu.Unlock()
+
+	if hook != nil {
+		hook(sessionID)
 	}
-	return append([]persona.TaskPlan(nil), p.plans...), nil
+
+	p.mu.Lock()
+	var snap []persona.TaskPlan
+	var retErr error
+	if err, ok := p.planErrByConv[sessionID]; ok && err != nil {
+		retErr = err
+	} else if p.planErr != nil {
+		retErr = p.planErr
+	} else if p.plansByConv != nil {
+		snap = append([]persona.TaskPlan(nil), p.plansByConv[sessionID]...)
+	} else {
+		snap = append([]persona.TaskPlan(nil), p.plans...)
+	}
+	p.mu.Unlock()
+
+	if afterSnap != nil {
+		afterSnap(sessionID)
+	}
+	return snap, retErr
 }
 func (p *globalApprovalPersona) StartTaskPlan(_ context.Context, planID string) error {
+	p.mu.Lock()
+	hook := p.startPlanHook
+	p.mu.Unlock()
+	if hook != nil {
+		hook(planID)
+	}
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.startErr != nil {
@@ -107,20 +172,39 @@ func (p *globalApprovalPersona) StartTaskPlan(_ context.Context, planID string) 
 	}
 	p.startedPlan = append(p.startedPlan, planID)
 	for i := range p.plans {
-		if p.plans[i].ID == planID {
+		if p.plans[i].ResolvedID() == planID {
 			p.plans[i].State = "started"
 		}
+	}
+	for conv, list := range p.plansByConv {
+		for i := range list {
+			if list[i].ResolvedID() == planID {
+				list[i].State = "started"
+			}
+		}
+		p.plansByConv[conv] = list
 	}
 	return nil
 }
 func (p *globalApprovalPersona) DismissTaskPlan(_ context.Context, planID string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.dismissErr != nil {
+		return p.dismissErr
+	}
 	p.dismissed = append(p.dismissed, planID)
 	for i := range p.plans {
-		if p.plans[i].ID == planID {
+		if p.plans[i].ResolvedID() == planID {
 			p.plans[i].State = "dismissed"
 		}
+	}
+	for conv, list := range p.plansByConv {
+		for i := range list {
+			if list[i].ResolvedID() == planID {
+				list[i].State = "dismissed"
+			}
+		}
+		p.plansByConv[conv] = list
 	}
 	return nil
 }
@@ -134,6 +218,15 @@ func (p *globalApprovalPersona) ListTasks(_ context.Context) ([]persona.TaskSumm
 }
 func (p *globalApprovalPersona) GetTask(_ context.Context, taskID string) (*persona.TaskDetail, error) {
 	p.mu.Lock()
+	hook := p.getTaskHook
+	p.getTaskCalls = append(p.getTaskCalls, taskID)
+	p.mu.Unlock()
+
+	if hook != nil {
+		hook(taskID)
+	}
+
+	p.mu.Lock()
 	defer p.mu.Unlock()
 	if d, ok := p.taskDetails[taskID]; ok {
 		return d, nil
@@ -141,8 +234,141 @@ func (p *globalApprovalPersona) GetTask(_ context.Context, taskID string) (*pers
 	return nil, errors.New("not found")
 }
 
+type cardButtonAction struct {
+	text       string
+	kind       string
+	questionID string
+	label      string
+}
+
+// extractCardButtonActions parses actual Lark Card 2.0 JSON button elements and callback payloads
+// rather than matching arbitrary body text.
+func extractCardButtonActions(t *testing.T, card map[string]any) []cardButtonAction {
+	t.Helper()
+	raw, err := json.Marshal(card)
+	if err != nil {
+		t.Fatalf("marshal card failed: %v", err)
+	}
+	var root any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		t.Fatalf("unmarshal card failed: %v", err)
+	}
+	var out []cardButtonAction
+	var walk func(v any)
+	walk = func(v any) {
+		switch node := v.(type) {
+		case map[string]any:
+			if tag, _ := node["tag"].(string); tag == "button" {
+				act := cardButtonAction{}
+				if txt, ok := node["text"].(map[string]any); ok {
+					act.text, _ = txt["content"].(string)
+				}
+				if behs, ok := node["behaviors"].([]any); ok {
+					for _, rb := range behs {
+						bm, _ := rb.(map[string]any)
+						if val, ok := bm["value"].(map[string]any); ok {
+							act.kind, _ = val["kind"].(string)
+							act.questionID, _ = val["id"].(string)
+							act.label, _ = val["label"].(string)
+						}
+					}
+				}
+				out = append(out, act)
+			}
+			for _, child := range node {
+				walk(child)
+			}
+		case []any:
+			for _, item := range node {
+				walk(item)
+			}
+		}
+	}
+	walk(root)
+	return out
+}
+
+func assertRetryButtonsPresent(t *testing.T, card map[string]any, wantQID string, wantLabels ...string) {
+	t.Helper()
+	btns := extractCardButtonActions(t, card)
+	if len(btns) < len(wantLabels) {
+		raw, _ := json.Marshal(card)
+		t.Fatalf("expected >=%d real button elements in retry card, got %d (%+v); card=%s", len(wantLabels), len(btns), btns, raw)
+	}
+	for _, want := range wantLabels {
+		found := false
+		for _, b := range btns {
+			if b.kind == "answer" && b.questionID == wantQID && b.label == want && b.text == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("missing real retry button (kind=answer id=%q label=%q) in parsed buttons=%+v", wantQID, want, btns)
+		}
+	}
+}
+
+func waitCardEvent(t *testing.T, ch <-chan fakeCardEvent, timeout time.Duration, label string) fakeCardEvent {
+	t.Helper()
+	select {
+	case ev := <-ch:
+		return ev
+	case <-time.After(timeout):
+		t.Fatalf("timed out after %s waiting for %s", timeout, label)
+		return fakeCardEvent{}
+	}
+}
+
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe failed: %v", err)
+	}
+	os.Stderr = w
+	var buf bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(&buf, r)
+		close(done)
+	}()
+	defer func() {
+		os.Stderr = orig
+	}()
+	fn()
+	_ = w.Close()
+	os.Stderr = orig
+	<-done
+	_ = r.Close()
+	return buf.String()
+}
+
+func countAuditsByKind(st *store.Store, kind string) []store.AuditEntry {
+	var out []store.AuditEntry
+	for _, a := range st.ListAudit(300) {
+		if a.Kind == kind {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+type countingStandaloneRunner struct {
+	calls atomic.Int32
+}
+
+func (r *countingStandaloneRunner) Run(_ context.Context, _ standalone.RunRequest, _ func(string), _ func(string)) (standalone.RunResult, error) {
+	r.calls.Add(1)
+	return standalone.RunResult{}, nil
+}
+
 func TestGlobalApprovalsForwardDetachedQuestionAndPlanWithRestartDedup(t *testing.T) {
-	bot := &monitorFakeBot{}
+	bot := &monitorFakeBot{
+		sentCh:    make(chan fakeCardEvent, 8),
+		patchedCh: make(chan fakeCardEvent, 8),
+	}
 	p := newGlobalApprovalPersona()
 	p.interactions = []persona.Interaction{
 		{
@@ -177,120 +403,110 @@ func TestGlobalApprovalsForwardDetachedQuestionAndPlanWithRestartDedup(t *testin
 	eng, st, cfg := newMonitorTestEngine(t, bot, p)
 	base := time.Date(2026, 12, 24, 11, 0, 0, 0, time.Local)
 
-	// 0 active Lark tasks, yet detached background question + plan MUST both be forwarded immediately.
 	if sent := eng.RunMonitorTick(t.Context(), base); sent != 2 {
 		t.Fatalf("expected 2 global approval cards sent with 0 active Lark tasks, got %d", sent)
 	}
-	bot.mu.Lock()
-	raw1, _ := json.Marshal(bot.sentCards[0])
-	raw2, _ := json.Marshal(bot.sentCards[1])
-	bot.mu.Unlock()
-	if !strings.Contains(string(raw1), "官网线索收尾") || !strings.Contains(string(raw1), "推送并起预览（推荐）") {
-		t.Fatalf("expected rich question card forwarded to Lark, got: %s", raw1)
-	}
-	if !strings.Contains(string(raw2), "DPSG-1295分支推送与Web预览") || !strings.Contains(string(raw2), "plan:plan_bg_1") {
-		t.Fatalf("expected concrete subtask title & plan button id in Lark card, got: %s", raw2)
-	}
+	ev1 := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "interaction card")
+	ev2 := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "plan card")
+	assertRetryButtonsPresent(t, ev1.card, "ix_bg_1", "推送并起预览（推荐）", "暂不推送")
+	assertRetryButtonsPresent(t, ev2.card, "plan:plan_bg_1", "确认启动（推荐）", "暂不启动")
 
-	// Next tick must deduplicate (0 new cards).
 	if sent := eng.RunMonitorTick(t.Context(), base.Add(30*time.Second)); sent != 0 {
 		t.Fatalf("expected 0 duplicate cards on next tick, got %d", sent)
 	}
-
-	// Simulate bridge restart with the same persisted store -> still must NOT re-send!
 	engRestarted := NewEngine(cfg, st, p, bot, bot)
 	if sent := engRestarted.RunMonitorTick(t.Context(), base.Add(1*time.Minute)); sent != 0 {
 		t.Fatalf("expected 0 duplicate cards after restart, got %d", sent)
 	}
+	bot.mu.Lock()
+	if len(bot.sentCards) != 2 {
+		bot.mu.Unlock()
+		t.Fatalf("expected exactly 2 sent cards total, got %d", len(bot.sentCards))
+	}
+	bot.mu.Unlock()
 
-	// Clicking Lark buttons on the restarted engine writes back directly to Persona Hub and patches green cards.
-	err := engRestarted.HandleCardAction(t.Context(), CardAction{
-		EventID:      "ev_ans_1",
-		SenderOpenID: "ou_owner",
-		ChatID:       "oc_owner",
-		Kind:         "answer",
-		QuestionID:   "ix_bg_1",
-		Label:        "推送并起预览（推荐）",
-	})
-	if err != nil {
+	if err := engRestarted.HandleCardAction(t.Context(), CardAction{
+		EventID: "ev_ans_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		Kind: "answer", QuestionID: "ix_bg_1", Label: "推送并起预览（推荐）",
+	}); err != nil {
 		t.Fatalf("HandleCardAction for global interaction failed: %v", err)
+	}
+	pEv1 := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "patched interaction card")
+	if pEv1.msgID != ev1.msgID {
+		t.Fatalf("expected patched msgID %q, got %q", ev1.msgID, pEv1.msgID)
 	}
 	if got := p.resolvedIx["ix_bg_1"]; got == nil {
 		t.Fatalf("expected ResolveInteraction called for ix_bg_1")
 	}
 
-	err = engRestarted.HandleCardAction(t.Context(), CardAction{
-		EventID:      "ev_plan_1",
-		SenderOpenID: "ou_owner",
-		ChatID:       "oc_owner",
-		Kind:         "answer",
-		QuestionID:   "plan:plan_bg_1",
-		Label:        "确认启动（推荐）",
-	})
-	if err != nil {
+	if err := engRestarted.HandleCardAction(t.Context(), CardAction{
+		EventID: "ev_plan_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		Kind: "answer", QuestionID: "plan:plan_bg_1", Label: "确认启动（推荐）",
+	}); err != nil {
 		t.Fatalf("HandleCardAction for global plan failed: %v", err)
 	}
-	if len(p.startedPlan) != 1 || p.startedPlan[0] != "plan_bg_1" {
-		t.Fatalf("expected StartTaskPlan(plan_bg_1), got %v", p.startedPlan)
+	pEv2 := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "patched plan card")
+	if pEv2.msgID != ev2.msgID {
+		t.Fatalf("expected patched msgID %q, got %q", ev2.msgID, pEv2.msgID)
 	}
-	bot.mu.Lock()
-	patchedCount := len(bot.patchedCards)
-	bot.mu.Unlock()
-	if patchedCount != 2 {
-		t.Fatalf("expected both forwarded cards patched to green AnsweredCard, got %d", patchedCount)
+	if len(p.startedPlan) != 1 || p.startedPlan[0] != "plan_bg_1" {
+		t.Fatalf("expected StartTaskPlan(plan_bg_1) once, got %v", p.startedPlan)
 	}
 }
 
 func TestGlobalApprovalsAdversarialWritebackFailureDoesNotFakeGreen(t *testing.T) {
-	bot := &monitorFakeBot{}
+	bot := &monitorFakeBot{
+		sentCh:    make(chan fakeCardEvent, 4),
+		patchedCh: make(chan fakeCardEvent, 4),
+	}
 	p := newGlobalApprovalPersona()
 	p.plans = []persona.TaskPlan{{ID: "plan_fail", State: "pending", Tasks: []map[string]any{{"title": "部署预检"}}}}
-	p.startErr = errors.New("Persona hub busy")
+	p.startErr = &persona.APIError{Kind: persona.ErrKindHTTP5xx, StatusCode: 503}
 
 	eng, _, _ := newMonitorTestEngine(t, bot, p)
 	base := time.Date(2026, 12, 24, 11, 5, 0, 0, time.Local)
 	if sent := eng.RunMonitorTick(t.Context(), base); sent != 1 {
 		t.Fatalf("expected 1 plan card sent, got %d", sent)
 	}
+	sentEv := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "initial plan card")
 
 	err := eng.HandleCardAction(t.Context(), CardAction{
-		EventID:      "ev_fail_1",
-		SenderOpenID: "ou_owner",
-		ChatID:       "oc_owner",
-		Kind:         "answer",
-		QuestionID:   "plan:plan_fail",
-		Label:        "确认启动（推荐）",
+		EventID: "ev_fail_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		Kind: "answer", QuestionID: "plan:plan_fail", Label: "确认启动（推荐）",
 	})
 	if err == nil {
 		t.Fatalf("expected HandleCardAction to return error when StartTaskPlan fails")
 	}
-	bot.mu.Lock()
-	patchedRaw, _ := json.Marshal(bot.patchedCards)
-	bot.mu.Unlock()
+	failPatch := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "failure retry patch")
+	if failPatch.msgID != sentEv.msgID {
+		t.Fatalf("expected failure patch on msgID %q, got %q", sentEv.msgID, failPatch.msgID)
+	}
+	patchedRaw, _ := json.Marshal(failPatch.card)
 	if strings.Contains(string(patchedRaw), "已同步提交给 Persona") {
 		t.Fatalf("writeback failure MUST NOT patch a green confirmed card, got: %s", patchedRaw)
 	}
-	if !strings.Contains(string(patchedRaw), "拍板回写失败") || !strings.Contains(string(patchedRaw), "确认启动（推荐）") {
-		t.Fatalf("expected explicit failure alert card retaining retry buttons, got: %s", patchedRaw)
-	}
-	// Record must still remain tracked so owner can retry after transient error clears.
-	if st := eng.loadGlobalApprovalsState(); len(st.Items) != 1 {
+	// R3-15: Verify real interactive retry button elements in Card 2.0 JSON (not just body text).
+	assertRetryButtonsPresent(t, failPatch.card, "plan:plan_fail", "确认启动（推荐）", "暂不启动")
+	if st := eng.snapshotGlobalApprovalsState(); len(st.Items) != 1 {
 		t.Fatalf("expected failed approval record retained for retry, got %d", len(st.Items))
 	}
 
-	// Retry once Persona recovers -> must succeed and clear record.
 	p.startErr = nil
 	if err := eng.HandleCardAction(t.Context(), CardAction{
-		EventID:      "ev_retry_1",
-		SenderOpenID: "ou_owner",
-		ChatID:       "oc_owner",
-		Kind:         "answer",
-		QuestionID:   "plan:plan_fail",
-		Label:        "确认启动（推荐）",
+		EventID: "ev_retry_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		Kind: "answer", QuestionID: "plan:plan_fail", Label: "确认启动（推荐）",
 	}); err != nil {
 		t.Fatalf("expected retry after transient error to succeed, got %v", err)
 	}
-	if st := eng.loadGlobalApprovalsState(); len(st.Items) != 0 {
+	okPatch := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "success retry patch")
+	okRaw, _ := json.Marshal(okPatch.card)
+	if !strings.Contains(string(okRaw), "已确认") {
+		t.Fatalf("expected confirmed patch on retry, got: %s", okRaw)
+	}
+	if len(p.startedPlan) != 1 || p.startedPlan[0] != "plan_fail" {
+		t.Fatalf("expected StartTaskPlan called once on retry, got %v", p.startedPlan)
+	}
+	if st := eng.snapshotGlobalApprovalsState(); len(st.Items) != 0 {
 		t.Fatalf("expected record pruned after successful retry, got %d", len(st.Items))
 	}
 }
@@ -307,19 +523,20 @@ func TestGlobalApprovalsSkipsActiveLarkSessionToPreventDoubleSend(t *testing.T) 
 
 	eng, st, _ := newMonitorTestEngine(t, bot, p)
 	_ = st.UpsertTask(store.TaskRecord{
-		TaskID:           "tsk_live",
-		Title:            "活跃任务",
-		Status:           "running",
-		ChatID:           "oc_owner",
-		PersonaSessionID: "ses_live_lark",
-		CreatedAt:        time.Now(),
+		TaskID: "tsk_live", Title: "活跃任务", Status: "running",
+		ChatID: "oc_owner", PersonaSessionID: "ses_live_lark", CreatedAt: time.Now(),
 	})
 
-	// Monitor tick must NOT double-send items owned by an active Lark turn (0 global cards; periodic progress suppressed by disabling ProgressIntervalMin).
 	eng.cfg.Notifications.ProgressIntervalMin = 0
 	if sent := eng.RunMonitorTick(t.Context(), time.Now()); sent != 0 {
 		t.Fatalf("expected 0 global cards for active Lark session, got %d", sent)
 	}
+	bot.mu.Lock()
+	if len(bot.sentCards) != 0 {
+		bot.mu.Unlock()
+		t.Fatalf("expected 0 cards sent, got %d", len(bot.sentCards))
+	}
+	bot.mu.Unlock()
 }
 
 func TestGlobalApprovalsPermissionGracePeriodSuppressesTransientNoise(t *testing.T) {
@@ -332,21 +549,23 @@ func TestGlobalApprovalsPermissionGracePeriodSuppressesTransientNoise(t *testing
 	eng, _, _ := newMonitorTestEngine(t, bot, p)
 	t0 := time.Date(2026, 12, 24, 11, 10, 0, 0, time.Local)
 
-	// First sight & within 35s grace period -> 0 cards (gives Persona supervisor time to auto-approve).
 	if sent := eng.RunMonitorTick(t.Context(), t0); sent != 0 {
 		t.Fatalf("expected 0 cards on initial permission sight, got %d", sent)
 	}
 	if sent := eng.RunMonitorTick(t.Context(), t0.Add(20*time.Second)); sent != 0 {
 		t.Fatalf("expected 0 cards within grace period, got %d", sent)
 	}
-	// Still stuck after 40s -> MUST forward to Lark so owner isn't blocked.
 	if sent := eng.RunMonitorTick(t.Context(), t0.Add(40*time.Second)); sent != 1 {
 		t.Fatalf("expected permission card forwarded after grace period, got %d", sent)
 	}
 }
 
+// Restored regression from 2b2c117 + R3-6 consecutive rounds: grants_execute escalation alert vs interactive normal reply.
 func TestGlobalApprovalsNeedsYouTasksSplitEscalationVsNormalReply(t *testing.T) {
-	bot := &monitorFakeBot{}
+	bot := &monitorFakeBot{
+		sentCh:    make(chan fakeCardEvent, 8),
+		patchedCh: make(chan fakeCardEvent, 8),
+	}
 	p := newGlobalApprovalPersona()
 	p.sessions = []persona.SessionSummary{
 		{SessionID: "agy-sup-normal", MachineID: "mac_boss", Status: "idle"},
@@ -397,42 +616,1353 @@ func TestGlobalApprovalsNeedsYouTasksSplitEscalationVsNormalReply(t *testing.T) 
 
 	eng, _, _ := newMonitorTestEngine(t, bot, p)
 	base := time.Date(2026, 12, 24, 11, 20, 0, 0, time.Local)
+	eng.nowFn = func() time.Time { return base }
 	if sent := eng.RunMonitorTick(t.Context(), base); sent != 2 {
 		t.Fatalf("expected 2 needs_you cards forwarded, got %d", sent)
 	}
-
-	bot.mu.Lock()
-	escJSON, _ := json.Marshal(bot.sentCards[0])
-	normJSON, _ := json.Marshal(bot.sentCards[1])
-	bot.mu.Unlock()
-
-	// Escalation task must warn about native Persona client button (no misleading text-reply hint).
+	escEv := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "escalation card")
+	normEv := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "normal needs_you card")
+	escJSON, _ := json.Marshal(escEv.card)
 	if !strings.Contains(string(escJSON), "涉及只读权限解锁") || !strings.Contains(string(escJSON), "/todos/todo_escalate") {
 		t.Fatalf("expected explicit client-click escalation alert, got: %s", escJSON)
 	}
-	// Normal needs_you task must provide interactive Lark buttons targeting supervisor session.
-	if !strings.Contains(string(normJSON), "taskask:todo_normal") || !strings.Contains(string(normJSON), "排在最后（推荐）") {
-		t.Fatalf("expected interactive approval buttons for normal needs_you task, got: %s", normJSON)
+	if len(extractCardButtonActions(t, escEv.card)) != 0 {
+		t.Fatalf("grants_execute escalation card must NOT expose fake interactive buttons")
 	}
 
-	// Clicking normal decision button sends owner's choice directly to supervisor session (NOT dead child).
+	round1QID := "taskask:todo_normal@2026-12-24T03:00:00Z"
+	assertRetryButtonsPresent(t, normEv.card, round1QID, "排在最后（推荐）", "保持原位置")
+
 	if err := eng.HandleCardAction(t.Context(), CardAction{
-		EventID:      "ev_norm_1",
-		SenderOpenID: "ou_owner",
-		ChatID:       "oc_owner",
-		Kind:         "answer",
-		QuestionID:   "taskask:todo_normal",
-		Label:        "排在最后（推荐）",
+		EventID: "ev_norm_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		Kind: "answer", QuestionID: round1QID, Label: "排在最后（推荐）",
 	}); err != nil {
-		t.Fatalf("HandleCardAction for taskask failed: %v", err)
+		t.Fatalf("HandleCardAction for taskask round 1 failed: %v", err)
 	}
-	if len(p.sentMsgs) != 1 || !strings.HasPrefix(p.sentMsgs[0], "mac_boss/agy-sup-normal:") || !strings.Contains(p.sentMsgs[0], "排在最后（推荐）") {
+	_ = waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "round 1 patched")
+	if len(p.sentMsgs) != 1 || !strings.HasPrefix(p.sentMsgs[0], "mac_boss/agy-sup-normal:") {
 		t.Fatalf("expected reply routed to supervisor session, got %v", p.sentMsgs)
+	}
+
+	// R3-6: Consecutive Round 2 on the SAME todo_normal 20 seconds later MUST NOT be swallowed by Round 1's 2m recentlyResolved!
+	base2 := base.Add(20 * time.Second)
+	eng.nowFn = func() time.Time { return base2 }
+	p.mu.Lock()
+	p.tasks[1].Needs = &persona.TaskNeeds{Kind: "decision", Since: "2026-12-24T03:00:20Z"}
+	p.mu.Unlock()
+	if sent := eng.RunMonitorTick(t.Context(), base2); sent != 1 {
+		t.Fatalf("expected Round 2 card sent for consecutive supervision turn, got %d", sent)
+	}
+	round2Ev := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "round 2 needs_you card")
+	round2QID := "taskask:todo_normal@2026-12-24T03:00:20Z"
+	assertRetryButtonsPresent(t, round2Ev.card, round2QID, "排在最后（推荐）", "保持原位置")
+
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ev_norm_2", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		Kind: "answer", QuestionID: round2QID, Label: "保持原位置",
+	}); err != nil {
+		t.Fatalf("HandleCardAction for consecutive Round 2 was swallowed or failed: %v", err)
+	}
+	_ = waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "round 2 patched")
+	if len(p.sentMsgs) != 2 || !strings.Contains(p.sentMsgs[1], "保持原位置") {
+		t.Fatalf("expected Round 2 answer written back to supervisor, got %v", p.sentMsgs)
 	}
 }
 
-func TestGlobalApprovalsExternalResolutionAndTransientErrorSafetyAndReminder(t *testing.T) {
+// Restored regression from 2b2c117: bare 400 + empty 200 + single-conv started global fallback & skipping non-assistant workers.
+func TestGlobalApprovalsPlanFallbackWhenGlobalFailsOrEmptyOrSingleConv(t *testing.T) {
 	bot := &monitorFakeBot{}
+	p := newGlobalApprovalPersona()
+	p.planErrByConv[""] = &persona.APIError{Kind: persona.ErrKindHTTP4xx, StatusCode: 400}
+	p.tasks = []persona.TaskSummary{
+		{ID: "todo_open_1", Title: "DPSG-1012 前端开发审验", Phase: "working", UpdatedAt: "2026-12-24T06:24:13Z"},
+		{ID: "todo_done_1", Title: "已完结旧任务", Phase: "done", UpdatedAt: "2026-12-24T01:00:00Z"},
+	}
+	dOpen := &persona.TaskDetail{}
+	dOpen.Task.ID = "todo_open_1"
+	dOpen.Task.Brief = &persona.TaskBrief{Conversation: "agy-29feab7b-sup"}
+	p.taskDetails["todo_open_1"] = dOpen
+
+	p.sessions = []persona.SessionSummary{
+		{SessionID: "agy-82946ea5-chat", MachineID: "mac_1", Assistant: true, Status: "idle", UpdatedAt: "2026-12-24T07:15:00Z"},
+		{SessionID: "worker-ignore-99", MachineID: "mac_1", Assistant: false, Status: "working", UpdatedAt: "2026-12-24T07:16:00Z"},
+	}
+	p.plansByConv = map[string][]persona.TaskPlan{
+		"agy-29feab7b-sup": {
+			{ID: "plan_sup_1", State: "proposed", Tasks: []map[string]any{{"title": "DPSG-1012前端实跑验收"}}},
+		},
+		"agy-82946ea5-chat": {
+			{PlanID: "plan_chat_1", Status: "waiting_for_start", Tasks: []map[string]any{{"title": "修复飞书桥接计划卡同步"}}},
+		},
+		"worker-ignore-99": {
+			{ID: "plan_worker_skip", State: "pending", Tasks: []map[string]any{{"title": "不应扫描的worker"}}},
+		},
+	}
+
+	eng, st, _ := newMonitorTestEngine(t, bot, p)
+	base := time.Date(2026, 12, 24, 15, 20, 0, 0, time.Local)
+	if sent := eng.RunMonitorTick(t.Context(), base); sent != 2 {
+		t.Fatalf("expected 2 plans forwarded via fallback, got %d", sent)
+	}
+	p.mu.Lock()
+	for _, cid := range p.listPlanCalls {
+		if cid == "worker-ignore-99" {
+			p.mu.Unlock()
+			t.Fatalf("fallback must NOT poll non-assistant worker sessions")
+		}
+	}
+	if len(p.getTaskCalls) != 1 || p.getTaskCalls[0] != "todo_open_1" {
+		p.mu.Unlock()
+		t.Fatalf("expected GetTask called once for open task only, got %v", p.getTaskCalls)
+	}
+	p.mu.Unlock()
+	if audits := countAuditsByKind(st, "global_approval_poll_error"); len(audits) != 1 {
+		t.Fatalf("expected 1 rate-limited poll error audit, got %d", len(audits))
+	}
+
+	// Case B: global returns single started conv -> fallback still discovers newly added supervisor plan.
+	delete(p.planErrByConv, "")
+	p.plansByConv[""] = []persona.TaskPlan{
+		{ID: "plan_main_started", State: "started", ConversationID: "agy-main-only", Tasks: []map[string]any{{"title": "已启动主计划"}}},
+	}
+	p.plansByConv["agy-29feab7b-sup"] = append(p.plansByConv["agy-29feab7b-sup"], persona.TaskPlan{
+		ID: "plan_sup_2", State: "awaiting_start", Tasks: []map[string]any{{"title": "新增后台启动卡"}},
+	})
+	if sent := eng.RunMonitorTick(t.Context(), base.Add(1*time.Minute)); sent != 1 {
+		t.Fatalf("expected 1 new supervisor plan forwarded when global returned single started conv, got %d", sent)
+	}
+}
+
+// Restored regression from 2b2c117: partial conversation failure & ListSessions 503 preserve waiting cards while clearing verified resolved ones.
+func TestGlobalApprovalsPartialPlanFailurePreservesWaitingCards(t *testing.T) {
+	bot := &monitorFakeBot{patchedCh: make(chan fakeCardEvent, 4)}
+	p := newGlobalApprovalPersona()
+	p.planErrByConv[""] = &persona.APIError{Kind: persona.ErrKindHTTP4xx, StatusCode: 400}
+	p.sessions = []persona.SessionSummary{
+		{SessionID: "sup_A", MachineID: "mac_1", Assistant: true, UpdatedAt: "2026-12-24T10:00:00Z"},
+		{SessionID: "sup_B", MachineID: "mac_1", Assistant: true, UpdatedAt: "2026-12-24T09:00:00Z"},
+	}
+	p.plansByConv = map[string][]persona.TaskPlan{
+		"sup_A": {{ID: "plan_A", State: "pending", Tasks: []map[string]any{{"title": "计划A"}}}},
+		"sup_B": {{ID: "plan_B", State: "pending", Tasks: []map[string]any{{"title": "计划B"}}}},
+	}
+
+	eng, _, _ := newMonitorTestEngine(t, bot, p)
+	base := time.Date(2026, 12, 24, 16, 10, 0, 0, time.Local)
+	if sent := eng.RunMonitorTick(t.Context(), base); sent != 2 {
+		t.Fatalf("expected both plan_A and plan_B forwarded, got %d", sent)
+	}
+
+	eng.commitGlobalApprovalSent("legacy", globalApprovalRecord{
+		Key: "plan:plan_legacy", Kind: "plan", QuestionID: "plan:plan_legacy",
+		Title: "旧计划", ChatID: "oc_owner", CardMsgID: "om_legacy", SentAt: base,
+	})
+
+	// Tick 2: sup_A fails (partial error!), sup_B succeeds empty -> plan_B clears, plan_A & plan_legacy stay!
+	p.planErrByConv["sup_A"] = &persona.APIError{Kind: persona.ErrKindTimeout}
+	p.plansByConv["sup_B"] = nil
+	_ = eng.RunMonitorTick(t.Context(), base.Add(1*time.Minute))
+
+	after := eng.snapshotGlobalApprovalsState()
+	if _, exists := after.Items["plan:plan_A"]; !exists {
+		t.Fatalf("partial failure on sup_A MUST NOT clear waiting plan_A")
+	}
+	if _, exists := after.Items["plan:plan_legacy"]; !exists {
+		t.Fatalf("partial failure MUST NOT clear legacy conversation-less plan")
+	}
+	if _, exists := after.Items["plan:plan_B"]; exists {
+		t.Fatalf("plan_B whose conversation succeeded empty MUST be cleared as resolved")
+	}
+	_ = waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "plan_B cleared patch")
+
+	// Tick 3: global returns empty [] while ListSessions fails (503) -> legacy plan MUST NOT be cleared!
+	delete(p.planErrByConv, "")
+	delete(p.planErrByConv, "sup_A")
+	p.plansByConv[""] = nil
+	p.plansByConv["sup_A"] = []persona.TaskPlan{{ID: "plan_A", State: "pending", Tasks: []map[string]any{{"title": "计划A"}}}}
+	p.sessErr = &persona.APIError{Kind: persona.ErrKindHTTP5xx, StatusCode: 503}
+	_ = eng.RunMonitorTick(t.Context(), base.Add(2*time.Minute))
+	afterSessErr := eng.snapshotGlobalApprovalsState()
+	if _, exists := afterSessErr.Items["plan:plan_legacy"]; !exists {
+		t.Fatalf("ListSessions discovery failure MUST NOT clear legacy tracked plan even when global returns []")
+	}
+}
+
+// P1-11 & R3-11: Strict separation of origin/supervisor/worker AND legacy unverified persisted target refusal.
+func TestGlobalApprovalsNeedsYouOriginSupervisorWorkerSeparationAndLegacyGuard(t *testing.T) {
+	bot := &monitorFakeBot{sentCh: make(chan fakeCardEvent, 8)}
+	p := newGlobalApprovalPersona()
+	p.planErrByConv[""] = &persona.APIError{Kind: persona.ErrKindHTTP4xx, StatusCode: 400}
+	p.plansByConv = map[string][]persona.TaskPlan{
+		"agy-origin-only": {{ID: "plan_on_origin", State: "pending", Tasks: []map[string]any{{"title": "来源会话计划"}}}},
+	}
+	p.sessions = []persona.SessionSummary{
+		{SessionID: "agy-sup-verified", MachineID: "mac_sup_right", Status: "idle"},
+		{SessionID: "agy-origin-only", MachineID: "mac_origin", Status: "idle"},
+		{SessionID: "agy-sup-conflict", MachineID: "mac_from_sessions", Status: "idle"},
+	}
+	p.tasks = []persona.TaskSummary{
+		{ID: "todo_sep_ok", Title: "分离正常任务", Phase: "needs_you", Needs: &persona.TaskNeeds{Kind: "decision", Since: "2026-12-24T03:00:00Z"}},
+		{ID: "todo_no_sup_mach", Title: "未知督办机器任务", Phase: "needs_you", Needs: &persona.TaskNeeds{Kind: "decision", Since: "2026-12-24T03:01:00Z"}},
+		{ID: "todo_origin_only", Title: "仅来源会话任务", Phase: "needs_you", Needs: &persona.TaskNeeds{Kind: "decision", Since: "2026-12-24T03:02:00Z"}},
+		{ID: "todo_summary_sup", Title: "摘要督办保护任务", Phase: "needs_you", Supervisor: "agy-sup-verified", Needs: &persona.TaskNeeds{Kind: "decision", Since: "2026-12-24T03:03:00Z"}},
+		{ID: "todo_mach_conflict", Title: "机器冲突任务", Phase: "needs_you", Needs: &persona.TaskNeeds{Kind: "decision", Since: "2026-12-24T03:04:00Z"}},
+	}
+
+	makeReview := func(headline string) []persona.TaskReview {
+		return []persona.TaskReview{{
+			Verdict:  "needs_user",
+			Headline: headline,
+			Options:  []persona.TaskReviewOption{{Label: "方案A", LeadsTo: "执行A"}},
+		}}
+	}
+
+	d1 := &persona.TaskDetail{}
+	d1.Task.ID = "todo_sep_ok"
+	d1.Task.Brief = &persona.TaskBrief{Conversation: "agy-origin-ignored-for-writeback"}
+	d1.Task.Agents = []persona.TaskAgentRef{{MachineID: "mac_worker_wrong", SessionID: "worker-1"}}
+	d1.Task.Supervision = &persona.TaskSupervision{Supervisor: "agy-sup-verified", Reviews: makeReview("核对机器归属")}
+	p.taskDetails["todo_sep_ok"] = d1
+
+	d2 := &persona.TaskDetail{}
+	d2.Task.ID = "todo_no_sup_mach"
+	d2.Task.Agents = []persona.TaskAgentRef{{MachineID: "mac_worker_only", SessionID: "worker-2"}}
+	d2.Task.Supervision = &persona.TaskSupervision{Supervisor: "agy-sup-unknown-machine", Reviews: makeReview("督办不在会话表")}
+	p.taskDetails["todo_no_sup_mach"] = d2
+
+	d3 := &persona.TaskDetail{}
+	d3.Task.ID = "todo_origin_only"
+	d3.Task.Brief = &persona.TaskBrief{Conversation: "agy-origin-only"}
+	d3.Task.Agents = []persona.TaskAgentRef{{MachineID: "mac_origin", SessionID: "worker-3"}}
+	d3.Task.Supervision = &persona.TaskSupervision{Reviews: makeReview("无明确督办")}
+	p.taskDetails["todo_origin_only"] = d3
+
+	d4 := &persona.TaskDetail{}
+	d4.Task.ID = "todo_summary_sup"
+	d4.Task.Brief = &persona.TaskBrief{Conversation: "agy-origin-only"}
+	d4.Task.Supervision = &persona.TaskSupervision{Reviews: makeReview("保留摘要明确督办")}
+	p.taskDetails["todo_summary_sup"] = d4
+
+	d5 := &persona.TaskDetail{}
+	d5.Task.ID = "todo_mach_conflict"
+	d5.Task.Supervision = &persona.TaskSupervision{Supervisor: "agy-sup-conflict", MachineID: "mac_from_detail", Reviews: makeReview("机器归属冲突")}
+	p.taskDetails["todo_mach_conflict"] = d5
+
+	eng, _, _ := newMonitorTestEngine(t, bot, p)
+	base := time.Date(2026, 12, 24, 11, 20, 0, 0, time.Local)
+	if sent := eng.RunMonitorTick(t.Context(), base); sent != 6 {
+		t.Fatalf("expected 6 cards (1 origin plan + 5 task_need), got %d", sent)
+	}
+
+	st := eng.snapshotGlobalApprovalsState()
+	r1 := st.Items["taskneed:todo_sep_ok@2026-12-24T03:00:00Z"]
+	if r1.RequiresClientClick || !r1.SupervisorTargetVerified || r1.SupervisorSessionID != "agy-sup-verified" || r1.SupervisorMachineID != "mac_sup_right" {
+		t.Fatalf("Case 1 wrong routing: %+v", r1)
+	}
+	r2 := st.Items["taskneed:todo_no_sup_mach@2026-12-24T03:01:00Z"]
+	if !r2.RequiresClientClick || r2.SupervisorTargetVerified || r2.SupervisorMachineID != "" {
+		t.Fatalf("Case 2 must degrade without stealing worker machine: %+v", r2)
+	}
+	r3 := st.Items["taskneed:todo_origin_only@2026-12-24T03:02:00Z"]
+	if !r3.RequiresClientClick || r3.SupervisorTargetVerified || r3.SupervisorSessionID != "" {
+		t.Fatalf("Case 3 must NOT use brief.conversation for writeback: %+v", r3)
+	}
+	r4 := st.Items["taskneed:todo_summary_sup@2026-12-24T03:03:00Z"]
+	if r4.RequiresClientClick || !r4.SupervisorTargetVerified || r4.SupervisorSessionID != "agy-sup-verified" || r4.SupervisorMachineID != "mac_sup_right" {
+		t.Fatalf("Case 4 brief.conversation must not overwrite explicit summary supervisor: %+v", r4)
+	}
+	r5 := st.Items["taskneed:todo_mach_conflict@2026-12-24T03:04:00Z"]
+	if !r5.RequiresClientClick || r5.SupervisorTargetVerified || r5.SupervisorMachineID != "" {
+		t.Fatalf("Case 5 machine conflict must degrade to client click: %+v", r5)
+	}
+
+	// Clicking Case 1 writes back strictly to mac_sup_right/agy-sup-verified.
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ev_sep_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		Kind: "answer", QuestionID: r1.QuestionID, Label: "方案A",
+	}); err != nil {
+		t.Fatalf("HandleCardAction for todo_sep_ok failed: %v", err)
+	}
+	if len(p.sentMsgs) != 1 || !strings.HasPrefix(p.sentMsgs[0], "mac_sup_right/agy-sup-verified:") {
+		t.Fatalf("expected reply strictly to mac_sup_right/agy-sup-verified, got %v", p.sentMsgs)
+	}
+
+	// R3-11: Pre-upgrade legacy persisted task_need WITHOUT SupervisorTargetVerified MUST refuse writeback!
+	eng.commitGlobalApprovalSent("legacy_unverified", globalApprovalRecord{
+		Key:                      "taskneed:todo_legacy@2026-12-24T01:00:00Z",
+		Kind:                     "task_need",
+		QuestionID:               "taskask:todo_legacy",
+		Title:                    "旧版未核验待拍板",
+		TaskTitle:                "旧版未核验待拍板",
+		ChatID:                   "oc_owner",
+		CardMsgID:                "om_legacy_unv",
+		TaskID:                   "todo_legacy",
+		SupervisorSessionID:      "agy-origin-wrong",
+		SupervisorMachineID:      "mac_worker_wrong",
+		SupervisorTargetVerified: false,
+		Options:                  []string{"批准"},
+		SentAt:                   base,
+	})
+	err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID: "ev_legacy_unv", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		Kind: "answer", QuestionID: "taskask:todo_legacy", Label: "批准",
+	})
+	if !errors.Is(err, errSupervisorUnavailable) {
+		t.Fatalf("legacy unverified task_need must fail with errSupervisorUnavailable, got %v", err)
+	}
+	if len(p.sentMsgs) != 1 {
+		t.Fatalf("legacy unverified task_need MUST NOT send message to Persona, got %v", p.sentMsgs)
+	}
+}
+
+// P1-10 & R3-10: Group chat tasks + pre-upgrade legacy wildcard-group card reminders MUST all route strictly to verified P2P chat.
+func TestGlobalApprovalsStrictPrivateChatRoutingAndLegacyGroupCardReminderMigration(t *testing.T) {
+	for _, wildcard := range []bool{false, true} {
+		name := "allowlist_group"
+		if wildcard {
+			name = "wildcard_group"
+		}
+		t.Run(name, func(t *testing.T) {
+			bot := &monitorFakeBot{}
+			p := newGlobalApprovalPersona()
+			p.interactions = []persona.Interaction{
+				{ID: "ix_priv_1", SessionID: "agy-priv-sup", Kind: "question", Summary: "私人审批"},
+			}
+			p.plans = []persona.TaskPlan{
+				{ID: "plan_priv_1", State: "pending", ConversationID: "agy-priv-sup", Tasks: []map[string]any{{"title": "私人计划"}}},
+			}
+			p.tasks = []persona.TaskSummary{
+				{ID: "todo_priv_1", Title: "私人待拍板", Phase: "needs_you", Needs: &persona.TaskNeeds{Kind: "decision", Since: "2026-12-24T04:00:00Z"}},
+			}
+			p.taskDetails["todo_priv_1"] = &persona.TaskDetail{}
+
+			eng, st, cfg := newMonitorTestEngine(t, bot, p)
+			cfg.AllowGroupAt = true
+			if !wildcard {
+				cfg.AllowedGroupIDs = []string{"oc_group_1"}
+			} else {
+				cfg.AllowedGroupIDs = nil
+			}
+			cfg.OwnerChatID = "oc_owner_fallback"
+			_ = st.SetKV(commandP2PChatIDKey, "oc_owner_p2p_verified")
+			cfg.Notifications.ProgressIntervalMin = 0
+
+			_ = st.UpsertTask(store.TaskRecord{
+				TaskID: "tsk_grp_active", Title: "群聊协作任务", Status: "running",
+				ChatID: "oc_group_1", PersonaSessionID: "ses_grp_1", CreatedAt: time.Now(),
+			})
+
+			base := time.Date(2026, 12, 24, 12, 0, 0, 0, time.Local)
+			// R3-10: Seed a pre-upgrade legacy persisted record whose historical ChatID was a wildcard group!
+			eng.commitGlobalApprovalSent("legacy_grp_rec", globalApprovalRecord{
+				Key:        "ix:ix_legacy_grp",
+				Kind:       "interaction",
+				QuestionID: "ix_legacy_grp",
+				Title:      "旧群卡审批",
+				TaskTitle:  "旧群卡审批",
+				ChatID:     "oc_legacy_wildcard_group",
+				CardMsgID:  "om_legacy_grp",
+				Options:    []string{"同意"},
+				SentAt:     base.Add(-20 * time.Minute),
+			})
+			p.interactions = append(p.interactions, persona.Interaction{
+				ID: "ix_legacy_grp", SessionID: "agy-priv-sup", Kind: "question", Summary: "旧群卡审批",
+			})
+
+			// Tick 1: forwards 3 new items + reminds ix_legacy_grp (already waited 20m) -> ALL 4 must go to oc_owner_p2p_verified!
+			if sent := eng.RunMonitorTick(t.Context(), base); sent != 4 {
+				t.Fatalf("expected 4 sends (3 new + 1 legacy reminder), got %d", sent)
+			}
+			// Verify legacy record ChatID was migrated to verified P2P chat!
+			migrated := eng.snapshotGlobalApprovalsState().Items["ix:ix_legacy_grp"]
+			if migrated.ChatID != "oc_owner_p2p_verified" {
+				t.Fatalf("expected legacy group card ChatID migrated to oc_owner_p2p_verified, got %q", migrated.ChatID)
+			}
+
+			bot.mu.Lock()
+			chats := append([]string(nil), bot.sentChatIDs...)
+			bot.mu.Unlock()
+			for _, cid := range chats {
+				if cid == "oc_group_1" || cid == "oc_legacy_wildcard_group" {
+					t.Fatalf("private global approval/reminder leaked into group chat %q! chats=%v", cid, chats)
+				}
+				if cid != "oc_owner_p2p_verified" {
+					t.Fatalf("expected verified P2P chat oc_owner_p2p_verified, got %q", cid)
+				}
+			}
+		})
+	}
+}
+
+// P1-4 & R3-2 & R3-3:
+// - Global failure + per-conv success never clears unowned legacy card
+// - Global empty [] + all candidate sessions skipped as active (0 background queried) never clears unowned legacy card
+// - Unknown-state plan (even with empty tasks) keeps tracked card alive and logs schema diagnostic
+func TestGlobalApprovalsLegacyProtectionActiveExclusionAndUnknownStateKeepAlive(t *testing.T) {
+	bot := &monitorFakeBot{patchedCh: make(chan fakeCardEvent, 4)}
+	p := newGlobalApprovalPersona()
+	p.planErrByConv[""] = &persona.APIError{Kind: persona.ErrKindHTTP4xx, StatusCode: 400}
+	p.sessions = []persona.SessionSummary{
+		{SessionID: "sup_A", MachineID: "mac_1", Assistant: true, UpdatedAt: "2026-12-24T10:00:00Z"},
+	}
+	p.plansByConv = map[string][]persona.TaskPlan{
+		"sup_A": {{ID: "plan_A", State: "pending", Tasks: []map[string]any{{"title": "有归属计划A"}}}},
+	}
+
+	eng, st, _ := newMonitorTestEngine(t, bot, p)
+	eng.cfg.Notifications.ProgressIntervalMin = 0
+	base := time.Date(2026, 12, 24, 16, 10, 0, 0, time.Local)
+	if sent := eng.RunMonitorTick(t.Context(), base); sent != 1 {
+		t.Fatalf("expected plan_A sent, got %d", sent)
+	}
+
+	eng.commitGlobalApprovalSent("legacy", globalApprovalRecord{
+		Key: "plan:plan_legacy_unowned", Kind: "plan", QuestionID: "plan:plan_legacy_unowned",
+		Title: "无归属旧计划", ChatID: "oc_owner", CardMsgID: "om_legacy_1", SentAt: base,
+	})
+
+	// R3-2: plan_A flips to an unrecognized future state with empty tasks -> MUST stay alive (not cleared) and emit schema diag!
+	p.plansByConv["sup_A"] = []persona.TaskPlan{{ID: "plan_A", State: "brand_new_unrecognized_phase"}}
+	_ = eng.RunMonitorTick(t.Context(), base.Add(30*time.Second))
+	if _, exists := eng.snapshotGlobalApprovalsState().Items["plan:plan_A"]; !exists {
+		t.Fatalf("unknown-state plan MUST be kept alive and not falsely cleared")
+	}
+	if len(countAuditsByKind(st, "global_plan_schema_diag")) != 1 {
+		t.Fatalf("expected 1 schema diagnostic for unknown-state plan")
+	}
+
+	// P1-4: Global STILL fails while sup_A succeeds empty -> plan_A clears, plan_legacy_unowned MUST STAY!
+	p.plansByConv["sup_A"] = nil
+	_ = eng.RunMonitorTick(t.Context(), base.Add(1*time.Minute))
+	after := eng.snapshotGlobalApprovalsState()
+	if _, exists := after.Items["plan:plan_A"]; exists {
+		t.Fatalf("plan_A on verified sup_A should have cleared")
+	}
+	if _, exists := after.Items["plan:plan_legacy_unowned"]; !exists {
+		t.Fatalf("global failure MUST NEVER clear unowned legacy plan")
+	}
+	_ = waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "plan_A cleared patch")
+
+	// R3-3: Global returns 200 empty [] while sup_A is excluded as an ACTIVE Lark session (0 background sessions queried) ->
+	// legacy unowned card MUST STILL NOT BE CLEARED!
+	delete(p.planErrByConv, "")
+	p.plansByConv[""] = nil
+	_ = st.UpsertTask(store.TaskRecord{
+		TaskID: "tsk_sup_a_active", Title: "活跃占用", Status: "running",
+		ChatID: "oc_owner", PersonaSessionID: "sup_A", CreatedAt: base,
+	})
+	_ = eng.RunMonitorTick(t.Context(), base.Add(2*time.Minute))
+	if _, exists := eng.snapshotGlobalApprovalsState().Items["plan:plan_legacy_unowned"]; !exists {
+		t.Fatalf("global [] with 0 background sessions queried due to active exclusion MUST NOT clear unowned legacy plan")
+	}
+
+	// Once sup_A is no longer active and is actually queried cleanly with empty -> NOW legacy plan clears!
+	_ = st.UpsertTask(store.TaskRecord{
+		TaskID: "tsk_sup_a_active", Title: "活跃占用", Status: "done",
+		ChatID: "oc_owner", PersonaSessionID: "sup_A", CreatedAt: base,
+	})
+	_ = eng.RunMonitorTick(t.Context(), base.Add(3*time.Minute))
+	if len(eng.snapshotGlobalApprovalsState().Items) != 0 {
+		t.Fatalf("expected legacy plan cleared after real complete coverage, got %+v", eng.snapshotGlobalApprovalsState().Items)
+	}
+}
+
+// P1-5 & R3-4: Same plan.ID merging (scoped started/dismissed AND newer needs_start=false beat stale pending)
+// plus active-turn handlePendingPlans deduplicating duplicate IDs in a single response.
+func TestGlobalApprovalsAndTurnSamePlanIDMergeIncludesNeedsStartFalse(t *testing.T) {
+	bot := &monitorFakeBot{patchedCh: make(chan fakeCardEvent, 4)}
+	p := newGlobalApprovalPersona()
+	p.sessions = []persona.SessionSummary{
+		{SessionID: "conv_merge_1", MachineID: "mac_1", Assistant: true, UpdatedAt: "2026-12-24T12:00:00Z"},
+	}
+	falseVal := false
+	// Global returns stale pending, while scoped returns newer needs_start=false (NOT yet started_at)!
+	p.plansByConv = map[string][]persona.TaskPlan{
+		"": {
+			{ID: "plan_m_nsfalse", State: "pending", ConversationID: "conv_merge_1", UpdatedAt: "2026-12-24T12:00:00Z", Tasks: []map[string]any{{"title": "旧 pending"}}},
+			{ID: "plan_m1", State: "pending", ConversationID: "conv_merge_1", UpdatedAt: "2026-12-24T12:00:00Z", Tasks: []map[string]any{{"title": "旧摘要"}}},
+		},
+		"conv_merge_1": {
+			{ID: "plan_m_nsfalse", State: "pending", NeedsStart: &falseVal, ConversationID: "conv_merge_1", UpdatedAt: "2026-12-24T12:01:00Z", Tasks: []map[string]any{{"title": "显式不需启动"}}},
+			{ID: "plan_m1", State: "started", StartedAt: "2026-12-24T12:01:00Z", ConversationID: "conv_merge_1", UpdatedAt: "2026-12-24T12:01:00Z", Tasks: []map[string]any{{"title": "已启动任务"}}},
+		},
+	}
+
+	eng, st, _ := newMonitorTestEngine(t, bot, p)
+	base := time.Date(2026, 12, 24, 12, 5, 0, 0, time.Local)
+	if sent := eng.RunMonitorTick(t.Context(), base); sent != 0 {
+		t.Fatalf("expected 0 cards when scoped needs_start=false and started override stale global pending, got %d", sent)
+	}
+
+	// R3-4: Active turn handlePendingPlans also deduplicates duplicate IDs [pending, started] within one ListTaskPlans response!
+	p.plansByConv["conv_dup_turn"] = []persona.TaskPlan{
+		{ID: "plan_dup_1", State: "pending", Tasks: []map[string]any{{"title": "A"}}},
+		{ID: "plan_dup_1", State: "started", StartedAt: "2026-12-24T12:02:00Z", Tasks: []map[string]any{{"title": "A", "status": "running"}}},
+	}
+	rec := store.TaskRecord{
+		TaskID: "tsk_dup_turn", Title: "去重测试", ChatID: "oc_owner",
+		PersonaSessionID: "conv_dup_turn", Status: "running",
+	}
+	_ = st.UpsertTask(rec)
+	if resolved := eng.handlePendingPlans(t.Context(), &rec, map[string]bool{}, ""); resolved {
+		t.Fatalf("handlePendingPlans must deduplicate [pending, started] and NOT pop Start card")
+	}
+	if rec.PlanTotal != 1 {
+		t.Fatalf("expected deduplicated PlanTotal=1 (not double-counted 2), got %d", rec.PlanTotal)
+	}
+}
+
+// P1-6 & R3-5B: Atomic claim prevents concurrent double-send, SendCard failure releases claim,
+// AND askOwner card send failure exits immediately instead of hanging 30 minutes.
+func TestConcurrentClaimDedupAndAskOwnerSendFailureFastAbort(t *testing.T) {
+	sendStarted := make(chan struct{}, 2)
+	releaseSend := make(chan struct{})
+	var hookOnce sync.Once
+
+	bot := &monitorFakeBot{
+		sentCh:    make(chan fakeCardEvent, 4),
+		repliedCh: make(chan fakeCardEvent, 4),
+	}
+	bot.sendHook = func(_ string, _ map[string]any) error {
+		hookOnce.Do(func() {
+			sendStarted <- struct{}{}
+			<-releaseSend
+		})
+		return nil
+	}
+
+	p := newGlobalApprovalPersona()
+	p.plansByConv = map[string][]persona.TaskPlan{
+		"":           {{ID: "plan_race_1", State: "pending", ConversationID: "ses_race_1", Tasks: []map[string]any{{"title": "并发测试计划"}}}},
+		"ses_race_1": {{ID: "plan_race_1", State: "pending", ConversationID: "ses_race_1", Tasks: []map[string]any{{"title": "并发测试计划"}}}},
+	}
+
+	eng, st, _ := newMonitorTestEngine(t, bot, p)
+	rec := store.TaskRecord{
+		TaskID: "tsk_race_1", Title: "并发去重任务", ChatID: "oc_owner",
+		RootMessageID: "om_root_race", PersonaSessionID: "ses_race_1", Status: "queued",
+	}
+	_ = st.UpsertTask(rec)
+
+	syncDone := make(chan int, 1)
+	go func() {
+		syncDone <- eng.syncGlobalPersonaApprovals(t.Context(), time.Date(2026, 12, 24, 13, 0, 0, 0, time.Local))
+	}()
+	select {
+	case <-sendStarted:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("timed out waiting for global sync to enter SendCard")
+	}
+
+	if resolved := eng.handlePendingPlans(t.Context(), &rec, map[string]bool{}, ""); resolved {
+		t.Fatalf("handlePendingPlans must not double-send while global sync holds atomic claim")
+	}
+
+	close(releaseSend)
+	if sent := <-syncDone; sent != 1 {
+		t.Fatalf("expected global sync to send exactly 1 card, got %d", sent)
+	}
+	bot.mu.Lock()
+	totalCards := len(bot.sentCards) + len(bot.repliedCards)
+	bot.mu.Unlock()
+	if totalCards != 1 {
+		t.Fatalf("expected strictly 1 total card across both paths, got %d", totalCards)
+	}
+
+	// R3-5B: askOwner ReplyCard failure MUST abort immediately (never hang 30 minutes) and leave plan retryable!
+	botFail := &monitorFakeBot{failReply: true}
+	pFail := newGlobalApprovalPersona()
+	pFail.plansByConv = map[string][]persona.TaskPlan{
+		"ses_send_fail": {{ID: "plan_send_fail", State: "pending", Tasks: []map[string]any{{"title": "发卡失败快退"}}}},
+	}
+	engFail, stFail, _ := newMonitorTestEngine(t, botFail, pFail)
+	recFail := store.TaskRecord{
+		TaskID: "tsk_send_fail", Title: "发卡失败测试", ChatID: "oc_owner",
+		RootMessageID: "om_root_sf", PersonaSessionID: "ses_send_fail", Status: "running",
+	}
+	_ = stFail.UpsertTask(recFail)
+	handled := map[string]bool{}
+
+	abortDone := make(chan bool, 1)
+	go func() {
+		abortDone <- engFail.handlePendingPlans(t.Context(), &recFail, handled, "")
+	}()
+	select {
+	case res := <-abortDone:
+		if res || handled["plan_send_fail"] {
+			t.Fatalf("askOwner send failure must return false and keep plan retryable, res=%v handled=%v", res, handled["plan_send_fail"])
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatalf("askOwner hung instead of aborting immediately when ReplyCard failed!")
+	}
+}
+
+// P1-7, P1-8, R3-6, R3-7, R3-15:
+// - StartTaskPlan / DismissTaskPlan / ResolveInteraction writeback failure recovery + real Card 2.0 retry buttons
+// - Thread text reply waits for writeback (deferPatch) before patching green vs red retry
+// - Concurrent duplicate button callbacks atomically deduplicated (zero double writeback / zero double patch)
+// - 404/409 ErrPlanStateConflict & ErrPlanAlreadyHandled never falsely patch green confirmed
+// - Unknown JSON schema response proven consumed via badSchemaServed channel (not time.Sleep)
+func TestActiveTurnApprovalWritebackArbitrationThreadReplyAndConflictHandling(t *testing.T) {
+	t.Run("start_dismiss_and_interaction_writeback_failure_with_real_retry_buttons", func(t *testing.T) {
+		bot := &monitorFakeBot{
+			repliedCh: make(chan fakeCardEvent, 12),
+			patchedCh: make(chan fakeCardEvent, 12),
+		}
+		p := newGlobalApprovalPersona()
+		p.plansByConv = map[string][]persona.TaskPlan{
+			"agy-wb-1": {{PlanID: "plan_wb_start", Status: "awaiting_start", Tasks: []map[string]any{{"title": "写回失败恢复测试"}}}},
+		}
+		p.startErr = &persona.APIError{Kind: persona.ErrKindHTTP5xx, StatusCode: 502}
+
+		eng, st, _ := newMonitorTestEngine(t, bot, p)
+		rec := store.TaskRecord{
+			TaskID: "tsk_wb", Title: "写回恢复", ChatID: "oc_owner",
+			RootMessageID: "om_root_wb", PersonaSessionID: "agy-wb-1", Status: "running",
+		}
+		_ = st.UpsertTask(rec)
+		handled := map[string]bool{}
+
+		// 1. StartTaskPlan failure via button -> red retry card with real buttons, resolvedAny=false, handled cleared!
+		done := make(chan bool, 1)
+		go func() { done <- eng.handlePendingPlans(t.Context(), &rec, handled, "") }()
+		cardEv := waitCardEvent(t, bot.repliedCh, 500*time.Millisecond, "start plan card")
+		if err := eng.HandleCardAction(t.Context(), CardAction{
+			EventID: "ev_wb_fail", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+			MessageID: cardEv.msgID, Kind: "answer", QuestionID: "plan:plan_wb_start", Label: "确认启动（推荐）",
+		}); err == nil {
+			t.Fatalf("expected error on StartTaskPlan failure")
+		}
+		failPatch := waitCardEvent(t, bot.patchedCh, 500*time.Millisecond, "start fail patch")
+		assertRetryButtonsPresent(t, failPatch.card, "plan:plan_wb_start", "确认启动（推荐）", "暂不启动")
+		if resolved := <-done; resolved || handled["plan_wb_start"] {
+			t.Fatalf("StartTaskPlan failure must return false and clear handled")
+		}
+
+		// 2. R3-7A: Thread text reply while StartTaskPlan STILL fails -> must patch red retry card (NOT green)!
+		doneTextFail := make(chan bool, 1)
+		go func() { doneTextFail <- eng.handlePendingPlans(t.Context(), &rec, handled, "") }()
+		_ = waitCardEvent(t, bot.repliedCh, 500*time.Millisecond, "thread reply fail card")
+		// Wait until pq.cardMsgID is recorded under lock before text reply so patch targets the card.
+		deadline := time.Now().Add(300 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			eng.mu.Lock()
+			pq := eng.pendingQ["plan:plan_wb_start"]
+			hasID := pq != nil && pq.cardMsgID != ""
+			eng.mu.Unlock()
+			if hasID {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !eng.tryAnswerPendingByTask(rec.TaskID, "确认启动") {
+			t.Fatalf("expected tryAnswerPendingByTask to claim pending plan")
+		}
+		textFailPatch := waitCardEvent(t, bot.patchedCh, 500*time.Millisecond, "thread reply fail patch")
+		assertRetryButtonsPresent(t, textFailPatch.card, "plan:plan_wb_start", "确认启动（推荐）", "暂不启动")
+		if resolved := <-doneTextFail; resolved || handled["plan_wb_start"] {
+			t.Fatalf("thread text reply failure must NOT mark resolved or handled")
+		}
+
+		// 3. Recover StartTaskPlan and retry via thread text reply -> succeeds and patches green!
+		p.startErr = nil
+		doneTextOK := make(chan bool, 1)
+		go func() { doneTextOK <- eng.handlePendingPlans(t.Context(), &rec, handled, "") }()
+		_ = waitCardEvent(t, bot.repliedCh, 500*time.Millisecond, "thread reply ok card")
+		deadline = time.Now().Add(300 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			eng.mu.Lock()
+			pq := eng.pendingQ["plan:plan_wb_start"]
+			hasID := pq != nil && pq.cardMsgID != ""
+			eng.mu.Unlock()
+			if hasID {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !eng.tryAnswerPendingByTask(rec.TaskID, "确认启动") {
+			t.Fatalf("expected tryAnswerPendingByTask retry to succeed")
+		}
+		textOKPatch := waitCardEvent(t, bot.patchedCh, 500*time.Millisecond, "thread reply ok patch")
+		rawOK, _ := json.Marshal(textOKPatch.card)
+		if !strings.Contains(string(rawOK), "已确认") {
+			t.Fatalf("expected green confirmed card after thread reply writeback success, got: %s", rawOK)
+		}
+		if resolved := <-doneTextOK; !resolved || !handled["plan_wb_start"] || len(p.startedPlan) != 1 {
+			t.Fatalf("expected retry resolved with StartTaskPlan=1, resolved=%v started=%v", resolved, p.startedPlan)
+		}
+
+		// 4. R3-7B: Interaction writeback failure in handlePendingInteractions -> red retry card, handled cleared, retries cleanly!
+		p.mu.Lock()
+		p.interactions = []persona.Interaction{{ID: "ix_turn_fail", SessionID: "agy-wb-1", Kind: "question", Summary: "确认发布"}}
+		p.resolveErr = &persona.APIError{Kind: persona.ErrKindHTTP5xx, StatusCode: 500}
+		p.mu.Unlock()
+		ixHandled := map[string]bool{}
+		ixDoneFail := make(chan bool, 1)
+		go func() { ixDoneFail <- eng.handlePendingInteractions(t.Context(), &rec, ixHandled, "") }()
+		ixEv := waitCardEvent(t, bot.repliedCh, 500*time.Millisecond, "ix fail card")
+		if err := eng.HandleCardAction(t.Context(), CardAction{
+			EventID: "ev_ix_fail", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+			MessageID: ixEv.msgID, Kind: "answer", QuestionID: "ix_turn_fail", Label: "允许继续",
+		}); err == nil {
+			t.Fatalf("expected HandleCardAction error when ResolveInteraction fails")
+		}
+		ixFailPatch := waitCardEvent(t, bot.patchedCh, 500*time.Millisecond, "ix fail patch")
+		assertRetryButtonsPresent(t, ixFailPatch.card, "ix_turn_fail", "允许继续", "拒绝")
+		if resolved := <-ixDoneFail; resolved || ixHandled["ix_turn_fail"] {
+			t.Fatalf("ResolveInteraction failure must return false and clear handled")
+		}
+
+		p.mu.Lock()
+		p.resolveErr = nil
+		p.mu.Unlock()
+		ixDoneOK := make(chan bool, 1)
+		go func() { ixDoneOK <- eng.handlePendingInteractions(t.Context(), &rec, ixHandled, "") }()
+		ixEv2 := waitCardEvent(t, bot.repliedCh, 500*time.Millisecond, "ix retry card")
+		if err := eng.HandleCardAction(t.Context(), CardAction{
+			EventID: "ev_ix_ok", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+			MessageID: ixEv2.msgID, Kind: "answer", QuestionID: "ix_turn_fail", Label: "允许继续",
+		}); err != nil {
+			t.Fatalf("expected ResolveInteraction retry to succeed, got %v", err)
+		}
+		_ = waitCardEvent(t, bot.patchedCh, 500*time.Millisecond, "ix ok patch")
+		if resolved := <-ixDoneOK; !resolved || p.resolvedIx["ix_turn_fail"] == nil {
+			t.Fatalf("expected ResolveInteraction retry resolved")
+		}
+	})
+
+	// R3-6: Concurrent duplicate button callbacks atomically deduplicated (zero gap between pendingQ delete and resolvingQIDs).
+	t.Run("concurrent_duplicate_callbacks_deduplicated", func(t *testing.T) {
+		bot := &monitorFakeBot{
+			repliedCh: make(chan fakeCardEvent, 4),
+			patchedCh: make(chan fakeCardEvent, 4),
+		}
+		startEntered := make(chan struct{}, 2)
+		releaseStart := make(chan struct{})
+		var startOnce sync.Once
+		p := newGlobalApprovalPersona()
+		p.plansByConv = map[string][]persona.TaskPlan{
+			"agy-dup-cb": {{ID: "plan_dup_cb", State: "pending", Tasks: []map[string]any{{"title": "双点防重"}}}},
+		}
+		p.startPlanHook = func(_ string) {
+			startOnce.Do(func() {
+				startEntered <- struct{}{}
+				<-releaseStart
+			})
+		}
+
+		eng, st, _ := newMonitorTestEngine(t, bot, p)
+		rec := store.TaskRecord{
+			TaskID: "tsk_dup_cb", Title: "双点去重", ChatID: "oc_owner",
+			RootMessageID: "om_root_dcb", PersonaSessionID: "agy-dup-cb", Status: "running",
+		}
+		_ = st.UpsertTask(rec)
+
+		done := make(chan bool, 1)
+		go func() { done <- eng.handlePendingPlans(t.Context(), &rec, map[string]bool{}, "") }()
+		cardEv := waitCardEvent(t, bot.repliedCh, 500*time.Millisecond, "dup cb card")
+
+		cb1 := make(chan error, 1)
+		go func() {
+			cb1 <- eng.HandleCardAction(t.Context(), CardAction{
+				EventID: "ev_dcb_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+				MessageID: cardEv.msgID, Kind: "answer", QuestionID: "plan:plan_dup_cb", Label: "确认启动（推荐）",
+			})
+		}()
+		select {
+		case <-startEntered:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatalf("timed out waiting for StartTaskPlan entry")
+		}
+
+		// Second concurrent click with a DIFFERENT EventID while first writeback is in flight MUST be rejected cleanly!
+		if err := eng.HandleCardAction(t.Context(), CardAction{
+			EventID: "ev_dcb_2", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+			MessageID: cardEv.msgID, Kind: "answer", QuestionID: "plan:plan_dup_cb", Label: "确认启动（推荐）",
+		}); err != nil {
+			t.Fatalf("concurrent duplicate callback should return nil, got %v", err)
+		}
+
+		close(releaseStart)
+		if err := <-cb1; err != nil {
+			t.Fatalf("primary callback failed: %v", err)
+		}
+		if resolved := <-done; !resolved {
+			t.Fatalf("expected handlePendingPlans resolved")
+		}
+		if len(p.startedPlan) != 1 {
+			t.Fatalf("expected strictly 1 StartTaskPlan call, got %d (%v)", len(p.startedPlan), p.startedPlan)
+		}
+		bot.mu.Lock()
+		if len(bot.patchedCards) != 1 {
+			bot.mu.Unlock()
+			t.Fatalf("expected strictly 1 card patch, got %d", len(bot.patchedCards))
+		}
+		bot.mu.Unlock()
+	})
+
+	// R3-7C: 404/409 contradictory state conflict patches neutral/warn card (NEVER green confirmed) & returns ErrPlanStateConflict.
+	t.Run("plan_409_contradictory_terminal_state_does_not_lie_green", func(t *testing.T) {
+		bot := &monitorFakeBot{
+			sentCh:    make(chan fakeCardEvent, 4),
+			patchedCh: make(chan fakeCardEvent, 4),
+		}
+		p := newGlobalApprovalPersona()
+		p.plansByConv = map[string][]persona.TaskPlan{
+			"": {{ID: "plan_conflict", State: "pending", ConversationID: "conv_c1", Tasks: []map[string]any{{"title": "冲突测试"}}}},
+			"conv_c1": {
+				{ID: "plan_conflict", State: "pending", ConversationID: "conv_c1", Tasks: []map[string]any{{"title": "冲突测试"}}},
+			},
+		}
+		eng, _, _ := newMonitorTestEngine(t, bot, p)
+		if sent := eng.RunMonitorTick(t.Context(), time.Date(2026, 12, 24, 15, 0, 0, 0, time.Local)); sent != 1 {
+			t.Fatalf("expected 1 plan sent, got %d", sent)
+		}
+		sentEv := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "conflict plan card")
+
+		// Plan was dismissed in Persona Desktop -> StartTaskPlan returns 409 ErrPlanAlreadyHandled, refined via conv_c1 to ErrPlanStateConflict!
+		p.mu.Lock()
+		p.startErr = &persona.APIError{Kind: persona.ErrKindConflict, StatusCode: 409, Cause: persona.ErrPlanAlreadyHandled}
+		p.plansByConv["conv_c1"] = []persona.TaskPlan{{ID: "plan_conflict", State: "dismissed"}}
+		p.mu.Unlock()
+
+		err := eng.HandleCardAction(t.Context(), CardAction{
+			EventID: "ev_conflict_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+			MessageID: sentEv.msgID, Kind: "answer", QuestionID: "plan:plan_conflict", Label: "确认启动（推荐）",
+		})
+		if !errors.Is(err, persona.ErrPlanStateConflict) {
+			t.Fatalf("expected ErrPlanStateConflict when starting dismissed plan, got %v", err)
+		}
+		patchEv := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "conflict patch")
+		raw, _ := json.Marshal(patchEv.card)
+		if strings.Contains(string(raw), "已同步提交给 Persona") || !strings.Contains(string(raw), "状态已变更") {
+			t.Fatalf("contradictory 409 must patch conflict notice (never green confirmed), got: %s", raw)
+		}
+		if len(eng.snapshotGlobalApprovalsState().Items) != 0 {
+			t.Fatalf("terminal conflict record should be pruned from tracked state")
+		}
+	})
+
+	// R3-15 & P1-3: Unknown JSON schema response proven consumed via badSchemaServed channel (ZERO time.Sleep!).
+	t.Run("unknown_json_schema_consumed_signal_does_not_abort_askOwner", func(t *testing.T) {
+		var mu sync.Mutex
+		returnBadSchema := false
+		badSchemaServed := make(chan struct{}, 8)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/task-plans":
+				mu.Lock()
+				bad := returnBadSchema
+				mu.Unlock()
+				if bad {
+					_, _ = w.Write([]byte(`{"unexpected_wrapper":[]}`))
+					select {
+					case badSchemaServed <- struct{}{}:
+					default:
+					}
+					return
+				}
+				_, _ = w.Write([]byte(`{"plans":[{"id":"plan_http_1","state":"pending","tasks":[{"title":"HTTP计划"}]}]}`))
+			case "/api/v1/task-plans/plan_http_1/start":
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		cli, err := persona.NewClient(srv.URL, "tok_test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bot := &monitorFakeBot{
+			repliedCh: make(chan fakeCardEvent, 4),
+			patchedCh: make(chan fakeCardEvent, 4),
+		}
+		eng, st, _ := newMonitorTestEngine(t, bot, cli)
+		rec := store.TaskRecord{
+			TaskID: "tsk_http_schema", Title: "结构错误保护", ChatID: "oc_owner",
+			RootMessageID: "om_root_http", PersonaSessionID: "ses_http_1", Status: "running",
+		}
+		_ = st.UpsertTask(rec)
+
+		done := make(chan bool, 1)
+		go func() { done <- eng.handlePendingPlans(t.Context(), &rec, map[string]bool{}, "") }()
+		cardEv := waitCardEvent(t, bot.repliedCh, 500*time.Millisecond, "http plan card")
+
+		mu.Lock()
+		returnBadSchema = true
+		mu.Unlock()
+		// Wait deterministically for 2 bad-schema polls to be served and consumed by askOwner!
+		for i := 0; i < 2; i++ {
+			select {
+			case <-badSchemaServed:
+			case res := <-done:
+				t.Fatalf("unknown JSON schema prematurely aborted askOwner (res=%v)", res)
+			case <-time.After(1 * time.Second):
+				t.Fatalf("timed out waiting for bad-schema poll #%d", i+1)
+			}
+		}
+		// Prove askOwner is STILL waiting after consuming bad schema responses.
+		select {
+		case res := <-done:
+			t.Fatalf("askOwner exited after consuming unknown schema (res=%v)", res)
+		default:
+		}
+
+		if err := eng.HandleCardAction(t.Context(), CardAction{
+			EventID: "ev_http_ok", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+			MessageID: cardEv.msgID, Kind: "answer", QuestionID: "plan:plan_http_1", Label: "确认启动（推荐）",
+		}); err != nil {
+			t.Fatalf("HandleCardAction failed: %v", err)
+		}
+		_ = waitCardEvent(t, bot.patchedCh, 500*time.Millisecond, "http plan confirmed patch")
+		if resolved := <-done; !resolved {
+			t.Fatalf("expected handlePendingPlans resolved after owner click")
+		}
+	})
+}
+
+// R3-8: context.Canceled on StartConversation MUST NOT trigger standalone runner fallback!
+func TestContextCanceledDoesNotTriggerStandaloneFallback(t *testing.T) {
+	bot := &monitorFakeBot{}
+	p := newGlobalApprovalPersona()
+	p.startConvErr = &persona.APIError{Kind: persona.ErrKindCanceled, Cause: context.Canceled}
+
+	eng, st, cfg := newMonitorTestEngine(t, bot, p)
+	cfg.Execution.Mode = "auto_fallback"
+	sa := &countingStandaloneRunner{}
+	eng.SetStandaloneRunner(sa)
+
+	if IsPersonaUnavailableError(p.startConvErr) {
+		t.Fatalf("context.Canceled APIError MUST NOT satisfy IsPersonaUnavailableError")
+	}
+	if ok, _ := IsRecoverableQuotaOrProviderError("error", "", p.startConvErr); ok {
+		t.Fatalf("context.Canceled APIError MUST NOT satisfy IsRecoverableQuotaOrProviderError")
+	}
+
+	rec := store.TaskRecord{
+		TaskID: "tsk_cancel_no_fb", Title: "取消禁降级", Prompt: "测试取消",
+		ChatID: "oc_owner", Status: "queued", CreatedAt: time.Now(),
+	}
+	_ = st.UpsertTask(rec)
+	eng.wg.Add(1)
+	eng.runDispatchedTask(rec)
+
+	if sa.calls.Load() != 0 {
+		t.Fatalf("context.Canceled triggered standalone fallback! calls=%d", sa.calls.Load())
+	}
+	finalRec, _ := st.GetTask(rec.TaskID)
+	if finalRec.Status != "stopped" {
+		t.Fatalf("expected canceled task status=stopped, got %q", finalRec.Status)
+	}
+}
+
+// P1-9, R3-9 & R3-15: Zero free text AND zero raw IDs in audit & stderr, plus asserting err==nil and resolve hit.
+func TestAuditAndStderrZeroSensitiveLeakIncludingIDsAndExactCooldownBoundary(t *testing.T) {
+	secrets := []string{
+		"SYNTH_ERR_BODY_SECRET_101",
+		"SYNTH_MSG_BODY_SECRET_102",
+		"SYNTH_RAW_STATE_SECRET_103A",
+		"SYNTH_RAW_STATE_SECRET_103B",
+		"SYNTH_RAW_KEY_SECRET_104",
+		"SYNTH_PLAN_TITLE_SECRET_105",
+		"SYNTH_TASK_TITLE_SECRET_106",
+		"SYNTH_IX_SUMMARY_SECRET_107",
+		"SYNTH_ANS_SECRET_108",
+		"SYNTH_TODO_TITLE_SECRET_109",
+		"SYNTH_IX_ID_SECRET_110",
+		"SYNTH_PLAN_ID_SECRET_111",
+		"SYNTH_TODO_ID_SECRET_112",
+		"SYNTH_KIND_SECRET_113",
+	}
+
+	var mu sync.Mutex
+	mysteryState := "SYNTH_RAW_STATE_SECRET_103A"
+	var resolveHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/interactions":
+			_, _ = w.Write([]byte(`{"interactions":[{"id":"SYNTH_IX_ID_SECRET_110","session_id":"sup_sec","kind":"question","summary":"SYNTH_IX_SUMMARY_SECRET_107"}]}`))
+		case "/api/v1/interactions/SYNTH_IX_ID_SECRET_110/resolve":
+			resolveHits.Add(1)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/v1/tasks":
+			_, _ = w.Write([]byte(`{"tasks":[{"id":"SYNTH_TODO_ID_SECRET_112","title":"SYNTH_TODO_TITLE_SECRET_109","phase":"needs_you","needs":{"kind":"decision","since":"2026-12-24T01:00:00Z"}}]}`))
+		case "/api/v1/tasks/SYNTH_TODO_ID_SECRET_112":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"SYNTH_ERR_BODY_SECRET_101"}`))
+		case "/api/v1/sessions":
+			_, _ = w.Write([]byte(`{"sessions":[{"session_id":"sup_sec","machine_id":"mac_1","assistant":true,"updated_at":"2026-12-24T10:00:00Z"}]}`))
+		case "/api/v1/task-plans":
+			if r.URL.Query().Get("conversation") == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"message":"SYNTH_MSG_BODY_SECRET_102"}`))
+				return
+			}
+			mu.Lock()
+			ms := mysteryState
+			mu.Unlock()
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"plans":[
+				{"id":"SYNTH_PLAN_ID_SECRET_111","state":"pending","title":"SYNTH_PLAN_TITLE_SECRET_105","tasks":[{"title":"SYNTH_TASK_TITLE_SECRET_106"}]},
+				{"id":"plan_sec_mystery","state":%q,"SYNTH_RAW_KEY_SECRET_104":"secret","tasks":[{"title":"SYNTH_TASK_TITLE_SECRET_106"}]}
+			]}`, ms)))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cli, err := persona.NewClient(srv.URL, "tok_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot := &monitorFakeBot{}
+	eng, st, _ := newMonitorTestEngine(t, bot, cli)
+	t0 := time.Date(2026, 12, 24, 14, 0, 0, 0, time.Local)
+
+	stderrOut := captureStderr(t, func() {
+		_ = eng.RunMonitorTick(t.Context(), t0)
+		// Also test unwhitelisted APIError.Kind sanitization!
+		eng.auditGlobalApprovalError("SYNTH_IX_ID_SECRET_110", &persona.APIError{Kind: persona.ErrorKind("SYNTH_KIND_SECRET_113")})
+
+		// R3-15: Assert HandleCardAction succeeds (err == nil) AND actually hit /resolve!
+		if err := eng.HandleCardAction(t.Context(), CardAction{
+			EventID: "ev_sec_ans", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+			Kind: "answer", QuestionID: "SYNTH_IX_ID_SECRET_110", Label: "SYNTH_ANS_SECRET_108",
+		}); err != nil {
+			t.Errorf("HandleCardAction for sensitive answer failed: %v", err)
+		}
+		if resolveHits.Load() != 1 {
+			t.Errorf("expected /resolve hit once, got %d", resolveHits.Load())
+		}
+
+		// Tick 2 at +9m59s with DIFFERENT unknown raw state -> still throttled!
+		mu.Lock()
+		mysteryState = "SYNTH_RAW_STATE_SECRET_103B"
+		mu.Unlock()
+		_ = eng.RunMonitorTick(t.Context(), t0.Add(9*time.Minute+59*time.Second))
+		if got := len(countAuditsByKind(st, "global_plan_schema_diag")); got != 1 {
+			t.Errorf("varying unknown raw state bypassed 10m rate limit! got %d diag audits at +9m59s", got)
+		}
+		if got := len(countAuditsByKind(st, "global_approval_poll_error")); got != 2 {
+			t.Errorf("expected 2 poll error audits at +9m59s, got %d", got)
+		}
+
+		// Tick 3 at exact 10m00s -> allowed again!
+		_ = eng.RunMonitorTick(t.Context(), t0.Add(10*time.Minute))
+		if got := len(countAuditsByKind(st, "global_plan_schema_diag")); got != 2 {
+			t.Errorf("expected schema diag allowed at exact 10m00s boundary, got %d", got)
+		}
+		if got := len(countAuditsByKind(st, "global_approval_poll_error")); got != 4 {
+			t.Errorf("expected poll error audits renewed at exact 10m00s boundary, got %d", got)
+		}
+	})
+
+	var auditBuf strings.Builder
+	for _, a := range st.ListAudit(300) {
+		auditBuf.WriteString(a.Kind + ":" + a.Message + "\n")
+	}
+	auditText := auditBuf.String()
+	for _, secret := range secrets {
+		if strings.Contains(auditText, secret) {
+			t.Fatalf("audit leaked synthetic secret %q:\n%s", secret, auditText)
+		}
+		if strings.Contains(stderrOut, secret) {
+			t.Fatalf("stderr leaked synthetic secret %q:\n%s", secret, stderrOut)
+		}
+	}
+	if !strings.Contains(stderrOut, "known_keys=[id,state,tasks]") || !strings.Contains(stderrOut, "unknown_keys=1") {
+		t.Fatalf("expected whitelisted keys & unknown_keys count in stderr diagnostic, got:\n%s", stderrOut)
+	}
+}
+
+// P2-12, R3-5A, R3-12, R3-15:
+// - Slow sync copies STALE pending snapshot BEFORE blocking (afterSnapshotHook) -> callback resolves -> unblocked slow sync does NOT resurrect or duplicate card!
+// - Same-round GetTask BOTH success and failure cached by task ID (1 GetTask call total, never 2)!
+// - External resolution PatchCard failure persists PendingExternalPatch=true, forbids writeback while pending, retries & clears on next tick!
+func TestSlowSyncStaleSnapshotNoResurrectionGetTaskErrorCacheAndDurableExternalPatchRetry(t *testing.T) {
+	bot := &monitorFakeBot{
+		sentCh:    make(chan fakeCardEvent, 8),
+		patchedCh: make(chan fakeCardEvent, 8),
+	}
+	p := newGlobalApprovalPersona()
+	p.plans = []persona.TaskPlan{
+		{ID: "plan_tracked_fast", State: "pending", ConversationID: "sup_fast", Tasks: []map[string]any{{"title": "已推计划"}}},
+	}
+
+	eng, _, _ := newMonitorTestEngine(t, bot, p)
+	t0 := time.Date(2026, 12, 24, 15, 0, 0, 0, time.Local)
+	eng.nowFn = func() time.Time { return t0 }
+	if sent := eng.RunMonitorTick(t.Context(), t0); sent != 1 {
+		t.Fatalf("expected initial plan card sent, got %d", sent)
+	}
+	_ = waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "initial plan card")
+
+	// R3-15: Block AFTER copying stale pending snapshot (listPlanAfterSnap) so slow sync returns STALE pending after callback finishes!
+	syncEntered := make(chan struct{}, 1)
+	releaseSync := make(chan struct{})
+	var blockOnce sync.Once
+	p.mu.Lock()
+	p.planErrByConv[""] = &persona.APIError{Kind: persona.ErrKindHTTP4xx, StatusCode: 400}
+	p.plansByConv = map[string][]persona.TaskPlan{
+		"sup_fast": {{ID: "plan_tracked_fast", State: "pending", Tasks: []map[string]any{{"title": "已推计划"}}}},
+	}
+	// Include 2 needs_you tasks: one succeeds (reused) and one FAILS GetTask (error ALSO reused within same round!).
+	p.tasks = []persona.TaskSummary{
+		{ID: "todo_reuse_ok", Title: "成功复用", Phase: "needs_you", UpdatedAt: "2026-12-24T15:00:00Z", Needs: &persona.TaskNeeds{Kind: "decision", Since: "2026-12-24T15:00:00Z"}},
+		{ID: "todo_reuse_err", Title: "失败复用", Phase: "needs_you", UpdatedAt: "2026-12-24T15:00:00Z", Needs: &persona.TaskNeeds{Kind: "decision", Since: "2026-12-24T15:00:00Z"}},
+	}
+	dReuse := &persona.TaskDetail{}
+	dReuse.Task.ID = "todo_reuse_ok"
+	dReuse.Task.Supervision = &persona.TaskSupervision{
+		Supervisor: "sup_reuse",
+		Reviews:    []persona.TaskReview{{Verdict: "needs_user", Headline: "复用测试", Options: []persona.TaskReviewOption{{Label: "同意"}}}},
+	}
+	p.taskDetails["todo_reuse_ok"] = dReuse
+	// todo_reuse_err intentionally absent -> GetTask returns error!
+	p.sessions = []persona.SessionSummary{{SessionID: "sup_reuse", MachineID: "mac_1", Status: "idle"}}
+	p.listPlanAfterSnap = func(sid string) {
+		if sid == "sup_fast" {
+			blockOnce.Do(func() {
+				syncEntered <- struct{}{}
+				<-releaseSync
+			})
+		}
+	}
+	p.mu.Unlock()
+
+	t1 := t0.Add(30 * time.Second)
+	eng.nowFn = func() time.Time { return t1 }
+	syncDone := make(chan int, 1)
+	go func() { syncDone <- eng.RunMonitorTick(t.Context(), t1) }()
+
+	select {
+	case <-syncEntered:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("timed out waiting for slow sync to copy stale pending snapshot")
+	}
+
+	// While slow sync holds stale pending snapshot, HandleCardAction completes immediately (<250ms)!
+	cbDone := make(chan error, 1)
+	go func() {
+		cbDone <- eng.HandleCardAction(t.Context(), CardAction{
+			EventID: "ev_fast_cb", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+			Kind: "answer", QuestionID: "plan:plan_tracked_fast", Label: "确认启动（推荐）",
+		})
+	}()
+	select {
+	case err := <-cbDone:
+		if err != nil {
+			t.Fatalf("HandleCardAction failed during slow sync: %v", err)
+		}
+	case <-time.After(250 * time.Millisecond):
+		t.Fatalf("HandleCardAction was BLOCKED by slow syncGlobalPersonaApprovals!")
+	}
+	_ = waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "fast callback patch")
+
+	// Release slow sync carrying STALE pending snapshot -> MUST NOT resurrect or re-send plan_tracked_fast!
+	close(releaseSync)
+	<-syncDone
+
+	stAfter := eng.snapshotGlobalApprovalsState()
+	if _, resurrected := stAfter.Items["plan:plan_tracked_fast"]; resurrected {
+		t.Fatalf("stale pending snapshot resurrected resolved plan_tracked_fast!")
+	}
+	// Verify BOTH success (todo_reuse_ok) AND error (todo_reuse_err) GetTask were called ONLY ONCE in this round!
+	p.mu.Lock()
+	okCalls, errCalls := 0, 0
+	for _, tid := range p.getTaskCalls {
+		if tid == "todo_reuse_ok" {
+			okCalls++
+		}
+		if tid == "todo_reuse_err" {
+			errCalls++
+		}
+	}
+	p.mu.Unlock()
+	if okCalls != 1 || errCalls != 1 {
+		t.Fatalf("expected GetTask called once each for success & failure reuse, got ok=%d err=%d (%v)", okCalls, errCalls, p.getTaskCalls)
+	}
+
+	// R3-12C: Durable external resolution patch retry (forbids Persona writeback while pending patch)!
+	botPatch := &monitorFakeBot{
+		sentCh:    make(chan fakeCardEvent, 4),
+		patchedCh: make(chan fakeCardEvent, 4),
+	}
+	pPatch := newGlobalApprovalPersona()
+	pPatch.plans = []persona.TaskPlan{{ID: "plan_ext_retry", State: "pending", ConversationID: "sup_p1", Tasks: []map[string]any{{"title": "外部改卡重试"}}}}
+	pPatch.sessions = []persona.SessionSummary{{SessionID: "sup_p1", MachineID: "mac_1", Assistant: true}}
+	engPatch, _, _ := newMonitorTestEngine(t, botPatch, pPatch)
+	if sent := engPatch.RunMonitorTick(t.Context(), t0); sent != 1 {
+		t.Fatalf("expected 1 card sent, got %d", sent)
+	}
+	sentEv := waitCardEvent(t, botPatch.sentCh, 300*time.Millisecond, "ext retry initial card")
+
+	// External resolution happens while PatchCard fails -> record stays persisted with PendingExternalPatch=true!
+	pPatch.plans = nil
+	botPatch.mu.Lock()
+	botPatch.failPatchErr = errors.New("lark patch timeout")
+	botPatch.mu.Unlock()
+	_ = engPatch.RunMonitorTick(t.Context(), t0.Add(1*time.Minute))
+
+	pendingRec, exists := engPatch.snapshotGlobalApprovalsState().Items["plan:plan_ext_retry"]
+	if !exists || !pendingRec.PendingExternalPatch {
+		t.Fatalf("expected failed external PatchCard persisted with PendingExternalPatch=true, got exists=%v rec=%+v", exists, pendingRec)
+	}
+
+	// Clicking button while PendingExternalPatch=true MUST NOT call StartTaskPlan!
+	if err := engPatch.HandleCardAction(t.Context(), CardAction{
+		EventID: "ev_click_during_pending_patch", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+		MessageID: sentEv.msgID, Kind: "answer", QuestionID: "plan:plan_ext_retry", Label: "确认启动（推荐）",
+	}); err != nil {
+		t.Fatalf("click during pending external patch should return nil, got %v", err)
+	}
+	if len(pPatch.startedPlan) != 0 {
+		t.Fatalf("click during PendingExternalPatch MUST NOT call StartTaskPlan, got %v", pPatch.startedPlan)
+	}
+
+	// PatchCard recovers on next tick -> patches green external-resolved and deletes persisted record!
+	botPatch.mu.Lock()
+	botPatch.failPatchErr = nil
+	botPatch.mu.Unlock()
+	_ = engPatch.RunMonitorTick(t.Context(), t0.Add(2*time.Minute))
+	pEv := waitCardEvent(t, botPatch.patchedCh, 300*time.Millisecond, "recovered external patch")
+	if pEv.msgID != sentEv.msgID {
+		t.Fatalf("expected recovered patch on %q, got %q", sentEv.msgID, pEv.msgID)
+	}
+	if len(engPatch.snapshotGlobalApprovalsState().Items) != 0 {
+		t.Fatalf("expected record deleted after PatchCard retry succeeded")
+	}
+}
+
+// P2-13, R3-12 & P2-15:
+// - Duplicate inline supervisors don't starve unknown task
+// - Summary with ONLY origin Conversation (no ExplicitSupervisor) STILL queries GetTask to discover supervision.supervisor!
+// - Exact 5m cache boundary (+4m59s hit, +5m00s expired) + UpdatedAt invalidation
+// - Hardcoded cap=12 with cursor rotation AND reserved new-candidate slots even when tracked conversations >= 12!
+func TestTaskDetailBudgetOriginFetchCursorRotationAndTracked12Reservation(t *testing.T) {
+	const wantSessionCap = 12 // Hardcoded independently of production constants!
+
+	t.Run("duplicate_inline_supervisors_and_origin_only_summary_still_fetches_detail", func(t *testing.T) {
+		bot := &monitorFakeBot{}
+		p := newGlobalApprovalPersona()
+		p.planErrByConv[""] = &persona.APIError{Kind: persona.ErrKindHTTP4xx, StatusCode: 400}
+
+		for i := 1; i <= 10; i++ {
+			p.tasks = append(p.tasks, persona.TaskSummary{
+				ID: fmt.Sprintf("todo_inline_%02d", i), Title: "共享督办任务", Phase: "working",
+				Supervisor: "sup_shared", UpdatedAt: fmt.Sprintf("2026-12-24T12:%02d:00Z", i),
+			})
+		}
+		// Task #11 has ONLY origin Conversation (NO ExplicitSupervisor!) -> MUST still call GetTask to find real supervision.supervisor!
+		p.tasks = append(p.tasks, persona.TaskSummary{
+			ID: "todo_origin_only_11", Title: "仅有来源无督办摘要", Phase: "working",
+			Conversation: "origin_chat_11", UpdatedAt: "2026-12-24T10:00:00Z",
+		})
+		d11 := &persona.TaskDetail{}
+		d11.Task.ID = "todo_origin_only_11"
+		d11.Task.Supervision = &persona.TaskSupervision{Supervisor: "sup_real_from_detail_11"}
+		p.taskDetails["todo_origin_only_11"] = d11
+		p.plansByConv = map[string][]persona.TaskPlan{
+			"sup_real_from_detail_11": {{ID: "plan_11", State: "pending", Tasks: []map[string]any{{"title": "从详情发现的真实督办计划"}}}},
+		}
+
+		eng, _, _ := newMonitorTestEngine(t, bot, p)
+		t0 := time.Date(2026, 12, 24, 16, 0, 0, 0, time.Local)
+		if sent := eng.RunMonitorTick(t.Context(), t0); sent != 1 {
+			t.Fatalf("expected task #11 supervisor plan forwarded without starvation, got %d", sent)
+		}
+		p.mu.Lock()
+		calls := append([]string(nil), p.getTaskCalls...)
+		p.mu.Unlock()
+		if len(calls) != 1 || calls[0] != "todo_origin_only_11" {
+			t.Fatalf("expected GetTask called once for todo_origin_only_11, got %v", calls)
+		}
+
+		// Exact 5-minute cache boundary (+4m59s HIT, +5m00s EXPIRED) and UpdatedAt change invalidation!
+		_ = eng.RunMonitorTick(t.Context(), t0.Add(4*time.Minute+59*time.Second))
+		p.mu.Lock()
+		if len(p.getTaskCalls) != 1 {
+			p.mu.Unlock()
+			t.Fatalf("expected cache HIT at +4m59s, got %d GetTask calls", len(p.getTaskCalls))
+		}
+		p.mu.Unlock()
+
+		_ = eng.RunMonitorTick(t.Context(), t0.Add(5*time.Minute))
+		p.mu.Lock()
+		if len(p.getTaskCalls) != 2 {
+			p.mu.Unlock()
+			t.Fatalf("expected cache EXPIRED at exact +5m00s boundary, got %d GetTask calls", len(p.getTaskCalls))
+		}
+		p.mu.Unlock()
+
+		p.mu.Lock()
+		p.tasks[10].UpdatedAt = "2026-12-24T16:05:10Z"
+		p.mu.Unlock()
+		_ = eng.RunMonitorTick(t.Context(), t0.Add(5*time.Minute+30*time.Second))
+		p.mu.Lock()
+		if len(p.getTaskCalls) != 3 {
+			p.mu.Unlock()
+			t.Fatalf("expected UpdatedAt change to invalidate cache immediately, got %d GetTask calls", len(p.getTaskCalls))
+		}
+		p.mu.Unlock()
+	})
+
+	t.Run("over_12_sessions_hardcoded_cap_rotation_and_12_tracked_still_reserves_new_slot", func(t *testing.T) {
+		bot := &monitorFakeBot{}
+		p := newGlobalApprovalPersona()
+		p.planErrByConv[""] = &persona.APIError{Kind: persona.ErrKindHTTP4xx, StatusCode: 400}
+		p.plansByConv = map[string][]persona.TaskPlan{}
+
+		// Seed 12 already-tracked plan conversations + 1 BRAND NEW 13th conversation holding a pending plan!
+		eng, _, _ := newMonitorTestEngine(t, bot, p)
+		base := time.Date(2026, 12, 24, 16, 30, 0, 0, time.Local)
+		for i := 1; i <= 12; i++ {
+			cid := fmt.Sprintf("tracked-conv-%02d", i)
+			pid := fmt.Sprintf("plan_tracked_%02d", i)
+			p.plansByConv[cid] = []persona.TaskPlan{{ID: pid, State: "pending", ConversationID: cid, Tasks: []map[string]any{{"title": "常驻计划"}}}}
+			eng.commitGlobalApprovalSent("plan:"+pid, globalApprovalRecord{
+				Key: "plan:" + pid, Kind: "plan", QuestionID: "plan:" + pid,
+				Title: "常驻计划", ChatID: "oc_owner", CardMsgID: "om_" + pid, ConversationID: cid, SentAt: base,
+			})
+		}
+		// 13th new session in assistant list!
+		p.sessions = []persona.SessionSummary{
+			{SessionID: "brand-new-conv-13", MachineID: "mac_1", Assistant: true, Status: "idle", UpdatedAt: "2026-12-24T16:30:00Z"},
+		}
+		p.plansByConv["brand-new-conv-13"] = []persona.TaskPlan{
+			{ID: "plan_new_13", State: "pending", Tasks: []map[string]any{{"title": "第13个新会话绝不饥饿"}}},
+		}
+
+		// Tick 1 MUST reserve a rotation slot for brand-new-conv-13 while keeping per-conv calls <= 12!
+		if sent := eng.RunMonitorTick(t.Context(), base); sent != 1 {
+			t.Fatalf("expected 13th new session discovered despite 12 tracked sessions, got sent=%d", sent)
+		}
+		p.mu.Lock()
+		t1Calls := 0
+		for _, cid := range p.listPlanCalls {
+			if cid != "" {
+				t1Calls++
+			}
+		}
+		p.mu.Unlock()
+		if t1Calls != wantSessionCap {
+			t.Fatalf("expected hardcoded cap=%d per-conv calls, got %d", wantSessionCap, t1Calls)
+		}
+		if _, ok := eng.snapshotGlobalApprovalsState().Items["plan:plan_new_13"]; !ok {
+			t.Fatalf("expected plan_new_13 discovered and tracked on Tick 1")
+		}
+	})
+}
+
+func TestGlobalApprovalsExternalResolutionAndTransientErrorSafetyAndReminder(t *testing.T) {
+	bot := &monitorFakeBot{
+		sentCh:    make(chan fakeCardEvent, 4),
+		patchedCh: make(chan fakeCardEvent, 4),
+	}
 	p := newGlobalApprovalPersona()
 	p.interactions = []persona.Interaction{
 		{ID: "ix_ext", SessionID: "ses_bg", Kind: "question", Summary: "外端处理测试"},
@@ -443,38 +1973,38 @@ func TestGlobalApprovalsExternalResolutionAndTransientErrorSafetyAndReminder(t *
 	if sent := eng.RunMonitorTick(t.Context(), base); sent != 1 {
 		t.Fatalf("expected 1 initial card, got %d", sent)
 	}
+	initEv := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "initial ix_ext card")
 
-	// Adversarial: transient ListInteractions API error MUST NOT falsely mark card as resolved!
-	p.ixErr = errors.New("connection refused")
+	p.ixErr = &persona.APIError{Kind: persona.ErrKindNetwork}
 	if sent := eng.RunMonitorTick(t.Context(), base.Add(1*time.Minute)); sent != 0 {
 		t.Fatalf("expected 0 sends on API error, got %d", sent)
 	}
 	bot.mu.Lock()
 	if len(bot.patchedCards) != 0 {
+		bot.mu.Unlock()
 		t.Fatalf("API error must NOT patch card as externally resolved")
 	}
 	bot.mu.Unlock()
 
-	// Recover API; wait 11 minutes -> should send 1 reminder card (default ApprovalRemindMin=10).
 	p.ixErr = nil
 	if sent := eng.RunMonitorTick(t.Context(), base.Add(11*time.Minute)); sent != 1 {
 		t.Fatalf("expected 1 approval reminder after 11m, got %d", sent)
 	}
-	// Within 30m reminder cooldown -> 0 reminders.
 	if sent := eng.RunMonitorTick(t.Context(), base.Add(16*time.Minute)); sent != 0 {
 		t.Fatalf("expected 0 reminders within 30m cooldown, got %d", sent)
 	}
 
-	// Owner resolves directly in Persona Desktop -> next successful poll clears record & patches Lark card green.
 	p.interactions = nil
 	_ = eng.RunMonitorTick(t.Context(), base.Add(17*time.Minute))
-	bot.mu.Lock()
-	patchedRaw, _ := json.Marshal(bot.patchedCards)
-	bot.mu.Unlock()
+	pEv := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "external ix_ext resolution patch")
+	if pEv.msgID != initEv.msgID {
+		t.Fatalf("expected patch on original msgID %q, got %q", initEv.msgID, pEv.msgID)
+	}
+	patchedRaw, _ := json.Marshal(pEv.card)
 	if !strings.Contains(string(patchedRaw), "已在 Persona 客户端完成确认") {
 		t.Fatalf("expected original Lark card patched as resolved in Persona client, got: %s", patchedRaw)
 	}
-	if st := eng.loadGlobalApprovalsState(); len(st.Items) != 0 {
+	if st := eng.snapshotGlobalApprovalsState(); len(st.Items) != 0 {
 		t.Fatalf("expected resolved record pruned from persisted state, got %d", len(st.Items))
 	}
 }
