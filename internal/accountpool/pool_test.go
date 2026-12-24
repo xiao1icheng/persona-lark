@@ -83,6 +83,9 @@ func TestRotationPriorityVsRoundRobinAndDifferentiatedCooldown(t *testing.T) {
 	if err != nil || kind != ErrorQuota || until.Sub(now) != 30*time.Minute {
 		t.Fatalf("expected 30m quota cooldown, got kind=%s dur=%v err=%v", kind, until.Sub(now), err)
 	}
+	if got := ClassifyError("API Error: Your workspace is out of credits. Ask your workspace owner to refill in order to continue."); got != ErrorQuota {
+		t.Fatalf("expected out-of-credits to classify as ErrorQuota, got %q", got)
+	}
 	cands = pool.SelectOrdered("claude", now.Add(5*time.Minute), false)
 	if len(cands) != 2 || cands[0].ID != "claude-b" {
 		t.Fatalf("expected claude-b after primary cooled, got %+v", cands)

@@ -111,7 +111,8 @@ func ClassifyError(errText string) ErrorKind {
 	for _, kw := range []string{
 		"429", "rate limit", "rate_limit", "rate_limit_error", "too many requests",
 		"quota", "usage limit", "usage_limit", "exceeded your current quota",
-		"credit balance", "insufficient_quota", "capacity limit", "resource_exhausted",
+		"credit balance", "out of credits", "out_of_credits", "insufficient credits",
+		"insufficient_quota", "capacity limit", "resource_exhausted",
 		"individual quota reached", "limit reached", "weekly limit", "daily limit", "plan limit",
 		"hit your usage", "hit your limit", "out of quota", "quota exhausted", "quota exceeded",
 		"billing", "try again at", "resets at", "resets in", "resets on",

@@ -117,4 +117,10 @@ func TestCodexPoolProgressiveBackoffAndBannerExtraction(t *testing.T) {
 	if until3.Sub(now) != 120*time.Minute {
 		t.Fatalf("expected 3rd quota cooldown 120m, got %v", until3.Sub(now))
 	}
+	// OpenAI Business workspace out-of-credits error must trigger ErrorQuota cooldown instead of transient 1m retry.
+	_ = pool.ResetCooldown("all")
+	kindCredits, untilCredits, _ := pool.RecordFailure("codex-primary", "API Error: Your workspace is out of credits. Ask your workspace owner to refill in order to continue.", now)
+	if kindCredits != ErrorQuota || untilCredits.Sub(now) != 30*time.Minute {
+		t.Fatalf("expected out-of-credits to classify as ErrorQuota (30m), got kind=%q dur=%v", kindCredits, untilCredits.Sub(now))
+	}
 }
