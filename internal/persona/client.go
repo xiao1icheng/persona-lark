@@ -47,6 +47,18 @@ var (
 	// ErrPlanStillPending indicates a 404/409 conflict occurred while the plan is still waiting
 	// for start approval (e.g., transient lock/revision conflict), so the owner can retry safely.
 	ErrPlanStillPending = errors.New("计划仍处于待启动状态，请稍后重试")
+
+	// ErrInteractionQueued indicates Persona accepted the answer into a delivery queue
+	// (HTTP 202 or status="queued", e.g. Codex native_unavailable) rather than delivering immediately.
+	ErrInteractionQueued = errors.New("回答已排队等待原客户端接收，请回客户端确认")
+
+	// ErrInteractionAlreadyHandled indicates the interaction returned 404/410 (or 409 verified gone)
+	// because it was already resolved or withdrawn in Persona/client.
+	ErrInteractionAlreadyHandled = errors.New("该确认项已在 Persona 客户端处理")
+
+	// ErrInteractionConflict indicates the interaction returned 409 Conflict while still pending
+	// (or liveness could not be confirmed), so the caller must NOT swallow it as resolved.
+	ErrInteractionConflict = errors.New("该确认项状态冲突或正被原客户端占用，请在客户端确认")
 )
 
 func normalizeErrorKind(k ErrorKind) ErrorKind {
@@ -84,6 +96,15 @@ func (e *APIError) Error() string {
 	}
 	if errors.Is(e.Cause, ErrPlanAlreadyHandled) {
 		return ErrPlanAlreadyHandled.Error()
+	}
+	if errors.Is(e.Cause, ErrInteractionQueued) {
+		return ErrInteractionQueued.Error()
+	}
+	if errors.Is(e.Cause, ErrInteractionAlreadyHandled) {
+		return ErrInteractionAlreadyHandled.Error()
+	}
+	if errors.Is(e.Cause, ErrInteractionConflict) {
+		return ErrInteractionConflict.Error()
 	}
 	switch normalizeErrorKind(e.Kind) {
 	case ErrKindAuth:
@@ -153,7 +174,8 @@ func ClassifyError(err error) (ErrorKind, int) {
 	if errors.As(err, &apiErr) && apiErr != nil {
 		return normalizeErrorKind(apiErr.Kind), apiErr.StatusCode
 	}
-	if errors.Is(err, ErrPlanStateConflict) || errors.Is(err, ErrPlanAlreadyHandled) || errors.Is(err, ErrPlanStillPending) {
+	if errors.Is(err, ErrPlanStateConflict) || errors.Is(err, ErrPlanAlreadyHandled) || errors.Is(err, ErrPlanStillPending) ||
+		errors.Is(err, ErrInteractionQueued) || errors.Is(err, ErrInteractionAlreadyHandled) || errors.Is(err, ErrInteractionConflict) {
 		return ErrKindConflict, 0
 	}
 	var netErr net.Error
@@ -376,8 +398,13 @@ type Interaction struct {
 	SessionTitle  string             `json:"session_title,omitempty"`
 	TaskTitle     string             `json:"task_title,omitempty"`
 	CWD           string             `json:"cwd,omitempty"`
-	Kind          string             `json:"kind"` // question | permission | plan | screen | elicitation
-	CreatedAt     string             `json:"created_at,omitempty"`
+	Kind             string             `json:"kind"` // question | permission | plan | screen | elicitation
+	Agent            string             `json:"agent,omitempty"`
+	AgentLabel       string             `json:"agent_label,omitempty"`
+	AnswerDelivery   string             `json:"answer_delivery,omitempty"`
+	AnswerWaitReason string             `json:"answer_wait_reason,omitempty"`
+	CanQueueAnswer   bool               `json:"can_queue_answer,omitempty"`
+	CreatedAt        string             `json:"created_at,omitempty"`
 	DecisionClass string             `json:"decision_class,omitempty"`
 	Summary       string             `json:"summary"`
 	ToolTitle     string             `json:"tool_title"`
@@ -1619,12 +1646,43 @@ func (c *Client) ListInteractions(ctx context.Context) ([]Interaction, error) {
 	return out.Interactions, nil
 }
 
+func (c *Client) classifyInteractionConflict(ctx context.Context, ixID string, code int) error {
+	if ixList, err := c.ListInteractions(ctx); err == nil {
+		for _, ix := range ixList {
+			if ix.ID == ixID {
+				return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrInteractionConflict}
+			}
+		}
+		return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrInteractionAlreadyHandled}
+	}
+	// Fail closed when liveness cannot be verified so real conflicts are never swallowed as resolved.
+	return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrInteractionConflict}
+}
+
 // ResolveInteraction answers a question/permission/plan interaction.
+// It distinguishes immediate delivery from HTTP 202 / status="queued" (e.g. Codex native_unavailable),
+// 404/410 already-handled closures, and 409 active conflicts.
 func (c *Client) ResolveInteraction(ctx context.Context, ixID string, payload map[string]any) error {
 	path := fmt.Sprintf("/api/v1/interactions/%s/resolve", url.PathEscape(ixID))
-	code, err := c.doJSON(ctx, http.MethodPost, path, payload, nil)
-	if err != nil && (code == http.StatusNotFound || code == http.StatusConflict) {
-		return nil // already handled directly in Persona app
+	var respObj struct {
+		Status  string `json:"status"`
+		Already bool   `json:"already"`
+	}
+	code, err := c.doJSON(ctx, http.MethodPost, path, payload, &respObj)
+	if code == http.StatusAccepted {
+		return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrInteractionQueued}
+	}
+	if err == nil {
+		if strings.EqualFold(strings.TrimSpace(respObj.Status), "queued") {
+			return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrInteractionQueued}
+		}
+		return nil
+	}
+	if code == http.StatusNotFound || code == http.StatusGone {
+		return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrInteractionAlreadyHandled}
+	}
+	if code == http.StatusConflict {
+		return c.classifyInteractionConflict(ctx, ixID, code)
 	}
 	return err
 }

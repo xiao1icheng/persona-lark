@@ -169,6 +169,7 @@ type Engine struct {
 	permFirstSeen           map[string]time.Time
 	resolvingQIDs           map[string]bool
 	recentlyResolved        map[string]time.Time
+	recentResolvedFPs       map[string]resolvedFingerprintEntry
 	pollErrLastLogged       map[string]time.Time
 	taskSupervisorCache     map[string]cachedTaskSupervisor
 	planFallbackCursor      int
@@ -212,6 +213,7 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 		permFirstSeen:       map[string]time.Time{},
 		resolvingQIDs:       map[string]bool{},
 		recentlyResolved:    map[string]time.Time{},
+		recentResolvedFPs:   map[string]resolvedFingerprintEntry{},
 		pollErrLastLogged:   map[string]time.Time{},
 		taskSupervisorCache: map[string]cachedTaskSupervisor{},
 		cardActionSem:       make(chan struct{}, 16),
@@ -1738,13 +1740,17 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 			continue
 		}
 		title, displayPrompt, questionKey, opts := formatInteractionPrompt(ix)
-		if len(opts) == 0 {
-			// Client-only screen/elicitation prompt cannot be safely answered with fabricated buttons;
-			// surface a clear one-time notice card directing the owner to Persona client.
+		clientOnly, clientGuidance := interactionClientOnlyGuidance(ix)
+		if clientOnly || len(opts) == 0 {
+			// Client-only desktop/multi-question/screen/elicitation prompt cannot be safely answered with fabricated buttons;
+			// surface a clear one-time notice card directing the owner to the native client.
 			handled[ix.ID] = true
 			e.releaseApprovalClaim(claimKey)
 			if e.commandBot != nil {
-				lines := []string{displayPrompt, "", "请打开 **Persona 客户端** 处理该终端/表单交互。"}
+				if strings.TrimSpace(clientGuidance) == "" {
+					clientGuidance = "请打开 **Persona 客户端** 处理该终端/表单交互。"
+				}
+				lines := []string{displayPrompt, "", clientGuidance}
 				if base := strings.TrimRight(strings.TrimSpace(e.cfg.PersonaURL), "/"); base != "" && rec.PersonaMachineID != "" && rec.PersonaSessionID != "" {
 					lines = append(lines, fmt.Sprintf("直达路径：`%s/s/%s/%s`", base, rec.PersonaMachineID, rec.PersonaSessionID))
 				}
@@ -1794,10 +1800,20 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 		default:
 			writeErr = errUnsupportedInteractionKind
 		}
-		if writeErr == nil {
-			e.markRecentlyResolved(e.now(), claimKey, ix.ID)
+		if writeErr == nil || errors.Is(writeErr, persona.ErrInteractionAlreadyHandled) {
+			now := e.now()
+			e.markRecentlyResolved(now, claimKey, ix.ID)
+			if writeErr == nil && shouldLoopBreakOnFingerprint(ix) {
+				if fp := interactionFingerprint(ix); fp != "" {
+					e.markRecentlyResolvedFP(now, fp, ix.ID, "", title)
+				}
+			}
 			handled[ix.ID] = true
 			resolvedAny = true
+		} else if errors.Is(writeErr, persona.ErrInteractionQueued) || errors.Is(writeErr, errDesktopClientClickRequired) {
+			// Do not re-emit clickable buttons in a tight loop when Persona queued delivery to native client.
+			e.recordGlobalPollError("ResolveInteraction(turn)", writeErr, e.now())
+			handled[ix.ID] = true
 		} else {
 			e.recordGlobalPollError("ResolveInteraction(turn)", writeErr, e.now())
 			delete(handled, ix.ID)
@@ -2085,6 +2101,9 @@ func (e *Engine) resolveDetachedAnswer(ctx context.Context, qid, ans string) err
 		if ix.ID != qid {
 			continue
 		}
+		if clientOnly, _ := interactionClientOnlyGuidance(ix); clientOnly {
+			return errDesktopClientClickRequired
+		}
 		switch ix.Kind {
 		case "permission":
 			allow := strings.HasPrefix(ans, "允许")
@@ -2113,7 +2132,7 @@ func (e *Engine) resolveDetachedAnswer(ctx context.Context, qid, ans string) err
 			return errUnsupportedInteractionKind
 		}
 	}
-	return nil
+	return persona.ErrInteractionAlreadyHandled
 }
 
 func (e *Engine) hasPendingQuestionForTask(taskID string) bool {

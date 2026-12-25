@@ -2649,3 +2649,466 @@ func TestHardeningLegacyTaskNeedClickMessageClearClientGuidance(t *testing.T) {
 		t.Fatalf("legacy client-only guidance card must NOT render misleading retry buttons, got %+v", btns)
 	}
 }
+
+// Desktop client approval hardening (Antigravity Desktop, Codex Desktop / HTTP 202 queued,
+// multi-question / multi-select, HTTP 409 conflict, stale-card guard, and loop circuit-breaker).
+func TestDesktopAndMultiQuestionInteractionHardeningAndLoopBreaker(t *testing.T) {
+	t.Run("antigravity_desktop_client_only_and_rotation_migration", func(t *testing.T) {
+		bot := &monitorFakeBot{
+			sentCh:    make(chan fakeCardEvent, 8),
+			patchedCh: make(chan fakeCardEvent, 8),
+		}
+		p := newGlobalApprovalPersona()
+		makeAgyIx := func(suffix int) persona.Interaction {
+			return persona.Interaction{
+				ID:           fmt.Sprintf("antigravity-desktop-e69c18ea2ddd7c65-%d", suffix),
+				MachineID:    "xdeMacBook-Pro",
+				SessionID:    "desktop-agy-c916d7c5-d8af-45e8-bb93-06cd2e933503",
+				SessionTitle: "c916d7c5 Ticket App prod打包",
+				Kind:         "question",
+				Agent:        "antigravity-desktop",
+				Questions: []map[string]any{
+					{
+						"question": "版本号（2.0.11+182）与生产 AppVersion 核查如何处理？",
+						"options": []any{
+							map[string]any{"label": "直接按 2.0.11+182 打包"},
+							map[string]any{"label": "先只读查一次 BQ 镜像"},
+						},
+					},
+					{
+						"question": "验完包后如何上传并通知群？",
+						"options": []any{
+							map[string]any{"label": "以本人身份发群并 @孙霞"},
+							map[string]any{"label": "智能助手发包 + 本人回复"},
+						},
+					},
+				},
+			}
+		}
+		p.interactions = []persona.Interaction{makeAgyIx(1)}
+
+		eng, _, _ := newMonitorTestEngine(t, bot, p)
+		base := time.Date(2026, 12, 25, 18, 12, 0, 0, time.Local)
+
+		if sent := eng.RunMonitorTick(t.Context(), base); sent != 1 {
+			t.Fatalf("expected 1 read-only client notice card, got %d", sent)
+		}
+		ev := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "antigravity desktop card")
+		if btns := extractCardButtonActions(t, ev.card); len(btns) != 0 {
+			t.Fatalf("Antigravity Desktop card must NOT render fake clickable buttons, got %+v", btns)
+		}
+		raw, _ := json.Marshal(ev.card)
+		body := string(raw)
+		for _, want := range []string{
+			"问题 1/2",
+			"问题 2/2",
+			"直接按 2.0.11+182 打包",
+			"智能助手发包 + 本人回复",
+			"Antigravity 客户端",
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("expected card body to contain %q, got: %s", want, body)
+			}
+		}
+
+		// Simulate Persona Browser clicks rotating -1 -> -2 -> -5 within 60ms:
+		// MUST migrate tracked key in-place with ZERO duplicate cards and ZERO premature "已处理" patches!
+		for idx, nextSuffix := range []int{2, 3, 5} {
+			p.mu.Lock()
+			p.interactions = []persona.Interaction{makeAgyIx(nextSuffix)}
+			p.mu.Unlock()
+			if sent := eng.RunMonitorTick(t.Context(), base.Add(time.Duration(idx+1)*10*time.Second)); sent != 0 {
+				t.Fatalf("rotation to -%d must NOT send duplicate card, got sent=%d", nextSuffix, sent)
+			}
+		}
+		bot.mu.Lock()
+		sentCount := len(bot.sentCards)
+		patchCount := len(bot.patchedCards)
+		bot.mu.Unlock()
+		if sentCount != 1 || patchCount != 0 {
+			t.Fatalf("expected 1 sent card and 0 premature patches during -1->-2->-3->-5 rotation, got sent=%d patch=%d", sentCount, patchCount)
+		}
+		if _, ok := eng.snapshotGlobalApprovalsState().Items["ix:antigravity-desktop-e69c18ea2ddd7c65-5"]; !ok {
+			t.Fatalf("expected tracked key migrated to -5, got items=%+v", eng.snapshotGlobalApprovalsState().Items)
+		}
+
+		// Once owner finally clicks inside Antigravity Desktop and interaction vanishes, patch card cleanly once!
+		p.mu.Lock()
+		p.interactions = nil
+		p.mu.Unlock()
+		eng.RunMonitorTick(t.Context(), base.Add(1*time.Minute))
+		donePatch := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "antigravity resolved patch")
+		if donePatch.msgID != ev.msgID {
+			t.Fatalf("expected patch on original msg %q, got %q", ev.msgID, donePatch.msgID)
+		}
+		doneRaw, _ := json.Marshal(donePatch.card)
+		if !strings.Contains(string(doneRaw), "已处理") {
+			t.Fatalf("expected '已处理' patch once cleared, got: %s", doneRaw)
+		}
+	})
+
+	t.Run("codex_desktop_and_queued_202_real_http_e2e", func(t *testing.T) {
+		var mu sync.Mutex
+		live := []persona.Interaction{
+			{
+				ID:        "cxq_desk_uuid_1",
+				MachineID: "xdeMacBook-Pro",
+				SessionID: "01a29c5b-5a85-7b81-8813-1844ff7342ce", // Codex Desktop App UUID
+				Kind:      "question",
+				Agent:     "codex",
+				Questions: []map[string]any{
+					{
+						"question": "开哪个实例的 Cloud SQL 权限？",
+						"options":  []any{map[string]any{"label": "仅开测试库"}, map[string]any{"label": "测试和生产都开"}},
+					},
+				},
+			},
+			{
+				ID:             "cxq_cli_202",
+				MachineID:      "xdeMacBook-Pro",
+				SessionID:      "c0de-94d537d4402c400469f935c2d2003fa8", // Codex CLI single-question
+				Kind:           "question",
+				Agent:          "codex",
+				CanQueueAnswer: true,
+				Questions: []map[string]any{
+					{
+						"question": "是否允许本次在生产 swap 补建 26 日分区？",
+						"options":  []any{map[string]any{"label": "允许补建"}, map[string]any{"label": "先不补建"}},
+					},
+				},
+			},
+		}
+		resolveCalls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/interactions":
+				mu.Lock()
+				resp := map[string]any{"interactions": live}
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(resp)
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/interactions/cxq_cli_202/resolve":
+				mu.Lock()
+				resolveCalls++
+				mu.Unlock()
+				// Real Persona Hub response when Codex hits codex_answer_busy / native_unavailable!
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(`{"ok":true,"status":"queued"}`))
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/task-plans"):
+				_, _ = w.Write([]byte(`{"plans":[]}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tasks":
+				_, _ = w.Write([]byte(`{"tasks":[]}`))
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/sessions"):
+				_, _ = w.Write([]byte(`{"sessions":[]}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		client, err := persona.NewClient(srv.URL, "tok_test")
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+		bot := &monitorFakeBot{
+			sentCh:    make(chan fakeCardEvent, 8),
+			patchedCh: make(chan fakeCardEvent, 8),
+		}
+		eng, _, _ := newMonitorTestEngine(t, bot, client)
+		base := time.Date(2026, 12, 25, 18, 20, 0, 0, time.Local)
+
+		if sent := eng.RunMonitorTick(t.Context(), base); sent != 2 {
+			t.Fatalf("expected 2 cards sent (1 Codex Desktop notice + 1 Codex CLI clickable), got %d", sent)
+		}
+		evDesk := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "codex desktop card")
+		evCLI := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "codex cli card")
+
+		if btns := extractCardButtonActions(t, evDesk.card); len(btns) != 0 {
+			t.Fatalf("Codex Desktop UUID card must NOT have fake buttons, got %+v", btns)
+		}
+		deskRaw, _ := json.Marshal(evDesk.card)
+		if !strings.Contains(string(deskRaw), "Codex 客户端") {
+			t.Fatalf("expected Codex 客户端 guidance, got: %s", deskRaw)
+		}
+		assertRetryButtonsPresent(t, evCLI.card, "cxq_cli_202", "允许补建", "先不补建")
+
+		// Click Codex CLI card -> Hub returns HTTP 202 queued!
+		err = eng.HandleCardAction(t.Context(), CardAction{
+			EventID: "ev_cli_202", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+			MessageID: evCLI.msgID, Kind: "answer", QuestionID: "cxq_cli_202", Label: "允许补建",
+		})
+		if !errors.Is(err, persona.ErrInteractionQueued) {
+			t.Fatalf("expected ErrInteractionQueued on HTTP 202, got %v", err)
+		}
+		queuedPatch := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "queued 202 patch")
+		if btns := extractCardButtonActions(t, queuedPatch.card); len(btns) != 0 {
+			t.Fatalf("queued 202 card must degrade to client notice without fake buttons, got %+v", btns)
+		}
+		queuedRaw, _ := json.Marshal(queuedPatch.card)
+		if !strings.Contains(string(queuedRaw), "排队未送达") || strings.Contains(string(queuedRaw), "已确认") {
+			t.Fatalf("queued 202 card must warn '排队未送达' and never lie green '已确认', got: %s", queuedRaw)
+		}
+
+		// Record MUST remain tracked (with RequiresClientClick=true) so next poll does NOT re-push duplicate card!
+		stRec, tracked := eng.snapshotGlobalApprovalsState().Items["ix:cxq_cli_202"]
+		if !tracked || !stRec.RequiresClientClick {
+			t.Fatalf("expected ix:cxq_cli_202 retained as RequiresClientClick=true, got tracked=%v rec=%+v", tracked, stRec)
+		}
+		if sent := eng.RunMonitorTick(t.Context(), base.Add(30*time.Second)); sent != 0 {
+			t.Fatalf("next poll after HTTP 202 MUST NOT re-push duplicate card, got sent=%d", sent)
+		}
+
+		// Once owner finishes cxq_cli_202 in Codex terminal, next poll auto-patches it to 已处理!
+		mu.Lock()
+		live = live[:1]
+		mu.Unlock()
+		eng.RunMonitorTick(t.Context(), base.Add(1*time.Minute))
+		doneEv := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "cli external done patch")
+		if doneEv.msgID != evCLI.msgID {
+			t.Fatalf("expected done patch on %q, got %q", evCLI.msgID, doneEv.msgID)
+		}
+		if resolveCalls != 1 {
+			t.Fatalf("expected exactly 1 resolve POST, got %d", resolveCalls)
+		}
+	})
+
+	t.Run("multi_question_and_multi_select_render_all_options_client_only", func(t *testing.T) {
+		bot := &monitorFakeBot{sentCh: make(chan fakeCardEvent, 8)}
+		p := newGlobalApprovalPersona()
+		p.interactions = []persona.Interaction{
+			{
+				ID:        "ix_multi_q",
+				SessionID: "agy-supervisor-1",
+				Kind:      "question",
+				Questions: []map[string]any{
+					{"question": "第一题：发版窗口？", "options": []any{map[string]any{"label": "今晚发布"}, map[string]any{"label": "明早发布"}}},
+					{"question": "第二题：通知范围？", "options": []any{map[string]any{"label": "仅核心群"}, map[string]any{"label": "全员群"}}},
+				},
+			},
+			{
+				ID:        "ix_multi_sel",
+				SessionID: "agy-supervisor-2",
+				Kind:      "question",
+				Questions: []map[string]any{
+					{
+						"question":     "勾选要包含的模块",
+						"multi_select": true,
+						"options":      []any{map[string]any{"label": "财务桥"}, map[string]any{"label": "库存桥"}},
+					},
+				},
+			},
+			{
+				ID:        "ix_single_ok",
+				SessionID: "agy-supervisor-3",
+				Kind:      "question",
+				Questions: []map[string]any{
+					{
+						"question": "确认继续合并？",
+						"options":  []any{map[string]any{"label": "确认合并"}, map[string]any{"label": "暂缓"}},
+					},
+				},
+			},
+		}
+		eng, _, _ := newMonitorTestEngine(t, bot, p)
+		base := time.Date(2026, 12, 25, 18, 25, 0, 0, time.Local)
+
+		if sent := eng.RunMonitorTick(t.Context(), base); sent != 3 {
+			t.Fatalf("expected 3 cards sent, got %d", sent)
+		}
+		evMultiQ := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "multi-question card")
+		evMultiSel := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "multi-select card")
+		evSingle := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "single-question card")
+
+		if btns := extractCardButtonActions(t, evMultiQ.card); len(btns) != 0 {
+			t.Fatalf("multi-question card must NOT emit partial single-question buttons, got %+v", btns)
+		}
+		mqRaw, _ := json.Marshal(evMultiQ.card)
+		for _, want := range []string{"第一题：发版窗口？", "第二题：通知范围？", "今晚发布", "全员群"} {
+			if !strings.Contains(string(mqRaw), want) {
+				t.Fatalf("multi-question card missing %q: %s", want, mqRaw)
+			}
+		}
+		if btns := extractCardButtonActions(t, evMultiSel.card); len(btns) != 0 {
+			t.Fatalf("multi-select card must NOT emit single-select buttons, got %+v", btns)
+		}
+		// Counter-example: normal single-question single-select MUST keep clickable buttons!
+		assertRetryButtonsPresent(t, evSingle.card, "ix_single_ok", "确认合并", "暂缓")
+	})
+
+	t.Run("post_lark_click_loop_circuit_breaker_and_stale_desktop_click_and_409_conflict", func(t *testing.T) {
+		bot := &monitorFakeBot{
+			sentCh:    make(chan fakeCardEvent, 12),
+			patchedCh: make(chan fakeCardEvent, 12),
+		}
+		p := newGlobalApprovalPersona()
+		p.interactions = []persona.Interaction{
+			{
+				ID:        "ix_loop_1",
+				MachineID: "mac_1",
+				SessionID: "custom-client-sess",
+				Kind:      "question",
+				Questions: []map[string]any{
+					{"question": "是否执行灰度放量？", "options": []any{map[string]any{"label": "执行灰度"}, map[string]any{"label": "取消"}}},
+				},
+			},
+		}
+		eng, st, _ := newMonitorTestEngine(t, bot, p)
+		base := time.Date(2026, 12, 25, 18, 30, 0, 0, time.Local)
+		eng.nowFn = func() time.Time { return base }
+
+		if sent := eng.RunMonitorTick(t.Context(), base); sent != 1 {
+			t.Fatalf("expected 1 initial clickable card, got %d", sent)
+		}
+		ev1 := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "initial clickable card")
+		assertRetryButtonsPresent(t, ev1.card, "ix_loop_1", "执行灰度", "取消")
+
+		// User clicks in Lark -> returns HTTP 200 OK -> card patches green.
+		if err := eng.HandleCardAction(t.Context(), CardAction{
+			EventID: "ev_loop_click_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+			MessageID: ev1.msgID, Kind: "answer", QuestionID: "ix_loop_1", Label: "执行灰度",
+		}); err != nil {
+			t.Fatalf("first click should succeed: %v", err)
+		}
+		_ = waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "green confirmed patch")
+
+		// 2 seconds later, broken upstream re-emits the EXACT SAME question with a new ID ix_loop_2!
+		p.mu.Lock()
+		p.interactions = []persona.Interaction{
+			{
+				ID:        "ix_loop_2",
+				MachineID: "mac_1",
+				SessionID: "custom-client-sess",
+				Kind:      "question",
+				Questions: []map[string]any{
+					{"question": "是否执行灰度放量？", "options": []any{map[string]any{"label": "执行灰度"}, map[string]any{"label": "取消"}}},
+				},
+			},
+		}
+		p.mu.Unlock()
+		eng.RunMonitorTick(t.Context(), base.Add(2*time.Second))
+
+		// Circuit breaker MUST patch existing card in-place to client-only notice (ZERO new spam cards, ZERO buttons)!
+		loopPatch := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "loop breaker patch")
+		if loopPatch.msgID != ev1.msgID {
+			t.Fatalf("expected loop breaker to patch existing card %q, got %q", ev1.msgID, loopPatch.msgID)
+		}
+		if btns := extractCardButtonActions(t, loopPatch.card); len(btns) != 0 {
+			t.Fatalf("loop-broken card MUST NOT render clickable buttons, got %+v", btns)
+		}
+		loopRaw, _ := json.Marshal(loopPatch.card)
+		for _, want := range []string{"已熔断", "执行灰度", "取消"} {
+			if !strings.Contains(string(loopRaw), want) {
+				t.Fatalf("expected loop circuit-breaker card to contain %q, got: %s", want, loopRaw)
+			}
+		}
+		// Audit must be recorded and strictly sanitized (never contain raw prompt text).
+		loopAudits := countAuditsByKind(st, "global_approval_loop_broken")
+		if len(loopAudits) != 1 || strings.Contains(loopAudits[0].Message, "是否执行灰度放量") {
+			t.Fatalf("expected 1 sanitized loop_broken audit without raw prompt text, got %+v", loopAudits)
+		}
+
+		// Subcase B: Stale pre-upgrade desktop button click refuses ResolveInteraction and degrades in-place!
+		p.mu.Lock()
+		p.interactions = []persona.Interaction{
+			{
+				ID:        "antigravity-desktop-stale-1",
+				SessionID: "desktop-agy-stale",
+				Kind:      "question",
+				Questions: []map[string]any{
+					{"question": "旧卡点击测试", "options": []any{map[string]any{"label": "确定"}}},
+				},
+			},
+		}
+		p.mu.Unlock()
+		eng.commitGlobalApprovalSent("stale_agy", globalApprovalRecord{
+			Key:        "ix:antigravity-desktop-stale-1",
+			Kind:       "interaction",
+			QuestionID: "antigravity-desktop-stale-1",
+			Title:      "Persona 需要你拍板",
+			ChatID:     "oc_owner",
+			CardMsgID:  "om_stale_agy",
+			Options:    []string{"确定"},
+			SentAt:     base,
+		})
+		staleErr := eng.HandleCardAction(t.Context(), CardAction{
+			EventID: "ev_stale_agy", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+			MessageID: "om_stale_agy", Kind: "answer", QuestionID: "antigravity-desktop-stale-1", Label: "确定",
+		})
+		if !errors.Is(staleErr, errDesktopClientClickRequired) {
+			t.Fatalf("expected errDesktopClientClickRequired for stale desktop card click, got %v", staleErr)
+		}
+		if p.resolvedIx["antigravity-desktop-stale-1"] != nil {
+			t.Fatalf("stale desktop click MUST NOT call ResolveInteraction")
+		}
+		stalePatch := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "stale desktop patch")
+		if btns := extractCardButtonActions(t, stalePatch.card); len(btns) != 0 {
+			t.Fatalf("stale desktop degraded card must have zero buttons, got %+v", btns)
+		}
+
+		// Subcase C: 409 Conflict while still pending keeps tracking record and does NOT re-push duplicate!
+		p.mu.Lock()
+		p.interactions = []persona.Interaction{
+			{
+				ID:        "ix_409_live",
+				SessionID: "c0de-live-409",
+				Kind:      "question",
+				Questions: []map[string]any{
+					{"question": "确认继续？", "options": []any{map[string]any{"label": "继续"}, map[string]any{"label": "放弃"}}},
+				},
+			},
+		}
+		p.resolveErr = &persona.APIError{Kind: persona.ErrKindConflict, StatusCode: 409, Cause: persona.ErrInteractionConflict}
+		p.mu.Unlock()
+		if sent := eng.RunMonitorTick(t.Context(), base.Add(10*time.Second)); sent != 1 {
+			t.Fatalf("expected 1 card for ix_409_live, got %d", sent)
+		}
+		ev409 := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "ix_409_live card")
+		err409 := eng.HandleCardAction(t.Context(), CardAction{
+			EventID: "ev_409_click", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+			MessageID: ev409.msgID, Kind: "answer", QuestionID: "ix_409_live", Label: "继续",
+		})
+		if !errors.Is(err409, persona.ErrInteractionConflict) {
+			t.Fatalf("expected ErrInteractionConflict on 409, got %v", err409)
+		}
+		_ = waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "ix_409_live error patch")
+		if _, tracked := eng.snapshotGlobalApprovalsState().Items["ix:ix_409_live"]; !tracked {
+			t.Fatalf("409 conflict MUST keep tracking record so next poll won't re-push duplicate")
+		}
+		if sent := eng.RunMonitorTick(t.Context(), base.Add(20*time.Second)); sent != 0 {
+			t.Fatalf("next poll after 409 conflict MUST NOT push duplicate card, got %d", sent)
+		}
+
+		// Subcase D: Two legitimate non-desktop permission prompts with same command are NOT falsely loop-broken!
+		p.mu.Lock()
+		p.resolveErr = nil
+		p.interactions = []persona.Interaction{
+			{ID: "ix_perm_1", SessionID: "agy-worker-1", Kind: "permission", ToolName: "Bash", Command: "git status"},
+		}
+		p.mu.Unlock()
+		eng.RunMonitorTick(t.Context(), base.Add(30*time.Second))
+		if sent := eng.RunMonitorTick(t.Context(), base.Add(70*time.Second)); sent != 1 {
+			t.Fatalf("expected ix_perm_1 forwarded after grace period, got %d", sent)
+		}
+		evP1 := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "ix_perm_1 card")
+		assertRetryButtonsPresent(t, evP1.card, "ix_perm_1", "允许继续", "拒绝")
+		if err := eng.HandleCardAction(t.Context(), CardAction{
+			EventID: "ev_p1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+			MessageID: evP1.msgID, Kind: "answer", QuestionID: "ix_perm_1", Label: "允许继续",
+		}); err != nil {
+			t.Fatalf("ix_perm_1 click failed: %v", err)
+		}
+		_ = waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "ix_perm_1 ok patch")
+
+		p.mu.Lock()
+		p.interactions = []persona.Interaction{
+			{ID: "ix_perm_2", SessionID: "agy-worker-1", Kind: "permission", ToolName: "Bash", Command: "git status"},
+		}
+		p.mu.Unlock()
+		eng.RunMonitorTick(t.Context(), base.Add(80*time.Second))
+		if sent := eng.RunMonitorTick(t.Context(), base.Add(120*time.Second)); sent != 1 {
+			t.Fatalf("expected ix_perm_2 forwarded after grace period, got %d", sent)
+		}
+		evP2 := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "ix_perm_2 card")
+		assertRetryButtonsPresent(t, evP2.card, "ix_perm_2", "允许继续", "拒绝")
+	})
+}

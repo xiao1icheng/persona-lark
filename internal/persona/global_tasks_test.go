@@ -792,3 +792,107 @@ func TestTaskPlanFlatAndNestedPayloadPermutations(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveInteractionHTTPStatusSemantics(t *testing.T) {
+	var listStatus int
+	var listBody string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/interactions" {
+			if listStatus == 0 {
+				listStatus = http.StatusOK
+			}
+			w.WriteHeader(listStatus)
+			_, _ = w.Write([]byte(listBody))
+			return
+		}
+		if r.Method == http.MethodPost {
+			switch r.URL.Path {
+			case "/api/v1/interactions/ix_ok/resolve":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			case "/api/v1/interactions/ix_queued_202/resolve":
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(`{"ok":true,"status":"queued"}`))
+			case "/api/v1/interactions/ix_queued_202_empty/resolve":
+				w.WriteHeader(http.StatusAccepted)
+			case "/api/v1/interactions/ix_queued_200/resolve":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true,"status":"queued"}`))
+			case "/api/v1/interactions/ix_gone_404/resolve":
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"not found"}`))
+			case "/api/v1/interactions/ix_gone_410/resolve":
+				w.WriteHeader(http.StatusGone)
+				_, _ = w.Write([]byte(`{"status":"withdrawn"}`))
+			case "/api/v1/interactions/ix_conflict_live/resolve",
+				"/api/v1/interactions/ix_conflict_gone/resolve",
+				"/api/v1/interactions/ix_conflict_list_fail/resolve":
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":"codex_answer_busy"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(srv.URL, "tok_test")
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	ctx := context.Background()
+
+	// Verify ListInteractions deserializes new desktop/queued metadata fields.
+	listStatus = http.StatusOK
+	listBody = `{"interactions":[{"id":"cxq_meta","session_id":"01a2-desktop","kind":"question","agent":"codex","agent_label":"Codex","answer_delivery":"queued","answer_wait_reason":"native_unavailable","can_queue_answer":true}]}`
+	ixs, err := c.ListInteractions(ctx)
+	if err != nil || len(ixs) != 1 {
+		t.Fatalf("ListInteractions failed: ixs=%+v err=%v", ixs, err)
+	}
+	if ixs[0].Agent != "codex" || ixs[0].AnswerDelivery != "queued" || ixs[0].AnswerWaitReason != "native_unavailable" || !ixs[0].CanQueueAnswer {
+		t.Fatalf("expected desktop/queue metadata fields deserialized, got %+v", ixs[0])
+	}
+
+	// 200 OK -> nil
+	if err := c.ResolveInteraction(ctx, "ix_ok", map[string]any{"allow": true}); err != nil {
+		t.Fatalf("expected nil on 200 OK, got %v", err)
+	}
+	// 202 Accepted (JSON or empty body) and 200 status=queued -> ErrInteractionQueued
+	for _, id := range []string{"ix_queued_202", "ix_queued_202_empty", "ix_queued_200"} {
+		err := c.ResolveInteraction(ctx, id, map[string]any{"answers": map[string]string{"q": "a"}})
+		if !errors.Is(err, ErrInteractionQueued) {
+			t.Fatalf("id=%s expected ErrInteractionQueued, got %v", id, err)
+		}
+		if kind, _ := ClassifyError(err); kind != ErrKindConflict {
+			t.Fatalf("id=%s expected ErrKindConflict classification, got %q", id, kind)
+		}
+	}
+	// 404 / 410 -> ErrInteractionAlreadyHandled
+	for _, id := range []string{"ix_gone_404", "ix_gone_410"} {
+		if err := c.ResolveInteraction(ctx, id, map[string]any{"allow": true}); !errors.Is(err, ErrInteractionAlreadyHandled) {
+			t.Fatalf("id=%s expected ErrInteractionAlreadyHandled, got %v", id, err)
+		}
+	}
+	// 409 while still pending in ListInteractions -> ErrInteractionConflict (MUST NOT be swallowed!)
+	listStatus = http.StatusOK
+	listBody = `{"interactions":[{"id":"ix_conflict_live","session_id":"c0de-1","kind":"question"}]}`
+	if err := c.ResolveInteraction(ctx, "ix_conflict_live", map[string]any{"answers": map[string]string{"q": "a"}}); !errors.Is(err, ErrInteractionConflict) {
+		t.Fatalf("expected ErrInteractionConflict when 409 interaction still pending, got %v", err)
+	}
+	// 409 when absent from ListInteractions -> ErrInteractionAlreadyHandled
+	listStatus = http.StatusOK
+	listBody = `{"interactions":[]}`
+	if err := c.ResolveInteraction(ctx, "ix_conflict_gone", map[string]any{"answers": map[string]string{"q": "a"}}); !errors.Is(err, ErrInteractionAlreadyHandled) {
+		t.Fatalf("expected ErrInteractionAlreadyHandled when 409 interaction already gone, got %v", err)
+	}
+	// 409 when ListInteractions itself errors -> fail closed with ErrInteractionConflict
+	listStatus = http.StatusInternalServerError
+	listBody = `{"error":"hub overloaded"}`
+	if err := c.ResolveInteraction(ctx, "ix_conflict_list_fail", map[string]any{"answers": map[string]string{"q": "a"}}); !errors.Is(err, ErrInteractionConflict) {
+		t.Fatalf("expected fail-closed ErrInteractionConflict when 409 verification fails, got %v", err)
+	}
+}
