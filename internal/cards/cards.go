@@ -856,15 +856,18 @@ func TaskAlertCard(title, severity string, lines []string, taskID string) map[st
 
 // QueueBoardMeta carries live queue concurrency and pending items for Lark /queue cards.
 type QueueBoardMeta struct {
-	ActiveSlots  int
-	MaxSlots     int
-	Shrinking    bool
-	MaxQueueSize int
-	Paused       bool
-	RunningCount int
-	WaitingCount int
-	Queued       []store.TaskRecord
-	Backlog      []store.TaskRecord
+	ActiveSlots        int
+	MaxSlots           int
+	Shrinking          bool
+	MaxQueueSize       int
+	Paused             bool
+	RunningCount       int
+	PersonaRunning     int
+	WaitingCount       int
+	PersonaWaiting     int
+	PersonaActiveLines []string
+	Queued             []store.TaskRecord
+	Backlog            []store.TaskRecord
 }
 
 // QueueBoardCard renders an interactive Lark Card 2.0 snapshot of the task queue and slot controls.
@@ -897,10 +900,27 @@ func QueueBoardCard(m QueueBoardMeta) map[string]any {
 			slotsBar.WriteString("□")
 		}
 	}
+	totalRunning := m.RunningCount + m.PersonaRunning
+	totalWaiting := m.WaitingCount + m.PersonaWaiting
+	distLine := fmt.Sprintf("**看板分布**：执行中 `%d` · 待拍板 `%d` · 排队待执行 `%d` · 暂存区 `%d`", totalRunning, totalWaiting, len(m.Queued), len(m.Backlog))
+	if m.PersonaRunning > 0 {
+		distLine = fmt.Sprintf("**看板分布**：执行中 `%d`（桥接 `%d` · Persona 后台 `%d`）· 待拍板 `%d` · 排队待执行 `%d` · 暂存区 `%d`",
+			totalRunning, m.RunningCount, m.PersonaRunning, totalWaiting, len(m.Queued), len(m.Backlog))
+	}
 	lines := []string{
 		fmt.Sprintf("**派发状态**：%s", stateLabel),
-		fmt.Sprintf("**并发槽位**：`%s` **%d / %d**　｜　**等待上限**：%s", slotsBar.String(), m.ActiveSlots, m.MaxSlots, capText),
-		fmt.Sprintf("**看板分布**：执行中 `%d` · 待拍板 `%d` · 排队待执行 `%d` · 暂存区 `%d`", m.RunningCount, m.WaitingCount, len(m.Queued), len(m.Backlog)),
+		fmt.Sprintf("**桥接并发槽位**：`%s` **%d / %d**　｜　**等待上限**：%s", slotsBar.String(), m.ActiveSlots, m.MaxSlots, capText),
+		distLine,
+	}
+	if len(m.PersonaActiveLines) > 0 {
+		lines = append(lines, "", "**Persona 后台执行中**：")
+		for i, item := range m.PersonaActiveLines {
+			if i >= 5 {
+				lines = append(lines, fmt.Sprintf("- …其余 %d 项请在侧边栏看板查看", len(m.PersonaActiveLines)-5))
+				break
+			}
+			lines = append(lines, "- "+SanitizeLarkMarkdown(item))
+		}
 	}
 	if len(m.Queued) > 0 {
 		lines = append(lines, "", "**排队待执行（按优先级/顺序）**：")

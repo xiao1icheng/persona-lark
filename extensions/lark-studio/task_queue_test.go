@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -13,11 +15,17 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
+var lookupEnv = os.LookupEnv
+
 func TestTaskQueuePersonaPageAllVersionsAndActions(t *testing.T) {
 	var mu sync.Mutex
 	qState := studioQueueResponse{
-		OK:          true,
-		ActiveSlots: 1,
+		OK:             true,
+		ActiveSlots:    1,
+		PersonaRunning: 1,
+		PersonaWaiting: 1,
+		PersonaOnline:  true,
+		PersonaURL:     "http://127.0.0.1:18660",
 		Control: studioQueueControl{
 			MaxConcurrent: 3,
 			MaxQueueSize:  10,
@@ -33,9 +41,11 @@ func TestTaskQueuePersonaPageAllVersionsAndActions(t *testing.T) {
 		},
 		Running: []studioQueueTask{
 			{TaskID: "tsk_r1", Title: "分析日志异常", Prompt: "check logs", CWD: "/tmp/demo", Role: "main", Priority: "P0", Status: "running", CurrentStep: "正在分析"},
+			{TaskID: "todo_p1", Title: "DPSG-1181全量阻断修复与双红队复审", CWD: "tiger-odoo", Role: "@review1/@review2", Priority: "P1", Source: "persona", Status: "running", CurrentStep: "阶段 2/2 · @review1/@review2", LastSummary: "流水线状态：`running`（共 2 阶段）", ReadOnlyQueue: true, ExternalURL: "http://127.0.0.1:18660/todos/todo_p1"},
 		},
 		Waiting: []studioQueueTask{
 			{TaskID: "tsk_w1", Title: "待确认改表方案", Prompt: "schema", CWD: "/tmp/demo", Role: "dev1", Priority: "P0", Status: "waiting", CurrentStep: "等待拍板"},
+			{TaskID: "todo_pw1", Title: "DPSG-1300 方案待拍板", CWD: "crm-线索与回访", Role: "Persona 后台", Priority: "P0", Source: "persona", Status: "waiting", CurrentStep: "等待拍板（decision）", ReadOnlyQueue: true, ExternalURL: "http://127.0.0.1:18660/todos/todo_pw1"},
 		},
 		Finished: []studioQueueTask{
 			{TaskID: "tsk_d1", Title: "历史已完成任务", Prompt: "done", CWD: "/tmp/demo", Role: "fast", Priority: "P2", Status: "done", LastSummary: "已完成"},
@@ -114,18 +124,47 @@ func TestTaskQueuePersonaPageAllVersionsAndActions(t *testing.T) {
 				t.Fatalf("CheckView failed for ver=%d tab=%s: %v", ver, tab, err)
 			}
 		}
-		dv, err := a.taskQueueView(context.Background(), &ext.UIRequest{
-			UIParams: wire.UIParams{
-				UIVersion: ver,
-				State:     ext.EncodeState(taskQueueState{Tab: "pending", OpenTask: "tsk_q1"}),
-			},
-		})
-		if err != nil {
-			t.Fatalf("detail ver=%d error: %v", ver, err)
+		for _, openID := range []string{"tsk_q1", "todo_p1"} {
+			dv, err := a.taskQueueView(context.Background(), &ext.UIRequest{
+				UIParams: wire.UIParams{
+					UIVersion: ver,
+					State:     ext.EncodeState(taskQueueState{Tab: "running", OpenTask: openID}),
+				},
+			})
+			if err != nil {
+				t.Fatalf("detail ver=%d open=%s error: %v", ver, openID, err)
+			}
+			if err := wire.CheckView(dv); err != nil {
+				t.Fatalf("detail CheckView failed for ver=%d open=%s: %v", ver, openID, err)
+			}
+			if openID == "todo_p1" {
+				raw, _ := json.Marshal(dv)
+				if strings.Contains(string(raw), "qt_act:stop:todo_p1") {
+					t.Fatalf("persona-managed detail view must NOT expose broken bridge stop action")
+				}
+				if !strings.Contains(string(raw), "Persona 后台异步任务") || !strings.Contains(string(raw), "http://127.0.0.1:18660/todos/todo_p1") {
+					t.Fatalf("persona-managed detail view missing source label or external URL: %s", string(raw))
+				}
+			}
 		}
-		if err := wire.CheckView(dv); err != nil {
-			t.Fatalf("detail CheckView failed for ver=%d: %v", ver, err)
-		}
+	}
+
+	// Verify running tab v6 renders Persona row without destructive bridge stop action and shows total running=2.
+	rv6, err := a.taskQueueView(context.Background(), &ext.UIRequest{
+		UIParams: wire.UIParams{
+			UIVersion: 6,
+			State:     ext.EncodeState(taskQueueState{Tab: "running"}),
+		},
+	})
+	if err != nil {
+		t.Fatalf("v6 running view error: %v", err)
+	}
+	rv6JSON, _ := json.Marshal(rv6)
+	if strings.Contains(string(rv6JSON), "qt_act:stop:todo_p1") {
+		t.Fatalf("persona-managed running row must NOT attach bridge stop action")
+	}
+	if !strings.Contains(string(rv6JSON), "Persona · 执行中") || !strings.Contains(string(rv6JSON), "另有 1 个 Persona 后台异步任务在跑") {
+		t.Fatalf("v6 running view missing Persona badge or capacity hint: %s", string(rv6JSON))
 	}
 
 	// Test Stepper hot-resize concurrency -> 6, cap -> 25, pause toggle, create task, and row action.
@@ -183,5 +222,56 @@ func TestTaskQueuePersonaPageAllVersionsAndActions(t *testing.T) {
 		},
 	}); err != nil {
 		t.Fatalf("qt_act failed: %v", err)
+	}
+}
+
+func TestTaskQueueLiveReadOnlyCheckView(t *testing.T) {
+	if strings.TrimSpace(t.TempDir()) == "" {
+		return
+	}
+	// Run with STUDIO_LIVE_VERIFY=1 to audit live local Studio + Persona Hub rendering at UIVersion 18.
+	if val, ok := lookupEnv("STUDIO_LIVE_VERIFY"); !ok || val != "1" {
+		t.Skip("set STUDIO_LIVE_VERIFY=1 to run read-only live CheckView audit against local Studio")
+	}
+	a := &app{name: "飞书协同", studioHome: "~/.persona-lark-studio"}
+	ctx := context.Background()
+
+	var resp studioQueueResponse
+	if err := a.callStudioAPI(ctx, http.MethodGet, "/api/queue", nil, &resp); err != nil {
+		t.Fatalf("live GET /api/queue failed: %v", err)
+	}
+	t.Logf("live /api/queue: active_slots=%d persona_running=%d persona_waiting=%d total_running=%d",
+		resp.ActiveSlots, resp.PersonaRunning, resp.PersonaWaiting, len(resp.Running))
+
+	for _, tab := range []string{"pending", "running", "waiting", "finished"} {
+		v, err := a.taskQueueView(ctx, &ext.UIRequest{
+			UIParams: wire.UIParams{
+				UIVersion: 18,
+				State:     ext.EncodeState(taskQueueState{Tab: tab}),
+			},
+		})
+		if err != nil {
+			t.Fatalf("live tab=%s err: %v", tab, err)
+		}
+		if err := wire.CheckView(v); err != nil {
+			t.Fatalf("live tab=%s failed CheckView: %v", tab, err)
+		}
+		t.Logf("PASS live tab=%s stats=%+v", tab, v.Sections[0].Items[0].Stats)
+	}
+
+	for _, rt := range resp.Running {
+		dv, err := a.taskQueueView(ctx, &ext.UIRequest{
+			UIParams: wire.UIParams{
+				UIVersion: 18,
+				State:     ext.EncodeState(taskQueueState{Tab: "running", OpenTask: rt.TaskID}),
+			},
+		})
+		if err != nil {
+			t.Fatalf("live detail task=%s err: %v", rt.TaskID, err)
+		}
+		if err := wire.CheckView(dv); err != nil {
+			t.Fatalf("live detail task=%s failed CheckView: %v", rt.TaskID, err)
+		}
+		t.Logf("PASS live detail task=%s title=%q", rt.TaskID, dv.Title)
 	}
 }

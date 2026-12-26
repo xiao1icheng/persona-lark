@@ -8,12 +8,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/xiao1icheng/persona-lark/internal/cards"
 	"github.com/xiao1icheng/persona-lark/internal/config"
 	"github.com/xiao1icheng/persona-lark/internal/kbsync"
 	"github.com/xiao1icheng/persona-lark/internal/persona"
 	"github.com/xiao1icheng/persona-lark/internal/prompts"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
 	"github.com/xiao1icheng/persona-lark/internal/standalone"
 	"github.com/xiao1icheng/persona-lark/internal/store"
 	"github.com/xiao1icheng/persona-lark/internal/teamcollab"
@@ -412,16 +414,43 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 func (e *Engine) buildQueueBoardCard() map[string]any {
 	qc := e.SyncQueueControl()
 	snap := e.store.GetQueueSnapshot(qc.MaxConcurrent, qc.MaxQueueSize, 5)
+	personaRunning := 0
+	personaWaiting := 0
+	var personaLines []string
+	if inspector, ok := e.persona.(interface {
+		ListTasks(ctx context.Context) ([]persona.TaskSummary, error)
+	}); ok && inspector != nil {
+		pctx, pcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		tasks, err := inspector.ListTasks(pctx)
+		pcancel()
+		if err == nil {
+			for _, pt := range tasks {
+				if pt.NeedsOwnerApproval() {
+					personaWaiting++
+				} else if pt.IsRunning() {
+					personaRunning++
+					title := strings.TrimSpace(pt.Title)
+					if title == "" {
+						title = pt.ID
+					}
+					personaLines = append(personaLines, redact.Text(fmt.Sprintf("%s（%s）", title, pt.ProgressSummary())))
+				}
+			}
+		}
+	}
 	return cards.QueueBoardCard(cards.QueueBoardMeta{
-		ActiveSlots:  e.slotPool.InUse(),
-		MaxSlots:     e.slotPool.Limit(),
-		Shrinking:    e.slotPool.IsShrinking(),
-		MaxQueueSize: snap.Control.MaxQueueSize,
-		Paused:       snap.Control.Paused,
-		RunningCount: len(snap.Running),
-		WaitingCount: len(snap.Waiting),
-		Queued:       snap.Queued,
-		Backlog:      snap.Backlog,
+		ActiveSlots:        e.slotPool.InUse(),
+		MaxSlots:           e.slotPool.Limit(),
+		Shrinking:          e.slotPool.IsShrinking(),
+		MaxQueueSize:       snap.Control.MaxQueueSize,
+		Paused:             snap.Control.Paused,
+		RunningCount:       len(snap.Running),
+		PersonaRunning:     personaRunning,
+		WaitingCount:       len(snap.Waiting),
+		PersonaWaiting:     personaWaiting,
+		PersonaActiveLines: personaLines,
+		Queued:             snap.Queued,
+		Backlog:            snap.Backlog,
 	})
 }
 

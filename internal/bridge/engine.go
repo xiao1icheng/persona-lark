@@ -183,6 +183,7 @@ type Engine struct {
 	nowFn                   func() time.Time
 	cardActionTimeout       time.Duration
 	cardActionSem           chan struct{}
+	newSessionStartupGrace  time.Duration
 }
 
 // NewEngine creates a Dual-Bot bridge engine.
@@ -1421,6 +1422,10 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 	queuedAuditLogged := false
 	var postInteractionGraceUntil time.Time
 	startedAt := time.Now()
+	newSessionStartupGrace := e.newSessionStartupGrace
+	if newSessionStartupGrace <= 0 {
+		newSessionStartupGrace = 45 * time.Second
+	}
 	streamer, setStep := e.newProgressStreamer(ctx, &rec)
 	if waitingForTurnStart {
 		msg := "主脑原会话正忙（上一轮收尾中），本条消息已入队等待；若急需回复请直接新发消息（勿重复回复本话题）"
@@ -1490,12 +1495,15 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 					e.touchTaskActivity(rec.TaskID, "生成回复中")
 					_ = streamer.Add(lastText)
 				} else if it.Kind == "tool_use" {
+					startedAt = time.Now()
 					cur := it.Summary
 					if cur == "" {
 						cur = it.ToolName
 					}
 					e.touchTaskActivity(rec.TaskID, cur)
 					setStep(cur)
+				} else if it.Role == "assistant" && it.Kind == "thinking" {
+					startedAt = time.Now()
 				}
 			}
 		}
@@ -1575,17 +1583,41 @@ func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
 
 		inGrace := !postInteractionGraceUntil.IsZero() && time.Now().Before(postInteractionGraceUntil)
 		postGraceDone := hadInteraction && (postInteractionGraceUntil.IsZero() || !time.Now().Before(postInteractionGraceUntil))
-		progressed := !waitingForTurnStart && !inGrace && (sawWorking || lastText != "" || (wasNew && !hadInteraction && time.Since(startedAt) >= 4*time.Second) || postGraceDone)
-		if progressed && (status == "idle" || status == "done" || status == "error") {
+		isTerminalStatus := status == "idle" || status == "done" || status == "error"
+		progressed := !waitingForTurnStart && !inGrace && (sawWorking || lastText != "" || postGraceDone)
+		latestTurnChecked := false
+		if !progressed && !waitingForTurnStart && !inGrace && wasNew && !hadInteraction && isTerminalStatus {
+			if status == "error" && time.Since(startedAt) >= 4*time.Second {
+				progressed = true
+			} else {
+				// Before concluding a freshly started session has finished without ever entering "working",
+				// verify whether Persona already recorded a matching assistant reply for this turn.
+				// Otherwise a cold-starting launcher (e.g. Antigravity taking 5-15s before status flips
+				// from "idle" to "working") would be misclassified as done with an empty summary.
+				latestTurnChecked = true
+				if snap, sErr := e.persona.GetLatestTurnItems(ctx, rec.PersonaMachineID, rec.PersonaSessionID); sErr == nil {
+					if recovered := persona.ExtractLatestTurnText(snap, clientMsgID, prompt); recovered != "" {
+						lastText = recovered
+						progressed = true
+					}
+				}
+				if !progressed && time.Since(startedAt) >= newSessionStartupGrace {
+					progressed = true
+				}
+			}
+		}
+		if progressed && isTerminalStatus {
 			_ = streamer.Flush()
 			// Recover compacted/rotated final turn text if after_seq missed it.
-			if snap, sErr := e.persona.GetLatestTurnItems(ctx, rec.PersonaMachineID, rec.PersonaSessionID); sErr == nil {
-				matchCID, matchPrompt := clientMsgID, prompt
-				if hadInteraction {
-					matchCID, matchPrompt = "", ""
-				}
-				if recovered := persona.ExtractLatestTurnText(snap, matchCID, matchPrompt); recovered != "" {
-					lastText = recovered
+			if !latestTurnChecked {
+				if snap, sErr := e.persona.GetLatestTurnItems(ctx, rec.PersonaMachineID, rec.PersonaSessionID); sErr == nil {
+					matchCID, matchPrompt := clientMsgID, prompt
+					if hadInteraction {
+						matchCID, matchPrompt = "", ""
+					}
+					if recovered := persona.ExtractLatestTurnText(snap, matchCID, matchPrompt); recovered != "" {
+						lastText = recovered
+					}
 				}
 			}
 

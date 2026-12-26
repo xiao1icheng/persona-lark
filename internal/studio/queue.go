@@ -2,17 +2,133 @@
 package studio
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/xiao1icheng/persona-lark/internal/config"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
 	"github.com/xiao1icheng/persona-lark/internal/redact"
 	"github.com/xiao1icheng/persona-lark/internal/store"
 )
+
+// queueTaskView extends store.TaskRecord with optional live Persona task metadata while preserving
+// full wire compatibility with existing /api/queue consumers.
+type queueTaskView struct {
+	store.TaskRecord
+	ReadOnlyQueue bool   `json:"read_only_queue,omitempty"`
+	ExternalURL   string `json:"external_url,omitempty"`
+	PersonaPhase  string `json:"persona_phase,omitempty"`
+}
+
+func parsePersonaTaskTime(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return ts
+	}
+	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+		return ts
+	}
+	return time.Time{}
+}
+
+func mapPersonaPriority(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "p0", "high", "urgent":
+		return "P0"
+	case "p2", "low":
+		return "P2"
+	default:
+		return "P1"
+	}
+}
+
+func wrapLocalQueueTasks(items []store.TaskRecord) []queueTaskView {
+	out := make([]queueTaskView, 0, len(items))
+	for _, it := range items {
+		out = append(out, queueTaskView{TaskRecord: it})
+	}
+	return out
+}
+
+func personaTaskToQueueView(pt persona.TaskSummary, status, hubURL string) queueTaskView {
+	cwd := strings.TrimSpace(pt.Project)
+	if cwd == "" {
+		cwd = "Persona 后台"
+	}
+	updatedAt := parsePersonaTaskTime(pt.UpdatedAt)
+	if updatedAt.IsZero() && pt.RolePipeline != nil {
+		updatedAt = parsePersonaTaskTime(pt.RolePipeline.UpdatedAt)
+	}
+	createdAt := parsePersonaTaskTime(pt.CreatedAt)
+	if createdAt.IsZero() {
+		createdAt = updatedAt
+	}
+	extURL := ""
+	if base := strings.TrimRight(strings.TrimSpace(hubURL), "/"); base != "" && strings.TrimSpace(pt.ID) != "" {
+		extURL = base + "/todos/" + url.PathEscape(strings.TrimSpace(pt.ID))
+	}
+	return queueTaskView{
+		TaskRecord: store.TaskRecord{
+			TaskID:      strings.TrimSpace(pt.ID),
+			Title:       redact.Text(clipTextRunes(strings.TrimSpace(pt.Title), 80)),
+			CWD:         redact.Text(cwd),
+			Role:        redact.Text(pt.CurrentRoleSummary()),
+			Priority:    mapPersonaPriority(pt.Priority),
+			Source:      "persona",
+			Status:      status,
+			CurrentStep: redact.Text(pt.ProgressSummary()),
+			LastSummary: redact.Text(pt.PipelineDetailMarkdown()),
+			EngineUsed:  "persona",
+			CreatedAt:   createdAt,
+			UpdatedAt:   updatedAt,
+		},
+		ReadOnlyQueue: true,
+		ExternalURL:   extURL,
+		PersonaPhase:  strings.TrimSpace(pt.Phase),
+	}
+}
+
+func (s *Server) fetchLivePersonaTasks(ctx context.Context) ([]persona.TaskSummary, string, bool) {
+	if s.listPersonaTasks != nil {
+		return s.listPersonaTasks(ctx)
+	}
+	s.mu.Lock()
+	cfg := *s.cfg
+	s.mu.Unlock()
+	hubURL, _ := persona.ResolveHubURL(cfg.PersonaHome, cfg.PersonaURL)
+	pc, err := persona.NewFromConfig(&cfg)
+	if err != nil {
+		return nil, hubURL, false
+	}
+	return s.fetchLivePersonaTasksWithClient(ctx, pc, hubURL)
+}
+
+func (s *Server) fetchLivePersonaTasksWithClient(ctx context.Context, pc *persona.Client, hubURL string) ([]persona.TaskSummary, string, bool) {
+	if s.listPersonaTasks != nil {
+		return s.listPersonaTasks(ctx)
+	}
+	if pc == nil {
+		return nil, hubURL, false
+	}
+	tctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	tasks, err := pc.ListTasks(tctx)
+	if err != nil {
+		return nil, hubURL, false
+	}
+	return tasks, hubURL, true
+}
 
 func (s *Server) queueConfigDefaults() (maxConc, maxQueue int, defaultCWD string, workspaces map[string]string) {
 	s.mu.Lock()
@@ -58,30 +174,81 @@ func (s *Server) availableQueueRoles() []map[string]any {
 	return out
 }
 
-func (s *Server) buildQueueResponse() map[string]any {
+func (s *Server) buildQueueResponse(ctx context.Context) map[string]any {
 	defConc, defCap, defaultCWD, workspaces := s.queueConfigDefaults()
 	snap := s.store.GetQueueSnapshot(defConc, defCap, 50)
-	activeSlots := len(snap.Running)
-	shrinking := activeSlots > snap.Control.MaxConcurrent
+	bridgeActiveSlots := len(snap.Running)
+	shrinking := bridgeActiveSlots > snap.Control.MaxConcurrent
+
+	running := wrapLocalQueueTasks(snap.Running)
+	waiting := wrapLocalQueueTasks(snap.Waiting)
+	seenIDs := make(map[string]bool, len(running)+len(waiting))
+	for _, r := range running {
+		seenIDs[r.TaskID] = true
+	}
+	for _, w := range waiting {
+		seenIDs[w.TaskID] = true
+	}
+
+	personaRunning := 0
+	personaWaiting := 0
+	pTasks, hubURL, personaOnline := s.fetchLivePersonaTasks(ctx)
+	for _, pt := range pTasks {
+		pid := strings.TrimSpace(pt.ID)
+		if pid == "" || seenIDs[pid] {
+			continue
+		}
+		if pt.NeedsOwnerApproval() {
+			waiting = append(waiting, personaTaskToQueueView(pt, "waiting", hubURL))
+			seenIDs[pid] = true
+			personaWaiting++
+		} else if pt.IsRunning() {
+			running = append(running, personaTaskToQueueView(pt, "running", hubURL))
+			seenIDs[pid] = true
+			personaRunning++
+		}
+	}
+
+	sort.Slice(running, func(i, j int) bool {
+		if !running[i].UpdatedAt.Equal(running[j].UpdatedAt) {
+			return running[i].UpdatedAt.After(running[j].UpdatedAt)
+		}
+		return running[i].TaskID < running[j].TaskID
+	})
+	sort.Slice(waiting, func(i, j int) bool {
+		if !waiting[i].UpdatedAt.Equal(waiting[j].UpdatedAt) {
+			return waiting[i].UpdatedAt.After(waiting[j].UpdatedAt)
+		}
+		return waiting[i].TaskID < waiting[j].TaskID
+	})
+
 	return map[string]any{
-		"ok":              true,
-		"control":         snap.Control,
-		"active_slots":    activeSlots,
-		"shrinking":       shrinking,
-		"default_cwd":     defaultCWD,
-		"workspaces":      workspaces,
-		"available_roles": s.availableQueueRoles(),
+		"ok":                  true,
+		"control":             snap.Control,
+		"active_slots":        bridgeActiveSlots,
+		"bridge_active_slots": bridgeActiveSlots,
+		"persona_running":     personaRunning,
+		"persona_waiting":     personaWaiting,
+		"persona_online":      personaOnline,
+		"persona_url":         hubURL,
+		"shrinking":           shrinking,
+		"default_cwd":         defaultCWD,
+		"workspaces":          workspaces,
+		"available_roles":     s.availableQueueRoles(),
 		"counts": map[string]int{
-			"backlog":  len(snap.Backlog),
-			"queued":   len(snap.Queued),
-			"running":  len(snap.Running),
-			"waiting":  len(snap.Waiting),
-			"finished": len(snap.Finished),
+			"backlog":         len(snap.Backlog),
+			"queued":          len(snap.Queued),
+			"running":         len(running),
+			"bridge_running":  bridgeActiveSlots,
+			"persona_running": personaRunning,
+			"waiting":         len(waiting),
+			"persona_waiting": personaWaiting,
+			"finished":        len(snap.Finished),
 		},
 		"backlog":  snap.Backlog,
 		"queued":   snap.Queued,
-		"running":  snap.Running,
-		"waiting":  snap.Waiting,
+		"running":  running,
+		"waiting":  waiting,
 		"finished": snap.Finished,
 	}
 }
@@ -145,7 +312,7 @@ func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET required"})
 		return
 	}
-	writeJSON(w, http.StatusOK, s.buildQueueResponse())
+	writeJSON(w, http.StatusOK, s.buildQueueResponse(r.Context()))
 }
 
 func (s *Server) handleQueueSettings(w http.ResponseWriter, r *http.Request) {
@@ -217,7 +384,7 @@ func (s *Server) handleQueueSettings(w http.ResponseWriter, r *http.Request) {
 	msg := "已更新队列配置：" + strings.Join(parts, " · ")
 	_ = s.store.AddAudit("queue_settings", msg)
 
-	resp := s.buildQueueResponse()
+	resp := s.buildQueueResponse(r.Context())
 	resp["message"] = msg
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -303,7 +470,7 @@ func (s *Server) handleQueueTasks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	_ = s.store.AddAudit("queue_create", msg+"："+created.Title)
-	resp := s.buildQueueResponse()
+	resp := s.buildQueueResponse(r.Context())
 	resp["task"] = created
 	resp["overflowed"] = overflowed
 	resp["message"] = msg
@@ -347,6 +514,13 @@ func (s *Server) handleQueueTaskAction(w http.ResponseWriter, r *http.Request) {
 
 	updated, err := s.store.MutateQueueTask(req.TaskID, req.Action, mut)
 	if err != nil {
+		if strings.HasPrefix(strings.TrimSpace(req.TaskID), "todo_") && strings.Contains(err.Error(), "未找到") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": "该任务由 Persona 后台托管执行，请在 Persona 左侧「任务」页查看详情或进行干预",
+			})
+			return
+		}
 		code := http.StatusBadRequest
 		if strings.Contains(err.Error(), "队列已满") {
 			code = http.StatusConflict
@@ -371,7 +545,7 @@ func (s *Server) handleQueueTaskAction(w http.ResponseWriter, r *http.Request) {
 		actLabel = "操作已生效"
 	}
 	_ = s.store.AddAudit("queue_action", fmt.Sprintf("%s：%s（%s）", actLabel, updated.TaskID, updated.Title))
-	resp := s.buildQueueResponse()
+	resp := s.buildQueueResponse(r.Context())
 	resp["task"] = updated
 	resp["message"] = actLabel
 	writeJSON(w, http.StatusOK, resp)

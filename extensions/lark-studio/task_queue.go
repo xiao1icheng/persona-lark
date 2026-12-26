@@ -40,6 +40,13 @@ type studioQueueTask struct {
 	EngineUsed      string `json:"engine_used"`
 	CancelRequested bool   `json:"cancel_requested"`
 	UpdatedAt       string `json:"updated_at"`
+	ReadOnlyQueue   bool   `json:"read_only_queue"`
+	ExternalURL     string `json:"external_url"`
+	PersonaPhase    string `json:"persona_phase"`
+}
+
+func (t studioQueueTask) isPersonaManaged() bool {
+	return t.ReadOnlyQueue || strings.EqualFold(strings.TrimSpace(t.Source), "persona")
 }
 
 type studioAvailableRole struct {
@@ -51,20 +58,25 @@ type studioAvailableRole struct {
 }
 
 type studioQueueResponse struct {
-	OK             bool                  `json:"ok"`
-	Error          string                `json:"error"`
-	Message        string                `json:"message"`
-	Control        studioQueueControl    `json:"control"`
-	ActiveSlots    int                   `json:"active_slots"`
-	Shrinking      bool                  `json:"shrinking"`
-	DefaultCWD     string                `json:"default_cwd"`
-	Workspaces     map[string]string     `json:"workspaces"`
-	AvailableRoles []studioAvailableRole `json:"available_roles"`
-	Backlog        []studioQueueTask     `json:"backlog"`
-	Queued         []studioQueueTask     `json:"queued"`
-	Running        []studioQueueTask     `json:"running"`
-	Waiting        []studioQueueTask     `json:"waiting"`
-	Finished       []studioQueueTask     `json:"finished"`
+	OK                bool                  `json:"ok"`
+	Error             string                `json:"error"`
+	Message           string                `json:"message"`
+	Control           studioQueueControl    `json:"control"`
+	ActiveSlots       int                   `json:"active_slots"`
+	BridgeActiveSlots int                   `json:"bridge_active_slots"`
+	PersonaRunning    int                   `json:"persona_running"`
+	PersonaWaiting    int                   `json:"persona_waiting"`
+	PersonaOnline     bool                  `json:"persona_online"`
+	PersonaURL        string                `json:"persona_url"`
+	Shrinking         bool                  `json:"shrinking"`
+	DefaultCWD        string                `json:"default_cwd"`
+	Workspaces        map[string]string     `json:"workspaces"`
+	AvailableRoles    []studioAvailableRole `json:"available_roles"`
+	Backlog           []studioQueueTask     `json:"backlog"`
+	Queued            []studioQueueTask     `json:"queued"`
+	Running           []studioQueueTask     `json:"running"`
+	Waiting           []studioQueueTask     `json:"waiting"`
+	Finished          []studioQueueTask     `json:"finished"`
 }
 
 func normalizeQueueTab(t string) string {
@@ -128,6 +140,10 @@ func (a *app) taskQueueView(ctx context.Context, r *ext.UIRequest) (*wire.View, 
 	if maxConc < 1 {
 		maxConc = 3
 	}
+	runTone := wire.ToneNeutral
+	if len(resp.Running) > 0 {
+		runTone = wire.TonePositive
+	}
 	slotTone := wire.TonePositive
 	if resp.Control.Paused || resp.Shrinking {
 		slotTone = wire.ToneCaution
@@ -143,7 +159,8 @@ func (a *app) taskQueueView(ctx context.Context, r *ext.UIRequest) (*wire.View, 
 				{
 					Type: wire.ComponentStatGrid,
 					Stats: []wire.Stat{
-						{Label: "执行槽位", Value: fmt.Sprintf("%d/%d", resp.ActiveSlots, maxConc), Tone: slotTone},
+						{Label: "执行中", Value: fmt.Sprint(len(resp.Running)), Tone: runTone},
+						{Label: "桥接槽位", Value: fmt.Sprintf("%d/%d", resp.ActiveSlots, maxConc), Tone: slotTone},
 						{Label: "排队待执行", Value: fmt.Sprint(len(resp.Queued))},
 						{Label: "等待拍板", Value: fmt.Sprint(len(resp.Waiting)), Tone: waitTone},
 						{Label: "暂存区", Value: fmt.Sprint(len(resp.Backlog))},
@@ -212,9 +229,11 @@ func (a *app) queueControlsSection(r *ext.UIRequest, resp studioQueueResponse) w
 	if maxConc < 1 {
 		maxConc = 3
 	}
-	concSub := fmt.Sprintf("当前占用 %d / %d · 热生效不重启，调小柔性收敛不强杀", resp.ActiveSlots, maxConc)
+	concSub := fmt.Sprintf("桥接槽位占用 %d / %d · 热生效不重启，调小柔性收敛不强杀", resp.ActiveSlots, maxConc)
 	if resp.Shrinking {
-		concSub = fmt.Sprintf("缩容收敛中：当前在跑 %d > 目标 %d，等待自然释放", resp.ActiveSlots, maxConc)
+		concSub = fmt.Sprintf("缩容收敛中：桥接当前在跑 %d > 目标 %d，等待自然释放", resp.ActiveSlots, maxConc)
+	} else if resp.PersonaRunning > 0 {
+		concSub = fmt.Sprintf("桥接槽位占用 %d / %d（另有 %d 个 Persona 后台异步任务在跑）· 热生效不重启", resp.ActiveSlots, maxConc, resp.PersonaRunning)
 	}
 	pauseSub := "开启：有空位自动按优先级取队首开工；关闭：暂停新派发，在途照常收尾"
 	if resp.Control.Paused {
@@ -315,18 +334,30 @@ func (a *app) queueListSection(r *ext.UIRequest, s taskQueueState, title, icon s
 	rows := make([]wire.Component, 0, len(tasks))
 	for _, t := range tasks {
 		pri := nonEmpty(t.Priority, "P1")
-		subParts := []string{shortBaseDir(t.CWD), nonEmpty(t.Role, "main")}
+		loc := shortBaseDir(t.CWD)
+		if t.isPersonaManaged() {
+			loc = nonEmpty(strings.TrimSpace(t.CWD), "Persona 后台")
+		}
+		subParts := []string{loc, nonEmpty(t.Role, "main")}
 		if t.QueuePos > 0 && t.Status == "queued" {
 			subParts = append([]string{fmt.Sprintf("#%d", t.QueuePos)}, subParts...)
 		}
 		if st := strings.TrimSpace(t.CurrentStep); st != "" {
-			subParts = append(subParts, clipRunes(st, 36))
+			subParts = append(subParts, clipRunes(st, 42))
 		} else if sm := strings.TrimSpace(t.LastSummary); sm != "" {
-			subParts = append(subParts, clipRunes(sm, 36))
+			subParts = append(subParts, clipRunes(sm, 42))
 		}
 		badgeText := pri
 		badgeTone := priorityTone(pri)
-		if t.Status != "queued" && t.Status != "backlog" {
+		if t.isPersonaManaged() {
+			if t.Status == "waiting" {
+				badgeText = "Persona · 待拍板"
+				badgeTone = wire.ToneDanger
+			} else {
+				badgeText = "Persona · 执行中"
+				badgeTone = wire.TonePositive
+			}
+		} else if t.Status != "queued" && t.Status != "backlog" {
 			badgeText = pri + " · " + t.Status
 			if t.Status == "done" {
 				badgeTone = wire.TonePositive
@@ -345,7 +376,7 @@ func (a *app) queueListSection(r *ext.UIRequest, s taskQueueState, title, icon s
 			Badge:    &wire.Badge{Text: badgeText, Tone: badgeTone},
 			Action:   ext.Open("open_qtask:"+t.TaskID, "", detailState, clipRunes(nonEmpty(t.Title, t.TaskID), 24)),
 		}
-		if r.UIVersion >= 6 {
+		if r.UIVersion >= 6 && !t.isPersonaManaged() {
 			var acts []wire.RowAction
 			switch t.Status {
 			case "backlog":
@@ -456,44 +487,62 @@ func (a *app) taskQueueDetailView(r *ext.UIRequest, s taskQueueState, resp studi
 		return &wire.View{Title: "任务详情", State: ext.EncodeState(s), NoCache: true, Sections: []wire.Section{{Items: items}}}
 	}
 
-	mdBody := fmt.Sprintf("**%s**\n\n- **编号**：`%s`\n- **状态**：`%s`　｜　**优先级**：`%s`\n- **工作区**：`%s`　｜　**角色**：`%s`\n- **来源**：`%s`",
+	sourceLabel := nonEmpty(target.Source, "-")
+	if target.isPersonaManaged() {
+		sourceLabel = "Persona 后台异步任务"
+	}
+	mdBody := fmt.Sprintf("**%s**\n\n- **编号**：`%s`\n- **状态**：`%s`　｜　**优先级**：`%s`\n- **项目 / 工作区**：`%s`　｜　**角色**：`%s`\n- **来源**：`%s`",
 		nonEmpty(target.Title, target.TaskID), target.TaskID, target.Status, nonEmpty(target.Priority, "P1"),
-		nonEmpty(target.CWD, "-"), nonEmpty(target.Role, "main"), nonEmpty(target.Source, "-"))
+		nonEmpty(target.CWD, "-"), nonEmpty(target.Role, "main"), sourceLabel)
 	if strings.TrimSpace(target.CurrentStep) != "" {
 		mdBody += "\n- **当前进展**：" + target.CurrentStep
 	}
+	if strings.TrimSpace(target.ExternalURL) != "" {
+		mdBody += "\n- **Persona 任务页**：`" + target.ExternalURL + "`"
+	}
 	if strings.TrimSpace(target.LastSummary) != "" {
-		mdBody += "\n\n**结果摘要**\n" + target.LastSummary
+		heading := "**结果摘要**"
+		if target.isPersonaManaged() {
+			heading = "**阶段流水线**"
+		}
+		mdBody += "\n\n" + heading + "\n" + target.LastSummary
 	}
 	if strings.TrimSpace(target.Prompt) != "" {
 		mdBody += "\n\n**执行指令**\n" + clipRunes(target.Prompt, 1200)
 	}
 
 	actItems := []wire.Component{}
-	switch target.Status {
-	case "backlog":
+	if target.isPersonaManaged() {
 		actItems = append(actItems,
-			wire.Component{Type: wire.ComponentButton, Title: "移入排队队列", Action: &wire.Action{ID: "qt_act:enqueue:" + target.TaskID}},
-			wire.Component{Type: wire.ComponentButton, Title: "置顶为 P0", Action: &wire.Action{ID: "qt_act:move_top:" + target.TaskID}},
-			wire.Component{Type: wire.ComponentButton, Title: "删除任务", Role: wire.ButtonRoleDestructive, Action: &wire.Action{ID: "qt_act:delete:" + target.TaskID, Confirm: "确认删除该暂存任务？"}},
+			wire.Component{Type: wire.ComponentButton, Title: "刷新实时进度", Action: &wire.Action{ID: "q_refresh"}},
+			wire.Component{Type: wire.ComponentMarkdown, Text: "该任务由 Persona 后台异步托管执行，请在左侧「任务」页查看完整执行日志或中止任务。"},
 		)
-	case "queued":
-		actItems = append(actItems,
-			wire.Component{Type: wire.ComponentButton, Title: "置顶为 P0", Action: &wire.Action{ID: "qt_act:move_top:" + target.TaskID}},
-			wire.Component{Type: wire.ComponentButton, Title: "上移顺位", Action: &wire.Action{ID: "qt_act:move_up:" + target.TaskID}},
-			wire.Component{Type: wire.ComponentButton, Title: "下移顺位", Action: &wire.Action{ID: "qt_act:move_down:" + target.TaskID}},
-			wire.Component{Type: wire.ComponentButton, Title: "放回暂存区", Action: &wire.Action{ID: "qt_act:defer:" + target.TaskID}},
-			wire.Component{Type: wire.ComponentButton, Title: "取消任务", Role: wire.ButtonRoleDestructive, Action: &wire.Action{ID: "qt_act:cancel:" + target.TaskID, Confirm: "确认取消该排队任务？"}},
-		)
-	case "running", "waiting":
-		actItems = append(actItems,
-			wire.Component{Type: wire.ComponentButton, Title: "停止执行", Role: wire.ButtonRoleDestructive, Action: &wire.Action{ID: "qt_act:stop:" + target.TaskID, Confirm: "确认停止该正在执行的任务？"}},
-		)
-	default:
-		actItems = append(actItems,
-			wire.Component{Type: wire.ComponentButton, Title: "一键重试入队", Action: &wire.Action{ID: "qt_act:retry:" + target.TaskID}},
-			wire.Component{Type: wire.ComponentButton, Title: "删除记录", Role: wire.ButtonRoleDestructive, Action: &wire.Action{ID: "qt_act:delete:" + target.TaskID, Confirm: "确认从看板删除该记录？"}},
-		)
+	} else {
+		switch target.Status {
+		case "backlog":
+			actItems = append(actItems,
+				wire.Component{Type: wire.ComponentButton, Title: "移入排队队列", Action: &wire.Action{ID: "qt_act:enqueue:" + target.TaskID}},
+				wire.Component{Type: wire.ComponentButton, Title: "置顶为 P0", Action: &wire.Action{ID: "qt_act:move_top:" + target.TaskID}},
+				wire.Component{Type: wire.ComponentButton, Title: "删除任务", Role: wire.ButtonRoleDestructive, Action: &wire.Action{ID: "qt_act:delete:" + target.TaskID, Confirm: "确认删除该暂存任务？"}},
+			)
+		case "queued":
+			actItems = append(actItems,
+				wire.Component{Type: wire.ComponentButton, Title: "置顶为 P0", Action: &wire.Action{ID: "qt_act:move_top:" + target.TaskID}},
+				wire.Component{Type: wire.ComponentButton, Title: "上移顺位", Action: &wire.Action{ID: "qt_act:move_up:" + target.TaskID}},
+				wire.Component{Type: wire.ComponentButton, Title: "下移顺位", Action: &wire.Action{ID: "qt_act:move_down:" + target.TaskID}},
+				wire.Component{Type: wire.ComponentButton, Title: "放回暂存区", Action: &wire.Action{ID: "qt_act:defer:" + target.TaskID}},
+				wire.Component{Type: wire.ComponentButton, Title: "取消任务", Role: wire.ButtonRoleDestructive, Action: &wire.Action{ID: "qt_act:cancel:" + target.TaskID, Confirm: "确认取消该排队任务？"}},
+			)
+		case "running", "waiting":
+			actItems = append(actItems,
+				wire.Component{Type: wire.ComponentButton, Title: "停止执行", Role: wire.ButtonRoleDestructive, Action: &wire.Action{ID: "qt_act:stop:" + target.TaskID, Confirm: "确认停止该正在执行的任务？"}},
+			)
+		default:
+			actItems = append(actItems,
+				wire.Component{Type: wire.ComponentButton, Title: "一键重试入队", Action: &wire.Action{ID: "qt_act:retry:" + target.TaskID}},
+				wire.Component{Type: wire.ComponentButton, Title: "删除记录", Role: wire.ButtonRoleDestructive, Action: &wire.Action{ID: "qt_act:delete:" + target.TaskID, Confirm: "确认从看板删除该记录？"}},
+			)
+		}
 	}
 	if r.UIVersion < 3 {
 		actItems = append(actItems, wire.Component{Type: wire.ComponentButton, Title: "返回看板", Action: &wire.Action{ID: "q_back"}})

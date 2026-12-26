@@ -66,6 +66,7 @@ type Server struct {
 	handoffs           *personaHandoffStore
 	issuePersonaWebURL func(ctx context.Context, hubURL, deviceName string) (string, error)
 	dispatchPersona    func(ctx context.Context, prompt, clientMsgID string) (machineID, sessionID string, err error)
+	listPersonaTasks   func(ctx context.Context) (tasks []persona.TaskSummary, hubURL string, online bool)
 }
 
 // NewServer initializes the local Studio control center server.
@@ -372,6 +373,17 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	archiveStats := archive.Open(cfg.StudioHome).Stats()
 	qSnap := s.store.GetQueueSnapshot(cfg.MaxConcurrent, cfg.EffectiveQueue().MaxQueueSize, 1)
 	hubURL, hubSource := persona.ResolveHubURL(cfg.PersonaHome, cfg.PersonaURL)
+	personaRunning, personaWaiting := 0, 0
+	if personaOnline || s.listPersonaTasks != nil {
+		pTasks, _, _ := s.fetchLivePersonaTasksWithClient(ctx, pc, hubURL)
+		for _, pt := range pTasks {
+			if pt.NeedsOwnerApproval() {
+				personaWaiting++
+			} else if pt.IsRunning() {
+				personaRunning++
+			}
+		}
+	}
 	workRoles := cfg.EffectiveWorkRoles()
 	workRolesEnabled := 0
 	for _, wr := range workRoles {
@@ -384,13 +396,16 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"ok":               true,
 		"version":          s.version,
 		"queue_summary": map[string]any{
-			"max_concurrent": qSnap.Control.MaxConcurrent,
-			"max_queue_size": qSnap.Control.MaxQueueSize,
-			"paused":         qSnap.Control.Paused,
-			"running":        len(qSnap.Running),
-			"waiting":        len(qSnap.Waiting),
-			"queued":         len(qSnap.Queued),
-			"backlog":        len(qSnap.Backlog),
+			"max_concurrent":  qSnap.Control.MaxConcurrent,
+			"max_queue_size":  qSnap.Control.MaxQueueSize,
+			"paused":          qSnap.Control.Paused,
+			"running":         len(qSnap.Running) + personaRunning,
+			"bridge_running":  len(qSnap.Running),
+			"persona_running": personaRunning,
+			"waiting":         len(qSnap.Waiting) + personaWaiting,
+			"persona_waiting": personaWaiting,
+			"queued":          len(qSnap.Queued),
+			"backlog":         len(qSnap.Backlog),
 		},
 		"persona_online":       personaOnline,
 		"persona_version":      personaVer,
