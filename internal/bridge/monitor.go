@@ -76,7 +76,13 @@ func (e *Engine) sendReactionReceipt(messageID string) {
 	if !ncfg.ReactionReceipt {
 		return
 	}
-	rm, ok := e.commandBot.(ReactionMessenger)
+	if e.LeaderEpoch() == store.StandbyEpoch {
+		return
+	}
+	if e.store != nil && !e.store.WriteGateStatus().Open {
+		return
+	}
+	rm, ok := unwrapMessenger(e.commandBot).(ReactionMessenger)
 	if !ok {
 		return
 	}
@@ -383,7 +389,7 @@ func (e *Engine) sendCardDurable(ctx context.Context, chatID, idemKey string, ca
 	if e.commandBot == nil || strings.TrimSpace(chatID) == "" {
 		return
 	}
-	_, _ = ReliableSend(ctx, e.store, e.commandBot, "command", idemKey, "send_card", chatID, false, card, "")
+	_, _ = ReliableSendFenced(ctx, e.store, e.commandBot, "command", idemKey, "send_card", chatID, false, card, "", e.LeaderEpoch())
 }
 
 // ReconcileOnStartup cleans up any persisted ghost queued/running/waiting tasks left by an abrupt restart,

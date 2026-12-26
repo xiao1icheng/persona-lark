@@ -241,7 +241,12 @@ func ProbeHub(ctx context.Context, personaHome, configuredURL string) HubDiscove
 
 	tok, _ := ResolveHubToken(personaHome)
 	for _, c := range cands {
-		if probePersonaEndpoint(ctx, c.u, tok) {
+		// Security: NEVER send the local ~/.persona/hub.json master token to any non-loopback host.
+		probeTok := ""
+		if IsLoopbackURL(c.u) {
+			probeTok = tok
+		}
+		if probePersonaEndpoint(ctx, c.u, probeTok) {
 			disc.URL = c.u
 			disc.Source = c.src
 			disc.Online = true

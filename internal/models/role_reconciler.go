@@ -833,6 +833,7 @@ func RunPersonaLauncherReconciler(
 					if dirty {
 						newRev, code, putErr = api.PutModelRole(ctx, roleID, rev, updated)
 					} else {
+						newRev = rev
 						putErr = nil
 					}
 				}
@@ -842,7 +843,9 @@ func RunPersonaLauncherReconciler(
 			res.Errors = append(res.Errors, fmt.Sprintf("role %s: %v", roleID, putErr))
 			continue
 		}
-		rev = newRev
+		if newRev > 0 {
+			rev = newRev
+		}
 		for _, k := range toDelete {
 			delete(state.Suspended, k)
 		}

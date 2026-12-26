@@ -353,12 +353,12 @@ func (c *InboundCoalescer) hasConflictingDirective(b *coalesceBucket, next Inbou
 			}
 		}
 	}
-	nextRole, nextWS := extractExplicitPrefix(c.eng.cfg.Workspaces, next.Text)
+	nextRole, nextWS := c.extractExplicitPrefix(next.Text)
 	if nextRole == "" && nextWS == "" {
 		return false
 	}
 	for _, m := range b.msgs {
-		prevRole, prevWS := extractExplicitPrefix(c.eng.cfg.Workspaces, m.Text)
+		prevRole, prevWS := c.extractExplicitPrefix(m.Text)
 		if prevRole != "" && nextRole != "" && prevRole != nextRole {
 			return true
 		}
@@ -369,9 +369,18 @@ func (c *InboundCoalescer) hasConflictingDirective(b *coalesceBucket, next Inbou
 	return false
 }
 
-func extractExplicitPrefix(workspaces map[string]string, text string) (roleHandle, wsAlias string) {
+func (c *InboundCoalescer) extractExplicitPrefix(text string) (roleHandle, wsAlias string) {
 	rest := strings.TrimSpace(text)
-	if spec, after, ok := parseRoleCommand(rest); ok {
+	var workspaces map[string]string
+	if c != nil && c.eng != nil {
+		if spec, after, ok := c.eng.parseRoleCommand(rest); ok {
+			roleHandle = spec.handle
+			rest = strings.TrimSpace(after)
+		}
+		if cfg := c.eng.liveConfig(); cfg != nil {
+			workspaces = cfg.Workspaces
+		}
+	} else if spec, after, ok := parseRoleCommand(rest); ok {
 		roleHandle = spec.handle
 		rest = strings.TrimSpace(after)
 	}

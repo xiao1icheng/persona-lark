@@ -174,8 +174,9 @@ func DeliverOutboxItemFenced(ctx context.Context, st *store.Store, bot Messenger
 	}
 
 	// Delivery returned success; run post-send readback verification if supported.
+	rawBot := unwrapMessenger(bot)
 	if remoteID != "" {
-		if verifier, ok := bot.(MessageVerifier); ok {
+		if verifier, ok := rawBot.(MessageVerifier); ok {
 			vctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 			exists, scopeMissing, verr := verifier.VerifyMessage(vctx, remoteID)
 			cancel()
@@ -205,7 +206,7 @@ func DeliverOutboxItemFenced(ctx context.Context, st *store.Store, bot Messenger
 	}
 
 	if remoteID == "" && claimed.Op != "patch_card" {
-		if _, supportsVerify := bot.(MessageVerifier); supportsVerify {
+		if _, supportsVerify := rawBot.(MessageVerifier); supportsVerify {
 			_ = st.MarkOutboxSentWithID(claimed.ID, "", "missing_remote_message_id: 发送返回成功但未返回 message_id，无法自动回读")
 			_ = st.AddAudit("outbox_sent", fmt.Sprintf("已发送但未返回 message_id（%s → %s）", claimed.Op, claimed.IdempotencyKey))
 			cur, _ := st.GetOutbox(claimed.ID)
@@ -238,7 +239,7 @@ func VerifyOutboxItem(ctx context.Context, st *store.Store, bot Messenger, id st
 		}
 		return it, "该条目未记录远端 message_id，且近期会话尾部未匹配到指纹；请在飞书会话确认是否已收到后再决定强制重发或标记已送达", nil
 	}
-	verifier, ok := bot.(MessageVerifier)
+	verifier, ok := unwrapMessenger(bot).(MessageVerifier)
 	if !ok || bot == nil {
 		return it, "当前通道不支持自动回读核验", errors.New("verifier unavailable")
 	}
@@ -352,7 +353,7 @@ func (e *Engine) ReconcileOutboxOnce(ctx context.Context) int {
 			continue
 		}
 		if strings.TrimSpace(it.RemoteMessageID) != "" {
-			verifier, ok := bot.(MessageVerifier)
+			verifier, ok := unwrapMessenger(bot).(MessageVerifier)
 			if !ok {
 				continue
 			}
@@ -448,7 +449,7 @@ func tryRecoverViaChatTail(ctx context.Context, bot Messenger, it store.OutboxIt
 	if strings.HasPrefix(it.TargetID, "om_") {
 		return "", nil
 	}
-	searcher, ok := bot.(ChatTailSearcher)
+	searcher, ok := unwrapMessenger(bot).(ChatTailSearcher)
 	if !ok || bot == nil {
 		return "", nil
 	}

@@ -753,10 +753,23 @@ func Query(cfg *config.Config, opts QueryOptions) QueryResult {
 			}
 		}
 
-		// Also include studio's default local-kb-index.json when scope is all or local.
-		if scope == "all" || scope == "local" {
+		// Also include studio's default local-kb-index.json when scope is all or local,
+		// enforcing live role authorization whenever local_md sources are configured.
+		if (scope == "all" || scope == "local") && globalEnabled {
+			hasConfiguredLocal := false
+			localAllowedForRole := false
+			for _, ls := range liveByID {
+				if normalizeSyncType(ls.Type) == "local_md" {
+					hasConfiguredLocal = true
+					if ls.Enabled && containsRole(normalizeRoles(ls.Roles), role) {
+						localAllowedForRole = true
+						break
+					}
+				}
+			}
+			allowStudioLocal := localAllowedForRole || (!hasConfiguredLocal && (role == "main" || role == "worker" || role == "digest"))
 			localIdx := filepath.Join(cfg.StudioHome, "local-kb-index.json")
-			if isRegularFile(localIdx) {
+			if allowStudioLocal && isRegularFile(localIdx) {
 				hits, _, err := localkb.SearchCached(localIdx, q, topK)
 				if err == nil {
 					for _, h := range hits {

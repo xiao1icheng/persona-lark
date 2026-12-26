@@ -264,8 +264,8 @@ func (c *CLIClient) DownloadMessageResource(ctx context.Context, asIdentity, mes
 	}
 
 	// lark-cli +messages-resources-download restricts --output to (cwd, /tmp, ~/files),
-	// so stage inside /tmp first, enforce size limit, then copy atomically into destDir.
-	stageDir, err := os.MkdirTemp("/tmp", "pls-media-*")
+	// so stage inside a temp directory first, enforce size limit, then copy atomically into destDir.
+	stageDir, err := os.MkdirTemp(stageTempRoot(), "pls-media-*")
 	if err != nil {
 		return "", err
 	}
@@ -314,21 +314,23 @@ func (c *CLIClient) DownloadMessageResource(ctx context.Context, asIdentity, mes
 
 func locateDownloadedFile(stageDir, expected string, res map[string]any) string {
 	for _, k := range []string{"path", "file_path", "output", "saved_path"} {
-		if s, _ := res[k].(string); s != "" {
+		if s, _ := res[k].(string); s != "" && isWithinStageDir(stageDir, s) {
 			if _, err := os.Stat(s); err == nil {
 				return s
 			}
 		}
 		if data, ok := res["data"].(map[string]any); ok {
-			if s, _ := data[k].(string); s != "" {
+			if s, _ := data[k].(string); s != "" && isWithinStageDir(stageDir, s) {
 				if _, err := os.Stat(s); err == nil {
 					return s
 				}
 			}
 		}
 	}
-	if _, err := os.Stat(expected); err == nil {
-		return expected
+	if isWithinStageDir(stageDir, expected) {
+		if _, err := os.Stat(expected); err == nil {
+			return expected
+		}
 	}
 	entries, err := os.ReadDir(stageDir)
 	if err == nil {
@@ -398,7 +400,7 @@ func (c *CLIClient) ExpandMessageWithResources(ctx context.Context, asIdentity, 
 	var stageDir string
 	if destDir != "" {
 		var err error
-		stageDir, err = os.MkdirTemp("/tmp", "pls-mget-*")
+		stageDir, err = os.MkdirTemp(stageTempRoot(), "pls-mget-*")
 		if err != nil {
 			return "", nil, err
 		}
@@ -413,12 +415,12 @@ func (c *CLIClient) ExpandMessageWithResources(ctx context.Context, asIdentity, 
 	txt := FormatExpandedMget(res)
 	var savedFiles []string
 	if destDir != "" {
-		savedFiles = copyMgetResources(res, destDir)
+		savedFiles = copyMgetResources(res, stageDir, destDir)
 	}
 	return txt, savedFiles, nil
 }
 
-func copyMgetResources(res map[string]any, destDir string) []string {
+func copyMgetResources(res map[string]any, stageDir, destDir string) []string {
 	data, _ := res["data"].(map[string]any)
 	if data == nil {
 		return nil
@@ -438,6 +440,13 @@ func copyMgetResources(res map[string]any, destDir string) []string {
 			}
 			srcPath, _ := rm["local_path"].(string)
 			if srcPath == "" {
+				continue
+			}
+			if !filepath.IsAbs(srcPath) && stageDir != "" {
+				srcPath = filepath.Join(stageDir, srcPath)
+			}
+			// Guard against path traversal outside the ephemeral stageDir.
+			if !isWithinStageDir(stageDir, srcPath) {
 				continue
 			}
 			fi, err := os.Stat(srcPath)
@@ -520,4 +529,35 @@ func FormatExpandedMget(res map[string]any) string {
 		out = string(r[:4000]) + "…"
 	}
 	return out
+}
+
+func stageTempRoot() string {
+	// On Unix/macOS prefer /tmp when writable because lark-cli allows /tmp explicitly;
+	// on Windows (or containers lacking /tmp) cleanly fall back to os.TempDir().
+	if fi, err := os.Stat("/tmp"); err == nil && fi.IsDir() {
+		return "/tmp"
+	}
+	return os.TempDir()
+}
+
+func isWithinStageDir(stageDir, candidate string) bool {
+	if strings.TrimSpace(stageDir) == "" || strings.TrimSpace(candidate) == "" {
+		return false
+	}
+	absStage, err1 := filepath.Abs(stageDir)
+	absCand, err2 := filepath.Abs(candidate)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	if realStage, err := filepath.EvalSymlinks(absStage); err == nil {
+		absStage = realStage
+	}
+	if realCand, err := filepath.EvalSymlinks(absCand); err == nil {
+		absCand = realCand
+	}
+	rel, err := filepath.Rel(absStage, absCand)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel)
 }

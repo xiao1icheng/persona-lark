@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/xiao1icheng/persona-lark/internal/lark"
 )
@@ -246,8 +247,48 @@ func isAlwaysReviewSender(senderID, senderName string, alwaysReview map[string]s
 	return false
 }
 
-// autoTextRisk checks deterministic input/quoted-message red-lines for auto-reply eligibility.
-func autoTextRisk(text string) string {
+// normalizeTextForRisk strips zero-width/format characters and folds full-width ASCII to half-width
+// so obfuscated inputs (e.g. zero-width chars, full-width SQL, spaced Chinese words) cannot evade red-lines.
+func normalizeTextForRisk(text string) (normalized, compactCJK string) {
+	var norm strings.Builder
+	norm.Grow(len(text))
+	for _, r := range text {
+		// Drop invisible format / zero-width characters (Cf) and soft hyphen.
+		if unicode.Is(unicode.Cf, r) || r == '\u00AD' || r == '\uFEFF' {
+			continue
+		}
+		// Fold full-width ASCII (U+FF01..U+FF5E) and ideographic space (U+3000).
+		if r == '\u3000' {
+			norm.WriteByte(' ')
+			continue
+		}
+		if r >= 0xFF01 && r <= 0xFF5E {
+			norm.WriteRune(r - 0xFEE0)
+			continue
+		}
+		norm.WriteRune(r)
+	}
+	normalized = norm.String()
+
+	// Build a variant collapsing whitespace inserted between CJK characters (e.g. "审 批" -> "审批")
+	// while keeping spaces between Latin tokens intact.
+	runes := []rune(normalized)
+	var cjk strings.Builder
+	cjk.Grow(len(normalized))
+	for i, r := range runes {
+		if unicode.IsSpace(r) && i > 0 && i+1 < len(runes) {
+			prev := runes[i-1]
+			next := runes[i+1]
+			if unicode.Is(unicode.Han, prev) || unicode.Is(unicode.Han, next) {
+				continue
+			}
+		}
+		cjk.WriteRune(r)
+	}
+	return normalized, cjk.String()
+}
+
+func matchAutoTextRisk(text string) string {
 	switch {
 	case productionChange.MatchString(text):
 		return "涉及生产或线上变更"
@@ -268,6 +309,25 @@ func autoTextRisk(text string) string {
 	}
 }
 
+// autoTextRisk checks deterministic input/quoted-message red-lines for auto-reply eligibility.
+func autoTextRisk(text string) string {
+	if why := matchAutoTextRisk(text); why != "" {
+		return why
+	}
+	norm, compact := normalizeTextForRisk(text)
+	if norm != text {
+		if why := matchAutoTextRisk(norm); why != "" {
+			return why
+		}
+	}
+	if compact != norm {
+		if why := matchAutoTextRisk(compact); why != "" {
+			return why
+		}
+	}
+	return ""
+}
+
 // precheckAutoEligible checks deterministic input-side hard gates BEFORE asking the model to grade AUTO vs REVIEW.
 func precheckAutoEligible(chatType, senderID, senderName string, attachments []string, history []lark.PrivateMessage, alwaysReview map[string]string, recentAutoCount int) (bool, string) {
 	if chatType != "p2p" {
@@ -286,11 +346,24 @@ func precheckAutoEligible(chatType, senderID, senderName string, attachments []s
 		return false, "缺少对话上下文"
 	}
 	last := history[0]
+	// Check explicit quoted parent message first so quoted-message rejections report the exact reason.
+	if parentID := strings.TrimSpace(last.ReplyTo); parentID != "" {
+		for _, msg := range history[1:] {
+			if msg.ID == parentID && !msg.Deleted {
+				if why := autoTextRisk(msg.Content); why != "" {
+					return false, "引用消息" + why
+				}
+				break
+			}
+		}
+	}
+	// Inspect the sender's entire unreplied burst up to 10 messages / 2 hours so an older high-stakes
+	// request followed minutes later by "在吗" can never slip past red-line checks.
 	for i, msg := range history {
-		if i >= 4 || msg.Chat != last.Chat || msg.Sender.ID != last.Sender.ID || msg.Deleted {
+		if i >= 10 || msg.Chat != last.Chat || msg.Sender.ID != last.Sender.ID || msg.Deleted {
 			break
 		}
-		if i > 0 && !within(last, msg, 5*time.Minute) {
+		if i > 0 && !within(last, msg, 2*time.Hour) {
 			break
 		}
 		if msg.Kind != "text" && msg.Kind != "post" {
@@ -301,16 +374,6 @@ func precheckAutoEligible(chatType, senderID, senderName string, attachments []s
 		}
 		if why := autoTextRisk(msg.Content); why != "" {
 			return false, why
-		}
-	}
-	if parentID := strings.TrimSpace(last.ReplyTo); parentID != "" {
-		for _, msg := range history[1:] {
-			if msg.ID == parentID && !msg.Deleted {
-				if why := autoTextRisk(msg.Content); why != "" {
-					return false, "引用消息" + why
-				}
-				break
-			}
 		}
 	}
 	return true, ""

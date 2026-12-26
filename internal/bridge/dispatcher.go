@@ -15,20 +15,32 @@ import (
 // SyncQueueControl reloads hot-adjustable queue parameters from config.json and state.json
 // and honors any cross-process CancelRequested flags set by Studio or Persona Sidebar.
 func (e *Engine) SyncQueueControl() store.QueueControl {
+	e.mu.Lock()
 	defConc := e.cfg.MaxConcurrent
 	defCap := e.cfg.EffectiveQueue().MaxQueueSize
+	studioHome := strings.TrimSpace(e.cfg.StudioHome)
+	e.mu.Unlock()
 
 	// Reload config.json if modified on disk (cross-process update from Studio).
-	if strings.TrimSpace(e.cfg.StudioHome) != "" {
-		cfgPath := config.ConfigPath(e.cfg.StudioHome)
+	if studioHome != "" {
+		cfgPath := config.ConfigPath(studioHome)
 		if fi, err := os.Stat(cfgPath); err == nil {
 			mod := fi.ModTime().UnixNano()
 			if mod != e.lastConfigMod.Load() {
-				if loaded, lErr := config.Load(e.cfg.StudioHome); lErr == nil && loaded != nil {
+				if loaded, lErr := config.Load(studioHome); lErr == nil && loaded != nil {
 					e.lastConfigMod.Store(mod)
+					var qCopy *config.QueueConfig
+					if loaded.Queue != nil {
+						q := *loaded.Queue
+						if q.ReleaseSlotOnWaiting != nil {
+							v := *q.ReleaseSlotOnWaiting
+							q.ReleaseSlotOnWaiting = &v
+						}
+						qCopy = &q
+					}
 					e.mu.Lock()
 					e.cfg.MaxConcurrent = loaded.MaxConcurrent
-					e.cfg.Queue = loaded.Queue
+					e.cfg.Queue = qCopy
 					e.mu.Unlock()
 					defConc = loaded.MaxConcurrent
 					defCap = loaded.EffectiveQueue().MaxQueueSize
@@ -77,11 +89,22 @@ func (e *Engine) UpdateQueueSettings(maxConc, maxQueue *int, paused *bool) (stor
 			}
 			e.cfg.Queue.MaxQueueSize = *maxQueue
 		}
-		cfgCopy := *e.cfg
 		e.mu.Unlock()
 		if strings.TrimSpace(studioHome) != "" {
 			if _, statErr := os.Stat(config.ConfigPath(studioHome)); statErr == nil {
-				_, _ = config.Save(&cfgCopy)
+				// Use cross-process locked read-modify-write so Studio's edits (Workspaces/Knowledge/etc.) are never clobbered.
+				_, _, _ = config.Update(studioHome, func(disk *config.Config) error {
+					if maxConc != nil {
+						disk.MaxConcurrent = *maxConc
+					}
+					if maxQueue != nil {
+						if disk.Queue == nil {
+							disk.Queue = config.DefaultQueue()
+						}
+						disk.Queue.MaxQueueSize = *maxQueue
+					}
+					return nil
+				})
 				if fi, sErr := os.Stat(config.ConfigPath(studioHome)); sErr == nil {
 					e.lastConfigMod.Store(fi.ModTime().UnixNano())
 				}
@@ -187,6 +210,10 @@ func (e *Engine) dispatchReadyTasks() int {
 		}
 
 		e.mu.Lock()
+		if e.draining.Load() {
+			e.mu.Unlock()
+			break
+		}
 		if e.inFlight[rec.TaskID] {
 			e.mu.Unlock()
 			continue
@@ -316,6 +343,8 @@ func (e *Engine) cancelTaskByID(ctx context.Context, taskID, summary string) {
 			e.store.ClearCancelRequested(taskID)
 		}
 	}
+
+	e.invalidatePendingApprovalsForTask(ctx, taskID, "所属任务已停止，该确认卡片已自动失效")
 
 	e.mu.Lock()
 	cancel := e.cancels[taskID]

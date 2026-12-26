@@ -542,7 +542,7 @@ func (e *Engine) createBacklogFromCommand(ctx context.Context, msg InboundMessag
 		promptSrc = roleRest
 		roleName = roleSpec.handle
 		roleHandle = roleSpec.handle
-		readOnly = roleSpec.handle == "fast" || roleSpec.handle == "review1"
+		readOnly = roleSpec.readOnly
 	}
 	cwd, cleanPrompt := e.resolveWorkspace(msg.ChatID, promptSrc)
 	title := cleanTaskTitle(cleanPrompt)

@@ -272,7 +272,14 @@ func RunQuotaGuard(ctx context.Context, cfg *config.Config, st *store.Store, pc 
 	res := QuotaGuardResult{Decision: dec, State: next}
 	if dec.Changed && dec.TargetMode != "" {
 		if err := SwitchMode(&cfg.Models, dec.TargetMode); err == nil {
-			_, _ = config.Save(cfg)
+			if strings.TrimSpace(cfg.StudioHome) != "" {
+				// Use cross-process locked partial update so unrelated Studio/Bridge settings are never clobbered.
+				_, _, _ = config.Update(cfg.StudioHome, func(disk *config.Config) error {
+					return SwitchMode(&disk.Models, dec.TargetMode)
+				})
+			} else {
+				_, _ = config.Save(cfg)
+			}
 			if pc != nil {
 				if n, ok, _ := pc.SyncRoleModelsToPersona(ctx, cfg.Models.Roles); ok {
 					res.PersonaSynced = true

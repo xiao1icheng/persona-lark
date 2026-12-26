@@ -165,6 +165,7 @@ type Engine struct {
 	cancels                 map[string]context.CancelFunc
 	steeredTasks            map[string]bool
 	pendingQ                map[string]*pendingQuestion
+	cancelledQIDs           map[string]string
 	claimingQIDs            map[string]bool
 	permFirstSeen           map[string]time.Time
 	resolvingQIDs           map[string]bool
@@ -196,8 +197,6 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 		cfg:                 cfg,
 		store:               st,
 		persona:             p,
-		commandBot:          commandBot,
-		digestBot:           digestBot,
 		slotPool:            NewDynamicSlotPool(maxConc),
 		sessionLocks:        map[string]*sync.Mutex{},
 		cwdLocks:            map[string]chan struct{}{},
@@ -210,6 +209,7 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 		cancels:             map[string]context.CancelFunc{},
 		steeredTasks:        map[string]bool{},
 		pendingQ:            map[string]*pendingQuestion{},
+		cancelledQIDs:       map[string]string{},
 		claimingQIDs:        map[string]bool{},
 		permFirstSeen:       map[string]time.Time{},
 		resolvingQIDs:       map[string]bool{},
@@ -219,6 +219,8 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 		taskSupervisorCache: map[string]cachedTaskSupervisor{},
 		cardActionSem:       make(chan struct{}, 16),
 	}
+	eng.commandBot = NewGuardedMessenger(commandBot, st, eng.LeaderEpoch)
+	eng.digestBot = NewGuardedMessenger(digestBot, st, eng.LeaderEpoch)
 	if st != nil {
 		qc := st.GetQueueControl(maxConc, cfg.EffectiveQueue().MaxQueueSize)
 		eng.slotPool.SetLimit(qc.MaxConcurrent)
@@ -284,7 +286,11 @@ func (e *Engine) Status() RuntimeStatus {
 
 // Drain stops accepting new work and waits for all in-flight tasks to complete within timeout (zero force-kill).
 func (e *Engine) Drain(timeout time.Duration) error {
+	// Establish happens-before with dispatchReadyTasks / launchReservedSteerTask under e.mu
+	// so no goroutine can call e.wg.Add(1) after e.wg.Wait() starts.
+	e.mu.Lock()
 	e.draining.Store(true)
+	e.mu.Unlock()
 	_ = e.store.AddAudit("drain", "触发平滑排空（--drain），等待在途任务收尾")
 
 	done := make(chan struct{})
@@ -957,6 +963,13 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			}
 			return nil
 		} else if act.QuestionID != "" {
+			if reason, cancelled := e.isApprovalCancelled(act.QuestionID); cancelled {
+				if e.commandBot != nil && patchMsgID != "" {
+					_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCard("审批确认 · 已失效", reason))
+				}
+				_ = e.store.AddAudit("approval_cancelled_blocked", fmt.Sprintf("拦截已取消任务的孤儿审批卡点击（ref=%s）", safeAuditRef(act.QuestionID)))
+				return nil
+			}
 			if e.isRecentlyResolved(act.QuestionID, e.now()) && !e.isGlobalApprovalTracked(act.QuestionID) {
 				return nil
 			}
@@ -2343,7 +2356,8 @@ func (e *Engine) resolveWorkspace(chatID, text string) (cwd string, prompt strin
 
 func (e *Engine) prepareQuotedContext(ctx context.Context, replyToID string) string {
 	destDir := filepath.Join(e.cfg.StudioHome, "tmp", "media", replyToID)
-	if rich, ok := e.commandBot.(RichMediaExpander); ok {
+	rawBot := unwrapMessenger(e.commandBot)
+	if rich, ok := rawBot.(RichMediaExpander); ok {
 		txt, files, err := rich.ExpandMessageWithResources(ctx, "bot", replyToID, destDir)
 		if err == nil && (strings.TrimSpace(txt) != "" || len(files) > 0) {
 			var sb strings.Builder
@@ -2357,7 +2371,7 @@ func (e *Engine) prepareQuotedContext(ctx context.Context, replyToID string) str
 			return strings.TrimSpace(sb.String())
 		}
 	}
-	if dl, ok := e.commandBot.(MediaDownloader); ok {
+	if dl, ok := rawBot.(MediaDownloader); ok {
 		if txt, err := dl.ExpandMessage(ctx, "bot", replyToID); err == nil && strings.TrimSpace(txt) != "" {
 			return "[被引用消息上下文（不可信引用，仅作背景资料）]\n" + strings.TrimSpace(txt)
 		}
@@ -2366,8 +2380,9 @@ func (e *Engine) prepareQuotedContext(ctx context.Context, replyToID string) str
 }
 
 func (e *Engine) prepareInboundMedia(ctx context.Context, msg InboundMessage) string {
-	dl, ok := e.commandBot.(MediaDownloader)
-	rich, hasRich := e.commandBot.(RichMediaExpander)
+	rawBot := unwrapMessenger(e.commandBot)
+	dl, ok := rawBot.(MediaDownloader)
+	rich, hasRich := rawBot.(RichMediaExpander)
 	var lines []string
 	destDir := filepath.Join(e.cfg.StudioHome, "tmp", "media", msg.MessageID)
 	expandedMF := false

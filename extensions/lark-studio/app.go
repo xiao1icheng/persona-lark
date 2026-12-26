@@ -200,6 +200,18 @@ func (a *app) init(_ context.Context, in *ext.Init, _ *ext.Hub) (map[string]any,
 	return nil, nil
 }
 
+func hasStudioDataDir(dir string) bool {
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		return false
+	}
+	for _, name := range []string{"config.json", "inbox.json", "state.json"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) resolveHome() string {
 	if a.studioHome != "" {
 		return expandHome(a.studioHome)
@@ -211,10 +223,16 @@ func (a *app) resolveHome() string {
 		return expandHome(env)
 	}
 	canonical := expandHome("~/.persona-lark")
+	legacy := expandHome("~/.persona-lark-studio")
+	if hasStudioDataDir(canonical) {
+		return canonical
+	}
+	if hasStudioDataDir(legacy) {
+		return legacy
+	}
 	if fi, err := os.Stat(canonical); err == nil && fi.IsDir() {
 		return canonical
 	}
-	legacy := expandHome("~/.persona-lark-studio")
 	if fi, err := os.Stat(legacy); err == nil && fi.IsDir() {
 		return legacy
 	}

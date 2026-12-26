@@ -53,10 +53,15 @@ func simpleReply(h []lark.PrivateMessage, owner string) string {
 
 // Called under m.mu. A pending decision or an uncertain send prevents automation.
 func (m *Monitor) allowSimple(ctx context.Context, h []lark.PrivateMessage, reply string) bool {
-	if m.simpleSince.IsZero() {
+	if m.simpleSince.IsZero() || len(h) == 0 {
 		return false
 	}
 	last := h[0]
+	// Never bypass always-review or VIP boss protection even when STUDIO_INBOX_SIMPLE=1 is enabled.
+	if isAlwaysReviewSender(last.Sender.ID, last.Sender.Name, m.data.AlwaysReviewSenders) ||
+		isAlwaysReviewSender(last.Sender.ID, last.Sender.Name, m.data.VipWatchSenders) {
+		return false
+	}
 	for _, d := range m.data.Drafts {
 		if d.Chat == last.Chat && (d.Status == "pending" || strings.Contains(d.Status, "结果未知") || d.Status == "已自动回复" && time.Since(d.Created) < 30*time.Minute) {
 			return false
@@ -71,7 +76,7 @@ func (m *Monitor) allowSimple(ctx context.Context, h []lark.PrivateMessage, repl
 		return false
 	}
 	current, err := m.cli.Recent(ctx, last.Chat)
-	return err == nil && fingerprint(current[0]) == fingerprint(last) && simpleReply(current, m.data.Owner) == reply
+	return err == nil && len(current) > 0 && fingerprint(current[0]) == fingerprint(last) && simpleReply(current, m.data.Owner) == reply
 }
 
 // Persist the terminal state before attempting either kind of reply.

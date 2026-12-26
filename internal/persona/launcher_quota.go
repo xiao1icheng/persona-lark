@@ -354,6 +354,57 @@ func parseRFC3339Time(s string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+func modelFamilyOf(name string) string {
+	low := strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case strings.Contains(low, "gemini"):
+		return "gemini"
+	case strings.Contains(low, "claude"):
+		return "claude"
+	case strings.Contains(low, "gpt") || strings.Contains(low, "codex") || strings.HasPrefix(low, "o1") || strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4"):
+		return "openai"
+	case strings.Contains(low, "glm"):
+		return "glm"
+	default:
+		return ""
+	}
+}
+
+func healthLimitAppliesToModel(health *LauncherHealthRecord, modelHint string) bool {
+	if health == nil {
+		return false
+	}
+	mh := strings.ToLower(strings.TrimSpace(modelHint))
+	if mh == "" {
+		return true
+	}
+	targetFam := modelFamilyOf(mh)
+	if len(health.LimitModels) > 0 {
+		for _, lm := range health.LimitModels {
+			low := strings.ToLower(strings.TrimSpace(lm))
+			if low == "" {
+				continue
+			}
+			if low == mh || strings.Contains(low, mh) || strings.Contains(mh, low) {
+				return true
+			}
+			if lf := modelFamilyOf(low); targetFam != "" && lf != "" && lf == targetFam {
+				return true
+			}
+		}
+		return false
+	}
+	if hm := strings.ToLower(strings.TrimSpace(health.Model)); hm != "" {
+		if hm == mh || strings.Contains(hm, mh) || strings.Contains(mh, hm) {
+			return true
+		}
+		if hf := modelFamilyOf(hm); targetFam != "" && hf != "" && hf != targetFam {
+			return false
+		}
+	}
+	return true
+}
+
 // EvaluateLauncherQuota evaluates whether a launcher (optionally for a specific candidate model)
 // is currently exhausted, recovered, or needs a fresh Persona usage poll.
 func EvaluateLauncherQuota(acc *UsageAccount, health *LauncherHealthRecord, modelHint string, now time.Time) LauncherQuotaEval {
@@ -364,15 +415,21 @@ func EvaluateLauncherQuota(acc *UsageAccount, health *LauncherHealthRecord, mode
 	out := LauncherQuotaEval{}
 
 	// 1. Check Persona runtime launcher health (e.g., failing / usage_limit).
-	// An expired health record (resets_at <= now) never blocks recovery when fresh account usage confirms < 95%.
+	// An expired health record (resets_at <= now) or a limit scoped to a different model family
+	// never blocks an unaffected model family or recovery.
 	healthLimitActive := false
+	healthLimitExpired := false
 	healthResetsAt := ""
 	if health != nil && strings.EqualFold(strings.TrimSpace(health.State), "failing") &&
 		strings.EqualFold(strings.TrimSpace(health.Kind), "usage_limit") {
-		rt, hasRT := parseRFC3339Time(health.ResetsAt)
-		if !hasRT || rt.After(now) {
-			healthLimitActive = true
-			healthResetsAt = strings.TrimSpace(health.ResetsAt)
+		if healthLimitAppliesToModel(health, modelHint) {
+			rt, hasRT := parseRFC3339Time(health.ResetsAt)
+			if !hasRT || rt.After(now) {
+				healthLimitActive = true
+				healthResetsAt = strings.TrimSpace(health.ResetsAt)
+			} else {
+				healthLimitExpired = true
+			}
 		}
 	}
 
@@ -468,6 +525,15 @@ func EvaluateLauncherQuota(acc *UsageAccount, health *LauncherHealthRecord, mode
 		out.Exhausted = true
 		out.ResetsAt = healthResetsAt
 		out.Reason = "Persona 运行时健康检查报告 usage_limit"
+		return out
+	}
+	if health != nil {
+		st := strings.ToLower(strings.TrimSpace(health.State))
+		if st == "healthy" || st == "ok" || st == "ready" || healthLimitExpired {
+			out.Known = true
+			out.Recovered = true
+			out.Reason = "Persona 运行时健康检查已恢复"
+		}
 	}
 	return out
 }

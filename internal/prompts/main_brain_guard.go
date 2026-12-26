@@ -422,8 +422,36 @@ function checkGitTokens(args) {
   return null;
 }
 
-function checkCommandRecursive(cmd, depth = 0) {
+function getAllowedWriteRoots(payload) {
+  const roots = [
+    ASSISTANT_DIR,
+    join(PERSONA_HOME, "data"),
+    "/tmp",
+    "/private/tmp",
+  ];
+  if (typeof payload?.artifactDirectoryPath === "string" && payload.artifactDirectoryPath.trim()) {
+    roots.push(payload.artifactDirectoryPath.trim());
+  }
+  return roots;
+}
+
+function isAllowedWriteTarget(rawPath, cwd, allowedRoots) {
+  let t = String(rawPath || "").trim().replace(/^['"]|['"]$/g, "");
+  if (!t || t === "/dev/null" || t === "-" || t.startsWith("&")) return true;
+  if (t.startsWith("~/")) {
+    t = join(dirname(PERSONA_HOME), t.slice(2));
+  } else if (!isAbsolute(t)) {
+    t = resolve(cwd || ASSISTANT_DIR, t);
+  }
+  if (isProtectedPath(t)) return false;
+  return allowedRoots.some((root) => isWithin(t, root));
+}
+
+function checkCommandRecursive(cmd, depth = 0, baseCwd = ASSISTANT_DIR, allowedRoots = null) {
   if (!cmd || depth > 4) return null;
+  if (!allowedRoots) {
+    allowedRoots = getAllowedWriteRoots(null);
+  }
   // Self-guard tamper protection
   const touchesProtected = PROTECTED_PATTERNS.some((p) => cmd.includes(p));
   if (touchesProtected) {
@@ -433,16 +461,20 @@ function checkCommandRecursive(cmd, depth = 0) {
     }
   }
 
-  // Block in-place edits or shell redirection directly into business project / worktree repos
-  if (/(?:>>?\s*['"]?[^'"\s]*(?:\/Tiger\/(?:projects|worktrees)\/))|(?:\bsed\s+-i\b[^;|&]*\/Tiger\/(?:projects|worktrees)\/)|(?:\bperl\s+-[a-zA-Z]*i[a-zA-Z]*\b[^;|&]*\/Tiger\/(?:projects|worktrees)\/)/.test(cmd)) {
-    return "通过 Shell 直接改写业务仓/工作树文件";
+  // Block piping or here-string injection directly into interactive/subshell interpreters (e.g. echo ... | sh, bash <<< ...)
+  if (/\|\s*(?:[A-Za-z0-9_./-]*\/)?(?:sh|bash|zsh|dash)\b/.test(cmd)) {
+    return "通过管道向 Shell 注入任意执行命令";
+  }
+  if (/\b(?:sh|bash|zsh|dash)\b[^;|&]*<<</.test(cmd)) {
+    return "通过 here-string 向 Shell 注入任意执行命令";
   }
 
   for (const subCmd of extractCommandSubstitutions(cmd)) {
-    const hit = checkCommandRecursive(subCmd, depth + 1);
+    const hit = checkCommandRecursive(subCmd, depth + 1, baseCwd, allowedRoots);
     if (hit) return hit;
   }
 
+  let curCwd = baseCwd || ASSISTANT_DIR;
   for (const seg of splitShellSegments(cmd)) {
     const rawTokens = tokenizeSegment(seg);
     if (!rawTokens.length) continue;
@@ -456,6 +488,37 @@ function checkCommandRecursive(cmd, depth = 0) {
     const bin = basename(tokens[0]).toLowerCase();
     const rest = tokens.slice(1);
 
+    // Track cd <dir> across chained segments so relative redirections (cd /repo && echo x > a.go) resolve accurately.
+    if (bin === "cd") {
+      const dest = rest.find((x) => !x.startsWith("-")) || "";
+      if (dest) {
+        if (dest.startsWith("~/")) {
+          curCwd = join(dirname(PERSONA_HOME), dest.slice(2));
+        } else if (isAbsolute(dest)) {
+          curCwd = dest;
+        } else {
+          curCwd = resolve(curCwd, dest);
+        }
+      }
+      continue;
+    }
+
+    // Check output redirection targets in this segment (> file, >> file, 1>file, 2>>file) against allowed write roots.
+    for (let i = 0; i < rawTokens.length; i++) {
+      const tok = rawTokens[i];
+      if (/^(?:[0-9]*)>>?$/.test(tok)) {
+        const target = rawTokens[i + 1] || "";
+        if (target && !isAllowedWriteTarget(target, curCwd, allowedRoots)) {
+          return "通过 Shell 重定向直接改写外部目录文件 [" + target + "]";
+        }
+      } else {
+        const m = tok.match(/^(?:[0-9]*)>>?(.+)$/);
+        if (m && m[1] && !m[1].startsWith("&") && !isAllowedWriteTarget(m[1], curCwd, allowedRoots)) {
+          return "通过 Shell 重定向直接改写外部目录文件 [" + m[1] + "]";
+        }
+      }
+    }
+
     if (bin === "sleep") {
       return "sleep 阻塞等待（主脑严禁死等，请立即结束本轮或用 schedule_followup / watch_source）";
     }
@@ -463,7 +526,16 @@ function checkCommandRecursive(cmd, depth = 0) {
       return "重型构建/测试/部署命令 [" + bin + "]";
     }
     if (bin === "go") {
-      const sub = (rest[0] || "").toLowerCase();
+      // Skip leading global flags (e.g. go -C /repo test) to find the actual Go subcommand.
+      let gi = 0;
+      while (gi < rest.length && rest[gi].startsWith("-")) {
+        if (rest[gi] === "-C") {
+          gi += 2;
+        } else {
+          gi++;
+        }
+      }
+      const sub = (rest[gi] || "").toLowerCase();
       if (GO_HEAVY_SUBS.has(sub)) return "Go 构建/测试命令 [go " + sub + "]";
     }
     if (JS_PM_BINS.has(bin)) {
@@ -474,6 +546,46 @@ function checkCommandRecursive(cmd, depth = 0) {
       const sub = (rest[0] || "").toLowerCase();
       if (DART_HEAVY_SUBS.has(sub)) return "Dart 构建/测试命令 [dart " + sub + "]";
     }
+    if (bin === "xargs") {
+      // Inspect the command executed by xargs (skipping xargs flags).
+      let xi = 0;
+      const xargsValFlags = new Set(["-I", "-L", "-n", "-P", "-s", "-d", "-E", "-J", "-R"]);
+      while (xi < rest.length && rest[xi].startsWith("-")) {
+        if (xargsValFlags.has(rest[xi])) {
+          xi += 2;
+        } else {
+          xi++;
+        }
+      }
+      if (xi < rest.length) {
+        const hit = checkCommandRecursive(rest.slice(xi).join(" "), depth + 1, curCwd, allowedRoots);
+        if (hit) return "xargs 派发受禁命令 [" + hit + "]";
+      }
+    }
+    if (bin === "tee") {
+      const targets = rest.filter((x) => !x.startsWith("-"));
+      for (const target of targets) {
+        if (!isAllowedWriteTarget(target, curCwd, allowedRoots)) {
+          return "通过 tee 写入外部目录文件 [" + target + "]";
+        }
+      }
+    }
+    if (bin === "cp" || bin === "mv" || bin === "install") {
+      const nonFlags = rest.filter((x) => !x.startsWith("-"));
+      const dest = nonFlags.length >= 2 ? nonFlags[nonFlags.length - 1] : "";
+      if (dest && !isAllowedWriteTarget(dest, curCwd, allowedRoots)) {
+        return "通过 " + bin + " 修改外部目录文件 [" + dest + "]";
+      }
+    }
+    if (bin === "sed" && rest.some((x) => x === "-i" || /^-[a-zA-Z]*i/.test(x) || x.startsWith("--in-place"))) {
+      const paths = rest.filter((x) => !x.startsWith("-") && (x.includes("/") || x.includes(".")));
+      if (paths.length === 0 || paths.some((p) => !isAllowedWriteTarget(p, curCwd, allowedRoots))) {
+        return "通过 sed -i 原地改写文件";
+      }
+    }
+    if (bin === "perl" && rest.some((x) => /^-[a-zA-Z]*i/.test(x))) {
+      return "通过 perl -i 原地改写文件";
+    }
     if (bin === "python" || bin === "python3") {
       const mIdx = rest.indexOf("-m");
       if (mIdx >= 0 && ["pytest", "unittest", "http.server", "uvicorn", "gunicorn", "flask"].includes((rest[mIdx + 1] || "").toLowerCase())) {
@@ -481,6 +593,22 @@ function checkCommandRecursive(cmd, depth = 0) {
       }
       if (rest.some((x) => x === "runserver" || x.endsWith("pytest"))) {
         return "Python 测试/服务命令";
+      }
+      const cIdx = rest.indexOf("-c");
+      if (cIdx >= 0 && rest[cIdx + 1]) {
+        const code = rest[cIdx + 1];
+        if (/\bopen\s*\([^)]*['"][wax+]|write_text\s*\(|write_bytes\s*\(|shutil\.(?:copy|move|rmtree)|os\.(?:remove|unlink|rename|replace)\b|subprocess\.(?:run|Popen|call|check_output)\b/.test(code)) {
+          return "通过 python -c 改写文件或执行外部写操作";
+        }
+      }
+    }
+    if (bin === "node") {
+      const eIdx = rest.findIndex((x) => x === "-e" || x === "--eval");
+      if (eIdx >= 0 && rest[eIdx + 1]) {
+        const code = rest[eIdx + 1];
+        if (/writeFile|appendFile|rmSync|unlinkSync|renameSync|copyFile|execSync|spawnSync/.test(code)) {
+          return "通过 node -e 改写文件或执行外部写操作";
+        }
       }
     }
     if (bin === "git") {
@@ -490,12 +618,12 @@ function checkCommandRecursive(cmd, depth = 0) {
     if (bin === "sh" || bin === "bash" || bin === "zsh" || bin === "dash") {
       const cIdx = rest.findIndex((x) => x === "-c" || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(x));
       if (cIdx >= 0 && rest[cIdx + 1]) {
-        const hit = checkCommandRecursive(rest[cIdx + 1], depth + 1);
+        const hit = checkCommandRecursive(rest[cIdx + 1], depth + 1, curCwd, allowedRoots);
         if (hit) return hit;
       }
     }
     if (bin === "eval" && rest.length) {
-      const hit = checkCommandRecursive(rest.join(" "), depth + 1);
+      const hit = checkCommandRecursive(rest.join(" "), depth + 1, curCwd, allowedRoots);
       if (hit) return hit;
     }
   }
@@ -524,36 +652,33 @@ function decide(payload) {
   }
 
   if (WRITE_TOOLS.has(toolName)) {
-    const rawTarget = args.Path || args.AbsolutePath || args.TargetFile || args.file_path || args.path || args.notebook_path || "";
-    if (typeof rawTarget === "string" && rawTarget.trim()) {
-      const cwd = typeof payload?.cwd === "string" && payload.cwd ? payload.cwd : ASSISTANT_DIR;
-      let target = rawTarget.trim();
-      if (target.startsWith("~/")) {
-        target = join(dirname(PERSONA_HOME), target.slice(2));
-      } else if (!isAbsolute(target)) {
-        target = resolve(cwd, target);
-      }
-      if (isProtectedPath(target)) {
-        return {
-          decision: "deny",
-          reason: "【主脑硬约束拦截】禁止修改或覆盖主脑守卫配置与规则文件（" + target + "）。",
-        };
-      }
-      const allowedRoots = [
-        ASSISTANT_DIR,
-        join(PERSONA_HOME, "data"),
-        "/tmp",
-        "/private/tmp",
-      ];
-      if (typeof payload?.artifactDirectoryPath === "string" && payload.artifactDirectoryPath.trim()) {
-        allowedRoots.push(payload.artifactDirectoryPath.trim());
-      }
-      if (!allowedRoots.some((root) => isWithin(target, root))) {
-        return {
-          decision: "deny",
-          reason: "【主脑硬约束拦截】主脑只负责决策与分发，严禁直接修改业务仓或外部路径文件（" + target + "）。请调 Persona MCP 工具 task_plan 派发独立 WorkAgent 在隔离 worktree 执行。",
-        };
-      }
+    const rawTarget = args.Path || args.AbsolutePath || args.TargetFile || args.file_path || args.path || args.notebook_path || args.target_path || args.filename || "";
+    if (typeof rawTarget !== "string" || !rawTarget.trim()) {
+      // Fail-closed: if a write tool is invoked with an unrecognized path argument key, block it instead of allowing bypass.
+      return {
+        decision: "deny",
+        reason: "【主脑硬约束拦截】写文件工具（" + toolNameRaw + "）缺少可校验的目标路径参数，已按 fail-closed 原则拦截。如需改代码请调 Persona MCP 工具 task_plan 派发独立 WorkAgent。",
+      };
+    }
+    const cwd = typeof payload?.cwd === "string" && payload.cwd ? payload.cwd : ASSISTANT_DIR;
+    let target = rawTarget.trim();
+    if (target.startsWith("~/")) {
+      target = join(dirname(PERSONA_HOME), target.slice(2));
+    } else if (!isAbsolute(target)) {
+      target = resolve(cwd, target);
+    }
+    if (isProtectedPath(target)) {
+      return {
+        decision: "deny",
+        reason: "【主脑硬约束拦截】禁止修改或覆盖主脑守卫配置与规则文件（" + target + "）。",
+      };
+    }
+    const allowedRoots = getAllowedWriteRoots(payload);
+    if (!allowedRoots.some((root) => isWithin(target, root))) {
+      return {
+        decision: "deny",
+        reason: "【主脑硬约束拦截】主脑只负责决策与分发，严禁直接修改业务仓或外部路径文件（" + target + "）。请调 Persona MCP 工具 task_plan 派发独立 WorkAgent 在隔离 worktree 执行。",
+      };
     }
     return { decision: "allow" };
   }
@@ -566,7 +691,8 @@ function decide(payload) {
       };
     }
     const cmd = typeof args.CommandLine === "string" ? args.CommandLine : (typeof args.command === "string" ? args.command : "");
-    const hit = checkCommandRecursive(cmd);
+    const cwd = typeof payload?.cwd === "string" && payload.cwd ? payload.cwd : ASSISTANT_DIR;
+    const hit = checkCommandRecursive(cmd, 0, cwd, getAllowedWriteRoots(payload));
     if (hit) {
       return {
         decision: "deny",

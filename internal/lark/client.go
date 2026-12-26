@@ -221,6 +221,10 @@ func (c *CLIClient) SendText(ctx context.Context, chatID, text string) (string, 
 
 // PatchCard updates an already sent Card 2.0 message in place.
 func (c *CLIClient) PatchCard(ctx context.Context, messageID string, card map[string]any) error {
+	mid := strings.TrimSpace(messageID)
+	if mid == "" || strings.ContainsAny(mid, "/\\?# \t\r\n") {
+		return errors.New("invalid message_id for PatchCard")
+	}
 	cardBytes, err := json.Marshal(card)
 	if err != nil {
 		return err
@@ -229,7 +233,7 @@ func (c *CLIClient) PatchCard(ctx context.Context, messageID string, card map[st
 	if err != nil {
 		return err
 	}
-	_, err = c.runJSON(ctx, "", "api", "PATCH", fmt.Sprintf("/open-apis/im/v1/messages/%s", messageID), "--as", "bot", "--data", string(bodyBytes))
+	_, err = c.runJSON(ctx, "", "api", "PATCH", fmt.Sprintf("/open-apis/im/v1/messages/%s", url.PathEscape(mid)), "--as", "bot", "--data", string(bodyBytes))
 	return err
 }
 

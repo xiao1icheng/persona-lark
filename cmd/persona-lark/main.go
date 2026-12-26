@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -347,113 +348,14 @@ func runBridge(args []string) {
 	}
 	eng := bridge.NewEngine(cfg, st, personaAPI, cmdBot, digBot)
 	eng.SetStandaloneRunner(standalone.NewWithPools(cfg.StudioHome, cfg.EffectiveAccountPools(), vault))
+	// Wrap digBot with WriteGate + LeaderEpoch fencing for scheduler, triage, and quota alerts too.
+	digBot = bridge.NewGuardedMessenger(digBot, st, eng.LeaderEpoch)
 
 	streamCtx, cancelStreams := context.WithCancel(context.Background())
 	defer cancelStreams()
 
-	// Single-writer leader lease with epoch fencing (fail-closed standby until lease is won).
-	eng.SetLeaderEpoch(store.StandbyEpoch)
-	hostName, _ := os.Hostname()
-	if strings.TrimSpace(hostName) == "" {
-		hostName = "local"
-	}
-	leaderOwnerID := fmt.Sprintf("%s:%d:%d", hostName, os.Getpid(), time.Now().UTC().UnixNano())
-	if lease, won, lErr := st.AcquireOrRenewLease(leaderOwnerID, os.Getpid(), 45*time.Second, time.Now().UTC()); lErr == nil {
-		if won {
-			eng.SetLeaderEpoch(lease.Epoch)
-			fmt.Fprintf(os.Stderr, "[bridge] acquired leader lease epoch=%d owner=%s\n", lease.Epoch, leaderOwnerID)
-		} else {
-			fmt.Fprintf(os.Stderr, "[bridge] standby mode: active leader is %s (epoch=%d), outbound fenced until lease expires\n", lease.OwnerID, lease.Epoch)
-		}
-	} else {
-		fmt.Fprintf(os.Stderr, "[bridge] standby mode: failed initial lease acquire (%v), will retry in 15s\n", lErr)
-	}
-	defer func() {
-		_ = st.ReleaseLease(leaderOwnerID)
-	}()
-	go func() {
-		tk := time.NewTicker(15 * time.Second)
-		defer tk.Stop()
-		for {
-			select {
-			case <-streamCtx.Done():
-				return
-			case <-tk.C:
-				lease, won, lErr := st.AcquireOrRenewLease(leaderOwnerID, os.Getpid(), 45*time.Second, time.Now().UTC())
-				if lErr != nil {
-					continue
-				}
-				if won {
-					if eng.LeaderEpoch() != lease.Epoch {
-						fmt.Fprintf(os.Stderr, "[bridge] promoted/renewed leader lease epoch=%d\n", lease.Epoch)
-					}
-					eng.SetLeaderEpoch(lease.Epoch)
-				} else {
-					eng.SetLeaderEpoch(store.StandbyEpoch)
-				}
-			}
-		}
-	}()
-
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-
-	var coalescer *bridge.InboundCoalescer
-	if cfg.CommandBot.Enabled {
-		resolvedLark := config.ResolveBinary(cfg.LarkBin)
-		debounceWin := cfg.EffectiveInboundDebounce()
-		coalescer = bridge.NewInboundCoalescer(eng, debounceWin, func(tid string, batch []bridge.InboundMessage, err error) {
-			if err != nil {
-				mid := ""
-				if len(batch) > 0 {
-					mid = batch[0].MessageID
-				}
-				fmt.Fprintf(os.Stderr, "[bridge] inbound batch (%d msg, first=%s) rejected: %v\n", len(batch), mid, err)
-				return
-			}
-			if tid != "" && len(batch) > 0 {
-				first := batch[0]
-				if len(batch) > 1 {
-					fmt.Fprintf(os.Stderr, "[bridge] dispatched coalesced task %s for %d messages (first=%s last=%s type=%s)\n", tid, len(batch), first.MessageID, batch[len(batch)-1].MessageID, first.MsgType)
-				} else {
-					fmt.Fprintf(os.Stderr, "[bridge] dispatched task %s for message %s (type=%s reply_to=%s)\n", tid, first.MessageID, first.MsgType, first.ReplyToMessageID)
-				}
-			}
-		})
-		eng.SetPendingInboundChecker(coalescer.IsPending)
-		msgStream := &lark.EventStream{Bin: resolvedLark, Profile: cfg.CommandBot.Profile, EventKey: "im.message.receive_v1"}
-		go func() {
-			_ = msgStream.Run(streamCtx, func(ev map[string]any) {
-				im, ok := parseInboundMessage(ev)
-				if !ok {
-					fmt.Fprintf(os.Stderr, "[bridge] skipped unrecognized inbound event keys=%d\n", len(ev))
-					return
-				}
-				if tid, buffered, err := coalescer.Submit(streamCtx, im); err != nil {
-					fmt.Fprintf(os.Stderr, "[bridge] inbound message %s rejected: %v\n", im.MessageID, err)
-				} else if !buffered && tid != "" {
-					fmt.Fprintf(os.Stderr, "[bridge] dispatched task %s for message %s (type=%s reply_to=%s)\n", tid, im.MessageID, im.MsgType, im.ReplyToMessageID)
-				}
-			})
-		}()
-		cardStream := &lark.EventStream{Bin: resolvedLark, Profile: cfg.CommandBot.Profile, EventKey: "card.action.trigger"}
-		go func() {
-			_ = cardStream.Run(streamCtx, func(ev map[string]any) {
-				if act, ok := parseCardAction(ev); ok {
-					eng.DispatchCardActionAsync(streamCtx, act, func(err error) {
-						fmt.Fprintf(os.Stderr, "[bridge] card action %s rejected: %v\n", act.Kind, err)
-					})
-				}
-			})
-		}()
-		go eng.StartCatchupLoop(streamCtx)
-	}
-	go eng.StartOutboxWorker(streamCtx, 5*time.Second)
-	if n := eng.ReconcileOnStartup(streamCtx); n > 0 {
-		fmt.Fprintf(os.Stderr, "[bridge] reconciled %d stale task(s) left from prior run\n", n)
-	}
-	go eng.StartQueueDispatcher(streamCtx, 1*time.Second)
-	go eng.StartProgressMonitor(streamCtx, 30*time.Second)
 
 	// Built-in background scheduler: daily morning triage, evening/weekly digests, PG backup, 6-CLI busy-aware updates.
 	morningJob := func(ctx context.Context) error {
@@ -475,18 +377,22 @@ func runBridge(args []string) {
 		todoProfile = cfg.CommandBot.Profile
 	}
 	todoCLI := lark.NewCLIClient(cfg.LarkBin, todoProfile)
-	var bridgeInbox *inbox.Monitor
-	if p := strings.TrimSpace(os.Getenv("STUDIO_INBOX_PROFILE")); p != "" {
-		if mon, mErr := inbox.Open(streamCtx, cfg.StudioHome, p); mErr == nil {
-			bridgeInbox = mon
-			go mon.Run(streamCtx)
-		}
+	var (
+		leaderMu     sync.Mutex
+		leaderCancel context.CancelFunc
+		coalescer    *bridge.InboundCoalescer
+		bridgeInbox  *inbox.Monitor
+	)
+	getBridgeInbox := func() *inbox.Monitor {
+		leaderMu.Lock()
+		defer leaderMu.Unlock()
+		return bridgeInbox
 	}
 	studioIPC := studio.NewLocalRuntimeClient(cfg.StudioHome)
 	eng.SetShortcuts(bridge.ShortcutDeps{
 		ListTodos: func(ctx context.Context) ([]cards.TodoCardItem, string) {
-			if bridgeInbox != nil {
-				items, note := bridgeInbox.ListOpenTodos(ctx)
+			if bi := getBridgeInbox(); bi != nil {
+				items, note := bi.ListOpenTodos(ctx)
 				out := make([]cards.TodoCardItem, 0, len(items))
 				for _, it := range items {
 					out = append(out, cards.TodoCardItem{ID: it.ID, Summary: it.Summary, Source: it.Source, Due: it.Due})
@@ -510,8 +416,8 @@ func runBridge(args []string) {
 			return out, ""
 		},
 		CompleteTodo: func(ctx context.Context, id, source string) error {
-			if bridgeInbox != nil {
-				return bridgeInbox.CompleteTodo(ctx, id, source)
+			if bi := getBridgeInbox(); bi != nil {
+				return bi.CompleteTodo(ctx, id, source)
 			}
 			if handled, err := studioIPC.CompleteTodo(ctx, id, source); handled {
 				return err
@@ -519,8 +425,8 @@ func runBridge(args []string) {
 			return todoCLI.CompleteTask(ctx, id)
 		},
 		InboxStatus: func(ctx context.Context) (bridge.InboxSnapshotView, bool) {
-			if bridgeInbox != nil {
-				s := bridgeInbox.StatusSummary()
+			if bi := getBridgeInbox(); bi != nil {
+				s := bi.StatusSummary()
 				return bridge.InboxSnapshotView{
 					Paused:            s.Paused,
 					Pending:           s.Pending,
@@ -569,32 +475,32 @@ func runBridge(args []string) {
 			return bridge.InboxSnapshotView{}, false
 		},
 		SetInboxPause: func(ctx context.Context, paused bool) error {
-			if bridgeInbox != nil {
-				return bridgeInbox.SetPaused(paused)
+			if bi := getBridgeInbox(); bi != nil {
+				return bi.SetPaused(paused)
 			}
 			return studioIPC.SetInboxPause(ctx, paused)
 		},
 		SetInboxGroup: func(ctx context.Context, enabled bool) error {
-			if bridgeInbox != nil {
-				return bridgeInbox.SetGroupAtMe(enabled)
+			if bi := getBridgeInbox(); bi != nil {
+				return bi.SetGroupAtMe(enabled)
 			}
 			return studioIPC.SetInboxGroup(ctx, enabled)
 		},
 		SetInboxAuto: func(ctx context.Context, enabled bool) error {
-			if bridgeInbox != nil {
-				return bridgeInbox.SetAutoReply(enabled)
+			if bi := getBridgeInbox(); bi != nil {
+				return bi.SetAutoReply(enabled)
 			}
 			return studioIPC.SetInboxAuto(ctx, enabled)
 		},
 		SetInboxGroupAck: func(ctx context.Context, mode string) error {
-			if bridgeInbox != nil {
-				return bridgeInbox.SetGroupAckMode(mode)
+			if bi := getBridgeInbox(); bi != nil {
+				return bi.SetGroupAckMode(mode)
 			}
 			return studioIPC.SetInboxGroupAckMode(ctx, mode)
 		},
 		SetInboxVip: func(ctx context.Context, enabled bool) error {
-			if bridgeInbox != nil {
-				return bridgeInbox.SetVipWatchEnabled(enabled)
+			if bi := getBridgeInbox(); bi != nil {
+				return bi.SetVipWatchEnabled(enabled)
 			}
 			return studioIPC.SetInboxVip(ctx, enabled)
 		},
@@ -668,9 +574,9 @@ func runBridge(args []string) {
 		Vault:   vault,
 		Persona: pc,
 		InboxSummary: func(ctx context.Context) *digest.InboxDigestSummary {
-			if bridgeInbox != nil {
-				s := bridgeInbox.StatusSummary()
-				todos, _ := bridgeInbox.ListOpenTodos(ctx)
+			if bi := getBridgeInbox(); bi != nil {
+				s := bi.StatusSummary()
+				todos, _ := bi.ListOpenTodos(ctx)
 				var titles []string
 				for i, td := range todos {
 					if i >= 5 {
@@ -726,85 +632,221 @@ func runBridge(args []string) {
 	}
 
 	sched := scheduler.New(cfg, st, scheduler.DefaultHandlersWithDeps(cfg, st, digBot, morningJob, digestDeps))
-	go sched.Run(streamCtx)
 
-	// Background QuotaGuard + Persona launcher reconciler loop:
-	// checks real Persona quota every 2m (and once right after startup), executes dwell-protected failover/recovery,
-	// and automatically suspends exhausted launchers from Persona model-roles + restores them when quota resets.
-	go func() {
-		notifyQuota := func(title, body string) {
-			if digBot == nil || strings.TrimSpace(cfg.OwnerChatID) == "" {
-				return
-			}
-			card := cards.IncidentAlertCard(title, "多模型配额自动守护", body)
-			idem := fmt.Sprintf("quota-guard:%s:%d", title, time.Now().UTC().Unix()/300)
-			_, _ = bridge.ReliableSendFenced(streamCtx, st, digBot, "digest", idem, "send_card", cfg.OwnerChatID, false, card, "", eng.LeaderEpoch())
-		}
-		userHome, _ := os.UserHomeDir()
-		runCycle := func() {
-			now := time.Now().UTC()
-			liveCfg := cfg
-			if latestCfg, loadErr := config.Load(cfg.StudioHome); loadErr == nil && latestCfg != nil {
-				liveCfg = latestCfg
-			} else {
-				cfgCopy := *cfg
-				liveCfg = &cfgCopy
-			}
-			models.RunQuotaGuard(streamCtx, liveCfg, st, pc, notifyQuota, now)
-			// Only the active leader reconciles Persona Hub model-roles so standby instances never race.
-			if pc != nil && eng.LeaderEpoch() != store.StandbyEpoch {
-				models.RunPersonaLauncherReconciler(streamCtx, liveCfg, st, pc, userHome, notifyQuota, now)
-			}
-		}
-
-		// Run an initial reconciliation shortly after startup so newly restored/exhausted launchers settle promptly.
-		select {
-		case <-streamCtx.Done():
+	// Strict Leader/Standby lifecycle isolation:
+	// Standby instances NEVER run ReconcileOnStartup, inbound streams, queue dispatch, scheduler, archive, or quota mutations.
+	startLeaderRuntime := func(epoch int64) {
+		leaderMu.Lock()
+		if leaderCancel != nil {
+			eng.SetLeaderEpoch(epoch)
+			leaderMu.Unlock()
 			return
-		case <-time.After(3 * time.Second):
-			runCycle()
 		}
+		lCtx, lCancel := context.WithCancel(streamCtx)
+		leaderCancel = lCancel
+		eng.SetLeaderEpoch(epoch)
 
-		ticker := time.NewTicker(2 * time.Minute)
-		defer ticker.Stop()
+		var localCoalescer *bridge.InboundCoalescer
+		if cfg.CommandBot.Enabled {
+			resolvedLark := config.ResolveBinary(cfg.LarkBin)
+			debounceWin := cfg.EffectiveInboundDebounce()
+			localCoalescer = bridge.NewInboundCoalescer(eng, debounceWin, func(tid string, batch []bridge.InboundMessage, err error) {
+				if err != nil {
+					mid := ""
+					if len(batch) > 0 {
+						mid = batch[0].MessageID
+					}
+					fmt.Fprintf(os.Stderr, "[bridge] inbound batch (%d msg, first=%s) rejected: %v\n", len(batch), mid, err)
+					return
+				}
+				if tid != "" && len(batch) > 0 {
+					first := batch[0]
+					if len(batch) > 1 {
+						fmt.Fprintf(os.Stderr, "[bridge] dispatched coalesced task %s for %d messages (first=%s last=%s type=%s)\n", tid, len(batch), first.MessageID, batch[len(batch)-1].MessageID, first.MsgType)
+					} else {
+						fmt.Fprintf(os.Stderr, "[bridge] dispatched task %s for message %s (type=%s reply_to=%s)\n", tid, first.MessageID, first.MsgType, first.ReplyToMessageID)
+					}
+				}
+			})
+			coalescer = localCoalescer
+			eng.SetPendingInboundChecker(localCoalescer.IsPending)
+			msgStream := &lark.EventStream{Bin: resolvedLark, Profile: cfg.CommandBot.Profile, EventKey: "im.message.receive_v1"}
+			go func() {
+				_ = msgStream.Run(lCtx, func(ev map[string]any) {
+					im, ok := parseInboundMessage(ev)
+					if !ok {
+						fmt.Fprintf(os.Stderr, "[bridge] skipped unrecognized inbound event keys=%d\n", len(ev))
+						return
+					}
+					if tid, buffered, err := localCoalescer.Submit(lCtx, im); err != nil {
+						fmt.Fprintf(os.Stderr, "[bridge] inbound message %s rejected: %v\n", im.MessageID, err)
+					} else if !buffered && tid != "" {
+						fmt.Fprintf(os.Stderr, "[bridge] dispatched task %s for message %s (type=%s reply_to=%s)\n", tid, im.MessageID, im.MsgType, im.ReplyToMessageID)
+					}
+				})
+			}()
+			cardStream := &lark.EventStream{Bin: resolvedLark, Profile: cfg.CommandBot.Profile, EventKey: "card.action.trigger"}
+			go func() {
+				_ = cardStream.Run(lCtx, func(ev map[string]any) {
+					if act, ok := parseCardAction(ev); ok {
+						eng.DispatchCardActionAsync(lCtx, act, func(err error) {
+							fmt.Fprintf(os.Stderr, "[bridge] card action %s rejected: %v\n", act.Kind, err)
+						})
+					}
+				})
+			}()
+			go eng.StartCatchupLoop(lCtx)
+		}
+		if p := strings.TrimSpace(os.Getenv("STUDIO_INBOX_PROFILE")); p != "" {
+			if mon, mErr := inbox.Open(lCtx, cfg.StudioHome, p); mErr == nil {
+				bridgeInbox = mon
+				go mon.Run(lCtx)
+			}
+		}
+		leaderMu.Unlock()
+
+		// Only the active Leader reconciles stale tasks/outbox from a prior crashed Leader.
+		if n := eng.ReconcileOnStartup(lCtx); n > 0 {
+			fmt.Fprintf(os.Stderr, "[bridge] reconciled %d stale task(s) left from prior run\n", n)
+		}
+		go eng.StartOutboxWorker(lCtx, 5*time.Second)
+		go eng.StartQueueDispatcher(lCtx, 1*time.Second)
+		go eng.StartProgressMonitor(lCtx, 30*time.Second)
+		go sched.Run(lCtx)
+
+		// Background QuotaGuard + Persona launcher reconciler loop (leader-only).
+		go func() {
+			notifyQuota := func(title, body string) {
+				if digBot == nil || strings.TrimSpace(cfg.OwnerChatID) == "" {
+					return
+				}
+				card := cards.IncidentAlertCard(title, "多模型配额自动守护", body)
+				idem := fmt.Sprintf("quota-guard:%s:%d", title, time.Now().UTC().Unix()/300)
+				_, _ = bridge.ReliableSendFenced(lCtx, st, digBot, "digest", idem, "send_card", cfg.OwnerChatID, false, card, "", eng.LeaderEpoch())
+			}
+			userHome, _ := os.UserHomeDir()
+			runCycle := func() {
+				if eng.LeaderEpoch() == store.StandbyEpoch {
+					return
+				}
+				now := time.Now().UTC()
+				liveCfg := cfg.Clone()
+				if latestCfg, loadErr := config.Load(cfg.StudioHome); loadErr == nil && latestCfg != nil {
+					liveCfg = latestCfg
+				}
+				models.RunQuotaGuard(lCtx, liveCfg, st, pc, notifyQuota, now)
+				if pc != nil && eng.LeaderEpoch() != store.StandbyEpoch {
+					models.RunPersonaLauncherReconciler(lCtx, liveCfg, st, pc, userHome, notifyQuota, now)
+				}
+			}
+
+			select {
+			case <-lCtx.Done():
+				return
+			case <-time.After(3 * time.Second):
+				runCycle()
+			}
+
+			ticker := time.NewTicker(2 * time.Minute)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-lCtx.Done():
+					return
+				case <-ticker.C:
+					runCycle()
+				}
+			}
+		}()
+
+		// Background incremental group chat archive loop (leader-only).
+		if acfg := cfg.EffectiveArchive(); acfg.Enabled && cfg.CommandBot.Enabled && len(cfg.Triage.WatchChatIDs) > 0 {
+			go func() {
+				arch := archive.Open(cfg.StudioHome)
+				cli := lark.NewCLIClient(cfg.LarkBin, cfg.CommandBot.Profile)
+				interval := time.Duration(acfg.IntervalMin) * time.Minute
+				if interval < time.Minute {
+					interval = 10 * time.Minute
+				}
+				syncOnce := func() {
+					rep := arch.SyncAll(lCtx, cli, cfg.Triage.WatchChatIDs, 24*time.Hour)
+					if rep.TotalAdded > 0 || rep.TotalRevised > 0 {
+						_ = st.AddAudit("archive_sync", fmt.Sprintf("增量归档 %d 个群：新增 %d 条，修订 %d 条", rep.ChatsSynced, rep.TotalAdded, rep.TotalRevised))
+					}
+				}
+				syncOnce()
+				ticker := time.NewTicker(interval)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-lCtx.Done():
+						return
+					case <-ticker.C:
+						syncOnce()
+					}
+				}
+			}()
+		}
+	}
+
+	stopLeaderRuntime := func() {
+		leaderMu.Lock()
+		eng.SetLeaderEpoch(store.StandbyEpoch)
+		c := leaderCancel
+		leaderCancel = nil
+		coalescer = nil
+		bridgeInbox = nil
+		leaderMu.Unlock()
+		if c != nil {
+			c()
+		}
+	}
+
+	// Single-writer leader lease with epoch fencing (fail-closed standby until lease is won).
+	eng.SetLeaderEpoch(store.StandbyEpoch)
+	hostName, _ := os.Hostname()
+	if strings.TrimSpace(hostName) == "" {
+		hostName = "local"
+	}
+	leaderOwnerID := fmt.Sprintf("%s:%d:%d", hostName, os.Getpid(), time.Now().UTC().UnixNano())
+	if lease, won, lErr := st.AcquireOrRenewLease(leaderOwnerID, os.Getpid(), 45*time.Second, time.Now().UTC()); lErr == nil {
+		if won {
+			fmt.Fprintf(os.Stderr, "[bridge] acquired leader lease epoch=%d owner=%s\n", lease.Epoch, leaderOwnerID)
+			startLeaderRuntime(lease.Epoch)
+		} else {
+			fmt.Fprintf(os.Stderr, "[bridge] standby mode: active leader is %s (epoch=%d), all workers paused until lease expires\n", lease.OwnerID, lease.Epoch)
+		}
+	} else {
+		fmt.Fprintf(os.Stderr, "[bridge] standby mode: failed initial lease acquire (%v), will retry in 15s\n", lErr)
+	}
+	defer func() {
+		stopLeaderRuntime()
+		_ = st.ReleaseLease(leaderOwnerID)
+	}()
+	go func() {
+		tk := time.NewTicker(15 * time.Second)
+		defer tk.Stop()
 		for {
 			select {
 			case <-streamCtx.Done():
 				return
-			case <-ticker.C:
-				runCycle()
+			case <-tk.C:
+				lease, won, lErr := st.AcquireOrRenewLease(leaderOwnerID, os.Getpid(), 45*time.Second, time.Now().UTC())
+				if lErr != nil {
+					continue
+				}
+				if won {
+					if eng.LeaderEpoch() != lease.Epoch {
+						fmt.Fprintf(os.Stderr, "[bridge] promoted/renewed leader lease epoch=%d\n", lease.Epoch)
+					}
+					startLeaderRuntime(lease.Epoch)
+				} else if eng.LeaderEpoch() != store.StandbyEpoch {
+					fmt.Fprintf(os.Stderr, "[bridge] lost leader lease to %s (epoch=%d), demoting to standby\n", lease.OwnerID, lease.Epoch)
+					stopLeaderRuntime()
+				}
 			}
 		}
 	}()
-
-	// Background incremental group chat archive loop (feeds localkb + triage with revision tracking).
-	if acfg := cfg.EffectiveArchive(); acfg.Enabled && cfg.CommandBot.Enabled && len(cfg.Triage.WatchChatIDs) > 0 {
-		go func() {
-			arch := archive.Open(cfg.StudioHome)
-			cli := lark.NewCLIClient(cfg.LarkBin, cfg.CommandBot.Profile)
-			interval := time.Duration(acfg.IntervalMin) * time.Minute
-			if interval < time.Minute {
-				interval = 10 * time.Minute
-			}
-			syncOnce := func() {
-				rep := arch.SyncAll(streamCtx, cli, cfg.Triage.WatchChatIDs, 24*time.Hour)
-				if rep.TotalAdded > 0 || rep.TotalRevised > 0 {
-					_ = st.AddAudit("archive_sync", fmt.Sprintf("增量归档 %d 个群：新增 %d 条，修订 %d 条", rep.ChatsSynced, rep.TotalAdded, rep.TotalRevised))
-				}
-			}
-			syncOnce()
-			ticker := time.NewTicker(interval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-streamCtx.Done():
-					return
-				case <-ticker.C:
-					syncOnce()
-				}
-			}
-		}()
-	}
 
 	// Cross-platform drain marker watcher (enables graceful --drain on Windows without SIGHUP).
 	drainFile := service.DrainMarkerPath(cfg.StudioHome)
@@ -840,8 +882,11 @@ func runBridge(args []string) {
 		fmt.Println("收到跨平台排空标记（bridge.drain），开始执行 --drain 优雅排空…")
 	}
 	cancelStreams()
-	if coalescer != nil {
-		coalescer.FlushAll(context.Background())
+	leaderMu.Lock()
+	activeCoalescer := coalescer
+	leaderMu.Unlock()
+	if activeCoalescer != nil {
+		activeCoalescer.FlushAll(context.Background())
 	}
 	if err := eng.Drain(time.Duration(cfg.DrainTimeoutS) * time.Second); err != nil {
 		fmt.Fprintf(os.Stderr, "排空提示：%v\n", err)
@@ -949,10 +994,10 @@ func collectPersonalUnreadAtMe(ctx context.Context, cfg *config.Config) []triage
 		profile = strings.TrimSpace(prefs.Profile)
 	}
 	if profile == "" && cfg != nil {
-		profile = strings.TrimSpace(cfg.KnowledgeSync.Profile)
+		profile = strings.TrimSpace(cfg.EffectiveKnowledgeSync().Profile)
 	}
 	if profile == "" && cfg != nil {
-		profile = strings.TrimSpace(cfg.TeamCollab.Profile)
+		profile = strings.TrimSpace(cfg.EffectiveTeamCollab().Profile)
 	}
 	if profile == "" {
 		return nil

@@ -19,7 +19,7 @@ import (
 	"github.com/xiao1icheng/persona-lark/internal/secrets"
 )
 
-const agyReadOnlySettings = `{"permissions":{"deny":["write_file(*)","command(*)","execute_url(*)"]}}`
+const agyReadOnlySettings = `{"permissions":{"deny":["write_file(*)","edit_file(*)","replace_file_content(*)","multi_replace_file_content(*)","run_command(*)","command(*)","execute_url(*)","mcp_*(*)"]}}`
 
 var writeIntentRe = regexp.MustCompile(`(?i)(修改|改一下|改配置|重构|实现|新增|开发|修复|修一下|提交|合入|合并|推送|删除|清理|写一个|写入|建表|执行\s*sql|执行|运行脚本|跑一下脚本|跑脚本|重启|停止服务|启动服务|部署|发布|发消息|发送|群发|通知|更新|回滚|迁移|扩容|解锁|审批通过|关单|建单|创建|\b(fix|implement|refactor|modify|edit|write|create|delete|commit|push|merge|deploy|restart|stop|send|update|migrate|rollback|exec|apply|patch|bump|unlock)\b)`)
 
@@ -387,6 +387,9 @@ func defaultExecCLI(ctx context.Context, provider string, acc accountpool.Accoun
 		cmd.Env = accountpool.ReplaceEnv(os.Environ(), "CLAUDE_HOOK_JUDGE_MODE", "true")
 
 	case "codebuddy":
+		if req.ReadOnly {
+			return "", errors.New("codebuddy CLI does not support read-only sandbox; refusing read-only execution")
+		}
 		bin := config.ResolveBinary("codebuddy")
 		if _, err := exec.LookPath(bin); err != nil {
 			return "", fmt.Errorf("codebuddy unavailable: %w", err)

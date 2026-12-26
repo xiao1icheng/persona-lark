@@ -184,6 +184,11 @@ var ErrDigestNotConfigured = errors.New("digest bot or owner_chat_id not configu
 
 // PushUnifiedDigest builds and sends the 4-in-1 digest through verified idempotent Outbox delivery.
 func PushUnifiedDigest(ctx context.Context, cfg *config.Config, st *store.Store, digestBot bridge.Messenger, deps DigestDeps, slot, title string, window time.Duration, now time.Time) error {
+	return PushUnifiedDigestFenced(ctx, cfg, st, digestBot, deps, slot, title, window, now, 0)
+}
+
+// PushUnifiedDigestFenced builds and sends the 4-in-1 digest with explicit leader epoch fencing.
+func PushUnifiedDigestFenced(ctx context.Context, cfg *config.Config, st *store.Store, digestBot bridge.Messenger, deps DigestDeps, slot, title string, window time.Duration, now time.Time, expectedEpoch int64) error {
 	if digestBot == nil || strings.TrimSpace(cfg.OwnerChatID) == "" {
 		return ErrDigestNotConfigured
 	}
@@ -193,7 +198,7 @@ func PushUnifiedDigest(ctx context.Context, cfg *config.Config, st *store.Store,
 	res := BuildUnifiedDigest(ctx, cfg, st, deps, slot, title, window, localNow)
 
 	idemKey := fmt.Sprintf("digest:%s:%s", slot, localNow.Format("2006-01-02"))
-	item, err := bridge.ReliableSend(ctx, st, digestBot, "digest", idemKey, "send_card", cfg.OwnerChatID, false, res.Card, "")
+	item, err := bridge.ReliableSendFenced(ctx, st, digestBot, "digest", idemKey, "send_card", cfg.OwnerChatID, false, res.Card, "", expectedEpoch)
 	if err == nil {
 		_ = st.AddAudit("sched_digest", fmt.Sprintf("已通过只读日报 Bot 发送%s（状态=%s · %s · %d B）", title, item.State, res.Preview, res.ByteSize))
 	}

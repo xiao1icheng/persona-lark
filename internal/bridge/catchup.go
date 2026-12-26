@@ -29,7 +29,7 @@ func (e *Engine) StartCatchupLoop(ctx context.Context) {
 	if e.commandBot == nil {
 		return
 	}
-	if _, ok := e.commandBot.(HistoryLister); !ok {
+	if _, ok := unwrapMessenger(e.commandBot).(HistoryLister); !ok {
 		return
 	}
 	// Anchor initial catch-up watermark at bridge startup so historical chats are never replayed.
@@ -89,7 +89,7 @@ func (e *Engine) RunCatchupOnce(ctx context.Context) (int, error) {
 	if chatID == "" || strings.TrimSpace(e.cfg.OwnerOpenID) == "" {
 		return 0, nil
 	}
-	lister, ok := e.commandBot.(HistoryLister)
+	lister, ok := unwrapMessenger(e.commandBot).(HistoryLister)
 	if !ok {
 		return 0, nil
 	}
@@ -194,14 +194,34 @@ func parseHistoryMessage(raw map[string]any, defaultChatID string) (InboundMessa
 	if senderType == "app" || senderType == "bot" || senderID == "" {
 		return InboundMessage{}, time.Time{}, false
 	}
-	text := extractHistoryText(raw)
-	if text == "" {
-		return InboundMessage{}, time.Time{}, false
-	}
 	chatID := firstNonEmptyStr(raw["chat_id"], defaultChatID)
 	rootID := firstNonEmptyStr(raw["root_id"], raw["root_message_id"])
 	replyTo := firstNonEmptyStr(raw["reply_to"], raw["parent_id"])
-	msgType := firstNonEmptyStr(raw["msg_type"], raw["message_type"])
+	msgType := strings.ToLower(firstNonEmptyStr(raw["msg_type"], raw["message_type"]))
+	rawContent := firstNonEmptyStr(raw["content"])
+	if rawContent == "" {
+		if body, ok := raw["body"].(map[string]any); ok {
+			rawContent = firstNonEmptyStr(body["content"])
+		}
+	}
+	var media []lark.MediaRef
+	text := extractHistoryText(raw)
+	if rawContent != "" && msgType != "" && msgType != "text" {
+		parsedTxt, refs := lark.ParseMediaRefs(msgType, rawContent)
+		media = refs
+		if text == "" {
+			text = strings.TrimSpace(parsedTxt)
+		}
+	}
+	// Preserve media-only messages (screenshots, files, audio, merge_forward) during offline catch-up.
+	if text == "" && len(media) == 0 {
+		switch msgType {
+		case "image", "file", "audio", "media", "merge_forward":
+			media = append(media, lark.MediaRef{Kind: msgType})
+		default:
+			return InboundMessage{}, time.Time{}, false
+		}
+	}
 	ts := parseHistoryTime(raw["create_time"])
 
 	return InboundMessage{
@@ -215,6 +235,7 @@ func parseHistoryMessage(raw map[string]any, defaultChatID string) (InboundMessa
 		SenderOpenID:     senderID,
 		SenderUnionID:    senderUnionID,
 		Text:             text,
+		Media:            media,
 	}, ts, true
 }
 

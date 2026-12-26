@@ -2615,9 +2615,87 @@ func (e *Engine) buildTaskNeedCard(
 	return rec, cards.ApprovalCard(cardTitle, "orange", qid, strings.Join(lines, "\n"), opts), false
 }
 
+const cancelledQIDKVPrefix = "bridge:cancelled_qid:"
+
+// invalidatePendingApprovalsForTask cancels and patches any Lark approval cards still awaiting
+// confirmation for a stopped/steered task, and records their question IDs so late clicks on
+// orphaned cards can never execute StartTaskPlan / ResolveInteraction.
+func (e *Engine) invalidatePendingApprovalsForTask(ctx context.Context, taskID, reason string) {
+	if strings.TrimSpace(taskID) == "" {
+		return
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "所属任务已终止，该确认卡片已失效"
+	}
+	type staleCard struct {
+		qid       string
+		cardTitle string
+		cardMsgID string
+	}
+	var stale []staleCard
+	e.mu.Lock()
+	if e.cancelledQIDs == nil {
+		e.cancelledQIDs = map[string]string{}
+	}
+	for qid, pq := range e.pendingQ {
+		if pq != nil && pq.taskID == taskID {
+			pq.claimed = true
+			stale = append(stale, staleCard{
+				qid:       qid,
+				cardTitle: pq.cardTitle,
+				cardMsgID: pq.cardMsgID,
+			})
+			delete(e.pendingQ, qid)
+			e.cancelledQIDs[qid] = reason
+		}
+	}
+	e.mu.Unlock()
+
+	if len(stale) == 0 {
+		return
+	}
+	patchCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	for _, sc := range stale {
+		if e.store != nil {
+			_ = e.store.SetKV(cancelledQIDKVPrefix+sc.qid, reason)
+		}
+		if e.commandBot != nil && sc.cardMsgID != "" {
+			title := sc.cardTitle
+			if title == "" {
+				title = "审批确认"
+			}
+			_ = e.commandBot.PatchCard(patchCtx, sc.cardMsgID, cards.AnsweredCard(title+" · 已失效", reason))
+		}
+	}
+}
+
+func (e *Engine) isApprovalCancelled(qid string) (string, bool) {
+	qid = strings.TrimSpace(qid)
+	if qid == "" {
+		return "", false
+	}
+	e.mu.Lock()
+	reason, ok := e.cancelledQIDs[qid]
+	e.mu.Unlock()
+	if ok {
+		return reason, true
+	}
+	if e.store != nil {
+		if persisted := strings.TrimSpace(e.store.GetKV(cancelledQIDKVPrefix + qid)); persisted != "" {
+			return persisted, true
+		}
+	}
+	return "", false
+}
+
 // resolveGlobalOrDetachedAnswer handles Lark Card 2.0 button callbacks that are not bound to an active
 // in-memory askOwner waiter (e.g. globally forwarded background approvals or post-restart callbacks).
 func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans string) (baseTitle, patchMsgID string, retryOpts []string, handledExternally bool, err error) {
+	if reason, cancelled := e.isApprovalCancelled(qid); cancelled {
+		_ = e.store.AddAudit("approval_cancelled_blocked", fmt.Sprintf("拦截已取消任务的孤儿审批卡点击（ref=%s）", safeAuditRef(qid)))
+		return "审批确认", "", nil, true, errors.New(reason)
+	}
 	if e.persona == nil || strings.HasPrefix(qid, "sa-") {
 		return "", "", nil, false, nil
 	}

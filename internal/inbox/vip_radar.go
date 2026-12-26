@@ -860,7 +860,7 @@ func detectGroupResolution(d Draft, recent []lark.PrivateMessage, ownerID string
 			continue
 		}
 		directedToBoss := (d.Source != "" && msg.ReplyTo == d.Source) || (d.SenderID != "" && msg.MentionsUser(d.SenderID))
-		if vipPeerHandledRe.MatchString(txt) && (directedToBoss || len([]rune(txt)) >= 4) {
+		if vipPeerHandledRe.MatchString(txt) && directedToBoss {
 			cp := msg
 			peerResolvedMsg = &cp
 		}
@@ -1146,6 +1146,11 @@ func (m *Monitor) SetVipAlertBotProfile(profile string) error {
 	notifyCh := m.alertProfileCh
 	m.mu.Unlock()
 	if err == nil && notifyCh != nil {
+		// Drain any stale queued profile so the latest update is never silently dropped.
+		select {
+		case <-notifyCh:
+		default:
+		}
 		select {
 		case notifyCh <- p:
 		default:

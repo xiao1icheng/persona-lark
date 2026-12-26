@@ -593,15 +593,11 @@ func (e *Engine) interruptForSteer(ctx context.Context, prev store.TaskRecord, n
 	prev.UpdatedAt = e.now()
 	_ = e.store.UpsertTask(prev)
 
-	// Unblock any pending askOwner waiter and mark in-memory steered flag BEFORE cancel()
-	// to eliminate any TOCTOU window with in-flight UpsertTask calls.
+	// Unblock and invalidate any pending askOwner approval cards and mark in-memory steered flag BEFORE cancel()
+	// to eliminate any TOCTOU window and ensure orphaned cards cannot later execute StartTaskPlan.
+	e.invalidatePendingApprovalsForTask(ctx, prev.TaskID, fmt.Sprintf("所属任务已中途纠偏并交接至 %s，原确认卡片已失效", newTaskID))
 	e.mu.Lock()
 	e.steeredTasks[prev.TaskID] = true
-	for qid, pq := range e.pendingQ {
-		if pq.taskID == prev.TaskID {
-			delete(e.pendingQ, qid)
-		}
-	}
 	cancel := e.cancels[prev.TaskID]
 	e.mu.Unlock()
 
@@ -805,6 +801,11 @@ func (e *Engine) reserveSteerFastLane(taskID string) {
 // regular slotPool concurrency slots, while still registering with e.wg for graceful --drain.
 func (e *Engine) launchReservedSteerTask(rec store.TaskRecord) {
 	e.mu.Lock()
+	if e.draining.Load() {
+		delete(e.inFlight, rec.TaskID)
+		e.mu.Unlock()
+		return
+	}
 	e.inFlight[rec.TaskID] = true
 	e.taskHoldingSlot[rec.TaskID] = false
 	if !rec.ReadOnly && rec.RootMessageID != "" {
