@@ -264,6 +264,9 @@ func TestAutoRouteFastConservativeAndStructuredRoleContracts(t *testing.T) {
 	tp := &fakeTieredPersona{fakePersona: base}
 	eng, _, _, _ := newTestEngine(t, base, true)
 	eng.persona = tp
+	if _, err := eng.SetMaxConcurrent(5); err != nil {
+		t.Fatal(err)
+	}
 
 	for idx, tc := range []struct {
 		text     string

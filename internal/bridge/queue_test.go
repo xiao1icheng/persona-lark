@@ -184,7 +184,9 @@ func newQueueTestEngine(t *testing.T, maxConc int, p PersonaAPI) (*Engine, *stor
 		t.Fatal(err)
 	}
 	bot := &fakeMessenger{}
-	return NewEngine(cfg, st, p, bot, bot), st, bot
+	eng := NewEngine(cfg, st, p, bot, bot)
+	t.Cleanup(func() { _ = eng.Drain(3 * time.Second) })
+	return eng, st, bot
 }
 
 func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
@@ -425,7 +427,10 @@ func TestCrossProcessCancelAndRestartRecoveryAndLarkQueueCommands(t *testing.T) 
 		t.Fatalf("expected 0 reconciled tasks when only resumable queued/backlog exist, got %d", n)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Cleanup(func() {
+		cancel()
+		_ = eng2.Drain(3 * time.Second)
+	})
 	go eng2.StartQueueDispatcher(ctx, 30*time.Millisecond)
 	waitUntil(t, 2*time.Second, func() bool {
 		r, _ := st.GetTask("tsk_survive")
