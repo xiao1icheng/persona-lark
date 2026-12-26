@@ -21,7 +21,7 @@ import (
 	"syscall"
 )
 
-var Version = "v2.6.0"
+var Version = "v2.6.1"
 
 func main() {
 	if len(os.Args) < 2 {

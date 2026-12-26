@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "lark-studio",
   "name": "飞书协同",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "description": "Persona Lark 原生侧边栏扩展：一站式完成 4 步首次引导与一键拉起本地后台（动态端口防冲突），开放自定义 Agent 工作角色扩容与 Persona 双向同步，内置并行任务中途纠偏、飞书私聊/群@我与老板全群需求不满雷达、任务队列看板与四模型多账号池。",
   "engines": {
     "extension_protocol": 1,

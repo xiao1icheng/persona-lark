@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Persona Lark · 飞书协同 — 全局审批同步、号池自动回切与多模型 AI 团队中枢</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%2338bdf8'/%3E%3Cstop offset='100%25' stop-color='%236366f1'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='36' height='36' rx='10' fill='%230b1224'/%3E%3Cpath d='M10 25V11.5C10 10.6 10.7 10 11.6 10H19.5C23.2 10 26 12.6 26 16.2C26 19.8 23.2 22.4 19.5 22.4H14.2' stroke='url(%23g)' stroke-width='3.2' stroke-linecap='round' fill='none'/%3E%3Ccircle cx='24.5' cy='25.2' r='3.2' fill='%2334d399'/%3E%3C/svg%3E">
-<meta name="description" content="Persona Lark（飞书协同 v2.6.0）：~9 MB 纯 Go 零依赖本地 AI 协作中枢与 Persona 原生侧边栏扩展（macOS / Windows / Linux）。支持全局 Persona 后台计划与交互审批同步飞书一键拍板、四模型号池配额自动摘除与按基线回切默认首选模型、主脑轻量化防占线硬护栏、免密直登 Persona 与飞书左侧栏、开放式自定义 Agent 工作角色（6 套专项模板）、并行任务中途纠偏、老板全群需求不满雷达与 SHA-256 审计 WAL。">
+<meta name="description" content="Persona Lark（飞书协同 v2.6.1）：~9 MB 纯 Go 零依赖本地 AI 协作中枢与 Persona 原生侧边栏扩展（macOS / Windows / Linux）。支持全局 Persona 后台计划与交互审批同步飞书一键拍板、四模型号池配额自动摘除与按基线回切默认首选模型、动态工作区 Fail-Closed 主脑防占线硬护栏、防脑裂 Leader/Standby 严隔离与写闸门全覆盖、免密直登 Persona 与飞书左侧栏、6 套专项角色模板、并行任务中途纠偏、老板全群雷达与可插拔零依赖架构。">
 <script>
 (() => {
   try {
@@ -1022,7 +1022,7 @@ code {
         <circle cx="24.5" cy="25.2" r="3.2" fill="#34d399"/>
       </svg>
       <span>Persona Lark</span>
-      <span class="brand-badge">v2.6.0</span>
+      <span class="brand-badge">v2.6.1</span>
     </a>
 
     <nav class="nav-links" aria-label="主导航">
@@ -1047,15 +1047,15 @@ code {
     <div class="wrap">
       <div class="hero-center">
         <a href="#download" class="pill-release">
-          <span class="pill-dot">v2.6.0 NEW</span>
-          <span>全局后台审批同步飞书 · 号池配额自动摘除/重置回切默认模型 · 主脑防占线硬护栏</span>
+          <span class="pill-dot">v2.6.1 NEW</span>
+          <span>16 项对抗加固 · 防脑裂写闸门全覆盖 · 可插拔模块化架构 · 全局审批同步与号池回切</span>
         </a>
         <h1>
           让多模型 AI 团队，<br>
           <span class="grad-text">原生融入你的飞书与 Persona。</span>
         </h1>
         <p class="hero-lead">
-          仅 ~9 MB 纯 Go 零依赖本地协作中枢 + 内嵌 Persona 侧边栏扩展。后台计划与交互审批自动推送飞书手机一键拍板、四模型号池见底自动摘除并在重置后按基线自动回切原首选、主脑轻量化防占线硬护栏保障随时秒回；同时支持安装即免密直登工作台与飞书左侧栏、6 套专项角色模板自由扩容、并行任务中途秒纠偏与老板全群雷达——密钥与数据永不出本机。
+          仅 ~9 MB 纯 Go 零依赖本地协作中枢 + API-First Persona 侧边栏扩展。v2.6.1 完成 16 项对抗验证深度加固（Leader/Standby 严隔离、GuardedBot 写闸门全覆盖、统一 fsatomic 跨进程原子锁、动态工作区 Fail-Closed 护栏、WAL 崩断自愈与可插拔三接口架构）；同时延续全局后台审批同步飞书一键拍板、四模型号池按基线回切、免密直登、6 套角色模板与老板全群雷达——密钥与数据永不出本机。
         </p>
         <div class="hero-cta">
           <a href="#download" class="btn btn-glow">下载 macOS / Windows / Linux</a>
@@ -1075,8 +1075,8 @@ code {
             <span>AGY/Claude PreToolUse 护栏</span>
           </div>
           <div class="metric-chip">
-            <b>247 文件门禁</b>
-            <span>零泄露校验 · SHA-256 WAL</span>
+            <b>273 文件门禁</b>
+            <span>16 项对抗回归 · SHA-256 WAL</span>
           </div>
         </div>
       </div>
@@ -1088,7 +1088,7 @@ code {
             <i style="background:#fb7185"></i>
             <i style="background:#fbbf24"></i>
             <i style="background:#34d399"></i>
-            <span class="mono" style="font-size:11.5px;color:var(--ink-3);margin-left:6px" id="deck-tag">global-approvals · v2.6.0</span>
+            <span class="mono" style="font-size:11.5px;color:var(--ink-3);margin-left:6px" id="deck-tag">global-approvals · v2.6.1</span>
           </div>
           <div class="deck-tabs" id="deck-tabs" role="tablist">
             <button type="button" class="dtab-btn active" data-tab="approvals">全局审批 NEW</button>
@@ -1121,12 +1121,12 @@ code {
         <article class="bcard span-7 is-hero-card">
           <div>
             <div class="bcard-top">
-              <span class="tag tag-cyan">v2.6.0 · GLOBAL APPROVAL SYNC</span>
+              <span class="tag tag-cyan">v2.6.1 · GLOBAL APPROVAL &amp; GUARDED BOT</span>
               <span class="tag tag-em">防循环熔断 · 原地刷新</span>
             </div>
             <h3>后台计划与交互审批全局同步飞书，手机一键拍板不卡壳</h3>
             <p>
-              自动巡检 Persona 全局后台任务与督办会话中的计划审批（<code>plan</code>）、交互提问（<code>interaction</code>）与待拍板任务（<code>needs_you</code>），第一时间推飞书 Card 2.0 并支持手机端一键同意/选项回写。若你在 Persona 客户端顺手点了审批，飞书卡片自动原地刷新成已处理；内置<b>桌面会话/多题多选精准路由引导、Codex 非阻塞限流弹窗过滤、202/409 异步状态容错与防死循环熔断器</b>，绝不乱回写也不刷屏。
+              自动巡检 Persona 全局后台任务与督办会话中的计划审批（<code>plan</code>）、交互提问（<code>interaction</code>）与待拍板任务（<code>needs_you</code>），第一时间推飞书 Card 2.0 并支持手机端一键同意/选项回写。若你在 Persona 客户端顺手点了审批，飞书卡片自动原地刷新成已处理；<b>任务取消自动作废并回刷孤儿审批卡、全外发收口 GuardedBot 写闸门与 Leader 代际围栏、支持实时 Persona 异步看板</b>，绝不乱回写也不刷屏。
             </p>
           </div>
           <div class="code-ribbon">
@@ -1139,12 +1139,12 @@ code {
         <article class="bcard span-5">
           <div>
             <div class="bcard-top">
-              <span class="tag tag-amber">v2.6.0 · QUOTA RECONCILER</span>
+              <span class="tag tag-amber">v2.6.1 · QUOTA COORDINATOR</span>
               <span class="tag tag-em">RoleBaseline 守护</span>
             </div>
             <h3>号池配额自动摘除，额度重置按基线回切原首选</h3>
             <p>
-              新增 <code>persona-lark quota-reconcile</code> 与后台巡检：识别 OpenAI 余额耗尽及 Gemini / Codex / Claude / GLM 号池见底，自动摘除已耗尽的 Persona Launcher 及 <code>/api/v1/model-config</code> 用途绑定并切换备号；持久化不可变 <b>RoleBaseline</b>，配额重置后严格按原默认优先级自动恢复首选（乱序恢复不被次备抢位，降级线程追问自动切回原模型）。
+              单一串行 <code>QuotaCoordinator</code> 统一调度 <code>quota-reconcile</code> 与配额守护：按模型族精确匹配 <code>LimitModels</code>（Claude 限额绝不误杀 Gemini），自动摘除已耗尽的 Persona Launcher 及用途绑定并切换备号；持久化不可变 <b>RoleBaseline</b>，修复 409 版本冲突与健康恢复困死，配额重置后严格按原默认优先级自动恢复首选。
             </p>
           </div>
           <div class="mini-strip">
@@ -1158,12 +1158,12 @@ code {
         <article class="bcard span-5">
           <div>
             <div class="bcard-top">
-              <span class="tag tag-violet">v2.6.0 · NON-BLOCKING GUARD</span>
+              <span class="tag tag-violet">v2.6.1 · FAIL-CLOSED GUARD</span>
               <span class="tag">去进度卡刷屏</span>
             </div>
             <h3>主脑轻量化防占线硬护栏，告别串线与刷屏</h3>
             <p>
-              自动安装零依赖 Node.js <code>PreToolUse</code> 硬护栏（<code>main-brain-guard.mjs</code>，原生兼容 AGY 与 Claude Code）及常驻主脑规则：硬拦截主脑直接调原生子代理、跑重型构建/测试或直接改业务仓，所有重活统一经 <code>task_plan</code> 派发 WorkAgent，确保主脑永远秒回不占线；同步根治排队追问串线，并取消周期性任务进度卡推送。
+              自动安装零依赖 Node.js <code>PreToolUse</code> 硬护栏（<code>main-brain-guard.mjs</code>，兼容 AGY 与 Claude Code）：升级为<b>动态工作区注入 + 写工具 Fail-Closed + Shell 解释器/管道写拦截</b>，硬拦截主脑直接调子代理、跑重型构建/测试或绕过写入业务仓，确保主脑随时秒回不占线；同步根治排队追问串线并取消周期性进度卡刷屏。
             </p>
           </div>
           <div class="mini-strip">
@@ -1217,9 +1217,9 @@ code {
               <span class="tag tag-rose">BOSS RADAR · INBOX · GUARDRAILS</span>
               <span class="tag">SHA-256 哈希链</span>
             </div>
-            <h3>老板全群雷达、0-LLM 点 OK、Windows 面板与 247 文件门禁</h3>
+            <h3>老板雷达精准消警、统一原子锁、可插拔三接口与 273 文件门禁</h3>
             <p>
-              免拉 Bot 进群每 <b>20 秒</b>隐身巡检老板全群发言，P0 红卡 10 分钟未回自动 DING 且同群已解自动消警；私聊保留 <b>3 小时 / 24 轮</b>不断链上下文、群纯确认 <b>0 LLM 自动点 OK</b>；Windows 免 UAC 原生 <code>.exe</code> 装完即开三页签中文面板（DPAPI 加密 Key，30MB 零 Persona 可独立跑）。底层由 <b>BM25 知识库、Leader 租约、SHA-256 WAL 与 247 文件零泄露门禁</b>兜底。
+              老板雷达强化目标指向校验（无关同事闲聊绝不误消 P0 DING），私聊红线新增 Unicode NFKC/去零宽字符归一化、2 小时回看窗与老板必审防线；底层全仓 7 套文件锁统一收口 <code>fsatomic</code>（含 Windows <code>LockFileEx</code>），<code>state.json</code> 自动裁剪冷归档、WAL O(1) 尾行自愈、消除 <code>argv</code> 密文暴露，并提炼 <b>ChannelAdapter / Executor / Repository</b> 三接口与 273 文件零泄露门禁。
             </p>
           </div>
           <div class="mini-strip">
@@ -1330,8 +1330,8 @@ code {
           <ul class="rail-list">
             <li>后台计划/交互审批推飞书一键回写 + 外部刷新</li>
             <li>120s 一次性本机短码免密直登侧边栏</li>
-            <li>Leader 租约防脑裂 + 一键紧急写闸门</li>
-            <li>SHA-256 哈希链 WAL 验伪 + 247 文件零泄露门禁</li>
+            <li>Leader 租约严隔离 + GuardedBot 写闸门全覆盖</li>
+            <li>SHA-256 WAL 崩断自愈 + 273 文件零泄露门禁</li>
           </ul>
         </div>
       </div>
@@ -1352,17 +1352,17 @@ code {
       <div class="vs-grid">
         <div class="vs-card is-featured">
           <div class="vs-head">
-            <span class="tag tag-em">v2.6.0 痛点根治</span>
-            <span>后台任务卡在计划/交互审批没人点，或主模型耗尽切备号后一直回不到原首选</span>
+            <span class="tag tag-em">v2.6.1 全面加固</span>
+            <span>双实例脑裂、配置并发覆写、审批卡残留或额度耗尽后切不回原首选</span>
           </div>
           <div class="vs-cols">
             <div class="vs-bad">
               <strong>常见体验翻车</strong>
-              人离开电脑后，后台 Agent 弹出计划确认或提问一直干等；遇到 Codex 限流弹窗还会反复刷空白卡；模型额度用完手动切了备号，等额度重置后却一直留在次备模型上忘了切回。
+              误启第二个进程把运行中任务杀断；Web 改配置被飞书指令冲掉；任务已取消但手滑点旧审批卡又重启计划；模型切备号后因 409 或跨模型误杀卡死在降级态。
             </div>
             <div class="vs-good">
-              <strong>Persona Lark v2.6.0 怎么接住</strong>
-              全局后台 <code>plan / interaction / needs_you</code> 实时转发飞书 Card 2.0 一键回写（客户端已审自动刷新、桌面多题智能引流、防死循环熔断）；<code>quota-reconcile</code> 耗尽自动摘除并在配额重置后严格按 <b>RoleBaseline</b> 自动恢复原首选与用途配置。
+              <strong>Persona Lark v2.6.1 怎么接住</strong>
+              Leader/Standby 严隔离 + <code>GuardedBot</code> 写闸门全覆盖 + <code>fsatomic</code> 统一原子锁与 <code>config.Update</code> 深拷贝防竞态；取消任务即时作废回刷孤儿审批卡；单一 <code>QuotaCoordinator</code> 按模型族与 <b>RoleBaseline</b> 精准摘除并自动复原首选。
             </div>
           </div>
         </div>
@@ -1434,7 +1434,7 @@ code {
           <div class="eyebrow">05 · DOWNLOAD &amp; VERIFY</div>
           <h2>选择你的系统，3 分钟无痛上手</h2>
         </div>
-        <p class="sec-sub">全平台已签发 <code>v2.6.0</code>，含全局审批飞书同步、号池配额自动摘除/按基线回切默认模型、主脑防占线硬护栏、6 套专项角色模板与免密直登，附构建期实算 SHA-256 校验和。</p>
+        <p class="sec-sub">全平台已签发 <code>v2.6.1</code>，含 16 项对抗验证安全加固、Leader/Standby 严隔离与写闸门全覆盖、可插拔模块化架构、全局审批同步、号池按基线回切、6 套角色模板与免密直登，附构建期实算 SHA-256 校验和。</p>
       </div>
 
       <div class="dl-shell">
@@ -1453,12 +1453,12 @@ code {
         <div class="dl-body">
           <div class="dl-top">
             <div>
-              <div class="dl-title" id="dl-title">macOS Apple Silicon 安装镜像 (v2.6.0)</div>
+              <div class="dl-title" id="dl-title">macOS Apple Silicon 安装镜像 (v2.6.1)</div>
               <div class="dl-sub" id="dl-sub"></div>
             </div>
             <div class="dl-btns">
-              <a id="dl-primary" href="https://github.com/xiao1icheng/persona-lark/releases/download/v2.6.0/PersonaLark-v2.6.0-macos-arm64.dmg" target="_blank" rel="noopener" class="btn btn-glow">下载安装包</a>
-              <a id="dl-release" href="https://github.com/xiao1icheng/persona-lark/releases/tag/v2.6.0" target="_blank" rel="noopener" class="btn">全部 Release</a>
+              <a id="dl-primary" href="https://github.com/xiao1icheng/persona-lark/releases/download/v2.6.1/PersonaLark-v2.6.1-macos-arm64.dmg" target="_blank" rel="noopener" class="btn btn-glow">下载安装包</a>
+              <a id="dl-release" href="https://github.com/xiao1icheng/persona-lark/releases/tag/v2.6.1" target="_blank" rel="noopener" class="btn">全部 Release</a>
             </div>
           </div>
 
@@ -1471,7 +1471,7 @@ code {
           <div class="onboard-steps">
             <div class="ob-card">
               <b>第 1 步 · 安装即装配</b>
-              macOS / Linux 安装包内嵌 Persona 侧边栏扩展（v2.6.0），首次启动自动探测真实端口、装好主脑防占线护栏并完成装配；Windows 双击 <code>.exe</code> 弹出三页签中文向导。
+              macOS / Linux 安装包内嵌 API-First Persona 侧边栏扩展（v2.6.1），首次启动自动探测真实端口、装好动态工作区主脑护栏并完成装配；Windows 双击 <code>.exe</code> 弹出三页签中文向导。
             </div>
             <div class="ob-card">
               <b>第 2 步 · 一键免密直进工作台</b>
@@ -1499,7 +1499,7 @@ code {
           <div class="eyebrow" style="margin-bottom:4px">MIT OPEN SOURCE · ZERO TELEMETRY</div>
           <h3>克制、可审计、永远只跑在你自己的机器上</h3>
           <p>
-            坚持四条工程底线：原地升级不丢配置、个人凭据只进系统原生密钥库、绝不把主密钥放进外部链接、每次发包强制通过 247 文件零泄露门禁与全量竞态测试。如果 Persona Lark 每天帮你省下了切号、排障和盯群的时间，欢迎到 GitHub 点一颗 Star 或提 Issue 一起打磨。
+            坚持四条工程底线：原地升级不丢配置、个人凭据只进系统原生密钥库、绝不把主密钥放进外部链接、每次发包强制通过 273 文件零泄露门禁与全量 36 包竞态测试。如果 Persona Lark 每天帮你省下了切号、排障和盯群的时间，欢迎到 GitHub 点一颗 Star 或提 Issue 一起打磨。
           </p>
           <div style="display:flex;gap:10px;flex-wrap:wrap">
             <a id="gh-repo-link" href="https://github.com/xiao1icheng/persona-lark" target="_blank" rel="noopener" class="btn btn-glow btn-sm">Star GitHub 仓库</a>
@@ -1514,13 +1514,13 @@ code {
 
 <footer class="footer">
   <div class="wrap footer-in">
-    <span>Persona Lark · 飞书协同 v2.6.0 · Pure Go Zero-Dependency · MIT License</span>
-    <span>macOS / Windows / Linux · Local-First · 247-File Zero-Leak Gate</span>
+    <span>Persona Lark · 飞书协同 v2.6.1 · Pure Go Zero-Dependency · MIT License</span>
+    <span>macOS / Windows / Linux · Local-First · 273-File Zero-Leak Gate</span>
   </div>
 </footer>
 
 <script>
-const VERSION = 'v2.6.0';
+const VERSION = 'v2.6.1';
 const REPO_FALLBACK = 'https://github.com/xiao1icheng/persona-lark';
 function resolveRepo() {
   const host = location.hostname || '';
@@ -1574,7 +1574,7 @@ const state = {
 };
 
 const TAB_TAGS = {
-  approvals: 'global-approvals · v2.6.0',
+  approvals: 'global-approvals · v2.6.1',
   pool: 'quota-reconcile · RoleBaseline',
   guard: 'main-brain-guard · PreToolUse',
   login: 'persona-login · passwordless',
@@ -1608,7 +1608,7 @@ function renderDeck() {
       <div class="demo-split">
         <div class="demo-panel">
           <div>
-            <div class="demo-kicker">v2.6.0 · GLOBAL PERSONA APPROVAL SYNC</div>
+            <div class="demo-kicker">v2.6.1 · GLOBAL PERSONA APPROVAL SYNC</div>
             <h3 class="demo-title">后台计划与审批全同步飞书，防误写防死循环</h3>
             <p class="demo-desc">点击切换三种线上高频场景，查看 Persona Lark 如何把全局后台审批安全可靠地同步到飞书：</p>
           </div>
@@ -1645,7 +1645,7 @@ function renderDeck() {
       <div class="demo-split">
         <div class="demo-panel">
           <div>
-            <div class="demo-kicker">v2.6.0 · NON-BLOCKING MAIN BRAIN GUARDRAIL</div>
+            <div class="demo-kicker">v2.6.1 · FAIL-CLOSED MAIN BRAIN GUARDRAIL</div>
             <h3 class="demo-title">主脑只做决策与派发，永远秒回不占线</h3>
             <p class="demo-desc">点击体验 <code>main-brain-guard.mjs</code> 如何在 AGY / Claude Code 主脑入口拦截重活占线并保持飞书高信噪比：</p>
           </div>
@@ -1800,7 +1800,7 @@ function renderDeck() {
       <div class="demo-split">
         <div class="demo-panel">
           <div>
-            <div class="demo-kicker">v2.6.0 · AUTO-EVICT &amp; AUTO-RESTORE</div>
+            <div class="demo-kicker">v2.6.1 · QUOTA COORDINATOR &amp; AUTO-RESTORE</div>
             <h3 class="demo-title">额度见底自动摘除，重置后按基线自动回切原首选</h3>
             <p class="demo-desc">点击模拟完整配额周期：<code>quota-reconcile</code> 遇 OpenAI 余额耗尽或 429 自动摘除 Persona 角色与用途绑定；额度重置后严格按不可变基线还原默认首选，不再人工盯切回。</p>
           </div>
@@ -1923,14 +1923,14 @@ function renderWS() {
         </div>
         <button type="button" class="chip-btn is-on" data-ws="role-plus">+1 扩容角色</button>
       </div>
-      <div class="ws-row"><div class="ws-row-l"><div class="ws-row-t">Persona 号池自动摘除与按基线自动回切（v2.6.0）</div><div class="ws-row-s">quota-reconcile 守护 RoleBaseline，重置后自动恢复首选与 purpose 用途绑定</div></div><span class="tag tag-em">baseline ok</span></div>
+      <div class="ws-row"><div class="ws-row-l"><div class="ws-row-t">Persona 号池自动摘除与按基线自动回切（v2.6.1）</div><div class="ws-row-s">QuotaCoordinator 串行守护 RoleBaseline，按模型族匹配并在重置后自动恢复首选</div></div><span class="tag tag-em">baseline ok</span></div>
       <div class="ws-row"><div class="ws-row-l"><div class="ws-row-t">Gemini / Codex / Claude / 智谱 GLM 账号池 · 全线在线</div><div class="ws-row-s">一键弹浏览器 OAuth 或加密存 Key（Keychain / Windows DPAPI）· 429 自动阶梯冷却</div></div><span class="tag tag-cyan">auto failover</span></div>`;
   } else {
     main.innerHTML = `
       <div class="demo-kicker" style="margin-bottom:10px">BRIDGE, GLOBAL APPROVALS &amp; MAIN-BRAIN GUARD</div>
       <div class="ws-row">
         <div class="ws-row-l">
-          <div class="ws-row-t">全局后台计划/交互审批同步飞书 + 主脑防占线护栏（v2.6.0）</div>
+          <div class="ws-row-t">全局后台计划/交互审批同步飞书 + 动态工作区主脑护栏（v2.6.1）</div>
           <div class="ws-row-s">外部已审自动 PatchCard · 桌面多题引流 · AGY/Claude PreToolUse 护栏生效中</div>
         </div>
         <span class="tag tag-em">已就绪</span>
@@ -1971,79 +1971,79 @@ document.getElementById('ws-main').addEventListener('click', e => {
 });
 renderWS();
 
-/* ---------- Platform Download Switcher (v2.6.0) ---------- */
+/* ---------- Platform Download Switcher (v2.6.1) ---------- */
 const PLATS = {
   macos: {
     title: `macOS Apple Silicon 安装镜像 (${VERSION})`,
-    sub: 'macOS 13+ Apple Silicon（8.7 MB 镜像）· 内置中文桌面管家、预编译 Persona 侧边栏扩展（v2.6.0）与主脑防占线护栏，含全局后台审批同步飞书、号池自动摘除/按基线回切默认模型与一键免密直登',
+    sub: 'macOS 13+ Apple Silicon · 内置中文桌面管家、预编译 API-First Persona 侧边栏扩展（v2.6.1）与动态工作区主脑护栏，含 16 项对抗加固、全局后台审批同步、号池按基线回切与免密直登',
     href: `${REL_DL}/PersonaLark-${VERSION}-macos-arm64.dmg`,
     btn: `下载 macOS arm64 .dmg (${VERSION})`,
     cmd: `shasum -a 256 PersonaLark-${VERSION}-macos-arm64.dmg`,
-    sha: 'SHA-256: efb7d536f8f77e82f930223e5b1802abfd9987597cc3579727a92e2f1e461c1c'
+    sha: 'SHA-256: 构建完成后自动回填（以 Release SHA256SUMS.txt 为准）'
   },
   'macos-amd64': {
     title: `macOS Intel 安装镜像 (${VERSION})`,
-    sub: 'macOS 13+ Intel x86_64（9.5 MB 镜像）· 内置中文桌面管家 + 预编译 Persona 侧边栏扩展（v2.6.0），含全局后台审批同步、号池配额自动摘除恢复与一键免密直登',
+    sub: 'macOS 13+ Intel x86_64 · 内置中文桌面管家 + 预编译 API-First Persona 侧边栏扩展（v2.6.1），含 16 项对抗加固、全局后台审批同步、号池配额自动摘除恢复与免密直登',
     href: `${REL_DL}/PersonaLark-${VERSION}-macos-amd64.dmg`,
     btn: `下载 macOS Intel .dmg (${VERSION})`,
     cmd: `shasum -a 256 PersonaLark-${VERSION}-macos-amd64.dmg`,
-    sha: 'SHA-256: eebb821c91a6480a46975458615e1679db9ceec88ed472456605174d8c704f62'
+    sha: 'SHA-256: 构建完成后自动回填（以 Release SHA256SUMS.txt 为准）'
   },
   'win-setup': {
     title: `Windows x64 标准安装程序 (${VERSION})`,
-    sub: 'Windows 10/11 x64（5.4 MB · 免管理员 UAC）· 装完自动弹出三页签中文向导：配 AI 模型与 DPAPI 密文 Key + 增删 6 套工作角色模板 + 绑飞书 Bot + 全局审批同步与免密拉起侧边栏',
+    sub: 'Windows 10/11 x64（免管理员 UAC）· 含 LockFileEx 跨进程原子锁与三页签中文向导：配 AI 模型与 DPAPI 密文 Key + 增删 6 套工作角色模板 + 绑飞书 Bot + 全局审批同步与免密拉起侧边栏',
     href: `${REL_DL}/PersonaLark-Setup-${VERSION}-windows-amd64.exe`,
     btn: `下载 Windows 安装器 .exe (${VERSION})`,
     cmd: `certutil -hashfile PersonaLark-Setup-${VERSION}-windows-amd64.exe SHA256`,
-    sha: 'SHA-256: f066d9225956eab348a8a6a9c2ace239babdf221cae995c59af2511cc5445556'
+    sha: 'SHA-256: 构建完成后自动回填（以 Release SHA256SUMS.txt 为准）'
   },
   'win-amd64': {
     title: `Windows x64 绿色压缩包 (${VERSION})`,
-    sub: 'Windows 10/11 x64（4.8 MB · 解压即用免 UAC）· 含零黑窗三页签 WinForms 控制面板、配额巡检自动回切、免密打开/复制 Persona 登录链接与开机静默服务，关窗不停服',
+    sub: 'Windows 10/11 x64（解压即用免 UAC）· 含零黑窗三页签 WinForms 控制面板、LockFileEx 原子锁、QuotaCoordinator 自动回切、免密登录链接与开机静默服务，关窗不停服',
     href: `${REL_DL}/PersonaLark-${VERSION}-windows-amd64.zip`,
     btn: `下载 Windows x64 .zip (${VERSION})`,
     cmd: `certutil -hashfile PersonaLark-${VERSION}-windows-amd64.zip SHA256`,
-    sha: 'SHA-256: d6b80fde8b9cde2495a49e0c590dc1ad1a996b3282bea12f6560dfe7ac36cde0'
+    sha: 'SHA-256: 构建完成后自动回填（以 Release SHA256SUMS.txt 为准）'
   },
   'win-arm64': {
     title: `Windows ARM64 绿色压缩包 (${VERSION})`,
-    sub: 'Windows 11 ARM64（4.3 MB · 适配 Snapdragon / Parallels ARM）· 含三页签模型与角色面板、DPAPI 密文存 Key、免密直登与独立轻量模式',
+    sub: 'Windows 11 ARM64（适配 Snapdragon / Parallels ARM）· 含三页签模型与角色面板、DPAPI 密文存 Key、LockFileEx 原子锁、免密直登与独立轻量模式',
     href: `${REL_DL}/PersonaLark-${VERSION}-windows-arm64.zip`,
     btn: `下载 Windows ARM64 .zip (${VERSION})`,
     cmd: `certutil -hashfile PersonaLark-${VERSION}-windows-arm64.zip SHA256`,
-    sha: 'SHA-256: bb112710738bf02ea0fef2f65fa17d1fd9206d7ad308b81aaec2801d2cfe7464'
+    sha: 'SHA-256: 构建完成后自动回填（以 Release SHA256SUMS.txt 为准）'
   },
   'linux-amd64': {
     title: `Linux x86_64 静态安装包 (${VERSION})`,
-    sub: 'Linux x86_64（8.3 MB）· 含静态主程序、预编译 Persona 侧边栏扩展（v2.6.0）、交互式 install.sh、systemd --user 后台服务、quota-reconcile 与 persona-login 免密命令',
+    sub: 'Linux x86_64 · 含静态主程序、预编译 API-First Persona 侧边栏扩展（v2.6.1）、交互式 install.sh、systemd --user 后台服务、quota-reconcile 与 persona-login 免密命令',
     href: `${REL_DL}/PersonaLark-${VERSION}-linux-amd64.tar.gz`,
     btn: `下载 Linux amd64 (${VERSION})`,
     cmd: `tar -xzf PersonaLark-${VERSION}-linux-amd64.tar.gz && cd PersonaLark-${VERSION}-linux-amd64 && ./install.sh`,
-    sha: 'SHA-256: 9b7e2967fe5d13a2f48fcf9b7816a8d2c0549578486581d55788580e329a2dec'
+    sha: 'SHA-256: 构建完成后自动回填（以 Release SHA256SUMS.txt 为准）'
   },
   'linux-arm64': {
     title: `Linux ARM64 静态安装包 (${VERSION})`,
-    sub: 'Linux ARM64（7.5 MB · 适配树莓派 / ARM 云主机 / OrbStack）· 含预编译 Persona 侧边栏扩展（v2.6.0）、交互式 install.sh、quota-reconcile 与 persona-login 免密直登',
+    sub: 'Linux ARM64（适配树莓派 / ARM 云主机 / OrbStack）· 含预编译 API-First Persona 侧边栏扩展（v2.6.1）、交互式 install.sh、quota-reconcile 与 persona-login 免密直登',
     href: `${REL_DL}/PersonaLark-${VERSION}-linux-arm64.tar.gz`,
     btn: `下载 Linux arm64 (${VERSION})`,
     cmd: `tar -xzf PersonaLark-${VERSION}-linux-arm64.tar.gz && cd PersonaLark-${VERSION}-linux-arm64 && ./install.sh`,
-    sha: 'SHA-256: 298c808c46a5227b0b2a14f4d76872ee370b9abb9e9e68ef9f896a9f5d3dc1c0'
+    sha: 'SHA-256: 构建完成后自动回填（以 Release SHA256SUMS.txt 为准）'
   },
   ext: {
     title: `Persona 官方侧边栏扩展「飞书协同」${VERSION}（extensions/lark-studio）`,
-    sub: '已随 macOS / Linux 安装包自动内置安装；也可独立升级：包含 6 套专项 Agent 工作角色模板（含 @office / @oncall）、动态端口探测、中途纠偏技能、任务队列看板与老板雷达',
+    sub: '已随 macOS / Linux 安装包自动内置安装；v2.6.1 升级为 Studio HTTP API 优先（离线自动降级只读磁盘），包含 6 套专项 Agent 角色模板、动态端口探测、中途纠偏技能、实时任务队列看板与老板雷达',
     href: `${REPO}/tree/main/extensions/lark-studio`,
     btn: '查看扩展源码',
     cmd: 'cd extensions/lark-studio && go build -o bin/lark-studio-darwin-arm64 . && ~/.persona/bin/personad extension upgrade lark-studio dir:$(pwd) --yes',
-    sha: '纯本地运行 · 随安装包自动内置 · Persona 升级零冲突'
+    sha: '纯本地运行 · API-First 解耦 · 随安装包自动内置'
   },
   source: {
     title: `从 main 分支直接编译最新版 (${VERSION})`,
-    sub: '纯 Go 标准库零外部依赖，10 秒编译完成；完整包含全局审批同步、号池自动摘除/回切默认模型、主脑防占线护栏、6 套专项角色模板、免密直登与全量 -race 测试',
+    sub: '纯 Go 标准库零外部依赖，10 秒编译完成；完整包含 16 项对抗加固、ChannelAdapter/Executor/Repository 三接口、全局审批同步、号池按基线回切、主脑护栏与全量 -race 测试',
     href: REPO,
     btn: '前往 GitHub main',
     cmd: `git clone ${REPO}.git && cd persona-lark && CGO_ENABLED=0 go build -trimpath -o persona-lark ./cmd/persona-lark && ./persona-lark init`,
-    sha: '需要 Go 1.22+ · 内置 247 文件 leak-check 与全量 -race 测试'
+    sha: '需要 Go 1.22+ · 内置 273 文件 leak-check 与全量 36 包 -race 测试'
   }
 };
 

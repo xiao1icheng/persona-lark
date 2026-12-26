@@ -1,9 +1,9 @@
 ; Author: xiaolicheng
 ; Persona Lark — Inno Setup 6 Windows Installer Script
-; Compile with: iscc /DAppVersion=v2.6.0 /DSourceDir=dist\stage-win-amd64 packaging\windows\PersonaLark.iss
+; Compile with: iscc /DAppVersion=v2.6.1 /DSourceDir=dist\stage-win-amd64 packaging\windows\PersonaLark.iss
 
 #ifndef AppVersion
-  #define AppVersion "v2.6.0"
+  #define AppVersion "v2.6.1"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\dist\stage-win-amd64"
