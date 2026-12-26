@@ -1975,59 +1975,59 @@ renderWS();
 const PLATS = {
   macos: {
     title: `macOS Apple Silicon 安装镜像 (${VERSION})`,
-    sub: 'macOS 13+ Apple Silicon · 内置中文桌面管家、预编译 Persona 侧边栏扩展（v2.6.0）与主脑防占线护栏，含全局后台审批同步飞书、号池自动摘除/按基线回切默认模型与一键免密直登',
+    sub: 'macOS 13+ Apple Silicon（8.7 MB 镜像）· 内置中文桌面管家、预编译 Persona 侧边栏扩展（v2.6.0）与主脑防占线护栏，含全局后台审批同步飞书、号池自动摘除/按基线回切默认模型与一键免密直登',
     href: `${REL_DL}/PersonaLark-${VERSION}-macos-arm64.dmg`,
     btn: `下载 macOS arm64 .dmg (${VERSION})`,
     cmd: `shasum -a 256 PersonaLark-${VERSION}-macos-arm64.dmg`,
-    sha: 'SHA-256: 构建完成后自动回填（以 Release SHA256SUMS.txt 为准）'
+    sha: 'SHA-256: efb7d536f8f77e82f930223e5b1802abfd9987597cc3579727a92e2f1e461c1c'
   },
   'macos-amd64': {
     title: `macOS Intel 安装镜像 (${VERSION})`,
-    sub: 'macOS 13+ Intel x86_64 · 内置中文桌面管家 + 预编译 Persona 侧边栏扩展（v2.6.0），含全局后台审批同步、号池配额自动摘除恢复与一键免密直登',
+    sub: 'macOS 13+ Intel x86_64（9.5 MB 镜像）· 内置中文桌面管家 + 预编译 Persona 侧边栏扩展（v2.6.0），含全局后台审批同步、号池配额自动摘除恢复与一键免密直登',
     href: `${REL_DL}/PersonaLark-${VERSION}-macos-amd64.dmg`,
     btn: `下载 macOS Intel .dmg (${VERSION})`,
     cmd: `shasum -a 256 PersonaLark-${VERSION}-macos-amd64.dmg`,
-    sha: 'SHA-256: 构建完成后自动回填（以 Release SHA256SUMS.txt 为准）'
+    sha: 'SHA-256: eebb821c91a6480a46975458615e1679db9ceec88ed472456605174d8c704f62'
   },
   'win-setup': {
     title: `Windows x64 标准安装程序 (${VERSION})`,
-    sub: 'Windows 10/11 x64（免管理员 UAC）· 装完自动弹出三页签中文向导：配 AI 模型与 DPAPI 密文 Key + 增删 6 套工作角色模板 + 绑飞书 Bot + 全局审批同步与免密拉起侧边栏',
+    sub: 'Windows 10/11 x64（5.4 MB · 免管理员 UAC）· 装完自动弹出三页签中文向导：配 AI 模型与 DPAPI 密文 Key + 增删 6 套工作角色模板 + 绑飞书 Bot + 全局审批同步与免密拉起侧边栏',
     href: `${REL_DL}/PersonaLark-Setup-${VERSION}-windows-amd64.exe`,
     btn: `下载 Windows 安装器 .exe (${VERSION})`,
     cmd: `certutil -hashfile PersonaLark-Setup-${VERSION}-windows-amd64.exe SHA256`,
-    sha: 'SHA-256: 构建完成后自动回填（以 Release SHA256SUMS.txt 为准）'
+    sha: 'SHA-256: f066d9225956eab348a8a6a9c2ace239babdf221cae995c59af2511cc5445556'
   },
   'win-amd64': {
     title: `Windows x64 绿色压缩包 (${VERSION})`,
-    sub: 'Windows 10/11 x64（解压即用免 UAC）· 含零黑窗三页签 WinForms 控制面板、配额巡检自动回切、免密打开/复制 Persona 登录链接与开机静默服务，关窗不停服',
+    sub: 'Windows 10/11 x64（4.8 MB · 解压即用免 UAC）· 含零黑窗三页签 WinForms 控制面板、配额巡检自动回切、免密打开/复制 Persona 登录链接与开机静默服务，关窗不停服',
     href: `${REL_DL}/PersonaLark-${VERSION}-windows-amd64.zip`,
     btn: `下载 Windows x64 .zip (${VERSION})`,
     cmd: `certutil -hashfile PersonaLark-${VERSION}-windows-amd64.zip SHA256`,
-    sha: 'SHA-256: 构建完成后自动回填（以 Release SHA256SUMS.txt 为准）'
+    sha: 'SHA-256: d6b80fde8b9cde2495a49e0c590dc1ad1a996b3282bea12f6560dfe7ac36cde0'
   },
   'win-arm64': {
     title: `Windows ARM64 绿色压缩包 (${VERSION})`,
-    sub: 'Windows 11 ARM64（适配 Snapdragon / Parallels ARM）· 含三页签模型与角色面板、DPAPI 密文存 Key、免密直登与独立轻量模式',
+    sub: 'Windows 11 ARM64（4.3 MB · 适配 Snapdragon / Parallels ARM）· 含三页签模型与角色面板、DPAPI 密文存 Key、免密直登与独立轻量模式',
     href: `${REL_DL}/PersonaLark-${VERSION}-windows-arm64.zip`,
     btn: `下载 Windows ARM64 .zip (${VERSION})`,
     cmd: `certutil -hashfile PersonaLark-${VERSION}-windows-arm64.zip SHA256`,
-    sha: 'SHA-256: 构建完成后自动回填（以 Release SHA256SUMS.txt 为准）'
+    sha: 'SHA-256: bb112710738bf02ea0fef2f65fa17d1fd9206d7ad308b81aaec2801d2cfe7464'
   },
   'linux-amd64': {
     title: `Linux x86_64 静态安装包 (${VERSION})`,
-    sub: 'Linux x86_64 · 含静态主程序、预编译 Persona 侧边栏扩展（v2.6.0）、交互式 install.sh、systemd --user 后台服务、quota-reconcile 与 persona-login 免密命令',
+    sub: 'Linux x86_64（8.3 MB）· 含静态主程序、预编译 Persona 侧边栏扩展（v2.6.0）、交互式 install.sh、systemd --user 后台服务、quota-reconcile 与 persona-login 免密命令',
     href: `${REL_DL}/PersonaLark-${VERSION}-linux-amd64.tar.gz`,
     btn: `下载 Linux amd64 (${VERSION})`,
     cmd: `tar -xzf PersonaLark-${VERSION}-linux-amd64.tar.gz && cd PersonaLark-${VERSION}-linux-amd64 && ./install.sh`,
-    sha: 'SHA-256: 构建完成后自动回填（以 Release SHA256SUMS.txt 为准）'
+    sha: 'SHA-256: 9b7e2967fe5d13a2f48fcf9b7816a8d2c0549578486581d55788580e329a2dec'
   },
   'linux-arm64': {
     title: `Linux ARM64 静态安装包 (${VERSION})`,
-    sub: 'Linux ARM64（适配树莓派 / ARM 云主机 / OrbStack）· 含预编译 Persona 侧边栏扩展（v2.6.0）、交互式 install.sh、quota-reconcile 与 persona-login 免密直登',
+    sub: 'Linux ARM64（7.5 MB · 适配树莓派 / ARM 云主机 / OrbStack）· 含预编译 Persona 侧边栏扩展（v2.6.0）、交互式 install.sh、quota-reconcile 与 persona-login 免密直登',
     href: `${REL_DL}/PersonaLark-${VERSION}-linux-arm64.tar.gz`,
     btn: `下载 Linux arm64 (${VERSION})`,
     cmd: `tar -xzf PersonaLark-${VERSION}-linux-arm64.tar.gz && cd PersonaLark-${VERSION}-linux-arm64 && ./install.sh`,
-    sha: 'SHA-256: 构建完成后自动回填（以 Release SHA256SUMS.txt 为准）'
+    sha: 'SHA-256: 298c808c46a5227b0b2a14f4d76872ee370b9abb9e9e68ef9f896a9f5d3dc1c0'
   },
   ext: {
     title: `Persona 官方侧边栏扩展「飞书协同」${VERSION}（extensions/lark-studio）`,
