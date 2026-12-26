@@ -1,13 +1,12 @@
-//go:build !windows
-
 // Author: xiaolicheng
 package inbox
 
 import (
 	"os"
-	"syscall"
+
+	"github.com/xiao1icheng/persona-lark/internal/fsatomic"
 )
 
 func tryLockExclusive(f *os.File) error {
-	return syscall.Flock(int(f.Fd()), syscall.LOCK_NB|syscall.LOCK_EX)
+	return fsatomic.TryLockExclusiveFile(f)
 }

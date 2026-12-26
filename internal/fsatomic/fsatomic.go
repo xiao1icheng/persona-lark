@@ -38,9 +38,13 @@ type FileLock struct {
 }
 
 // Lock acquires an in-process and cross-process lock on lockPath.
+// Refuses symlink lock files to prevent local symlink-following attacks.
 func Lock(lockPath string, exclusive bool) (*FileLock, error) {
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return nil, err
+	}
+	if fi, err := os.Lstat(lockPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing symlink lock file: %s", filepath.Base(lockPath))
 	}
 	m := getPathMutex(lockPath)
 	if exclusive {

@@ -14,3 +14,8 @@ func osUnlockFile(f *os.File) {
 		_ = f.Close()
 	}
 }
+
+// TryLockExclusiveFile is a no-op fallback on unsupported platforms.
+func TryLockExclusiveFile(_ *os.File) error {
+	return nil
+}

@@ -15,7 +15,10 @@ var (
 	procFSAtomicUnlck = kernel32FSAtomic.NewProc("UnlockFileEx")
 )
 
-const winFSAtomicLockExclusive = 0x00000002
+const (
+	winFSAtomicLockFailImmediately = 0x00000001
+	winFSAtomicLockExclusive       = 0x00000002
+)
 
 func osLockFile(lockPath string, exclusive bool) (*os.File, error) {
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
@@ -42,4 +45,19 @@ func osUnlockFile(f *os.File) {
 	var ol syscall.Overlapped
 	_, _, _ = procFSAtomicUnlck.Call(f.Fd(), 0, 1, 0, uintptr(unsafe.Pointer(&ol)))
 	_ = f.Close()
+}
+
+// TryLockExclusiveFile attempts a non-blocking exclusive OS file lock on an already-open file.
+func TryLockExclusiveFile(f *os.File) error {
+	var ol syscall.Overlapped
+	r1, _, callErr := procFSAtomicLock.Call(
+		f.Fd(),
+		uintptr(winFSAtomicLockExclusive|winFSAtomicLockFailImmediately),
+		0, 1, 0,
+		uintptr(unsafe.Pointer(&ol)),
+	)
+	if r1 == 0 {
+		return callErr
+	}
+	return nil
 }

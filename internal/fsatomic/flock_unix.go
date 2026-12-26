@@ -31,3 +31,8 @@ func osUnlockFile(f *os.File) {
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	_ = f.Close()
 }
+
+// TryLockExclusiveFile attempts a non-blocking exclusive OS file lock on an already-open file.
+func TryLockExclusiveFile(f *os.File) error {
+	return syscall.Flock(int(f.Fd()), syscall.LOCK_NB|syscall.LOCK_EX)
+}

@@ -436,122 +436,146 @@ func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedT
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	for id, d := range m.data.Drafts {
-		if key == "" || d.Key != key || card != "" && d.Card != card || d.Status != "pending" {
+	var targetID string
+	var d Draft
+	for id, item := range m.data.Drafts {
+		if key == "" || item.Key != key || (card != "" && item.Card != card) || item.Status != "pending" {
 			continue
 		}
-		origDraft := d
-		switch choice {
-		case "skip":
-			d.Status = "已忽略"
-		case "mute_sender":
-			if d.SenderID != "" {
-				if m.data.MutedSenders == nil {
-					m.data.MutedSenders = map[string]string{}
-				}
-				m.data.MutedSenders[d.SenderID] = strings.TrimPrefix(d.Name, "[群聊@我] ")
-			} else if d.Chat != "" {
-				if m.data.MutedChats == nil {
-					m.data.MutedChats = map[string]string{}
-				}
-				m.data.MutedChats[d.Chat] = strings.TrimPrefix(d.Name, "[群聊@我] ")
+		targetID = id
+		d = item
+		break
+	}
+	if targetID == "" {
+		m.mu.Unlock()
+		return "", errors.New("草稿已处理或失效")
+	}
+	origDraft := d
+	ownerID := m.data.Owner
+
+	switch choice {
+	case "skip":
+		d.Status = "已忽略"
+	case "mute_sender":
+		if d.SenderID != "" {
+			if m.data.MutedSenders == nil {
+				m.data.MutedSenders = map[string]string{}
 			}
-			d.Status = "已忽略并静音此联系人"
-		case "mute_chat":
-			if d.Chat != "" {
-				if m.data.MutedChats == nil {
-					m.data.MutedChats = map[string]string{}
-				}
-				label := strings.TrimSpace(d.ChatName)
-				if label == "" {
-					label = strings.TrimPrefix(d.Name, "[群聊@我] ")
-				}
-				m.data.MutedChats[d.Chat] = label
+			m.data.MutedSenders[d.SenderID] = strings.TrimPrefix(d.Name, "[群聊@我] ")
+		} else if d.Chat != "" {
+			if m.data.MutedChats == nil {
+				m.data.MutedChats = map[string]string{}
 			}
-			d.Status = "已忽略并静音此群"
-		case "mute_vip_chat":
-			if d.Chat != "" {
-				if m.data.VipWatchMutedChats == nil {
-					m.data.VipWatchMutedChats = map[string]string{}
-				}
-				label := strings.TrimSpace(d.ChatName)
-				if label == "" {
-					label = d.Name
-				}
-				m.data.VipWatchMutedChats[d.Chat] = label
+			m.data.MutedChats[d.Chat] = strings.TrimPrefix(d.Name, "[群聊@我] ")
+		}
+		d.Status = "已忽略并静音此联系人"
+	case "mute_chat":
+		if d.Chat != "" {
+			if m.data.MutedChats == nil {
+				m.data.MutedChats = map[string]string{}
 			}
-			d.Status = "已忽略并屏蔽此群老板雷达"
-		case "snooze_30m":
-			until := time.Now().Add(snoozeDuration)
-			d.Status = "snoozed"
-			d.SnoozeUntil = until
-			m.data.Drafts[id] = d
-			if err := m.save(); err != nil {
-				return "", err
+			label := strings.TrimSpace(d.ChatName)
+			if label == "" {
+				label = strings.TrimPrefix(d.Name, "[群聊@我] ")
 			}
-			label := fmt.Sprintf("已延后提醒（预计 %s 重推）", until.Format("15:04"))
-			if d.Card != "" {
-				_ = m.alertClient(d.AlertProfile).PatchCard(ctx, d.Card, m.renderDraftCard(d, label))
+			m.data.MutedChats[d.Chat] = label
+		}
+		d.Status = "已忽略并静音此群"
+	case "mute_vip_chat":
+		if d.Chat != "" {
+			if m.data.VipWatchMutedChats == nil {
+				m.data.VipWatchMutedChats = map[string]string{}
 			}
-			return label, nil
-		case "send":
+			label := strings.TrimSpace(d.ChatName)
+			if label == "" {
+				label = d.Name
+			}
+			m.data.VipWatchMutedChats[d.Chat] = label
+		}
+		d.Status = "已忽略并屏蔽此群老板雷达"
+	case "snooze_30m":
+		until := time.Now().Add(snoozeDuration)
+		d.Status = "snoozed"
+		d.SnoozeUntil = until
+		m.data.Drafts[targetID] = d
+		saveErr := m.save()
+		m.mu.Unlock()
+		if saveErr != nil {
+			return "", saveErr
+		}
+		label := fmt.Sprintf("已延后提醒（预计 %s 重推）", until.Format("15:04"))
+		if d.Card != "" {
+			_ = m.alertClient(d.AlertProfile).PatchCard(ctx, d.Card, m.renderDraftCard(d, label))
+		}
+		return label, nil
+	case "send", "send_edited":
+		finalText := strings.TrimSpace(editedText)
+		if choice == "send" {
 			if d.Evidence == "" {
+				m.mu.Unlock()
 				return "", errors.New("旧版草稿失效，未发送")
 			}
 			if strings.TrimSpace(d.Reply) == "" {
+				m.mu.Unlock()
 				return "", errors.New("暂无待发草稿，请在输入框填写内容后点「修改并发送」")
 			}
-			if err := m.check(ctx); err != nil {
-				return "", err
-			}
-			recent, err := m.cli.RecentFor(ctx, d.Chat, d.ChatType)
-			if err != nil {
-				return "", err
-			}
-			if time.Since(d.Created) > 24*time.Hour || !draftStillFresh(d, recent, m.data.Owner) {
-				d.Status = "消息已变化或过期，未发送"
-			} else {
-				if err = m.sendLocked(ctx, &d, "已发送"); err != nil {
-					return "", err
-				}
-			}
-		case "send_edited":
-			finalText := strings.TrimSpace(editedText)
+		} else {
 			if finalText == "" {
+				m.mu.Unlock()
 				return "", errors.New("修改后的回复内容不能为空")
 			}
 			if len([]rune(finalText)) > 2000 {
+				m.mu.Unlock()
 				return "", errors.New("回复内容过长（最多 2000 字）")
 			}
 			if d.Evidence == "" {
+				m.mu.Unlock()
 				return "", errors.New("旧版草稿失效，未发送")
 			}
-			if err := m.check(ctx); err != nil {
-				return "", err
-			}
-			recent, err := m.cli.RecentFor(ctx, d.Chat, d.ChatType)
-			if err != nil {
-				return "", err
-			}
-			if time.Since(d.Created) > 24*time.Hour || !draftStillFresh(d, recent, m.data.Owner) {
-				d.Status = "消息已变化或过期，未发送"
-			} else {
-				d.Reply = finalText
-				if err = m.sendLocked(ctx, &d, "已修改并发送"); err != nil {
-					return "", err
-				}
-			}
-		default:
-			return "", errors.New("无效操作")
 		}
-		m.data.Drafts[id] = d
-		if err := m.save(); err != nil {
+		// Claim draft atomically as "sending" before releasing m.mu for network checks & delivery.
+		d.Status = "sending"
+		m.data.Drafts[targetID] = d
+		m.mu.Unlock()
+
+		restorePending := func() {
+			m.mu.Lock()
+			if cur, ok := m.data.Drafts[targetID]; ok && cur.Status == "sending" {
+				cur.Status = "pending"
+				m.data.Drafts[targetID] = cur
+			}
+			m.mu.Unlock()
+		}
+
+		if err := m.check(ctx); err != nil {
+			restorePending()
 			return "", err
 		}
+		recent, err := m.cli.RecentFor(ctx, d.Chat, d.ChatType)
+		if err != nil {
+			restorePending()
+			return "", err
+		}
+		if time.Since(d.Created) > 24*time.Hour || !draftStillFresh(d, recent, ownerID) {
+			d.Status = "消息已变化或过期，未发送"
+			m.mu.Lock()
+			m.data.Drafts[targetID] = d
+			saveErr := m.save()
+			m.mu.Unlock()
+			if saveErr != nil {
+				return "", saveErr
+			}
+		} else {
+			successStatus := "已发送"
+			if choice == "send_edited" {
+				d.Reply = finalText
+				successStatus = "已修改并发送"
+			}
+			if err := m.sendDraftOffLock(ctx, &d, successStatus); err != nil {
+				return "", err
+			}
+		}
 		switch {
-		case choice == "skip":
-			m.style.RecordSkipped(d.Source)
 		case choice == "send" && d.Status == "已发送":
 			m.style.RecordSent(d)
 		case choice == "send_edited" && d.Status == "已修改并发送":
@@ -567,8 +591,26 @@ func (m *Monitor) DecideWithText(ctx context.Context, key, choice, card, editedT
 			}
 		}
 		return d.Status, nil
+	default:
+		m.mu.Unlock()
+		return "", errors.New("无效操作")
 	}
-	return "", errors.New("草稿已处理或失效")
+
+	m.data.Drafts[targetID] = d
+	saveErr := m.save()
+	m.mu.Unlock()
+	if saveErr != nil {
+		return "", saveErr
+	}
+	if choice == "skip" {
+		m.style.RecordSkipped(d.Source)
+	}
+	if d.Card != "" {
+		if err := m.alertClient(d.AlertProfile).PatchCard(ctx, d.Card, m.renderDraftCard(d, d.Status)); err != nil {
+			log.Print("私聊卡片状态更新失败")
+		}
+	}
+	return d.Status, nil
 }
 
 func draftStillFresh(d Draft, recent []lark.PrivateMessage, owner string) bool {
@@ -669,15 +711,19 @@ func (m *Monitor) handleRedraft(ctx context.Context, key, choice, card string) (
 	history, fresh := sliceFreshHistory(d, recent, m.data.Owner)
 	if !fresh {
 		m.mu.Lock()
+		var stale Draft
+		var hasStale bool
 		if cur, ok := m.data.Drafts[targetID]; ok {
 			cur.Status = "消息已变化或过期，未重拟"
 			m.data.Drafts[targetID] = cur
 			_ = m.save()
-			if cur.Card != "" {
-				_ = m.alertClient(cur.AlertProfile).PatchCard(ctx, cur.Card, m.renderDraftCard(cur, cur.Status))
-			}
+			stale = cur
+			hasStale = true
 		}
 		m.mu.Unlock()
+		if hasStale && stale.Card != "" {
+			_ = m.alertClient(stale.AlertProfile).PatchCard(ctx, stale.Card, m.renderDraftCard(stale, stale.Status))
+		}
 		return "消息已变化或过期，未重拟", nil
 	}
 
@@ -783,32 +829,34 @@ func (m *Monitor) runInvestigate(ctx context.Context, targetID string) {
 	}
 	if ownMsg, replied := ownerRepliedSince(d, recent, m.data.Owner); replied {
 		m.mu.Lock()
-		if cur, exists := m.data.Drafts[targetID]; exists {
+		cur, exists := m.data.Drafts[targetID]
+		if exists {
 			cur.Status = "你已回复，未代发"
 			m.data.Drafts[targetID] = cur
 			_ = m.save()
+		}
+		m.mu.Unlock()
+		if exists {
 			if cur.Card != "" {
 				_ = m.alertClient(cur.AlertProfile).PatchCard(runCtx, cur.Card, m.renderDraftCard(cur, cur.Status))
 			}
-			m.mu.Unlock()
 			m.style.RecordOwnerReply(cur, ownMsg)
-			return
 		}
-		m.mu.Unlock()
 		return
 	}
 	history, fresh := sliceFreshHistory(d, recent, m.data.Owner)
 	if !fresh {
 		m.mu.Lock()
-		if cur, exists := m.data.Drafts[targetID]; exists {
+		cur, exists := m.data.Drafts[targetID]
+		if exists {
 			cur.Status = "消息已变化或过期，未发送"
 			m.data.Drafts[targetID] = cur
 			_ = m.save()
-			if cur.Card != "" {
-				_ = m.alertClient(cur.AlertProfile).PatchCard(runCtx, cur.Card, m.renderDraftCard(cur, cur.Status))
-			}
 		}
 		m.mu.Unlock()
+		if exists && cur.Card != "" {
+			_ = m.alertClient(cur.AlertProfile).PatchCard(runCtx, cur.Card, m.renderDraftCard(cur, cur.Status))
+		}
 		return
 	}
 
