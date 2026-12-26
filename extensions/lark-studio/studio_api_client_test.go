@@ -29,7 +29,8 @@ func TestLoadData_PrefersStudioAPIWithoutDiskFiles(t *testing.T) {
 		case "/api/overview":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok":             true,
-				"outbox_pending": 3,
+				"outbox_pending": 2,
+				"outbox_metrics": map[string]any{"dead": 1},
 				"tasks": []map[string]any{
 					{"task_id": "tsk_api_1", "title": "API Task", "status": "running"},
 				},
@@ -38,15 +39,16 @@ func TestLoadData_PrefersStudioAPIWithoutDiskFiles(t *testing.T) {
 				},
 			})
 		case "/api/inbox":
+			// Matches real inbox.Snapshot wire JSON: no "ok" field, PascalCase Draft fields.
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok":                true,
 				"paused":            false,
 				"group_at_me":       true,
 				"vip_watch_enabled": true,
 				"vip_watch_senders": map[string]string{"ou_boss": "Boss"},
 				"drafts": []map[string]any{
-					{"status": "pending", "is_vip_radar": true},
-					{"status": "pending", "is_vip_radar": false},
+					{"Status": "pending", "IsVipRadar": true},
+					{"Status": "pending", "IsVipRadar": false},
+					{"Status": "sent", "IsVipRadar": true},
 				},
 			})
 		default:
@@ -83,5 +85,32 @@ func TestLoadData_FallsBackToDiskWhenStudioOffline(t *testing.T) {
 	cfg, _, _, configured := a.loadData()
 	if !configured || cfg.OwnerOpenID != "ou_disk_owner" || cfg.Models.Mode != "agy" {
 		t.Fatalf("offline disk fallback failed: configured=%v cfg=%+v", configured, cfg)
+	}
+}
+
+func TestLoadData_InboxDisabledHandled(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Studio-Token") != "tok_dis" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/config":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":     true,
+				"config": map[string]any{"owner_open_id": "ou_dis"},
+			})
+		case "/api/overview":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/api/inbox":
+			_ = json.NewEncoder(w).Encode(map[string]any{"disabled": true, "vip_watch_enabled": true})
+		}
+	}))
+	defer srv.Close()
+
+	a := &app{studioHome: t.TempDir(), studioURL: srv.URL, studioToken: "tok_dis"}
+	_, _, met, configured := a.loadData()
+	if !configured || met.VipWatchEnabled || met.PendingDrafts != 0 {
+		t.Fatalf("disabled inbox should be ignored: configured=%v met=%+v", configured, met)
 	}
 }

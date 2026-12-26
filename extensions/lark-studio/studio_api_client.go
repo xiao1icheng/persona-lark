@@ -53,7 +53,10 @@ func (a *app) loadDataFromStudioAPI(ctx context.Context) (studioConfig, studioSt
 	var ovResp struct {
 		OK            bool `json:"ok"`
 		OutboxPending int  `json:"outbox_pending"`
-		Tasks         []struct {
+		OutboxMetrics struct {
+			Dead int `json:"dead"`
+		} `json:"outbox_metrics"`
+		Tasks []struct {
 			TaskID string `json:"task_id"`
 			Title  string `json:"title"`
 			Status string `json:"status"`
@@ -71,7 +74,7 @@ func (a *app) loadDataFromStudioAPI(ctx context.Context) (studioConfig, studioSt
 		} `json:"outbox"`
 	}
 	if err := a.callStudioAPI(apiCtx, "GET", "/api/overview", nil, &ovResp); err == nil && ovResp.OK {
-		met.OutboxPending = ovResp.OutboxPending
+		met.OutboxPending = ovResp.OutboxPending + ovResp.OutboxMetrics.Dead
 		for _, t := range ovResp.Tasks {
 			if t.TaskID != "" {
 				st.Tasks[t.TaskID] = t
@@ -89,18 +92,20 @@ func (a *app) loadDataFromStudioAPI(ctx context.Context) (studioConfig, studioSt
 		}
 	}
 
+	// GET /api/inbox returns inbox.Snapshot directly (no "ok" envelope; {"disabled":true} when disabled),
+	// and inbox.Draft serializes Status/IsVipRadar in PascalCase.
 	var inbResp struct {
-		OK              bool              `json:"ok"`
+		Disabled        bool              `json:"disabled"`
 		Paused          bool              `json:"paused"`
 		GroupAtMe       bool              `json:"group_at_me"`
 		VipWatchEnabled bool              `json:"vip_watch_enabled"`
 		VipWatchSenders map[string]string `json:"vip_watch_senders"`
 		Drafts          []struct {
-			Status     string `json:"status"`
-			IsVipRadar bool   `json:"is_vip_radar"`
+			Status     string `json:"Status"`
+			IsVipRadar bool   `json:"IsVipRadar"`
 		} `json:"drafts"`
 	}
-	if err := a.callStudioAPI(apiCtx, "GET", "/api/inbox", nil, &inbResp); err == nil && inbResp.OK {
+	if err := a.callStudioAPI(apiCtx, "GET", "/api/inbox", nil, &inbResp); err == nil && !inbResp.Disabled {
 		met.InboxPaused = inbResp.Paused
 		met.GroupAtMe = inbResp.GroupAtMe
 		met.VipWatchEnabled = inbResp.VipWatchEnabled
