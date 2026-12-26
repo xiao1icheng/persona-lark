@@ -139,7 +139,7 @@ func (s *Server) handlePersonaHandoffCreate(w http.ResponseWriter, r *http.Reque
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req)
 
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	disc := persona.ProbeHub(r.Context(), cfg.PersonaHome, cfg.PersonaURL)
 	if !disc.Online {
@@ -222,7 +222,7 @@ func (s *Server) handleOpenPersona(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	disc := persona.ProbeHub(r.Context(), cfg.PersonaHome, cfg.PersonaURL)
 	fallbackHub := strings.TrimRight(disc.URL, "/")

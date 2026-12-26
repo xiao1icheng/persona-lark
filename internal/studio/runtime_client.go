@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/xiao1icheng/persona-lark/internal/cards"
+	"github.com/xiao1icheng/persona-lark/internal/fsatomic"
 )
 
 const runtimeInfoFile = "studio-runtime.json"
@@ -43,11 +44,7 @@ func WriteRuntimeInfo(studioHome, rawURL, token string) error {
 		return err
 	}
 	target := filepath.Join(studioHome, runtimeInfoFile)
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, target)
+	return fsatomic.WriteFileAtomic(target, b, 0o600)
 }
 
 // RemoveRuntimeInfo cleans up the runtime discovery file on shutdown if it belongs to this PID.

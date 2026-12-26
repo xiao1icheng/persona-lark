@@ -3,10 +3,12 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -119,29 +121,86 @@ func (s *Store) listJournalFilesLocked() []string {
 	return files
 }
 
-func readLastJournalTail(path string) (int64, string, bool) {
+// readLastJournalTail locates the last valid JSON record in path by reading from the tail
+// (avoiding O(N) full-file scans on append). If the file ends with a crash-truncated partial line,
+// it reports truncateOffset so the caller can cleanly chop the corrupt tail before appending.
+func readLastJournalTail(path string) (seq int64, hash string, ok bool, truncateOffset int64, needNewline bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, "", false
+		return 0, "", false, -1, false
 	}
 	defer f.Close()
-	var lastLine string
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 16*1024), 1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line != "" {
-			lastLine = line
+
+	fi, err := f.Stat()
+	if err != nil || fi.Size() == 0 {
+		return 0, "", false, -1, false
+	}
+	size := fi.Size()
+
+	// Read tail chunks progressively (64KB -> 512KB -> full file) to stay O(1) in the normal case.
+	window := int64(64 * 1024)
+	if window > size {
+		window = size
+	}
+	for {
+		start := size - window
+		buf := make([]byte, size-start)
+		n, rErr := f.ReadAt(buf, start)
+		if rErr != nil && rErr != io.EOF {
+			return 0, "", false, -1, false
+		}
+		buf = buf[:n]
+
+		// Walk lines backwards to find the last valid JSON record and check whether trailing bytes are corrupt.
+		end := len(buf)
+		for end > 0 && (buf[end-1] == '\n' || buf[end-1] == '\r') {
+			end--
+		}
+		trailingNewline := len(buf) > 0 && buf[len(buf)-1] == '\n'
+		pos := end
+		firstNonEmpty := true
+		for pos > 0 {
+			nl := bytes.LastIndexByte(buf[:pos], '\n')
+			lineStart := nl + 1
+			if nl < 0 && start > 0 {
+				// Reached start of partial window without finding a newline boundary; expand window.
+				break
+			}
+			line := bytes.TrimSpace(buf[lineStart:pos])
+			if len(line) > 0 {
+				var rec JournalRecord
+				if json.Unmarshal(line, &rec) == nil && rec.Seq > 0 && rec.Hash != "" {
+					if !firstNonEmpty {
+						// There was a crash-truncated/corrupt partial line after this valid record.
+						// Truncate cleanly right after this valid record's newline.
+						truncAt := start + int64(pos)
+						if pos < len(buf) && buf[pos] == '\n' {
+							truncAt++
+							return rec.Seq, rec.Hash, true, truncAt, false
+						}
+						return rec.Seq, rec.Hash, true, truncAt, true
+					}
+					return rec.Seq, rec.Hash, true, -1, !trailingNewline
+				}
+				firstNonEmpty = false
+			}
+			if nl < 0 {
+				break
+			}
+			pos = nl
+		}
+		if start == 0 {
+			// Entire file had no valid JSON line (e.g., single truncated line at offset 0).
+			if !firstNonEmpty {
+				return 0, "", false, 0, false
+			}
+			return 0, "", false, -1, false
+		}
+		window *= 8
+		if window > size {
+			window = size
 		}
 	}
-	if lastLine == "" {
-		return 0, "", false
-	}
-	var rec JournalRecord
-	if json.Unmarshal([]byte(lastLine), &rec) != nil {
-		return 0, "", false
-	}
-	return rec.Seq, rec.Hash, true
 }
 
 // appendJournalLocked writes a hash-chained immutable record to journal/delivery-YYYY-MM.jsonl.
@@ -162,13 +221,25 @@ func (s *Store) appendJournalLocked(rec JournalRecord) {
 	var prevSeq int64
 	prevHash := "genesis"
 	files := s.listJournalFilesLocked()
+	var tailPath string
+	var tailTruncAt int64 = -1
+	var tailNeedNL bool
 	for i := len(files) - 1; i >= 0; i-- {
-		if seq, h, ok := readLastJournalTail(files[i]); ok {
+		seq, h, ok, truncAt, needNL := readLastJournalTail(files[i])
+		if truncAt >= 0 {
+			// Repair crash-truncated trailing bytes on the latest file so the chain never resets to genesis.
+			_ = os.Truncate(files[i], truncAt)
+			tailTruncAt = truncAt
+		}
+		if ok {
 			prevSeq = seq
 			prevHash = h
+			tailPath = files[i]
+			tailNeedNL = needNL
 			break
 		}
 	}
+	_ = tailTruncAt
 
 	if rec.Time.IsZero() {
 		rec.Time = time.Now().UTC()
@@ -185,6 +256,9 @@ func (s *Store) appendJournalLocked(rec JournalRecord) {
 	}
 	line = append(line, '\n')
 	monthFile := filepath.Join(dir, fmt.Sprintf("delivery-%s.jsonl", rec.Time.Format("2006-01")))
+	if tailNeedNL && monthFile == tailPath {
+		line = append([]byte{'\n'}, line...)
+	}
 	f, err := os.OpenFile(monthFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return
@@ -294,48 +368,59 @@ func (s *Store) VerifyJournalChain() (JournalVerifyReport, error) {
 		if err != nil {
 			return rep, err
 		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 16*1024), 1024*1024)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" {
-				continue
-			}
-			var rec JournalRecord
-			if err := json.Unmarshal([]byte(line), &rec); err != nil {
+		// Use bufio.Reader.ReadBytes('\n') instead of bufio.Scanner so lines > 1MB
+		// never silently stop verification and falsely report Intact=true.
+		reader := bufio.NewReaderSize(f, 64*1024)
+		for {
+			rawLine, readErr := reader.ReadBytes('\n')
+			if readErr != nil && readErr != io.EOF {
 				_ = f.Close()
 				rep.Intact = false
 				rep.FirstBrokenSeq = expectedSeq
-				rep.BrokenReason = "corrupted_json_line"
-				return rep, nil
+				rep.BrokenReason = "read_error: " + readErr.Error()
+				return rep, readErr
 			}
-			rep.RecordsChecked++
-			if rec.Seq != expectedSeq {
-				_ = f.Close()
-				rep.Intact = false
-				rep.FirstBrokenSeq = rec.Seq
-				rep.BrokenReason = fmt.Sprintf("seq_gap: expected %d got %d", expectedSeq, rec.Seq)
-				return rep, nil
+			line := strings.TrimSpace(string(rawLine))
+			if line != "" {
+				var rec JournalRecord
+				if err := json.Unmarshal([]byte(line), &rec); err != nil {
+					_ = f.Close()
+					rep.Intact = false
+					rep.FirstBrokenSeq = expectedSeq
+					rep.BrokenReason = "corrupted_json_line"
+					return rep, nil
+				}
+				rep.RecordsChecked++
+				if rec.Seq != expectedSeq {
+					_ = f.Close()
+					rep.Intact = false
+					rep.FirstBrokenSeq = rec.Seq
+					rep.BrokenReason = fmt.Sprintf("seq_gap: expected %d got %d", expectedSeq, rec.Seq)
+					return rep, nil
+				}
+				if rec.PrevHash != expectedPrev {
+					_ = f.Close()
+					rep.Intact = false
+					rep.FirstBrokenSeq = rec.Seq
+					rep.BrokenReason = "prev_hash_mismatch"
+					return rep, nil
+				}
+				wantHash := computeJournalHash(rec)
+				if rec.Hash != wantHash {
+					_ = f.Close()
+					rep.Intact = false
+					rep.FirstBrokenSeq = rec.Seq
+					rep.BrokenReason = "content_hash_tampered"
+					return rep, nil
+				}
+				expectedSeq++
+				expectedPrev = rec.Hash
+				rep.LastSeq = rec.Seq
+				rep.LastHash = rec.Hash
 			}
-			if rec.PrevHash != expectedPrev {
-				_ = f.Close()
-				rep.Intact = false
-				rep.FirstBrokenSeq = rec.Seq
-				rep.BrokenReason = "prev_hash_mismatch"
-				return rep, nil
+			if readErr == io.EOF {
+				break
 			}
-			wantHash := computeJournalHash(rec)
-			if rec.Hash != wantHash {
-				_ = f.Close()
-				rep.Intact = false
-				rep.FirstBrokenSeq = rec.Seq
-				rep.BrokenReason = "content_hash_tampered"
-				return rep, nil
-			}
-			expectedSeq++
-			expectedPrev = rec.Hash
-			rep.LastSeq = rec.Seq
-			rep.LastHash = rec.Hash
 		}
 		_ = f.Close()
 	}

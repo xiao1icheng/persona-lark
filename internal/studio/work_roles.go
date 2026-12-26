@@ -95,7 +95,7 @@ func (s *Server) mergeWorkRolesWithPersona(ctx context.Context, cfg *config.Conf
 
 func (s *Server) buildWorkRolesResponse(ctx context.Context) map[string]any {
 	s.mu.Lock()
-	cfgCopy := *s.cfg
+	cfgCopy := *s.cfg.Clone()
 	s.mu.Unlock()
 
 	items, personaOnline, _ := s.mergeWorkRolesWithPersona(ctx, &cfgCopy)
@@ -157,7 +157,7 @@ func (s *Server) handleWorkRolesAction(w http.ResponseWriter, r *http.Request) {
 	)
 
 	s.mu.Lock()
-	nextCfg := *s.cfg
+	nextCfg := *s.cfg.Clone()
 	nextCfg.WorkRoles = nextCfg.EffectiveWorkRoles()
 
 	switch action {
@@ -295,7 +295,7 @@ func (s *Server) handleWorkRolesAction(w http.ResponseWriter, r *http.Request) {
 		nextCfg.WorkRoles = merged
 		s.cfg.WorkRoles = merged
 		_, saveErr := config.Save(s.cfg)
-		cfgCopy := *s.cfg
+		cfgCopy := *s.cfg.Clone()
 		s.mu.Unlock()
 		if saveErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": saveErr.Error()})
@@ -327,7 +327,7 @@ func (s *Server) handleWorkRolesAction(w http.ResponseWriter, r *http.Request) {
 
 	s.cfg.WorkRoles = nextCfg.WorkRoles
 	_, err := config.Save(s.cfg)
-	cfgCopy := *s.cfg
+	cfgCopy := *s.cfg.Clone()
 	s.mu.Unlock()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})

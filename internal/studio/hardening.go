@@ -78,7 +78,7 @@ func (s *Server) buildDigestDeps(ctx context.Context, cfg *config.Config, pc *pe
 func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		s.mu.Lock()
-		cfg := *s.cfg
+		cfg := *s.cfg.Clone()
 		s.mu.Unlock()
 		dcfg := cfg.EffectiveDigest()
 		tokMeta := s.vault.Status([]string{dcfg.Yunxiao.TokenKey})
@@ -128,7 +128,7 @@ func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
 	switch strings.ToLower(strings.TrimSpace(req.Action)) {
 	case "save":
 		s.mu.Lock()
-		next := *s.cfg
+		next := *s.cfg.Clone()
 		d := next.EffectiveDigest()
 		if strings.TrimSpace(req.MorningTime) != "" {
 			if !scheduler.IsValidHHMM(req.MorningTime) {
@@ -182,7 +182,7 @@ func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		*s.cfg = next
+		*s.cfg = *next.Clone()
 		s.mu.Unlock()
 		if strings.TrimSpace(req.YunxiaoToken) != "" {
 			if err := s.vault.Set(d.Yunxiao.TokenKey, strings.TrimSpace(req.YunxiaoToken)); err != nil {
@@ -206,7 +206,7 @@ func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
 			slot = "morning"
 		}
 		s.mu.Lock()
-		cfg := *s.cfg
+		cfg := *s.cfg.Clone()
 		s.mu.Unlock()
 		var pc *persona.Client
 		if c, err := persona.NewFromConfig(&cfg); err == nil {
@@ -828,7 +828,7 @@ func (s *Server) handleModelsFailover(w http.ResponseWriter, r *http.Request) {
 
 	case "evaluate":
 		s.mu.Lock()
-		cfgCopy := *s.cfg
+		cfgCopy := *s.cfg.Clone()
 		s.mu.Unlock()
 		var pc *persona.Client
 		if c, err := persona.NewFromConfig(&cfgCopy); err == nil {
@@ -844,7 +844,7 @@ func (s *Server) handleModelsFailover(w http.ResponseWriter, r *http.Request) {
 
 	case "recover":
 		s.mu.Lock()
-		cfgCopy := *s.cfg
+		cfgCopy := *s.cfg.Clone()
 		s.mu.Unlock()
 		var pc *persona.Client
 		if c, err := persona.NewFromConfig(&cfgCopy); err == nil {
@@ -867,7 +867,7 @@ func (s *Server) handleModelsFailover(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	arch := archive.Open(cfg.StudioHome)
 
@@ -997,7 +997,7 @@ func (s *Server) handleExecution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	next := *s.cfg
+	next := *s.cfg.Clone()
 	ec := next.EffectiveExecution()
 	if m := strings.ToLower(strings.TrimSpace(req.Mode)); m != "" {
 		if m != "persona" && m != "auto_fallback" && m != "standalone" {
@@ -1038,7 +1038,7 @@ func (s *Server) handleExecution(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	*s.cfg = next
+	*s.cfg = *next.Clone()
 	s.mu.Unlock()
 	_ = s.store.AddAudit("execution_save", fmt.Sprintf("更新执行模式与续办策略（mode=%s / auto_handoff=%v / max=%d）", ec.Mode, ec.AutoHandoff, ec.MaxHandoffs))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已保存执行引擎与自动续办策略", "backup": bak, "execution": ec})

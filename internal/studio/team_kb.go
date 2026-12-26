@@ -57,7 +57,7 @@ func (s *Server) handleKBStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	st := kbsync.Status(&cfg)
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -87,7 +87,7 @@ func (s *Server) handleKBProfileSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	next := *s.cfg
+	next := *s.cfg.Clone()
 	ks := next.EffectiveKnowledgeSync()
 	if req.Enabled != nil {
 		b := *req.Enabled
@@ -109,7 +109,7 @@ func (s *Server) handleKBProfileSave(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	*s.cfg = next
+	*s.cfg = *next.Clone()
 	s.mu.Unlock()
 	_ = s.store.AddAudit("kb_profile_save", fmt.Sprintf("更新云端知识库同步配置（profile=%s, stale_days=%d）", ks.Profile, ks.StaleDays))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "knowledge_sync": ks, "backup": bak})
@@ -135,7 +135,7 @@ func (s *Server) handleKBSync(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req)
 	}
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 
 	res := kbsync.Sync(r.Context(), &cfg, kbsync.SyncOptions{
@@ -191,7 +191,7 @@ func (s *Server) handleKBQuery(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	res := kbsync.Query(&cfg, opts)
 	code := http.StatusOK
@@ -207,7 +207,7 @@ func (s *Server) handleTeamStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
@@ -245,7 +245,7 @@ func (s *Server) handleTeamSave(w http.ResponseWriter, r *http.Request) {
 	req.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 
 	s.mu.Lock()
-	next := *s.cfg
+	next := *s.cfg.Clone()
 	next.TeamCollab = &req
 	if err := next.Validate(); err != nil {
 		s.mu.Unlock()
@@ -258,7 +258,7 @@ func (s *Server) handleTeamSave(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	*s.cfg = next
+	*s.cfg = *next.Clone()
 	s.mu.Unlock()
 
 	_ = s.store.AddAudit("team_collab_save", fmt.Sprintf("保存 A2A 团队通气协同配置（enabled=%v, member=%s）", req.Enabled, req.MemberName))
@@ -296,7 +296,7 @@ func (s *Server) handleTeamInitBase(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	cfgCopy := *s.cfg
+	cfgCopy := *s.cfg.Clone()
 	s.mu.Unlock()
 
 	res := teamcollab.InitBase(r.Context(), &cfgCopy, teamcollab.InitBaseOptions{
@@ -307,7 +307,7 @@ func (s *Server) handleTeamInitBase(w http.ResponseWriter, r *http.Request) {
 	})
 	if res.OK && writeCfg {
 		s.mu.Lock()
-		next := *s.cfg
+		next := *s.cfg.Clone()
 		tc := next.EffectiveTeamCollab()
 		tc.Enabled = true
 		if prof := strings.TrimSpace(req.Profile); prof != "" {
@@ -325,7 +325,7 @@ func (s *Server) handleTeamInitBase(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "config_save_failed:" + sErr.Error(), "base_app_token": res.BaseAppToken, "tables": res.Tables})
 			return
 		}
-		*s.cfg = next
+		*s.cfg = *next.Clone()
 		s.mu.Unlock()
 		_ = s.store.AddAudit("team_init_base", "已创建 A2A 团队共享 Base 并写入配置")
 	}
@@ -364,7 +364,7 @@ func (s *Server) handleTeamFeed(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	res := teamcollab.FetchFeed(r.Context(), &cfg, opts)
 	writeJSON(w, http.StatusOK, res)
@@ -405,7 +405,7 @@ func (s *Server) handleTeamConflicts(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	res := teamcollab.CheckConflict(r.Context(), &cfg, opts)
 	writeJSON(w, http.StatusOK, res)
@@ -430,7 +430,7 @@ func (s *Server) handleTeamClaimWork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	res := teamcollab.ClaimWork(r.Context(), &cfg, teamcollab.ClaimWorkInput{
 		Repo:       req.Repo,
@@ -471,7 +471,7 @@ func (s *Server) handleTeamPostPitfall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	res := teamcollab.PostPitfall(r.Context(), &cfg, teamcollab.PitfallInput{
 		Title:       req.Title,
@@ -512,7 +512,7 @@ func (s *Server) handleTeamPostRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	res := teamcollab.PostRelease(r.Context(), &cfg, teamcollab.ReleaseInput{
 		Project:    req.Project,

@@ -104,7 +104,7 @@ func (s *Server) fetchLivePersonaTasks(ctx context.Context) ([]persona.TaskSumma
 		return s.listPersonaTasks(ctx)
 	}
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	hubURL, _ := persona.ResolveHubURL(cfg.PersonaHome, cfg.PersonaURL)
 	pc, err := persona.NewFromConfig(&cfg)
@@ -276,7 +276,7 @@ func (s *Server) normalizeQueueRole(role string) (roleName, roleHandle string, r
 		return "main", "", false
 	}
 	s.mu.Lock()
-	cfgCopy := *s.cfg
+	cfgCopy := *s.cfg.Clone()
 	s.mu.Unlock()
 	if wr, ok := cfgCopy.FindWorkRole(norm); ok && wr.Enabled {
 		return wr.ID, wr.ID, wr.ReadOnly
@@ -353,12 +353,22 @@ func (s *Server) handleQueueSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			s.cfg.Queue.MaxQueueSize = *req.MaxQueueSize
 		}
-		cfgCopy := *s.cfg
 		studioHome := s.cfg.StudioHome
 		s.mu.Unlock()
 		if strings.TrimSpace(studioHome) != "" {
 			if _, statErr := os.Stat(config.ConfigPath(studioHome)); statErr == nil {
-				_, _ = config.Save(&cfgCopy)
+				_, _, _ = config.Update(studioHome, func(disk *config.Config) error {
+					if req.MaxConcurrent != nil {
+						disk.MaxConcurrent = *req.MaxConcurrent
+					}
+					if req.MaxQueueSize != nil {
+						if disk.Queue == nil {
+							disk.Queue = config.DefaultQueue()
+						}
+						disk.Queue.MaxQueueSize = *req.MaxQueueSize
+					}
+					return nil
+				})
 			}
 		}
 	}

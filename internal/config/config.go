@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/xiao1icheng/persona-lark/internal/fsatomic"
 )
 
 var (
@@ -350,11 +352,23 @@ type Config struct {
 	PresetName     string `json:"preset_name,omitempty"`
 }
 
+func hasStudioData(dir string) bool {
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		return false
+	}
+	for _, name := range []string{"config.json", "inbox.json", "state.json"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // DefaultHome resolves the user data directory:
 // 1. PERSONA_LARK_HOME (new canonical env)
 // 2. PERSONA_LARK_STUDIO_HOME (legacy env compatibility)
-// 3. ~/.persona-lark if it already exists
-// 4. ~/.persona-lark-studio if an existing legacy directory already has user data (seamless zero-migration upgrade)
+// 3. ~/.persona-lark if it contains user data
+// 4. ~/.persona-lark-studio if an existing legacy directory has user data (prevents empty ~/.persona-lark from shadowing legacy data)
 // 5. ~/.persona-lark for fresh installations
 func DefaultHome() string {
 	if env := strings.TrimSpace(os.Getenv("PERSONA_LARK_HOME")); env != "" {
@@ -368,20 +382,15 @@ func DefaultHome() string {
 		return ".persona-lark"
 	}
 	canonical := filepath.Join(h, ".persona-lark")
-	if fi, err := os.Stat(canonical); err == nil && fi.IsDir() {
+	legacy := filepath.Join(h, ".persona-lark-studio")
+	if hasStudioData(canonical) {
 		return canonical
 	}
-	legacy := filepath.Join(h, ".persona-lark-studio")
-	if fi, err := os.Stat(legacy); err == nil && fi.IsDir() {
-		if _, err1 := os.Stat(filepath.Join(legacy, "config.json")); err1 == nil {
-			return legacy
-		}
-		if _, err2 := os.Stat(filepath.Join(legacy, "inbox.json")); err2 == nil {
-			return legacy
-		}
-		if _, err3 := os.Stat(filepath.Join(legacy, "state.json")); err3 == nil {
-			return legacy
-		}
+	if hasStudioData(legacy) {
+		return legacy
+	}
+	if fi, err := os.Stat(canonical); err == nil && fi.IsDir() {
+		return canonical
 	}
 	return canonical
 }
@@ -939,17 +948,35 @@ func (c *Config) EffectiveExecution() ExecutionConfig {
 	return e
 }
 
-// Load reads config.json, creating defaults when absent.
-func Load(studioHome string) (*Config, error) {
-	if studioHome == "" {
-		studioHome = DefaultHome()
+func configLockPath(studioHome string) string {
+	return filepath.Join(studioHome, ".config.lock")
+}
+
+// Clone returns a deep copy of Config so callers can safely read or serialize snapshots outside mutexes.
+func (c *Config) Clone() *Config {
+	if c == nil {
+		return nil
 	}
+	b, err := json.Marshal(c)
+	if err != nil {
+		cp := *c
+		return &cp
+	}
+	var out Config
+	if err := json.Unmarshal(b, &out); err != nil {
+		cp := *c
+		return &cp
+	}
+	out.StudioHome = c.StudioHome
+	return &out
+}
+
+func loadUnlocked(studioHome string) (*Config, error) {
 	p := ConfigPath(studioHome)
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			cfg := Default(studioHome)
-			return cfg, nil
+			return Default(studioHome), nil
 		}
 		return nil, err
 	}
@@ -967,8 +994,25 @@ func Load(studioHome string) (*Config, error) {
 	return cfg, nil
 }
 
-// Save atomically writes config.json with 0600 permissions and archives a rolling backup first.
-func Save(cfg *Config) (backupPath string, err error) {
+// Load reads config.json under a shared cross-process lock, creating defaults when absent.
+func Load(studioHome string) (*Config, error) {
+	if studioHome == "" {
+		studioHome = DefaultHome()
+	}
+	// If the directory does not exist yet, return defaults without creating stray directories on pure read.
+	if _, err := os.Stat(studioHome); errors.Is(err, os.ErrNotExist) {
+		return Default(studioHome), nil
+	}
+	var cfg *Config
+	err := fsatomic.WithLock(configLockPath(studioHome), false, func() error {
+		var lErr error
+		cfg, lErr = loadUnlocked(studioHome)
+		return lErr
+	})
+	return cfg, err
+}
+
+func saveUnlocked(cfg *Config) (backupPath string, err error) {
 	if err := cfg.Validate(); err != nil {
 		return "", err
 	}
@@ -984,7 +1028,7 @@ func Save(cfg *Config) (backupPath string, err error) {
 		histDir := filepath.Join(cfg.StudioHome, "config-history")
 		if err := os.MkdirAll(histDir, 0o700); err == nil {
 			backupPath = filepath.Join(histDir, fmt.Sprintf("config-%s.json", time.Now().Format("20060102-150405")))
-			_ = os.WriteFile(backupPath, prev, 0o600)
+			_ = fsatomic.WriteFileAtomic(backupPath, prev, 0o600)
 			pruneHistory(histDir, 20)
 		}
 	}
@@ -994,30 +1038,68 @@ func Save(cfg *Config) (backupPath string, err error) {
 		return backupPath, err
 	}
 	b = append(b, '\n')
-	tmp := target + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return backupPath, err
-	}
-	if _, err := f.Write(b); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return backupPath, err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return backupPath, err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return backupPath, err
-	}
-	_ = os.Chmod(tmp, 0o600)
-	if err := os.Rename(tmp, target); err != nil {
+	if err := fsatomic.WriteFileAtomic(target, b, 0o600); err != nil {
 		return backupPath, err
 	}
 	return backupPath, nil
+}
+
+// Save atomically writes config.json with 0600 permissions under an exclusive cross-process lock
+// and archives a rolling backup first.
+func Save(cfg *Config) (backupPath string, err error) {
+	if cfg == nil {
+		return "", errors.New("config is nil")
+	}
+	if err := cfg.Validate(); err != nil {
+		return "", err
+	}
+	home := cfg.StudioHome
+	if home == "" {
+		home = DefaultHome()
+		cfg.StudioHome = home
+	}
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return "", err
+	}
+	err = fsatomic.WithLock(configLockPath(home), true, func() error {
+		var sErr error
+		backupPath, sErr = saveUnlocked(cfg)
+		return sErr
+	})
+	return backupPath, err
+}
+
+// Update performs a cross-process locked read-modify-write on config.json so independent writers
+// (Bridge, Studio, QuotaGuard) never clobber each other's unrelated fields.
+func Update(studioHome string, mutate func(cfg *Config) error) (*Config, string, error) {
+	if studioHome == "" {
+		studioHome = DefaultHome()
+	}
+	if err := os.MkdirAll(studioHome, 0o700); err != nil {
+		return nil, "", err
+	}
+	var updated *Config
+	var backupPath string
+	err := fsatomic.WithLock(configLockPath(studioHome), true, func() error {
+		cfg, err := loadUnlocked(studioHome)
+		if err != nil {
+			return err
+		}
+		if mutate != nil {
+			if err := mutate(cfg); err != nil {
+				return err
+			}
+		}
+		cfg.StudioHome = studioHome
+		bp, err := saveUnlocked(cfg)
+		if err != nil {
+			return err
+		}
+		backupPath = bp
+		updated = cfg.Clone()
+		return nil
+	})
+	return updated, backupPath, err
 }
 
 func pruneHistory(dir string, keep int) {

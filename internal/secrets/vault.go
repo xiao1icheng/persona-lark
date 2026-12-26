@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/xiao1icheng/persona-lark/internal/fsatomic"
 	"github.com/xiao1icheng/persona-lark/internal/redact"
 )
 
@@ -53,8 +54,16 @@ func New(dir string, preferKeychain bool) (*Vault, error) {
 	return &Vault{dir: dir, useKeychain: useKC, useDPAPI: useDPAPI}, nil
 }
 
+func (v *Vault) lockPath() string { return filepath.Join(v.dir, ".vault.lock") }
+
 // BackendName describes the active storage backend.
 func (v *Vault) BackendName() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.backendNameLocked()
+}
+
+func (v *Vault) backendNameLocked() string {
 	if v.useKeychain {
 		return "macos-keychain"
 	}
@@ -73,26 +82,28 @@ func (v *Vault) Set(key, value string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	if strings.TrimSpace(value) == "" {
-		return v.deleteLocked(key)
-	}
-	if v.useKeychain {
-		if err := v.setKeychain(key, value); err == nil {
-			// Also record masked metadata only (never plaintext) for listing.
-			_ = v.saveIndexLocked(key, redact.MaskTail(value))
-			return nil
+	return fsatomic.WithLock(v.lockPath(), true, func() error {
+		if strings.TrimSpace(value) == "" {
+			return v.deleteLocked(key)
 		}
-		// Fallback gracefully to encrypted local file in headless/CI environments.
-		v.useKeychain = false
-	}
-	if v.useDPAPI {
-		if err := v.setDPAPIFileLocked(key, value); err == nil {
-			return nil
+		if v.useKeychain {
+			if err := v.setKeychain(key, value); err == nil {
+				// Also record masked metadata only (never plaintext) for listing.
+				_ = v.saveIndexLocked(key, redact.MaskTail(value))
+				return nil
+			}
+			// Fallback gracefully to encrypted local file in headless/CI environments.
+			v.useKeychain = false
 		}
-		// Fallback gracefully if DPAPI is unavailable in restricted service context.
-		v.useDPAPI = false
-	}
-	return v.setEncryptedFileLocked(key, value)
+		if v.useDPAPI {
+			if err := v.setDPAPIFileLocked(key, value); err == nil {
+				return nil
+			}
+			// Fallback gracefully if DPAPI is unavailable in restricted service context.
+			v.useDPAPI = false
+		}
+		return v.setEncryptedFileLocked(key, value)
+	})
 }
 
 // Get retrieves a plaintext secret for transient in-memory use only.
@@ -104,17 +115,28 @@ func (v *Vault) Get(key string) (string, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	if v.useKeychain {
-		if val, err := v.getKeychain(key); err == nil {
-			return val, nil
+	var result string
+	err := fsatomic.WithLock(v.lockPath(), false, func() error {
+		if v.useKeychain {
+			if val, err := v.getKeychain(key); err == nil {
+				result = val
+				return nil
+			}
 		}
-	}
-	if v.useDPAPI {
-		if val, err := v.getDPAPIFileLocked(key); err == nil {
-			return val, nil
+		if v.useDPAPI {
+			if val, err := v.getDPAPIFileLocked(key); err == nil {
+				result = val
+				return nil
+			}
 		}
-	}
-	return v.getEncryptedFileLocked(key)
+		val, err := v.getEncryptedFileLocked(key)
+		if err != nil {
+			return err
+		}
+		result = val
+		return nil
+	})
+	return result, err
 }
 
 // Delete removes a secret.
@@ -125,7 +147,9 @@ func (v *Vault) Delete(key string) error {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.deleteLocked(key)
+	return fsatomic.WithLock(v.lockPath(), true, func() error {
+		return v.deleteLocked(key)
+	})
 }
 
 // Status returns masked metadata for the requested keys without exposing plaintext.
@@ -133,28 +157,33 @@ func (v *Vault) Status(keys []string) []Meta {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	idx := v.loadIndexLocked()
-	fileMap, _ := v.loadEncryptedMapLocked()
-	dpapiMap := map[string]string{}
-	if v.useDPAPI {
-		dpapiMap, _ = v.loadDPAPIMapLocked()
-	}
-	out := make([]Meta, 0, len(keys))
-	for _, k := range keys {
-		sk := sanitizeKey(k)
-		meta := Meta{Key: sk, Backend: v.BackendName()}
-		if preview, ok := idx[sk]; ok && preview != "" {
-			meta.Configured = true
-			meta.Preview = preview
-		} else if val, ok := dpapiMap[sk]; ok && val != "" {
-			meta.Configured = true
-			meta.Preview = redact.MaskTail(val)
-		} else if val, ok := fileMap[sk]; ok && val != "" {
-			meta.Configured = true
-			meta.Preview = redact.MaskTail(val)
+	var out []Meta
+	_ = fsatomic.WithLock(v.lockPath(), false, func() error {
+		idx := v.loadIndexLocked()
+		fileMap, _ := v.loadEncryptedMapLocked()
+		dpapiMap := map[string]string{}
+		if v.useDPAPI {
+			dpapiMap, _ = v.loadDPAPIMapLocked()
 		}
-		out = append(out, meta)
-	}
+		backend := v.backendNameLocked()
+		out = make([]Meta, 0, len(keys))
+		for _, k := range keys {
+			sk := sanitizeKey(k)
+			meta := Meta{Key: sk, Backend: backend}
+			if preview, ok := idx[sk]; ok && preview != "" {
+				meta.Configured = true
+				meta.Preview = preview
+			} else if val, ok := dpapiMap[sk]; ok && val != "" {
+				meta.Configured = true
+				meta.Preview = redact.MaskTail(val)
+			} else if val, ok := fileMap[sk]; ok && val != "" {
+				meta.Configured = true
+				meta.Preview = redact.MaskTail(val)
+			}
+			out = append(out, meta)
+		}
+		return nil
+	})
 	return out
 }
 
@@ -182,9 +211,39 @@ func (v *Vault) deleteLocked(key string) error {
 	return nil
 }
 
+func quoteSecurityArg(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == '\\' || ch == '"' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(ch)
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
 func (v *Vault) setKeychain(key, value string) error {
-	cmd := exec.Command("security", "add-generic-password", "-U", "-s", keychainService, "-a", key, "-w", value)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	// Reject multiline secrets for `security -i` line protocol so callers safely fall back to AES-256-GCM file.
+	if strings.ContainsAny(value, "\r\n\x00") {
+		return errors.New("multiline secret not supported via security -i")
+	}
+	// Pass the secret over stdin via `security -i` instead of `-w <secret>` in argv (invisible to `ps aux`).
+	cmd := exec.Command("security", "-i")
+	line := fmt.Sprintf("add-generic-password -U -s %s -a %s -w %s\n",
+		quoteSecurityArg(keychainService),
+		quoteSecurityArg(key),
+		quoteSecurityArg(value),
+	)
+	cmd.Stdin = strings.NewReader(line)
+	out, err := cmd.CombinedOutput()
+	if err != nil || strings.Contains(string(out), "SecKeychain") || strings.Contains(string(out), "add-generic-password: ") {
+		if err == nil {
+			err = errors.New("security interactive command reported error")
+		}
 		return fmt.Errorf("keychain set: %w (%s)", err, redact.Text(string(out), value))
 	}
 	return nil
@@ -400,27 +459,7 @@ func (v *Vault) writeIndexLocked(idx map[string]string) error {
 }
 
 func writeAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	_ = os.Chmod(tmp, perm)
-	return os.Rename(tmp, path)
+	return fsatomic.WriteFileAtomic(path, data, perm)
 }
 
 func sanitizeKey(k string) string {

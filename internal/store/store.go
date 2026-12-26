@@ -336,8 +336,54 @@ func (s *Store) UpsertTask(t TaskRecord) error {
 		}
 		t.UpdatedAt = time.Now()
 		s.data.Tasks[t.TaskID] = t
+		s.pruneTerminalTasksLocked(200)
 		return true, nil
 	})
+}
+
+func (s *Store) pruneTerminalTasksLocked(keep int) {
+	if keep <= 0 || len(s.data.Tasks) <= keep {
+		return
+	}
+	var terminal []TaskRecord
+	for _, t := range s.data.Tasks {
+		switch t.Status {
+		case "queued", "running", "waiting", "backlog":
+			continue
+		default:
+			terminal = append(terminal, t)
+		}
+	}
+	if len(terminal) <= keep {
+		return
+	}
+	sort.Slice(terminal, func(i, j int) bool {
+		return terminal[i].UpdatedAt.After(terminal[j].UpdatedAt)
+	})
+	for _, old := range terminal[keep:] {
+		delete(s.data.Tasks, old.TaskID)
+	}
+}
+
+func (s *Store) pruneTerminalOutboxLocked(keep int) {
+	if keep <= 0 || len(s.data.Outbox) <= keep {
+		return
+	}
+	var terminal []OutboxItem
+	for _, it := range s.data.Outbox {
+		if it.State == "verified" || it.State == "sent" || it.State == "cancelled" {
+			terminal = append(terminal, it)
+		}
+	}
+	if len(terminal) <= keep {
+		return
+	}
+	sort.Slice(terminal, func(i, j int) bool {
+		return terminal[i].UpdatedAt.After(terminal[j].UpdatedAt)
+	})
+	for _, old := range terminal[keep:] {
+		delete(s.data.Outbox, old.ID)
+	}
 }
 
 // SetTaskCardIDs atomically records non-empty ProgressCardID / FinalCardID on an existing task
@@ -902,7 +948,10 @@ func (s *Store) MarkOutboxSentWithID(id, remoteMsgID, verifyErr string) error {
 		}
 		it.SentAt = &now
 		it.UpdatedAt = now
+		// Once delivered (and no retry needed), drop heavy Card 2.0 JSON payload while preserving PayloadHash and RemoteMessageID.
+		it.Card = nil
 		s.data.Outbox[id] = it
+		s.pruneTerminalOutboxLocked(200)
 		s.appendJournalLocked(JournalRecord{
 			Event:           "sent",
 			Epoch:           s.data.Leader.Epoch,
@@ -945,7 +994,10 @@ func (s *Store) MarkOutboxVerified(id, remoteMsgID string) error {
 		it.VerifiedAt = &now
 		it.NextVerifyAt = time.Time{}
 		it.UpdatedAt = now
+		// Drop heavy Card 2.0 JSON payload once verified so state.json stays compact over months of operation.
+		it.Card = nil
 		s.data.Outbox[id] = it
+		s.pruneTerminalOutboxLocked(200)
 		s.appendJournalLocked(JournalRecord{
 			Event:           "verified",
 			Epoch:           s.data.Leader.Epoch,

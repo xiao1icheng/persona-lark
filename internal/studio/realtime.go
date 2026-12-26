@@ -170,7 +170,7 @@ func (s *Server) handleOutboxAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.mu.Lock()
-		cfg := *s.cfg
+		cfg := *s.cfg.Clone()
 		s.mu.Unlock()
 		profile := cfg.CommandBot.Profile
 		if it.Lane == "digest" && cfg.DigestBot.Profile != "" {
@@ -555,7 +555,7 @@ func (s *Server) handleInboxDispatch(w http.ResponseWriter, r *http.Request) {
 	dispatchFn := s.dispatchPersona
 	if dispatchFn == nil {
 		s.mu.Lock()
-		cfg := *s.cfg
+		cfg := *s.cfg.Clone()
 		s.mu.Unlock()
 		pc, err := persona.NewFromConfig(&cfg)
 		if err != nil {

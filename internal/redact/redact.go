@@ -10,12 +10,12 @@ import (
 var (
 	reBearer     = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}`)
 	reDSN        = regexp.MustCompile(`(postgres(?:ql)?://[^:\s/]+:)([^@\s/]+)(@)`)
-	reKVSecret   = regexp.MustCompile(`(?i)((?:token|secret|password|passwd|api[_-]?key|app[_-]?secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|authorization)\s*[:=]\s*["']?)([^\s"',;}{]{6,})`)
-	reLarkID     = regexp.MustCompile(`\b(ou|cli|oc)_[a-fA-F0-9]{12,}\b`)
-	reToken      = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|pk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{20,})\b`)
+	reKVSecret   = regexp.MustCompile(`(?i)((?:x-studio-token|token|secret|password|passwd|api[_-]?key|app[_-]?secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|authorization)\s*[:=]\s*["']?)([^\s"',;}{]{6,})`)
+	reLarkID     = regexp.MustCompile(`\b(ou|cli|oc|on)_[a-fA-F0-9]{12,}\b`)
+	reToken      = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|pk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{20,}|pt-[A-Za-z0-9_-]{16,}|jd_[A-Za-z0-9_-]{12,})\b`)
 	reLarkToken  = regexp.MustCompile(`\b(?:t|u)-[A-Za-z0-9_-]{18,}\b`)
 	reJWT        = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
-	rePEM        = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----.*?-----END [A-Z0-9 ]+ PRIVATE KEY-----`)
+	rePEM        = regexp.MustCompile(`(?s)-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----.*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----`)
 )
 
 // Text redacts secrets, tokens, DSN passwords, PEM keys, and Lark IDs from logs or user-facing strings.

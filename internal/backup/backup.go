@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,17 +57,34 @@ func RunOnce(ctx context.Context, cfg *config.Config) RunResult {
 
 	name := fmt.Sprintf("persona-pg-%s.sql", time.Now().Format("20060102-150405"))
 	finalPath := filepath.Join(backupDir, name)
-	tmpPath := finalPath + ".tmp"
+	tmpFile, tErr := os.CreateTemp(backupDir, ".persona-pg-*.tmp")
+	if tErr != nil {
+		return RunResult{OK: false, Message: "创建备份临时文件失败：" + tErr.Error()}
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	_ = os.Chmod(tmpPath, 0o600)
 
 	runCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
-	// Pass DSN via environment PG* / single arg without ever printing it in logs or errors.
-	cmd := exec.CommandContext(runCtx, pgDump, "--no-owner", "--no-privileges", "--format=plain", "--file="+tmpPath, dsn)
+	// Strip password from DSN argv and pass it strictly via PGPASSWORD env so `ps aux` never exposes credentials.
+	safeDSN, pgPass := splitPGPassword(dsn)
+	cmd := exec.CommandContext(runCtx, pgDump, "--no-owner", "--no-privileges", "--format=plain", "--file="+tmpPath, safeDSN)
+	if pgPass != "" {
+		baseEnv := os.Environ()
+		cleanEnv := make([]string, 0, len(baseEnv)+1)
+		for _, kv := range baseEnv {
+			if !strings.HasPrefix(kv, "PGPASSWORD=") {
+				cleanEnv = append(cleanEnv, kv)
+			}
+		}
+		cmd.Env = append(cleanEnv, "PGPASSWORD="+pgPass)
+	}
 	out, runErr := cmd.CombinedOutput()
 	if runErr != nil {
 		_ = os.Remove(tmpPath)
-		return RunResult{OK: false, Message: "pg_dump 执行失败：" + redact.Text(runErr.Error()+" "+string(out), dsn)}
+		return RunResult{OK: false, Message: "pg_dump 执行失败：" + redact.Text(runErr.Error()+" "+string(out), dsn, pgPass)}
 	}
 	_ = os.Chmod(tmpPath, 0o600)
 	if err := os.Rename(tmpPath, finalPath); err != nil {
@@ -74,7 +92,7 @@ func RunOnce(ctx context.Context, cfg *config.Config) RunResult {
 		return RunResult{OK: false, Message: "落盘快照失败：" + err.Error()}
 	}
 
-	snap, err := inspectSnapshot(finalPath)
+	snap, err := inspectSnapshot(finalPath, true)
 	if err != nil {
 		return RunResult{OK: false, Message: "校验快照失败：" + err.Error()}
 	}
@@ -107,7 +125,7 @@ func ListSnapshots(backupDir string) ([]Snapshot, error) {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".sql") {
 			continue
 		}
-		if snap, err := inspectSnapshot(filepath.Join(backupDir, e.Name())); err == nil {
+		if snap, err := inspectSnapshot(filepath.Join(backupDir, e.Name()), false); err == nil {
 			out = append(out, snap)
 		}
 	}
@@ -117,25 +135,62 @@ func ListSnapshots(backupDir string) ([]Snapshot, error) {
 	return out, nil
 }
 
-func inspectSnapshot(path string) (Snapshot, error) {
+func splitPGPassword(dsn string) (safeDSN, password string) {
+	u, err := url.Parse(strings.TrimSpace(dsn))
+	if err != nil || u.User == nil {
+		return dsn, ""
+	}
+	pw, hasPw := u.User.Password()
+	if !hasPw || pw == "" {
+		return dsn, ""
+	}
+	cp := *u
+	cp.User = url.User(u.User.Username())
+	return cp.String(), pw
+}
+
+func readSidecarSHA256(sqlPath string) string {
+	raw, err := os.ReadFile(sqlPath + ".sha256")
+	if err != nil {
+		return ""
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 || len(fields[0]) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(fields[0]); err != nil {
+		return ""
+	}
+	return strings.ToLower(fields[0])
+}
+
+func inspectSnapshot(path string, forceHash bool) (Snapshot, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return Snapshot{}, err
+	sumHex := ""
+	if !forceHash {
+		sumHex = readSidecarSHA256(path)
 	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return Snapshot{}, err
+	if sumHex == "" {
+		f, err := os.Open(path)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		defer f.Close()
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
+			return Snapshot{}, err
+		}
+		sumHex = hex.EncodeToString(h.Sum(nil))
+		_ = os.WriteFile(path+".sha256", []byte(sumHex+"  "+filepath.Base(path)+"\n"), 0o600)
 	}
 	return Snapshot{
 		Filename:  filepath.Base(path),
 		Path:      path,
 		SizeBytes: fi.Size(),
-		SHA256:    hex.EncodeToString(h.Sum(nil)),
+		SHA256:    sumHex,
 		CreatedAt: fi.ModTime(),
 	}, nil
 }

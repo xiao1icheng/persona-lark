@@ -60,6 +60,7 @@ type oauthCommandSpec struct {
 }
 
 type oauthLoginManager struct {
+	startMu        sync.Mutex
 	mu             sync.Mutex
 	userHome       string
 	timeout        time.Duration
@@ -280,6 +281,9 @@ func oauthSubprocessEnv(userHome string) []string {
 }
 
 func (m *oauthLoginManager) Start(req oauthStartRequest) (OAuthLoginJob, error) {
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
+
 	prov := config.NormalizePoolProvider(req.Provider)
 	if prov != "gemini" && prov != "codex" && prov != "claude" {
 		return OAuthLoginJob{}, errors.New("仅 Gemini / Codex / Claude 支持浏览器一键登录；智谱 GLM 请直接填写 API Key")

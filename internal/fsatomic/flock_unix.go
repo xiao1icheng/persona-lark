@@ -1,18 +1,14 @@
 //go:build unix
 
 // Author: xiaolicheng
-package accountpool
+package fsatomic
 
 import (
 	"os"
-	"path/filepath"
 	"syscall"
 )
 
-func lockFile(lockPath string, exclusive bool) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return nil, err
-	}
+func osLockFile(lockPath string, exclusive bool) (*os.File, error) {
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
@@ -28,7 +24,7 @@ func lockFile(lockPath string, exclusive bool) (*os.File, error) {
 	return f, nil
 }
 
-func unlockFile(f *os.File) {
+func osUnlockFile(f *os.File) {
 	if f == nil {
 		return
 	}

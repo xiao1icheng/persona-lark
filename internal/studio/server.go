@@ -286,6 +286,9 @@ func (s *Server) authed(next http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "会话令牌无效，请确认本地后台服务状态"})
 			return
 		}
+		if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+		}
 		next(w, r)
 	}
 }
@@ -331,7 +334,7 @@ func (s *Server) resolveQuota(ctx context.Context, cfg *config.Config, pc *perso
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -459,7 +462,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleEnv(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	rep := envcheck.Run(r.Context(), &cfg)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "report": rep})
@@ -535,7 +538,7 @@ func (s *Server) handleBotSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	next := *s.cfg
+	next := *s.cfg.Clone()
 	prevCmd, prevDig := next.CommandBot, next.DigestBot
 	next.CommandBot = req.CommandBot
 	if next.CommandBot.AppID == prevCmd.AppID {
@@ -586,7 +589,7 @@ func (s *Server) handleBotSave(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	*s.cfg = next
+	*s.cfg = *next.Clone()
 	s.mu.Unlock()
 
 	var cliSyncNotes []string
@@ -628,7 +631,7 @@ func (s *Server) handleKBDiscover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	prof := kbsync.ResolveProfile(r.Context(), &cfg, "")
 	client := lark.NewCLIClient(cfg.LarkBin, prof)
@@ -720,7 +723,7 @@ func (s *Server) handleKBSave(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleModelsGet(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
@@ -768,7 +771,7 @@ func (s *Server) handleModelsMode(w http.ResponseWriter, r *http.Request) {
 	}
 	s.cfg.Models = next
 	bak, err := config.Save(s.cfg)
-	cfgCopy := *s.cfg
+	cfgCopy := *s.cfg.Clone()
 	s.mu.Unlock()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
@@ -818,7 +821,7 @@ func (s *Server) handleModelsSave(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.cfg.Models = req.Models
 	bak, err := config.Save(s.cfg)
-	cfgCopy := *s.cfg
+	cfgCopy := *s.cfg.Clone()
 	s.mu.Unlock()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
@@ -863,7 +866,7 @@ func (s *Server) handleQuotaSimulate(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s.simQuotaPct = req.RemainingPct
 	}
-	cfgCopy := *s.cfg
+	cfgCopy := *s.cfg.Clone()
 	s.mu.Unlock()
 	var pc *persona.Client
 	if c, err := persona.NewFromConfig(&cfgCopy); err == nil {
@@ -940,7 +943,7 @@ func (s *Server) handleServiceDrain(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	rep := doctor.Run(r.Context(), &cfg, s.vault)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "report": rep})
@@ -956,7 +959,7 @@ func (s *Server) handleDoctorTestCard(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	mid, err := doctor.SendAcceptanceCard(r.Context(), &cfg, req.Lane, s.version)
 	if err != nil {
@@ -989,7 +992,7 @@ func (s *Server) handleTriageRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	var digestClient *lark.CLIClient
 	if req.PushToChat && cfg.DigestBot.Enabled {
@@ -1012,7 +1015,7 @@ func (s *Server) handleTriageRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSchedules(w http.ResponseWriter, _ *http.Request) {
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	jobs := scheduler.New(&cfg, s.store, scheduler.JobHandlers{}).ListStatus()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "schedules": jobs})
@@ -1029,7 +1032,7 @@ func (s *Server) handleAlertIncident(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	var digestClient *lark.CLIClient
 	if cfg.DigestBot.Enabled {
@@ -1061,7 +1064,7 @@ func (s *Server) handleBackupsRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	cfg := *s.cfg
+	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
 	res := backup.RunOnce(r.Context(), &cfg)
 	if res.OK {
@@ -1124,7 +1127,7 @@ func (s *Server) handlePresetsApply(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleConfigGetSave(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		s.mu.Lock()
-		cfg := *s.cfg
+		cfg := *s.cfg.Clone()
 		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": cfg})
 		return
@@ -1149,7 +1152,7 @@ func (s *Server) handleConfigGetSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	next := *s.cfg
+	next := *s.cfg.Clone()
 	if req.PersonaURL != "" {
 		next.PersonaURL = req.PersonaURL
 	}
@@ -1189,7 +1192,7 @@ func (s *Server) handleConfigGetSave(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	*s.cfg = next
+	*s.cfg = *next.Clone()
 	s.mu.Unlock()
 	if req.MaxConcurrent > 0 && s.store != nil {
 		mc := next.MaxConcurrent
