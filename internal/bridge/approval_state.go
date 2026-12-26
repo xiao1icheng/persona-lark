@@ -1,0 +1,770 @@
+// Author: xiaolicheng
+package bridge
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"github.com/xiao1icheng/persona-lark/internal/cards"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
+	"strings"
+	"time"
+)
+
+const (
+	globalApprovalsKVKey         = "bridge:global_approvals_v1"
+	permissionGracePeriod        = 35 * time.Second
+	pollErrorLogCooldown         = 10 * time.Minute
+	maxTaskSupervisorInspect     = 8
+	maxPlanFallbackSessions      = 12
+	minNewCandidateRotationSlots = 2
+	taskSupervisorCacheTTL       = 5 * time.Minute
+	recentStoreSessionWindow     = 24 * time.Hour
+	globalApprovalSyncTimeout    = 25 * time.Second
+	recentlyResolvedTTL          = 2 * time.Minute
+	interactionLoopWindow        = 5 * time.Minute
+	maxExternalPatchRetries      = 10
+)
+
+var (
+	errSupervisorUnavailable      = errors.New("未找到对应督办会话，请在 Persona 客户端确认")
+	errLegacyTaskNeedClientClick  = fmt.Errorf("该待拍板记录需在 Persona 客户端处理：%w", errSupervisorUnavailable)
+	errScreenOptionUnmatched      = errors.New("未匹配到终端弹窗选项，请在 Persona 客户端确认")
+	errUnsupportedInteractionKind = errors.New("暂不支持在飞书直接回写该类型交互，请在 Persona 客户端确认")
+	errDesktopClientClickRequired = errors.New("该交互属于桌面客户端会话或包含多题/多选，请回到原客户端完成确认")
+)
+
+type resolvedFingerprintEntry struct {
+	at        time.Time
+	lastID    string
+	cardMsgID string
+	title     string
+}
+
+type cachedTaskSupervisor struct {
+	updatedAt      string
+	discoveryConvs []string
+	cachedAt       time.Time
+}
+
+type roundTaskDetailFetch struct {
+	detail *persona.TaskDetail
+	err    error
+}
+
+// GlobalTaskInspector is an optional PersonaAPI capability implemented by *persona.Client
+// to discover background Persona tasks waiting on owner decisions (phase == "needs_you").
+type GlobalTaskInspector interface {
+	ListTasks(ctx context.Context) ([]persona.TaskSummary, error)
+	GetTask(ctx context.Context, taskID string) (*persona.TaskDetail, error)
+}
+
+type globalApprovalRecord struct {
+	Key                      string    `json:"key"`                                  // ix:<id> | plan:<id> | taskneed:<id>@<since>
+	Kind                     string    `json:"kind"`                                 // interaction | plan | task_need
+	QuestionID               string    `json:"question_id,omitempty"`                // card button id (ixID, plan:<id>, taskask:<id>@<since>)
+	Title                    string    `json:"title"`                                // human-readable card title
+	TaskTitle                string    `json:"task_title,omitempty"`                 // reminder summary title
+	ChatID                   string    `json:"chat_id"`                              // Lark chat where the card was sent
+	CardMsgID                string    `json:"card_msg_id,omitempty"`                // Lark message_id for in-place PatchCard
+	ConversationID           string    `json:"conversation_id,omitempty"`            // Persona conversation/session owning this plan
+	Options                  []string  `json:"options,omitempty"`                    // interactive choices (empty when client-only)
+	RequiresClientClick      bool      `json:"requires_client_click,omitempty"`      // true when grants_execute or unverified target requires Persona client
+	ClientHint               string    `json:"client_hint,omitempty"`                // client-specific guidance when RequiresClientClick is true
+	Fingerprint              string    `json:"fingerprint,omitempty"`                // stable logical interaction fingerprint across ID rotations
+	LoopBreakEligible        bool      `json:"loop_break_eligible,omitempty"`        // true when post-resolve re-appearance with new ID should trip loop breaker
+	SupervisorTargetVerified bool      `json:"supervisor_target_verified,omitempty"` // true only when explicit supervisor + machine ownership passed verification
+	PendingExternalPatch     bool      `json:"pending_external_patch,omitempty"`     // true after external resolution until PatchCard succeeds
+	ExternalPatchAttempts    int       `json:"external_patch_attempts,omitempty"`    // bounded retry counter for pending external-resolution PatchCard
+	TaskID                   string    `json:"task_id,omitempty"`                    // Persona todo_xxx id
+	SupervisorSessionID      string    `json:"supervisor_session_id,omitempty"`      // explicit supervisor session id for non-escalation reply
+	SupervisorMachineID      string    `json:"supervisor_machine_id,omitempty"`      // verified machine id matching SupervisorSessionID
+	SentAt                   time.Time `json:"sent_at"`
+	LastRemindedAt           time.Time `json:"last_reminded_at,omitempty"`
+}
+
+type globalApprovalsState struct {
+	Items map[string]globalApprovalRecord `json:"items"`
+}
+
+func (e *Engine) loadGlobalApprovalsState() globalApprovalsState {
+	st := globalApprovalsState{Items: map[string]globalApprovalRecord{}}
+	if e.store == nil {
+		return st
+	}
+	_, _ = e.store.GetJSON(globalApprovalsKVKey, &st)
+	if st.Items == nil {
+		st.Items = map[string]globalApprovalRecord{}
+	}
+	return st
+}
+
+func (e *Engine) saveGlobalApprovalsState(st globalApprovalsState) {
+	if e.store == nil {
+		return
+	}
+	if st.Items == nil {
+		st.Items = map[string]globalApprovalRecord{}
+	}
+	_ = e.store.SetJSON(globalApprovalsKVKey, st)
+}
+
+// isNoiseScreenInteraction returns true for non-blocking terminal CLI nag/upsell prompts
+// (such as Codex's "Approaching rate limits / Switch to <cheap model>") that must not spam Lark approval cards.
+func isNoiseScreenInteraction(ix persona.Interaction) bool {
+	if !strings.EqualFold(strings.TrimSpace(ix.Kind), "screen") {
+		return false
+	}
+	var parts []string
+	if ix.Dialog != nil {
+		parts = append(parts, ix.Dialog.Question, ix.Dialog.Detail)
+		for _, opt := range ix.Dialog.Options {
+			parts = append(parts, opt.Label, opt.Detail)
+		}
+	}
+	if len(parts) == 0 && strings.TrimSpace(ix.Screen) != "" {
+		parts = append(parts, tailNonEmptyLines(ix.Screen, 12))
+	}
+	combined := strings.ToLower(strings.Join(parts, "\n"))
+	if strings.Contains(combined, "approaching rate limits") &&
+		(strings.Contains(combined, "keep current model") ||
+			strings.Contains(combined, "lower credit usage") ||
+			strings.Contains(combined, "switch to ")) {
+		return true
+	}
+	if strings.Contains(combined, "hide future rate limit reminders about switching models") {
+		return true
+	}
+	return false
+}
+
+func tailNonEmptyLines(raw string, maxLines int) string {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	var clean []string
+	for _, l := range lines {
+		if t := strings.TrimSpace(l); t != "" {
+			clean = append(clean, t)
+		}
+	}
+	if len(clean) > maxLines {
+		clean = clean[len(clean)-maxLines:]
+	}
+	return strings.Join(clean, "\n")
+}
+
+func interactionContextHeader(ix persona.Interaction) string {
+	var parts []string
+	if t := strings.TrimSpace(ix.TaskTitle); t != "" {
+		parts = append(parts, fmt.Sprintf("**来源任务**：%s", redact.Text(t)))
+	}
+	if s := strings.TrimSpace(ix.SessionTitle); s != "" && !strings.EqualFold(s, strings.TrimSpace(ix.TaskTitle)) {
+		parts = append(parts, fmt.Sprintf("**会话**：%s", clipRunes(redact.Text(s), 60)))
+	}
+	if c := strings.TrimSpace(ix.CWD); c != "" {
+		parts = append(parts, fmt.Sprintf("**目录**：`%s`", cwdDisplayName(c)))
+	}
+	return strings.Join(parts, "\n")
+}
+
+func resolveScreenOptionKey(ix persona.Interaction, ans string) (key string, dismiss bool, ok bool) {
+	want := strings.TrimSpace(ans)
+	if want == "" {
+		return "", false, false
+	}
+	if want == "忽略" || want == "取消" || strings.EqualFold(want, "dismiss") {
+		return "", true, true
+	}
+	if ix.Dialog == nil {
+		return "", false, false
+	}
+	for _, opt := range ix.Dialog.Options {
+		lbl := strings.TrimSpace(opt.Label)
+		k := strings.TrimSpace(opt.Key)
+		if k == "" {
+			continue
+		}
+		if strings.EqualFold(want, lbl) || strings.EqualFold(want, k) || (lbl != "" && want == k+". "+lbl) {
+			return k, false, true
+		}
+	}
+	return "", false, false
+}
+
+func (e *Engine) snapshotGlobalApprovalsState() globalApprovalsState {
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	st := e.loadGlobalApprovalsState()
+	cp := globalApprovalsState{Items: make(map[string]globalApprovalRecord, len(st.Items))}
+	for k, v := range st.Items {
+		v.Options = append([]string(nil), v.Options...)
+		cp.Items[k] = v
+	}
+	return cp
+}
+
+func (e *Engine) isGlobalApprovalTracked(key string) bool {
+	if strings.TrimSpace(key) == "" {
+		return false
+	}
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	st := e.loadGlobalApprovalsState()
+	if _, exists := st.Items[key]; exists {
+		return true
+	}
+	for _, rec := range st.Items {
+		if rec.QuestionID == key {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) pruneRecentlyResolvedLocked(now time.Time) {
+	if len(e.recentlyResolved) == 0 {
+		return
+	}
+	for k, ts := range e.recentlyResolved {
+		if now.Sub(ts) >= recentlyResolvedTTL {
+			delete(e.recentlyResolved, k)
+		}
+	}
+}
+
+func (e *Engine) isRecentlyResolvedLocked(key string, now time.Time) bool {
+	k := strings.TrimSpace(key)
+	if k == "" || len(e.recentlyResolved) == 0 {
+		return false
+	}
+	ts, ok := e.recentlyResolved[k]
+	return ok && now.Sub(ts) < recentlyResolvedTTL
+}
+
+// markRecentlyResolved records round-qualified/unique approval keys (NEVER bare taskask:<id>)
+// so slow background snapshots cannot resurrect recently completed cards and late callbacks cannot double-patch.
+func (e *Engine) markRecentlyResolved(now time.Time, keys ...string) {
+	if now.IsZero() {
+		now = e.now()
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.recentlyResolved == nil {
+		e.recentlyResolved = map[string]time.Time{}
+	}
+	e.pruneRecentlyResolvedLocked(now)
+	for _, raw := range keys {
+		k := strings.TrimSpace(raw)
+		if k == "" {
+			continue
+		}
+		// Guard against ever storing bare taskask:<id> without round suffix so consecutive rounds are never swallowed.
+		if strings.HasPrefix(k, "taskask:") && !strings.Contains(k, "@") {
+			continue
+		}
+		e.recentlyResolved[k] = now
+	}
+}
+
+func (e *Engine) isRecentlyResolved(qid string, now time.Time) bool {
+	k := strings.TrimSpace(qid)
+	if k == "" {
+		return false
+	}
+	if now.IsZero() {
+		now = e.now()
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.pruneRecentlyResolvedLocked(now)
+	if e.isRecentlyResolvedLocked(k, now) {
+		return true
+	}
+	if !strings.HasPrefix(k, "ix:") && !strings.HasPrefix(k, "plan:") && !strings.HasPrefix(k, "taskask:") && !strings.HasPrefix(k, "taskneed:") {
+		if e.isRecentlyResolvedLocked("ix:"+k, now) {
+			return true
+		}
+	}
+	return false
+}
+
+// tryClaimApprovalSend atomically verifies that neither globalApprovalsState, pendingQ,
+// claimingQIDs, resolvingQIDs, nor recentlyResolved already own/resolved this approval item,
+// and claims claimKey in-flight. Lock order strictly follows globalApprovalsMu -> mu.
+func (e *Engine) tryClaimApprovalSend(claimKey, pendingQKey, globalStateKey string) bool {
+	if strings.TrimSpace(claimKey) == "" {
+		return false
+	}
+	now := e.now()
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	st := e.loadGlobalApprovalsState()
+	if globalStateKey != "" {
+		if _, exists := st.Items[globalStateKey]; exists {
+			return false
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.pruneRecentlyResolvedLocked(now)
+	if e.claimingQIDs == nil {
+		e.claimingQIDs = map[string]bool{}
+	}
+	if e.claimingQIDs[claimKey] {
+		return false
+	}
+	if e.isRecentlyResolvedLocked(claimKey, now) ||
+		(pendingQKey != "" && e.isRecentlyResolvedLocked(pendingQKey, now)) ||
+		(globalStateKey != "" && e.isRecentlyResolvedLocked(globalStateKey, now)) {
+		return false
+	}
+	if pendingQKey != "" {
+		if _, exists := e.pendingQ[pendingQKey]; exists {
+			return false
+		}
+		if e.resolvingQIDs[pendingQKey] {
+			return false
+		}
+	}
+	if globalStateKey != "" && e.resolvingQIDs[globalStateKey] {
+		return false
+	}
+	e.claimingQIDs[claimKey] = true
+	return true
+}
+
+func (e *Engine) releaseApprovalClaim(claimKey string) {
+	if strings.TrimSpace(claimKey) == "" {
+		return
+	}
+	e.mu.Lock()
+	delete(e.claimingQIDs, claimKey)
+	e.mu.Unlock()
+}
+
+func (e *Engine) commitGlobalApprovalSent(claimKey string, rec globalApprovalRecord) {
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	st := e.loadGlobalApprovalsState()
+	st.Items[rec.Key] = rec
+	e.saveGlobalApprovalsState(st)
+	e.mu.Lock()
+	delete(e.claimingQIDs, claimKey)
+	e.mu.Unlock()
+}
+
+func (e *Engine) backfillTrackedPlanConversation(key, convID string) {
+	if strings.TrimSpace(key) == "" || strings.TrimSpace(convID) == "" {
+		return
+	}
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	st := e.loadGlobalApprovalsState()
+	existing, ok := st.Items[key]
+	if !ok || existing.PendingExternalPatch || strings.TrimSpace(existing.ConversationID) != "" {
+		return
+	}
+	existing.ConversationID = strings.TrimSpace(convID)
+	st.Items[key] = existing
+	e.saveGlobalApprovalsState(st)
+}
+
+func (e *Engine) clearResolvingQID(qid string) {
+	if strings.TrimSpace(qid) == "" {
+		return
+	}
+	e.mu.Lock()
+	delete(e.resolvingQIDs, qid)
+	e.mu.Unlock()
+}
+
+func (e *Engine) pruneRecentlyResolvedFPsLocked(now time.Time) {
+	if len(e.recentResolvedFPs) == 0 {
+		return
+	}
+	for fp, ent := range e.recentResolvedFPs {
+		if now.Sub(ent.at) >= interactionLoopWindow {
+			delete(e.recentResolvedFPs, fp)
+		}
+	}
+}
+
+func (e *Engine) markRecentlyResolvedFP(now time.Time, fp, ixID, cardMsgID, title string) {
+	fp = strings.TrimSpace(fp)
+	if fp == "" {
+		return
+	}
+	if now.IsZero() {
+		now = e.now()
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.recentResolvedFPs == nil {
+		e.recentResolvedFPs = map[string]resolvedFingerprintEntry{}
+	}
+	e.pruneRecentlyResolvedFPsLocked(now)
+	e.recentResolvedFPs[fp] = resolvedFingerprintEntry{
+		at:        now,
+		lastID:    strings.TrimSpace(ixID),
+		cardMsgID: strings.TrimSpace(cardMsgID),
+		title:     strings.TrimSpace(title),
+	}
+}
+
+func (e *Engine) lookupRecentResolvedFP(fp, currentID string, now time.Time) (resolvedFingerprintEntry, bool) {
+	fp = strings.TrimSpace(fp)
+	if fp == "" {
+		return resolvedFingerprintEntry{}, false
+	}
+	if now.IsZero() {
+		now = e.now()
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.pruneRecentlyResolvedFPsLocked(now)
+	ent, ok := e.recentResolvedFPs[fp]
+	if !ok {
+		return resolvedFingerprintEntry{}, false
+	}
+	if strings.TrimSpace(currentID) != "" && ent.lastID == strings.TrimSpace(currentID) {
+		return resolvedFingerprintEntry{}, false
+	}
+	return ent, true
+}
+
+func (e *Engine) degradeTrackedApprovalToClientOnly(key, clientHint string) {
+	if strings.TrimSpace(key) == "" {
+		return
+	}
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	st := e.loadGlobalApprovalsState()
+	rec, ok := st.Items[key]
+	if !ok || rec.PendingExternalPatch {
+		return
+	}
+	rec.RequiresClientClick = true
+	rec.Options = nil
+	if strings.TrimSpace(clientHint) != "" {
+		rec.ClientHint = strings.TrimSpace(clientHint)
+	}
+	st.Items[key] = rec
+	e.saveGlobalApprovalsState(st)
+}
+
+// migrateTrackedInteractionOnRotation atomically moves an existing tracked interaction record
+// from oldKey to newKey when upstream rotates the interaction ID (e.g. antigravity-desktop-<hash>-1 -> -2)
+// for the exact same logical fingerprint. It returns the updated record and whether an interactive
+// button card just tripped the loop circuit breaker (requiring an in-place downgrade patch).
+func (e *Engine) migrateTrackedInteractionOnRotation(oldKey string, newIx persona.Interaction, clientHint string) (globalApprovalRecord, bool, bool) {
+	newKey := "ix:" + strings.TrimSpace(newIx.ID)
+	if strings.TrimSpace(oldKey) == "" || newKey == "ix:" || oldKey == newKey {
+		return globalApprovalRecord{}, false, false
+	}
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	st := e.loadGlobalApprovalsState()
+	cur, ok := st.Items[oldKey]
+	if !ok || cur.PendingExternalPatch {
+		return globalApprovalRecord{}, false, false
+	}
+	if _, exists := st.Items[newKey]; exists {
+		return globalApprovalRecord{}, false, false
+	}
+	e.mu.Lock()
+	inFlight := e.resolvingQIDs[cur.QuestionID] || e.resolvingQIDs[oldKey] || e.claimingQIDs[newKey]
+	e.mu.Unlock()
+	if inFlight {
+		return globalApprovalRecord{}, false, false
+	}
+	trippedLoop := !cur.RequiresClientClick
+	cur.Key = newKey
+	cur.QuestionID = newIx.ID
+	if trippedLoop {
+		cur.RequiresClientClick = true
+		cur.Options = nil
+		if strings.TrimSpace(clientHint) != "" {
+			cur.ClientHint = strings.TrimSpace(clientHint)
+		}
+	}
+	delete(st.Items, oldKey)
+	st.Items[newKey] = cur
+	e.saveGlobalApprovalsState(st)
+	return cur, trippedLoop, true
+}
+
+func isAllASCIIUint(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isQuestionMultiSelect(q map[string]any) bool {
+	if q == nil {
+		return false
+	}
+	for _, k := range []string{"multi_select", "is_multi_select", "multiSelect"} {
+		if b, ok := q[k].(bool); ok && b {
+			return true
+		}
+	}
+	return false
+}
+
+func isAntigravityDesktopInteraction(ix persona.Interaction) bool {
+	id := strings.ToLower(strings.TrimSpace(ix.ID))
+	sid := strings.ToLower(strings.TrimSpace(ix.SessionID))
+	agent := strings.ToLower(strings.TrimSpace(ix.Agent))
+	return strings.HasPrefix(id, "antigravity-desktop-") ||
+		strings.HasPrefix(sid, "desktop-agy-") ||
+		agent == "antigravity-desktop"
+}
+
+func isCodexDesktopOrQueuedInteraction(ix persona.Interaction) bool {
+	id := strings.ToLower(strings.TrimSpace(ix.ID))
+	sid := strings.ToLower(strings.TrimSpace(ix.SessionID))
+	agent := strings.ToLower(strings.TrimSpace(ix.Agent))
+	if agent == "codex-desktop" || strings.HasPrefix(id, "codex-desktop-") || strings.HasPrefix(sid, "desktop-codex-") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(ix.AnswerDelivery), "queued") ||
+		strings.TrimSpace(ix.AnswerWaitReason) != "" {
+		return true
+	}
+	// Codex Desktop App sessions use raw UUID thread IDs (not CLI c0de-* session IDs);
+	// their cxq_* native dialogs fail remote writeback with native_unavailable / HTTP 202 queued.
+	if strings.HasPrefix(id, "cxq_") && sid != "" && !strings.HasPrefix(sid, "c0de-") {
+		return true
+	}
+	return false
+}
+
+func isMultiQuestionOrMultiSelect(ix persona.Interaction) bool {
+	if !strings.EqualFold(strings.TrimSpace(ix.Kind), "question") && strings.TrimSpace(ix.Kind) != "" {
+		return false
+	}
+	if len(ix.Questions) > 1 {
+		return true
+	}
+	for _, q := range ix.Questions {
+		if isQuestionMultiSelect(q) {
+			return true
+		}
+	}
+	return false
+}
+
+// interactionClientOnlyGuidance determines whether an interaction cannot be reliably resolved via
+// single-click Lark buttons and returns clear native-client guidance.
+func interactionClientOnlyGuidance(ix persona.Interaction) (bool, string) {
+	if isAntigravityDesktopInteraction(ix) {
+		return true, "⚠️ **Antigravity 桌面端会话限制**：受 Persona 桌面桥接限制，在浏览器或飞书点选此类拍板不会生效并会反复重弹。请直接回到 **Antigravity 客户端** 完成选择；处理后本卡片会自动同步为已处理。"
+	}
+	if isCodexDesktopOrQueuedInteraction(ix) {
+		return true, "⚠️ **Codex 桌面端会话限制**：Codex 客户端原生拍板弹窗当前无法通过飞书直接回写（会卡在排队态）。请直接回到 **Codex 客户端** 完成选择；处理后本卡片会自动同步为已处理。"
+	}
+	if isMultiQuestionOrMultiSelect(ix) {
+		return true, "⚠️ **多题 / 多选拍板**：飞书单次按钮无法完整提交多道题或多选结果，请打开 **Persona 客户端** 完成全部选择；处理后本卡片会自动同步为已处理。"
+	}
+	return false, ""
+}
+
+// interactionFingerprint returns a stable logical key across ID rotations
+// (e.g. antigravity-desktop-<hex>-1 -> -2 -> -5, or re-emitted question prompts with a new ID).
+func interactionFingerprint(ix persona.Interaction) string {
+	lowID := strings.ToLower(strings.TrimSpace(ix.ID))
+	if strings.HasPrefix(lowID, "antigravity-desktop-") {
+		if idx := strings.LastIndex(lowID, "-"); idx > len("antigravity-desktop-") {
+			tail := lowID[idx+1:]
+			if isAllASCIIUint(tail) {
+				return lowID[:idx]
+			}
+		}
+		return lowID
+	}
+	sid := strings.TrimSpace(ix.SessionID)
+	kind := strings.ToLower(strings.TrimSpace(ix.Kind))
+	if sid == "" {
+		return ""
+	}
+	parts := []string{sid, kind}
+	switch kind {
+	case "question", "":
+		for _, q := range ix.Questions {
+			if s, ok := q["question"].(string); ok && strings.TrimSpace(s) != "" {
+				parts = append(parts, strings.TrimSpace(s))
+			}
+		}
+		if len(parts) == 2 && strings.TrimSpace(ix.Summary) != "" {
+			parts = append(parts, strings.TrimSpace(ix.Summary))
+		}
+	case "permission":
+		p := strings.TrimSpace(ix.ToolName + "|" + ix.ToolTitle + "|" + ix.Command + "|" + ix.Summary)
+		if p != "|||" {
+			parts = append(parts, p)
+		}
+	case "plan":
+		if strings.TrimSpace(ix.Summary) != "" {
+			parts = append(parts, strings.TrimSpace(ix.Summary))
+		}
+	case "screen":
+		if ix.Dialog != nil && strings.TrimSpace(ix.Dialog.Question) != "" {
+			parts = append(parts, strings.TrimSpace(ix.Dialog.Question))
+		} else if tail := tailNonEmptyLines(ix.Screen, 6); tail != "" {
+			parts = append(parts, tail)
+		}
+	default:
+		if strings.TrimSpace(ix.Summary) != "" {
+			parts = append(parts, strings.TrimSpace(ix.Summary))
+		}
+	}
+	if len(parts) <= 2 {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return "fp:" + hex.EncodeToString(sum[:8])
+}
+
+// shouldLoopBreakOnFingerprint reports whether re-appearance of the same logical fingerprint
+// with a new ID shortly after a Lark resolve indicates a broken writeback loop.
+// Non-desktop permission prompts are excluded because an agent may legitimately ask twice for the same tool.
+func shouldLoopBreakOnFingerprint(ix persona.Interaction) bool {
+	if isAntigravityDesktopInteraction(ix) {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(ix.Kind)) {
+	case "question", "", "plan", "screen":
+		return true
+	default:
+		return false
+	}
+}
+
+// isKnownGroupChat reports whether chatID is a configured group chat or read-only team feed chat.
+func (e *Engine) isKnownGroupChat(chatID string) bool {
+	cid := strings.TrimSpace(chatID)
+	if cid == "" || e.cfg == nil {
+		return false
+	}
+	if e.cfg.IsTeamFeedChat(cid) {
+		return true
+	}
+	for _, gid := range e.cfg.AllowedGroupIDs {
+		if strings.TrimSpace(gid) == cid {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveGlobalApprovalTargetChat returns ONLY the verified owner private P2P chat ID
+// (auto-learned commandP2PChatIDKey from p2p messages, or configured OwnerChatID).
+// It NEVER borrows chat IDs from activeTasks so group tasks can never leak private background approvals.
+func (e *Engine) resolveGlobalApprovalTargetChat() string {
+	if e.store != nil {
+		if cached := strings.TrimSpace(e.store.GetKV(commandP2PChatIDKey)); strings.HasPrefix(cached, "oc_") && !e.isKnownGroupChat(cached) {
+			return cached
+		}
+	}
+	if e.cfg != nil {
+		if owner := strings.TrimSpace(e.cfg.OwnerChatID); owner != "" && !e.isKnownGroupChat(owner) {
+			return owner
+		}
+	}
+	return ""
+}
+
+func (e *Engine) deleteTrackedApprovalRecord(key string) {
+	if strings.TrimSpace(key) == "" {
+		return
+	}
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	st := e.loadGlobalApprovalsState()
+	if _, ok := st.Items[key]; ok {
+		delete(st.Items, key)
+		e.saveGlobalApprovalsState(st)
+	}
+}
+
+const cancelledQIDKVPrefix = "bridge:cancelled_qid:"
+
+// invalidatePendingApprovalsForTask cancels and patches any Lark approval cards still awaiting
+// confirmation for a stopped/steered task, and records their question IDs so late clicks on
+// orphaned cards can never execute StartTaskPlan / ResolveInteraction.
+func (e *Engine) invalidatePendingApprovalsForTask(ctx context.Context, taskID, reason string) {
+	if strings.TrimSpace(taskID) == "" {
+		return
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "所属任务已终止，该确认卡片已失效"
+	}
+	type staleCard struct {
+		qid       string
+		cardTitle string
+		cardMsgID string
+	}
+	var stale []staleCard
+	e.mu.Lock()
+	if e.cancelledQIDs == nil {
+		e.cancelledQIDs = map[string]string{}
+	}
+	for qid, pq := range e.pendingQ {
+		if pq != nil && pq.taskID == taskID {
+			pq.claimed = true
+			stale = append(stale, staleCard{
+				qid:       qid,
+				cardTitle: pq.cardTitle,
+				cardMsgID: pq.cardMsgID,
+			})
+			delete(e.pendingQ, qid)
+			e.cancelledQIDs[qid] = reason
+		}
+	}
+	e.mu.Unlock()
+
+	if len(stale) == 0 {
+		return
+	}
+	patchCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	for _, sc := range stale {
+		if e.store != nil {
+			_ = e.store.SetKV(cancelledQIDKVPrefix+sc.qid, reason)
+		}
+		if e.commandBot != nil && sc.cardMsgID != "" {
+			title := sc.cardTitle
+			if title == "" {
+				title = "审批确认"
+			}
+			_ = e.commandBot.PatchCard(patchCtx, sc.cardMsgID, cards.AnsweredCard(title+" · 已失效", reason))
+		}
+	}
+}
+
+func (e *Engine) isApprovalCancelled(qid string) (string, bool) {
+	qid = strings.TrimSpace(qid)
+	if qid == "" {
+		return "", false
+	}
+	e.mu.Lock()
+	reason, ok := e.cancelledQIDs[qid]
+	e.mu.Unlock()
+	if ok {
+		return reason, true
+	}
+	if e.store != nil {
+		if persisted := strings.TrimSpace(e.store.GetKV(cancelledQIDKVPrefix + qid)); persisted != "" {
+			return persisted, true
+		}
+	}
+	return "", false
+}

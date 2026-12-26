@@ -240,6 +240,11 @@ func (a *app) resolveHome() string {
 }
 
 func (a *app) loadData() (studioConfig, studioState, studioMetrics, bool) {
+	// Prefer versioned local Studio HTTP API when running, avoiding tight coupling to internal JSON files.
+	if cfg, st, met, configured, ok := a.loadDataFromStudioAPI(context.Background()); ok {
+		return cfg, st, met, configured
+	}
+	// Offline fallback: read local files read-only when Studio backend is stopped.
 	home := a.resolveHome()
 	var cfg studioConfig
 	var st studioState
@@ -275,29 +280,7 @@ func (a *app) loadData() (studioConfig, studioState, studioMetrics, bool) {
 			}
 		}
 	}
-	if rawIdx, err := os.ReadFile(filepath.Join(home, "local-kb-index.json")); err == nil {
-		var idx localKBIndex
-		if json.Unmarshal(rawIdx, &idx) == nil {
-			for _, f := range idx.Files {
-				met.IndexedChunks = append(met.IndexedChunks, f.Chunks...)
-			}
-			met.LocalKBChunks = len(met.IndexedChunks)
-		}
-	}
-	if rawMan, err := os.ReadFile(filepath.Join(home, "kb-cache", "manifest.json")); err == nil {
-		var man kbCacheManifest
-		if json.Unmarshal(rawMan, &man) == nil {
-			met.KBManifest = man
-			met.CloudKBDocs = len(man.Docs)
-		}
-	}
-	if rawFeed, err := os.ReadFile(filepath.Join(home, "team-cache", "feed.json")); err == nil {
-		var feed teamFeedCache
-		if json.Unmarshal(rawFeed, &feed) == nil {
-			met.TeamFeed = feed
-			met.HasTeamFeed = true
-		}
-	}
+	a.loadLocalCaches(home, &met)
 	return cfg, st, met, configured
 }
 
