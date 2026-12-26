@@ -46,6 +46,35 @@ func TestWorkRolesScalePresetsAndAdversarialValidation(t *testing.T) {
 		t.Fatalf("high preset failed: len=%d err=%v", len(highRoles), err)
 	}
 
+	// 4b. Specialty templates include qa/dba/ops/doc/office/oncall and all pass validation
+	tpls := WorkRoleTemplates()
+	wantTpls := map[string]bool{"qa": false, "dba": true, "ops": true, "doc": false, "office": false, "oncall": true}
+	if len(tpls) != len(wantTpls) {
+		t.Fatalf("expected %d specialty templates, got %d", len(wantTpls), len(tpls))
+	}
+	seenTpls := map[string]bool{}
+	for _, tpl := range tpls {
+		if err := ValidateWorkRole(tpl); err != nil {
+			t.Fatalf("template %q failed validation: %v", tpl.ID, err)
+		}
+		wantRO, ok := wantTpls[tpl.ID]
+		if !ok {
+			t.Fatalf("unexpected template id %q", tpl.ID)
+		}
+		if tpl.ReadOnly != wantRO {
+			t.Fatalf("template %q ReadOnly=%v, want %v", tpl.ID, tpl.ReadOnly, wantRO)
+		}
+		seenTpls[tpl.ID] = true
+	}
+	for id := range wantTpls {
+		if !seenTpls[id] {
+			t.Fatalf("missing template %q", id)
+		}
+	}
+	if NormalizeWorkRoleGroup("office") != "custom" || NormalizeWorkRoleGroup("oncall") != "custom" {
+		t.Fatalf("office/oncall aliases should normalize to custom group")
+	}
+
 	// 5. Adversarial: reserved slash command names, invalid IDs, flag-injection models, protected deletes
 	badRoles := []WorkRole{
 		{ID: "help", Group: "custom", Provider: "agy", Enabled: true},

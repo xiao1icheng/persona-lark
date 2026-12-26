@@ -169,7 +169,7 @@ func runSetupModelWithIO(ctx context.Context, args []string, out io.Writer) erro
 	label := fs.String("label", "", "可选账号备注名")
 	rolePreset := fs.String("role-preset", "", "切换工作角色团队规模预设：minimal | standard | high")
 	scaleRole := fs.String("scale-role", "", "按工种一键 +1 扩容工作角色：pm | design | dev | review | fast | custom")
-	addTemplate := fs.String("add-template", "", "一键按模板新增专项工作角色：qa | dba | ops | doc")
+	addTemplate := fs.String("add-template", "", "一键按模板新增专项工作角色：qa | dba | ops | doc | office | oncall")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -312,7 +312,7 @@ func runSetupModelWithIO(ctx context.Context, args []string, out io.Writer) erro
 			}
 		}
 		if chosen == nil {
-			return fmt.Errorf("不支持的模板 %q（支持 qa / dba / ops / doc）", tpl)
+			return fmt.Errorf("不支持的模板 %q（支持 qa / dba / ops / doc / office / oncall）", tpl)
 		}
 		if _, exists := cfg.FindWorkRole(chosen.ID); exists {
 			base := chosen.ID

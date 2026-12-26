@@ -46,7 +46,7 @@ import (
 	"github.com/xiao1icheng/persona-lark/internal/triage"
 )
 
-var Version = "v2.5.1"
+var Version = "v2.6.0"
 
 func main() {
 	if len(os.Args) < 2 {

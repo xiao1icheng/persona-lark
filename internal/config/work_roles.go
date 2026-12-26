@@ -51,7 +51,7 @@ func NormalizeWorkRoleGroup(raw string) string {
 		return "review"
 	case "fast", "observer", "digest", "lookup":
 		return "fast"
-	case "custom", "qa", "dba", "ops", "doc", "special":
+	case "custom", "qa", "dba", "ops", "doc", "office", "oncall", "special":
 		return "custom"
 	default:
 		return ""
@@ -209,7 +209,7 @@ func DefaultWorkRoles() []WorkRole {
 	}
 }
 
-// WorkRoleTemplates returns ready-to-add specialty role templates (QA, DBA, Ops, Doc).
+// WorkRoleTemplates returns ready-to-add specialty role templates (QA, DBA, Ops, Doc, Office, Oncall).
 func WorkRoleTemplates() []WorkRole {
 	return []WorkRole{
 		{
@@ -259,6 +259,30 @@ func WorkRoleTemplates() []WorkRole {
 			Enabled:     true,
 			Description: "整理技术方案、周报、交付手册与接口文档（不改业务源码）",
 			Prompt:      "你是技术文档专家（@doc）。负责把代码实证与项目进展整理为清晰易读的中文文档、验收手册或周报，禁止编造未核实的事实，不修改业务源码。",
+		},
+		{
+			ID:          "office",
+			DisplayName: "办公与表格 (@office)",
+			Group:       "custom",
+			Provider:    "agy",
+			Model:       "gemini-pro-high",
+			ReadOnly:    false,
+			Worktree:    false,
+			Enabled:     true,
+			Description: "Excel/Word/PPT/PDF 办公文档、报价单与数据汇总整理（不改业务源码）",
+			Prompt:      "你是办公与文档处理专家（@office）。负责处理 Excel、Word、PPT、PDF、报表统计、报价单与飞书文档排版整理，所有数据以可核验事实为准，严禁修改业务源码或执行线上写操作。",
+		},
+		{
+			ID:          "oncall",
+			DisplayName: "排障值守 (@oncall)",
+			Group:       "custom",
+			Provider:    "agy",
+			Model:       "gemini-pro-high",
+			ReadOnly:    true,
+			Worktree:    false,
+			Enabled:     true,
+			Description: "硬只读线上告警分析、日志定位、故障复盘与只读查询排查",
+			Prompt:      "你是线上排障值守专家（@oncall，严格只读）。负责快速分析告警、检索日志与定位故障根因，给出最小止损与修复建议；严禁未经确认执行任何修改、重启或生产写操作。",
 		},
 	}
 }

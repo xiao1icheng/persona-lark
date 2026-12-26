@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-v2.5.1}"
+VERSION="${VERSION:-v2.6.0}"
 ARCH="${ARCH:-$(uname -m)}"
 GOARCH="arm64"
 if [[ "$ARCH" == "x86_64" || "$ARCH" == "amd64" ]]; then

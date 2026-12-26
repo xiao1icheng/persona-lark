@@ -151,6 +151,22 @@ func (a *app) workRolesTabSections(ctx context.Context, r *ext.UIRequest, s acco
 			Action:   &wire.Action{ID: "wr_tpl:doc"},
 		},
 		{
+			Type:     wire.ComponentRow,
+			Key:      "wr_tpl_office",
+			Title:    "+ 专项模板：办公与表格 (@office)",
+			Subtitle: "Excel/Word/PPT/PDF 办公文档、报价单与数据汇总整理",
+			Icon:     "list",
+			Action:   &wire.Action{ID: "wr_tpl:office"},
+		},
+		{
+			Type:     wire.ComponentRow,
+			Key:      "wr_tpl_oncall",
+			Title:    "+ 专项模板：排障值守 (@oncall · 只读)",
+			Subtitle: "线上告警分析、日志定位与故障只读排查",
+			Icon:     "bell",
+			Action:   &wire.Action{ID: "wr_tpl:oncall"},
+		},
+		{
 			Type:   wire.ComponentButton,
 			Title:  "应用高配 13 人团队预设（6技术+3审核+QA）",
 			Action: &wire.Action{ID: "wr_preset:high", Confirm: "确认切换为高配 13 人团队预设？（将重置为 6 技术 + 1 产品 + 1 设计 + 3 审核 + 1 测试 + 1 快手，并同步 Persona）"},

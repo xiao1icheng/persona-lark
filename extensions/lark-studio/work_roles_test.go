@@ -41,6 +41,9 @@ func TestWorkRolesTabAndDynamicQueueDropdown(t *testing.T) {
 				switch body["action"] {
 				case "scale":
 					roles = append(roles, studioWorkRole{ID: "dev2", DisplayName: "技术 2 (Codex)", Group: "dev", Provider: "codex", Worktree: true, Enabled: true})
+				case "template":
+					tplID, _ := body["template"].(string)
+					roles = append(roles, studioWorkRole{ID: tplID, DisplayName: "@" + tplID, Group: "custom", Provider: "agy", ReadOnly: tplID == "oncall", Enabled: true})
 				case "upsert":
 					raw, _ := json.Marshal(body["role"])
 					var nr studioWorkRole
@@ -106,6 +109,18 @@ func TestWorkRolesTabAndDynamicQueueDropdown(t *testing.T) {
 	}
 	if err := wire.CheckView(res.View); err != nil {
 		t.Fatalf("post-scale view failed wire.CheckView: %v", err)
+	}
+
+	// 2b. Add @office & @oncall specialty templates via action and verify wire.CheckView
+	for _, tpl := range []string{"office", "oncall"} {
+		req.Action = "wr_tpl:" + tpl
+		tplRes, tplErr := a.accountPoolAction(ctx, req)
+		if tplErr != nil || tplRes == nil || tplRes.View == nil {
+			t.Fatalf("wr_tpl:%s failed: res=%+v err=%v", tpl, tplRes, tplErr)
+		}
+		if err := wire.CheckView(tplRes.View); err != nil {
+			t.Fatalf("post-template(%s) view failed wire.CheckView: %v", tpl, err)
+		}
 	}
 
 	// 3. Create custom role @sec and open detail view
