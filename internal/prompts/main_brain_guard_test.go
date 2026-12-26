@@ -126,9 +126,11 @@ func TestMainBrainGuardScriptRealExecution(t *testing.T) {
 	}
 	scriptPath := filepath.Join(assistantDir, ".agents", MainBrainGuardScriptName)
 
-	// Prepare a symlink inside assistantDir escaping to a simulated business repo.
-	fakeBizDir := filepath.Join(t.TempDir(), "Tiger", "projects", "op")
-	if err := os.MkdirAll(fakeBizDir, 0o755); err != nil {
+	// Prepare a symlink inside assistantDir escaping to a simulated business repo outside /tmp.
+	// Note: on Linux t.TempDir() resides under /tmp which is an explicitly allowed scratch root,
+	// so use the existing working directory (never written to by this test) as the non-/tmp target.
+	fakeBizDir, err := os.Getwd()
+	if err != nil {
 		t.Fatal(err)
 	}
 	escapeLink := filepath.Join(assistantDir, "escape-link")
