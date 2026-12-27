@@ -5,12 +5,9 @@
   <a href="#快速开始">快速开始</a>
 </p>
 
-<a href="https://xiao1icheng.github.io/persona-lark/assets/persona-lark-demo.mp4" title="播放演示视频 · 1 分 21 秒">
-  <picture>
-    <source media="(prefers-reduced-motion: no-preference)" srcset="docs/persona-lark.svg#motion">
-    <img src="docs/persona-lark.svg" width="100%" alt="播放 Persona Lark 演示视频（1 分 21 秒）· 在飞书里排查 128 条订单只导出 20 条的问题">
-  </picture>
-</a>
+https://github.com/user-attachments/assets/fb1537e8-ce7c-44f6-a069-36b4641cf181
+
+<p align="center"><sub>手机上请点播放器的 ▶ 播放。默认静音，点音量图标听中文旁白。</sub></p>
 
 **Persona Lark** 让你在飞书 / Lark 里指挥本机的 AI 编程工具。群里有人报 Bug，把原话交给 AI 排查。离开工位后，也能在手机上确认修复计划、看进度、改要求。
 
