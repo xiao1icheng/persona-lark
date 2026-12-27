@@ -41,6 +41,35 @@ document.addEventListener('keydown', event => {
 })
 $('#support').onclick = () => $('#open-source dialog').showModal()
 
+// Keep the MP4 off the initial page load. The link also works without JavaScript.
+const watch = $('#watch')
+const film = $('#film')
+const player = $('#film video')
+const openFilm = $('#open-film')
+openFilm.href = watch.href
+watch.onclick = event => {
+  if (!film.showModal || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+  event.preventDefault()
+  openFilm.hidden = true
+  film.showModal()
+  player.src = watch.href
+  player.textTracks[0].mode = english ? 'showing' : 'disabled'
+  player.play().catch(() => {
+    // Native controls remain available if the browser requires a second tap.
+    if (player.error) openFilm.hidden = false
+  })
+}
+player.onerror = () => { openFilm.hidden = false }
+film.onclick = event => {
+  if (event.target === film) film.close()
+}
+film.onclose = () => {
+  if (film.open) return
+  player.pause()
+  player.removeAttribute('src')
+  player.load()
+}
+
 // The demo only renders local, fixed examples. No Lark or Studio requests.
 function face(i) {
   const shapes = [

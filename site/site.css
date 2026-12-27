@@ -90,7 +90,24 @@ p { font-size:17px; line-height:1.75; color:var(--body); text-wrap:pretty }
 .platforms { display:flex; font-size:14px; color:var(--body); font-weight:500; gap:12px }
 .platforms i { width:3px; height:3px; background:currentColor; border-radius:50% }
 .platforms span { height:14px; width:1px; background:var(--line); margin-inline:4px }
-.art { width:105%; margin-left:-3%; height:auto; display:block }
+.art { width:105%; margin-left:-3%; display:block; position:relative; container-type:inline-size }
+.art>svg { display:block; width:100%; height:auto }
+.play {
+  position:absolute;
+  top:74%; left:50.3%;
+  transform:translate(-50%,-50%);
+  display:flex; align-items:center; gap:.5em;
+  background:var(--paper); color:var(--ink);
+  font-size:clamp(12px,3.35cqw,23px);
+  font-weight:700; white-space:nowrap;
+  padding:.55em .85em .55em .6em;
+  border-radius:99px;
+  box-shadow:0 .17em 0 var(--ink);
+  transition:transform .18s;
+}
+.play svg { width:1.55em; height:1.55em }
+.play time { font:600 .8em var(--mono); color:#575852 }
+.art:is(:hover,:focus-visible) .play { transform:translate(-50%,-55%) scale(1.04) }
 [data-theme=dark] .art { filter:drop-shadow(0 0 1px #ffffffb0) }
 
 /* Desk illustration */
@@ -202,6 +219,30 @@ dialog::backdrop { background:#191a19aa }
 dialog img { width:100%; height:auto; display:block }
 form { margin-bottom:12px }
 #close { font-size:28px; width:40px }
+
+/* Keep the close control in reach even on a landscape phone. */
+html:has(#film[open]) { overflow:hidden }
+#film {
+  width:min(1120px,94vw,calc((100dvh - 88px) * 16 / 9));
+  max-width:none;
+  max-height:100dvh;
+  padding:0;
+  overflow:hidden;
+  border-color:var(--ink);
+  box-shadow:5px 5px 0 var(--orange);
+}
+#film::backdrop { background:#11120fee }
+#film form { margin:0; min-height:54px; padding:0 12px 0 18px; gap:10px; font-size:clamp(13px,2vw,17px) }
+#film button { display:flex; align-items:center; gap:6px; min-height:42px; padding:0 6px; white-space:nowrap }
+#film button:hover { color:var(--orange) }
+#film button span:last-child { font-size:1.6em }
+#film video { display:block; width:100%; aspect-ratio:16/9; background:var(--ink) }
+#open-film:not([hidden]) {
+  position:absolute; inset:54px 0 0;
+  display:grid; place-items:center;
+  color:var(--paper); background:var(--ink);
+  padding:12px; text-align:center; text-decoration:underline;
+}
 
 /* Illustrated demo frames, sized to the stage */
 #scene { container-type:inline-size; display:grid; place-items:center; position:relative; aspect-ratio:1.85; overflow:hidden }

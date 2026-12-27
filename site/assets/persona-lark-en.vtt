@@ -1,0 +1,127 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:02.260 line:5%
+Look, there are 128 orders.
+
+00:00:02.260 --> 00:00:04.340 line:5%
+Why did only 20 make it into the export?
+
+00:00:04.340 --> 00:00:06.030 line:5%
+I was about to write,
+
+00:00:06.030 --> 00:00:08.260 line:5%
+“I’ll check when I get to the office.”
+
+00:00:08.260 --> 00:00:09.380 line:5%
+All typed out.
+
+00:00:09.380 --> 00:00:11.630 line:5%
+Wait. I can check right now!
+
+00:00:11.630 --> 00:00:14.250 line:5%
+I use Persona Lark.
+
+00:00:14.250 --> 00:00:16.030 line:5%
+What does it do?
+
+00:00:16.030 --> 00:00:18.740 line:5%
+I can ask the AI on my computer
+
+00:00:18.740 --> 00:00:20.730 line:5%
+to check code and run tests from Lark.
+
+00:00:20.730 --> 00:00:22.500 line:5%
+I open the bot in Lark,
+
+00:00:22.500 --> 00:00:23.680 line:5%
+pick my project,
+
+00:00:23.680 --> 00:00:25.720 line:5%
+and paste in my teammate’s message.
+
+00:00:25.720 --> 00:00:27.420 line:5%
+I add one more thing.
+
+00:00:27.420 --> 00:00:30.210 line:5%
+“Find the cause. Don’t change anything yet.”
+
+00:00:30.210 --> 00:00:31.530 line:5%
+And guess what?
+
+00:00:31.530 --> 00:00:34.020 line:5%
+Exactly 20 orders per page.
+
+00:00:34.020 --> 00:00:35.420 line:5%
+Found it!
+
+00:00:35.420 --> 00:00:36.440 line:5%
+So I reply,
+
+00:00:36.440 --> 00:00:38.940 line:5%
+“Fix it and run the tests.”
+
+00:00:38.940 --> 00:00:40.380 line:5%
+How’s it going?
+
+00:00:40.380 --> 00:00:42.450 line:5%
+I send “进度” (progress).
+
+00:00:42.450 --> 00:00:43.380 line:5%
+Hang on.
+
+00:00:43.380 --> 00:00:44.990 line:5%
+If I filter by East China,
+
+00:00:44.990 --> 00:00:48.020 line:5%
+will it still export the whole country?
+
+00:00:48.020 --> 00:00:50.330 line:5%
+Easy. I find the original task,
+
+00:00:50.330 --> 00:00:51.680 line:5%
+tap Reply and say,
+
+00:00:51.680 --> 00:00:53.490 line:5%
+“Test that filter too.”
+
+00:00:53.490 --> 00:00:54.720 line:5%
+Here’s the result.
+
+00:00:54.720 --> 00:00:56.580 line:5%
+All regions, 128 orders.
+
+00:00:56.580 --> 00:00:58.490 line:5%
+East China, 41 orders.
+
+00:00:58.490 --> 00:01:00.330 line:5%
+Hey, it matches!
+
+00:01:00.330 --> 00:01:01.590 line:5%
+Support asks,
+
+00:01:01.590 --> 00:01:03.140 line:5%
+“How do I export by region?”
+
+00:01:03.140 --> 00:01:04.610 line:5%
+I search our knowledge base.
+
+00:01:04.610 --> 00:01:06.320 line:5%
+There’s a link to the guide.
+
+00:01:06.320 --> 00:01:07.220 line:5%
+Before I leave,
+
+00:01:07.220 --> 00:01:10.160 line:5%
+I ask it to look over today’s code changes.
+
+00:01:10.160 --> 00:01:12.630 line:5%
+“Write up my daily report, too!”
+
+00:01:12.630 --> 00:01:13.590 line:5%
+Want to try?
+
+00:01:13.590 --> 00:01:16.680 line:5%
+Pick a coding tool and connect your Lark bot.
+
+00:01:16.680 --> 00:01:18.020 line:5%
+Then send /help.
