@@ -520,12 +520,17 @@ func (e *Engine) RunMonitorTick(ctx context.Context, now time.Time) int {
 	if ncfg.ApprovalRemindMin > 0 {
 		remindDur := time.Duration(ncfg.ApprovalRemindMin) * time.Minute
 		type dueQ struct {
-			qid       string
-			title     string
-			taskTitle string
-			chatID    string
-			waited    time.Duration
-			options   []string
+			qid           string
+			title         string
+			taskTitle     string
+			contextMeta   string
+			promptSummary string
+			chatID        string
+			waited        time.Duration
+			options       []string
+			optionDetails []cards.ApprovalOption
+			questionCount int
+			isForm        bool
 		}
 		var due []dueQ
 		e.mu.Lock()
@@ -537,12 +542,17 @@ func (e *Engine) RunMonitorTick(ctx context.Context, now time.Time) int {
 			if waited >= remindDur && (pq.lastRemindedAt.IsZero() || now.Sub(pq.lastRemindedAt) >= alertCooldown) {
 				pq.lastRemindedAt = now
 				due = append(due, dueQ{
-					qid:       qid,
-					title:     pq.cardTitle,
-					taskTitle: pq.taskTitle,
-					chatID:    pq.chatID,
-					waited:    waited,
-					options:   append([]string(nil), pq.options...),
+					qid:           qid,
+					title:         pq.cardTitle,
+					taskTitle:     pq.taskTitle,
+					contextMeta:   pq.contextMeta,
+					promptSummary: pq.promptSummary,
+					chatID:        pq.chatID,
+					waited:        waited,
+					options:       append([]string(nil), pq.options...),
+					optionDetails: append([]cards.ApprovalOption(nil), pq.optionDetails...),
+					questionCount: len(pq.questions),
+					isForm:        pq.isForm,
 				})
 			}
 		}
@@ -555,7 +565,17 @@ func (e *Engine) RunMonitorTick(ctx context.Context, now time.Time) int {
 			if target == "" {
 				continue
 			}
-			card := cards.ApprovalReminderCard(q.title, q.qid, q.taskTitle, q.waited, q.options)
+			card := cards.ApprovalReminderCardWithSpec(cards.ApprovalReminderSpec{
+				Title:         q.title,
+				QuestionID:    q.qid,
+				TaskTitle:     q.taskTitle,
+				ContextMeta:   q.contextMeta,
+				PromptSummary: q.promptSummary,
+				Waited:        q.waited,
+				Options:       resolveStructuredOptions(q.optionDetails, q.options),
+				QuestionCount: q.questionCount,
+				IsForm:        q.isForm,
+			})
 			e.sendCardDurable(ctx, target, fmt.Sprintf("remind:approval:%s:%d", q.qid, now.Unix()/1800), card)
 			sent++
 		}

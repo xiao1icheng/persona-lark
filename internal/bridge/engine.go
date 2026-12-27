@@ -87,13 +87,21 @@ type CardAction struct {
 	SenderUnionID string
 	MessageID     string
 	ChatID        string
-	Kind          string // stop | answer | triage_approve | triage_dismiss | complete_todo | inbox_pause | inbox_resume
+	Kind          string // stop | answer | answer_form | focus_client | triage_approve | triage_dismiss | complete_todo | inbox_pause | inbox_resume
 	TaskID        string
 	QuestionID    string
 	TriageID      string
 	TodoID        string
 	TodoSource    string
 	Label         string
+	Client        string
+	FormValues    map[string]any
+}
+
+type formAnswerSubmission struct {
+	answers    map[string]string
+	customNote string
+	choices    []cards.AnsweredChoiceItem
 }
 
 // RuntimeStatus reports live bridge telemetry for Studio Dashboard.
@@ -118,10 +126,17 @@ type pendingQuestion struct {
 	chatID         string
 	cardTitle      string
 	cardMsgID      string
+	contextMeta    string
+	promptSummary  string
+	deadline       string
 	options        []string
+	optionDetails  []cards.ApprovalOption
+	questions      []cards.ApprovalQuestion
+	isForm         bool
 	askedAt        time.Time
 	lastRemindedAt time.Time
 	answerCh       chan string
+	formAnswerCh   chan formAnswerSubmission
 	deferPatch     bool       // when true, HandleCardAction waits for writebackCh before patching card
 	writebackCh    chan error // buffered(1): writeback outcome for deferred-patch plan cards
 	claimed        bool       // guarded by e.mu: arbitrates between Lark click, thread reply, and external poll
@@ -173,6 +188,7 @@ type Engine struct {
 	pendingInboundCheck     func(msgID string) bool
 	reactionBackoffUntil    time.Time
 	nowFn                   func() time.Time
+	focusClientFn           func(ctx context.Context, client, validatedURL string) error
 	cardActionTimeout       time.Duration
 	cardActionSem           chan struct{}
 	newSessionStartupGrace  time.Duration

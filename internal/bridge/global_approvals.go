@@ -92,15 +92,11 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			}
 			if trippedLoop {
 				if migrated.CardMsgID != "" {
-					title, prompt, _, _ := formatInteractionPromptWithMode(newIx, true)
-					if strings.TrimSpace(prompt) == "" {
-						prompt = migrated.Title
+					faLoop := formatInteractionCardSpec(newIx, true)
+					if strings.TrimSpace(faLoop.body) == "" {
+						faLoop.body = migrated.Title
 					}
-					lines := []string{prompt, "", loopHint}
-					if base := strings.TrimRight(strings.TrimSpace(e.cfg.PersonaURL), "/"); base != "" && newIx.MachineID != "" && newIx.SessionID != "" {
-						lines = append(lines, fmt.Sprintf("直达路径：`%s/s/%s/%s`", base, newIx.MachineID, newIx.SessionID))
-					}
-					_ = e.commandBot.PatchCard(syncCtx, migrated.CardMsgID, cards.TaskAlertCard(title+" · 请回原客户端确认", "warn", lines, ""))
+					_ = e.commandBot.PatchCard(syncCtx, migrated.CardMsgID, buildInteractionClientHandoffCard(faLoop, newIx, loopHint, e.cfg.PersonaURL, true))
 				}
 				_ = e.store.AddAudit("global_approval_loop_broken", fmt.Sprintf("检测到同指纹确认项重复弹出，已熔断并降级为客户端处理（kind=%s ref=%s）", safeInteractionKind(newIx.Kind), safeAuditRef(newIx.ID)))
 			}
@@ -120,6 +116,88 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				continue
 			}
 			if e.isGlobalApprovalTracked(key) {
+				// One-shot in-place upgrade for legacy pre-upgrade cards:
+				// (A) legacy multi-question/multi-select degraded to client-only -> interactive Card 2.0 form;
+				// (B) legacy desktop client-only alert without ClientTarget -> compact ClientHandoffCard with actions.
+				e.mu.Lock()
+				inFlight := e.resolvingQIDs[ix.ID] || e.resolvingQIDs[key]
+				e.mu.Unlock()
+				if !inFlight {
+					if rec, ok := initialState.Items[key]; ok && !rec.PendingExternalPatch && rec.CardMsgID != "" && rec.RequiresClientClick {
+						clientOnlyNow, guidanceNow := interactionClientOnlyGuidance(ix)
+						faNow := formatInteractionCardSpec(ix, false)
+						targetNow := interactionClientTarget(ix)
+						sessionURLNow := interactionSessionURL(e.cfg.PersonaURL, ix)
+						isLoopOrQueued := strings.Contains(rec.ClientHint, "已熔断") || strings.Contains(rec.ClientHint, "回答已排队")
+						if !clientOnlyNow && !isLoopOrQueued && (faNow.isForm || len(faNow.options) > 0) {
+							var upgCard map[string]any
+							if faNow.isForm {
+								upgCard = cards.ApprovalFormCardWithSpec(cards.ApprovalFormCardSpec{
+									Title:       faNow.title,
+									Subtitle:    faNow.subtitle,
+									Template:    faNow.template,
+									Tag:         faNow.tag,
+									QuestionID:  ix.ID,
+									ContextMeta: faNow.contextMeta,
+									Deadline:    faNow.deadline,
+									Questions:   faNow.questions,
+								})
+							} else {
+								upgCard = cards.ApprovalCardWithSpec(cards.ApprovalCardSpec{
+									Title:       faNow.title,
+									Subtitle:    faNow.subtitle,
+									Template:    faNow.template,
+									Tag:         faNow.tag,
+									QuestionID:  ix.ID,
+									ContextMeta: faNow.contextMeta,
+									Body:        faNow.body,
+									Deadline:    faNow.deadline,
+									Options:     faNow.options,
+								})
+							}
+							if pErr := e.commandBot.PatchCard(syncCtx, rec.CardMsgID, upgCard); pErr == nil {
+								e.globalApprovalsMu.Lock()
+								st := e.loadGlobalApprovalsState()
+								if cur, exists := st.Items[key]; exists && !cur.PendingExternalPatch {
+									cur.Title = faNow.title
+									cur.ContextMeta = faNow.contextMeta
+									cur.PromptSummary = persistPromptSummary(faNow.body)
+									cur.Deadline = faNow.deadline
+									cur.Options = optionValues(faNow.options)
+									cur.OptionDetails = append([]cards.ApprovalOption(nil), faNow.options...)
+									cur.Questions = cloneApprovalQuestions(faNow.questions)
+									cur.IsForm = faNow.isForm
+									cur.RequiresClientClick = false
+									cur.ClientTarget = targetNow
+									cur.SessionURL = sessionURLNow
+									cur.ClientHint = ""
+									st.Items[key] = cur
+									e.saveGlobalApprovalsState(st)
+								}
+								e.globalApprovalsMu.Unlock()
+								_ = e.store.AddAudit("global_approval_upgraded", fmt.Sprintf("存量待拍板卡已原地升级为可交互表单/按钮卡（ref=%s）", safeAuditRef(ix.ID)))
+							}
+						} else if clientOnlyNow && strings.TrimSpace(rec.ClientTarget) == "" {
+							upgCard := buildInteractionClientHandoffCard(faNow, ix, guidanceNow, e.cfg.PersonaURL, false)
+							if pErr := e.commandBot.PatchCard(syncCtx, rec.CardMsgID, upgCard); pErr == nil {
+								e.globalApprovalsMu.Lock()
+								st := e.loadGlobalApprovalsState()
+								if cur, exists := st.Items[key]; exists && !cur.PendingExternalPatch {
+									cur.Title = faNow.title
+									cur.ContextMeta = faNow.contextMeta
+									cur.PromptSummary = persistPromptSummary(faNow.body)
+									cur.ClientTarget = targetNow
+									cur.SessionURL = sessionURLNow
+									cur.ClientHint = guidanceNow
+									st.Items[key] = cur
+									e.saveGlobalApprovalsState(st)
+								}
+								e.globalApprovalsMu.Unlock()
+								_ = e.store.AddAudit("global_approval_upgraded", fmt.Sprintf("存量桌面端提醒卡已原地升级为瘦身直达卡（target=%s ref=%s）", targetNow, safeAuditRef(ix.ID)))
+							}
+						}
+					}
+				}
 				continue
 			}
 			// Internal worker permissions are usually auto-approved by Persona's supervisor within seconds.
@@ -153,34 +231,52 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				prevFP, loopBroken = e.lookupRecentResolvedFP(fp, ix.ID, now)
 			}
 
-			title, prompt, _, opts := formatInteractionPromptWithMode(ix, loopBroken)
-			if strings.TrimSpace(prompt) == "" {
-				prompt = "Persona 后台会话正在等待你的确认，请打开 Persona 客户端查看详情。"
+			fa := formatInteractionCardSpec(ix, loopBroken)
+			if strings.TrimSpace(fa.body) == "" {
+				fa.body = "Persona 后台会话正在等待你的确认，请打开 Persona 客户端查看详情。"
 			}
+			opts := optionValues(fa.options)
 			clientOnly, clientGuidance := interactionClientOnlyGuidance(ix)
 			if loopBroken {
 				clientOnly = true
 				opts = nil
+				fa.options = nil
+				fa.isForm = false
 				clientGuidance = "⚠️ **检测到重复弹出（已熔断）**：上次在飞书点选后原客户端未能接收生效，请直接回到对应客户端完成确认；处理后本卡片会自动同步为已处理。"
 			}
-			requiresClientClick := clientOnly || len(opts) == 0
+			requiresClientClick := clientOnly || (!fa.isForm && len(fa.options) == 0)
 			if requiresClientClick && strings.TrimSpace(clientGuidance) == "" {
 				clientGuidance = "请打开 **Persona 客户端** 处理该终端/表单交互；处理后本卡片会自动同步为已处理。"
 			}
+			clientTarget := interactionClientTarget(ix)
+			sessionURL := interactionSessionURL(e.cfg.PersonaURL, ix)
 
 			var card map[string]any
 			if requiresClientClick {
-				cardTitle := title
-				if loopBroken && !strings.Contains(cardTitle, "请回原客户端") {
-					cardTitle = title + " · 请回原客户端确认"
-				}
-				lines := []string{prompt, "", clientGuidance}
-				if base := strings.TrimRight(strings.TrimSpace(e.cfg.PersonaURL), "/"); base != "" && ix.MachineID != "" && ix.SessionID != "" {
-					lines = append(lines, fmt.Sprintf("直达路径：`%s/s/%s/%s`", base, ix.MachineID, ix.SessionID))
-				}
-				card = cards.TaskAlertCard(cardTitle, "warn", lines, "")
+				card = buildInteractionClientHandoffCard(fa, ix, clientGuidance, e.cfg.PersonaURL, loopBroken)
+			} else if fa.isForm {
+				card = cards.ApprovalFormCardWithSpec(cards.ApprovalFormCardSpec{
+					Title:       fa.title,
+					Subtitle:    fa.subtitle,
+					Template:    fa.template,
+					Tag:         fa.tag,
+					QuestionID:  ix.ID,
+					ContextMeta: fa.contextMeta,
+					Deadline:    fa.deadline,
+					Questions:   fa.questions,
+				})
 			} else {
-				card = cards.ApprovalCard(title, "orange", ix.ID, prompt, opts)
+				card = cards.ApprovalCardWithSpec(cards.ApprovalCardSpec{
+					Title:       fa.title,
+					Subtitle:    fa.subtitle,
+					Template:    fa.template,
+					Tag:         fa.tag,
+					QuestionID:  ix.ID,
+					ContextMeta: fa.contextMeta,
+					Body:        fa.body,
+					Deadline:    fa.deadline,
+					Options:     fa.options,
+				})
 			}
 
 			var msgID string
@@ -200,18 +296,26 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			}
 			taskTitle := strings.TrimSpace(ix.TaskTitle)
 			if taskTitle == "" {
-				taskTitle = title
+				taskTitle = fa.title
 			}
 			e.commitGlobalApprovalSent(key, globalApprovalRecord{
 				Key:                 key,
 				Kind:                "interaction",
 				QuestionID:          ix.ID,
-				Title:               title,
+				Title:               fa.title,
 				TaskTitle:           taskTitle,
 				ChatID:              targetChat,
 				CardMsgID:           msgID,
+				ContextMeta:         fa.contextMeta,
+				PromptSummary:       persistPromptSummary(fa.body),
+				Deadline:            fa.deadline,
 				Options:             append([]string(nil), opts...),
+				OptionDetails:       append([]cards.ApprovalOption(nil), fa.options...),
+				Questions:           cloneApprovalQuestions(fa.questions),
+				IsForm:              fa.isForm && !requiresClientClick,
 				RequiresClientClick: requiresClientClick,
+				ClientTarget:        clientTarget,
+				SessionURL:          sessionURL,
 				ClientHint:          clientGuidance,
 				Fingerprint:         fp,
 				LoopBreakEligible:   loopEligible,
@@ -286,9 +390,18 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			continue
 		}
 
-		title, prompt := formatTaskPlanPrompt(pl)
-		opts := []string{"确认启动（推荐）", "暂不启动"}
-		card := cards.ApprovalCard(title, "turquoise", qid, prompt, opts)
+		fa := formatTaskPlanCardSpec(pl)
+		opts := optionValues(fa.options)
+		card := cards.ApprovalCardWithSpec(cards.ApprovalCardSpec{
+			Title:       fa.title,
+			Subtitle:    fa.subtitle,
+			Template:    fa.template,
+			Tag:         fa.tag,
+			QuestionID:  qid,
+			ContextMeta: fa.contextMeta,
+			Body:        fa.body,
+			Options:     fa.options,
+		})
 		msgID, sendErr := e.commandBot.SendCard(syncCtx, targetChat, card)
 		if sendErr != nil {
 			e.releaseApprovalClaim(qid)
@@ -298,12 +411,15 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			Key:            key,
 			Kind:           "plan",
 			QuestionID:     qid,
-			Title:          title,
-			TaskTitle:      title,
+			Title:          fa.title,
+			TaskTitle:      fa.title,
 			ChatID:         targetChat,
 			CardMsgID:      msgID,
 			ConversationID: convID,
+			ContextMeta:    fa.contextMeta,
+			PromptSummary:  persistPromptSummary(fa.body),
 			Options:        opts,
+			OptionDetails:  append([]cards.ApprovalOption(nil), fa.options...),
 			SentAt:         now,
 		})
 		sent++
@@ -463,23 +579,46 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				// Hash key in idempotency token so outbox_sent audits never record raw upstream IDs.
 				chat := targetChat
 				remindIdemKey := fmt.Sprintf("remind:global-approval:%s:%d", safeAuditRef(k), now.Unix()/1800)
-				if remindRec.RequiresClientClick || len(remindRec.Options) == 0 {
+				if remindRec.RequiresClientClick || (!remindRec.IsForm && len(remindRec.Options) == 0) {
 					clientHint := strings.TrimSpace(remindRec.ClientHint)
 					if clientHint == "" {
 						clientHint = "该项涉及权限解锁，请打开 **Persona 客户端** 在对应待办卡片上直接点选确认按钮。"
 						if remindRec.Kind == "interaction" {
-							clientHint = "该项需在 **Persona 客户端** 处理，请打开 Persona 客户端完成确认。"
+							clientHint = "该项需在原客户端处理，请切回对应客户端完成确认。"
 						}
 					}
-					lines := []string{
-						fmt.Sprintf("**任务**：%s", remindRec.TaskTitle),
-						fmt.Sprintf("**等待时长**：已等你拍板 **%s**。", fmtDurSimple(waited)),
-						clientHint,
+					target := NormalizeClientTarget(remindRec.ClientTarget)
+					if target == "" {
+						target = "persona"
 					}
-					card := cards.TaskAlertCard("待拍板催办 · "+remindRec.Title, "warn", lines, "")
+					card := cards.ClientHandoffCardWithSpec(cards.ClientHandoffCardSpec{
+						Title:           "待拍板催办 · " + remindRec.Title,
+						Subtitle:        fmt.Sprintf("已等待 %s · 请回%s确认", fmtDurSimple(waited), ClientTargetDisplayName(target)),
+						Template:        "orange",
+						Tag:             &cards.HeaderTag{Text: "催办 · 回客户端", Color: "orange"},
+						QuestionID:      remindRec.QuestionID,
+						ContextMeta:     remindRec.ContextMeta,
+						Preview:         fmt.Sprintf("任务「%s」已等你确认 **%s**。", remindRec.TaskTitle, fmtDurSimple(waited)),
+						DetailBody:      remindRec.PromptSummary,
+						ReasonNotice:    clientHint,
+						FocusClient:     target,
+						FocusButtonText: focusButtonLabelForClient(target),
+						SessionURL:      remindRec.SessionURL,
+						URLButtonText:   "打开 Persona 会话页",
+					})
 					e.sendCardDurable(syncCtx, chat, remindIdemKey, card)
 				} else {
-					card := cards.ApprovalReminderCard(remindRec.Title, remindRec.QuestionID, remindRec.TaskTitle, waited, remindRec.Options)
+					card := cards.ApprovalReminderCardWithSpec(cards.ApprovalReminderSpec{
+						Title:         remindRec.Title,
+						QuestionID:    remindRec.QuestionID,
+						TaskTitle:     remindRec.TaskTitle,
+						ContextMeta:   remindRec.ContextMeta,
+						PromptSummary: remindRec.PromptSummary,
+						Waited:        waited,
+						Options:       resolveStructuredOptions(remindRec.OptionDetails, remindRec.Options),
+						QuestionCount: len(remindRec.Questions),
+						IsForm:        remindRec.IsForm,
+					})
 					e.sendCardDurable(syncCtx, chat, remindIdemKey, card)
 				}
 				sent++

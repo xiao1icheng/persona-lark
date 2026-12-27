@@ -116,6 +116,53 @@ func parseInboundMessage(ev map[string]any) (bridge.InboundMessage, bool) {
 	}, true
 }
 
+func unwrapFormValuesMap(m map[string]any) map[string]any {
+	if len(m) == 0 {
+		return nil
+	}
+	// Lark Card 2.0 may nest form fields under the form container's name (e.g. {"decision_form": {"q_0": "0"}}).
+	if nested, ok := m["decision_form"].(map[string]any); ok && len(nested) > 0 {
+		out := make(map[string]any, len(nested))
+		for k, val := range nested {
+			out[k] = val
+		}
+		return out
+	}
+	out := make(map[string]any, len(m))
+	for k, val := range m {
+		out[k] = val
+	}
+	return out
+}
+
+func parseFormValues(raw any) map[string]any {
+	switch v := raw.(type) {
+	case map[string]any:
+		return unwrapFormValuesMap(v)
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return nil
+		}
+		var out map[string]any
+		if json.Unmarshal([]byte(s), &out) == nil && len(out) > 0 {
+			return unwrapFormValuesMap(out)
+		}
+	}
+	return nil
+}
+
+func isDecisionFormSubmit(actionName string, formVals map[string]any) bool {
+	if len(formVals) == 0 {
+		return false
+	}
+	if strings.TrimSpace(actionName) == "btn_submit_decision" {
+		return true
+	}
+	_, hasQ0 := formVals["q_0"]
+	return hasQ0
+}
+
 func parseCardAction(ev map[string]any) (bridge.CardAction, bool) {
 	str := func(m map[string]any, k string) string {
 		if m == nil {
@@ -127,6 +174,7 @@ func parseCardAction(ev map[string]any) (bridge.CardAction, bool) {
 	// Support lark-cli event consume flat JSON format first.
 	if ev["type"] == "card.action.trigger" && str(ev, "operator_id") != "" {
 		rawVal := str(ev, "action_value")
+		formVals := parseFormValues(ev["form_value"])
 		var val map[string]any
 		if rawVal != "" && json.Unmarshal([]byte(rawVal), &val) == nil && val != nil {
 			kind := str(val, "kind")
@@ -147,8 +195,23 @@ func parseCardAction(ev map[string]any) (bridge.CardAction, bool) {
 					TodoID:        str(val, "todo_id"),
 					TodoSource:    str(val, "source"),
 					Label:         str(val, "label"),
+					Client:        str(val, "client"),
+					FormValues:    formVals,
 				}, true
 			}
+		}
+		// Fallback for Card 2.0 form submit callbacks when action_value is omitted by Lark:
+		// resolve question ID on the bridge side via MessageID.
+		if isDecisionFormSubmit(str(ev, "action_name"), formVals) {
+			return bridge.CardAction{
+				EventID:       str(ev, "event_id"),
+				SenderOpenID:  str(ev, "operator_id"),
+				SenderUnionID: str(ev, "operator_union_id"),
+				MessageID:     str(ev, "message_id"),
+				ChatID:        str(ev, "chat_id"),
+				Kind:          "answer_form",
+				FormValues:    formVals,
+			}, true
 		}
 	}
 	// Fallback: raw nested Lark Open Platform callback envelope.
@@ -163,13 +226,28 @@ func parseCardAction(ev map[string]any) (bridge.CardAction, bool) {
 	if action == nil || operator == nil {
 		return bridge.CardAction{}, false
 	}
+	formVals := parseFormValues(action["form_value"])
 	val, _ := action["value"].(map[string]any)
 	if val == nil {
+		if isDecisionFormSubmit(str(action, "name"), formVals) {
+			return bridge.CardAction{
+				EventID:       str(header, "event_id"),
+				SenderOpenID:  str(operator, "open_id"),
+				SenderUnionID: str(operator, "union_id"),
+				MessageID:     str(ctxObj, "open_message_id"),
+				ChatID:        str(ctxObj, "open_chat_id"),
+				Kind:          "answer_form",
+				FormValues:    formVals,
+			}, true
+		}
 		return bridge.CardAction{}, false
 	}
 	kind := str(val, "kind")
 	if kind == "" {
 		kind = str(val, "action")
+	}
+	if kind == "" && isDecisionFormSubmit(str(action, "name"), formVals) {
+		kind = "answer_form"
 	}
 	return bridge.CardAction{
 		EventID:       str(header, "event_id"),
@@ -184,5 +262,7 @@ func parseCardAction(ev map[string]any) (bridge.CardAction, bool) {
 		TodoID:        str(val, "todo_id"),
 		TodoSource:    str(val, "source"),
 		Label:         str(val, "label"),
+		Client:        str(val, "client"),
+		FormValues:    formVals,
 	}, true
 }

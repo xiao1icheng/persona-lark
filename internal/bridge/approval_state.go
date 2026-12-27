@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"github.com/xiao1icheng/persona-lark/internal/cards"
 	"github.com/xiao1icheng/persona-lark/internal/persona"
-	"github.com/xiao1icheng/persona-lark/internal/redact"
 	"strings"
 	"time"
 )
@@ -34,7 +33,9 @@ var (
 	errLegacyTaskNeedClientClick  = fmt.Errorf("该待拍板记录需在 Persona 客户端处理：%w", errSupervisorUnavailable)
 	errScreenOptionUnmatched      = errors.New("未匹配到终端弹窗选项，请在 Persona 客户端确认")
 	errUnsupportedInteractionKind = errors.New("暂不支持在飞书直接回写该类型交互，请在 Persona 客户端确认")
-	errDesktopClientClickRequired = errors.New("该交互属于桌面客户端会话或包含多题/多选，请回到原客户端完成确认")
+	errDesktopClientClickRequired = errors.New("该交互属于桌面客户端原生弹窗，请回到原客户端完成确认")
+	errFormIncomplete             = errors.New("尚有必选问题未选择，请补全后再提交")
+	errFormOtherMissingNote       = errors.New("选择了「其他」时请在底部补充说明输入框填写你的具体决定")
 )
 
 type resolvedFingerprintEntry struct {
@@ -69,11 +70,19 @@ type globalApprovalRecord struct {
 	Title                    string    `json:"title"`                                // human-readable card title
 	TaskTitle                string    `json:"task_title,omitempty"`                 // reminder summary title
 	ChatID                   string    `json:"chat_id"`                              // Lark chat where the card was sent
-	CardMsgID                string    `json:"card_msg_id,omitempty"`                // Lark message_id for in-place PatchCard
-	ConversationID           string    `json:"conversation_id,omitempty"`            // Persona conversation/session owning this plan
-	Options                  []string  `json:"options,omitempty"`                    // interactive choices (empty when client-only)
-	RequiresClientClick      bool      `json:"requires_client_click,omitempty"`      // true when grants_execute or unverified target requires Persona client
-	ClientHint               string    `json:"client_hint,omitempty"`                // client-specific guidance when RequiresClientClick is true
+	CardMsgID                string                 `json:"card_msg_id,omitempty"`                // Lark message_id for in-place PatchCard
+	ConversationID           string                 `json:"conversation_id,omitempty"`            // Persona conversation/session owning this plan
+	ContextMeta              string                 `json:"context_meta,omitempty"`               // compact source/session/dir meta strip
+	PromptSummary            string                 `json:"prompt_summary,omitempty"`             // redacted summary retained for answered/reminder cards
+	Deadline                 string                 `json:"deadline,omitempty"`                   // human-readable validity time e.g. "12/28 14:26 前有效"
+	Options                  []string                 `json:"options,omitempty"`                    // interactive choices (empty when client-only)
+	OptionDetails            []cards.ApprovalOption   `json:"option_details,omitempty"`             // structured labels/descriptions/recommended flags
+	Questions                []cards.ApprovalQuestion `json:"questions,omitempty"`                  // structured questions for multi-question / multi-select forms
+	IsForm                   bool                     `json:"is_form,omitempty"`                    // true when rendered as a Card 2.0 interactive form
+	RequiresClientClick      bool                     `json:"requires_client_click,omitempty"`      // true when grants_execute or desktop native dialog requires client
+	ClientTarget             string                   `json:"client_target,omitempty"`              // codex | antigravity | persona
+	SessionURL               string                   `json:"session_url,omitempty"`                // validated Persona session/todo URL for open_url button
+	ClientHint               string                   `json:"client_hint,omitempty"`                // client-specific guidance when RequiresClientClick is true
 	Fingerprint              string    `json:"fingerprint,omitempty"`                // stable logical interaction fingerprint across ID rotations
 	LoopBreakEligible        bool      `json:"loop_break_eligible,omitempty"`        // true when post-resolve re-appearance with new ID should trip loop breaker
 	SupervisorTargetVerified bool      `json:"supervisor_target_verified,omitempty"` // true only when explicit supervisor + machine ownership passed verification
@@ -155,20 +164,6 @@ func tailNonEmptyLines(raw string, maxLines int) string {
 	return strings.Join(clean, "\n")
 }
 
-func interactionContextHeader(ix persona.Interaction) string {
-	var parts []string
-	if t := strings.TrimSpace(ix.TaskTitle); t != "" {
-		parts = append(parts, fmt.Sprintf("**来源任务**：%s", redact.Text(t)))
-	}
-	if s := strings.TrimSpace(ix.SessionTitle); s != "" && !strings.EqualFold(s, strings.TrimSpace(ix.TaskTitle)) {
-		parts = append(parts, fmt.Sprintf("**会话**：%s", clipRunes(redact.Text(s), 60)))
-	}
-	if c := strings.TrimSpace(ix.CWD); c != "" {
-		parts = append(parts, fmt.Sprintf("**目录**：`%s`", cwdDisplayName(c)))
-	}
-	return strings.Join(parts, "\n")
-}
-
 func resolveScreenOptionKey(ix persona.Interaction, ans string) (key string, dismiss bool, ok bool) {
 	want := strings.TrimSpace(ans)
 	if want == "" {
@@ -193,6 +188,18 @@ func resolveScreenOptionKey(ix persona.Interaction, ans string) (key string, dis
 	return "", false, false
 }
 
+func cloneApprovalQuestions(src []cards.ApprovalQuestion) []cards.ApprovalQuestion {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]cards.ApprovalQuestion, len(src))
+	for i, q := range src {
+		q.Options = append([]cards.ApprovalOption(nil), q.Options...)
+		out[i] = q
+	}
+	return out
+}
+
 func (e *Engine) snapshotGlobalApprovalsState() globalApprovalsState {
 	e.globalApprovalsMu.Lock()
 	defer e.globalApprovalsMu.Unlock()
@@ -200,6 +207,8 @@ func (e *Engine) snapshotGlobalApprovalsState() globalApprovalsState {
 	cp := globalApprovalsState{Items: make(map[string]globalApprovalRecord, len(st.Items))}
 	for k, v := range st.Items {
 		v.Options = append([]string(nil), v.Options...)
+		v.OptionDetails = append([]cards.ApprovalOption(nil), v.OptionDetails...)
+		v.Questions = cloneApprovalQuestions(v.Questions)
 		cp.Items[k] = v
 	}
 	return cp
@@ -446,7 +455,9 @@ func (e *Engine) degradeTrackedApprovalToClientOnly(key, clientHint string) {
 		return
 	}
 	rec.RequiresClientClick = true
+	rec.IsForm = false
 	rec.Options = nil
+	rec.OptionDetails = nil
 	if strings.TrimSpace(clientHint) != "" {
 		rec.ClientHint = strings.TrimSpace(clientHint)
 	}
@@ -484,7 +495,9 @@ func (e *Engine) migrateTrackedInteractionOnRotation(oldKey string, newIx person
 	cur.QuestionID = newIx.ID
 	if trippedLoop {
 		cur.RequiresClientClick = true
+		cur.IsForm = false
 		cur.Options = nil
+		cur.OptionDetails = nil
 		if strings.TrimSpace(clientHint) != "" {
 			cur.ClientHint = strings.TrimSpace(clientHint)
 		}
@@ -562,17 +575,34 @@ func isMultiQuestionOrMultiSelect(ix persona.Interaction) bool {
 	return false
 }
 
-// interactionClientOnlyGuidance determines whether an interaction cannot be reliably resolved via
-// single-click Lark buttons and returns clear native-client guidance.
-func interactionClientOnlyGuidance(ix persona.Interaction) (bool, string) {
+// interactionClientTarget returns the whitelisted desktop client identifier for client-handoff actions.
+func interactionClientTarget(ix persona.Interaction) string {
 	if isAntigravityDesktopInteraction(ix) {
-		return true, "⚠️ **Antigravity 桌面端会话限制**：受 Persona 桌面桥接限制，在浏览器或飞书点选此类拍板不会生效并会反复重弹。请直接回到 **Antigravity 客户端** 完成选择；处理后本卡片会自动同步为已处理。"
+		return "antigravity"
 	}
 	if isCodexDesktopOrQueuedInteraction(ix) {
-		return true, "⚠️ **Codex 桌面端会话限制**：Codex 客户端原生拍板弹窗当前无法通过飞书直接回写（会卡在排队态）。请直接回到 **Codex 客户端** 完成选择；处理后本卡片会自动同步为已处理。"
+		return "codex"
 	}
-	if isMultiQuestionOrMultiSelect(ix) {
-		return true, "⚠️ **多题 / 多选拍板**：飞书单次按钮无法完整提交多道题或多选结果，请打开 **Persona 客户端** 完成全部选择；处理后本卡片会自动同步为已处理。"
+	return "persona"
+}
+
+func interactionSessionURL(personaURL string, ix persona.Interaction) string {
+	base := strings.TrimRight(strings.TrimSpace(personaURL), "/")
+	if base == "" || strings.TrimSpace(ix.MachineID) == "" || strings.TrimSpace(ix.SessionID) == "" {
+		return ""
+	}
+	return ValidatePersonaSessionURL(base, fmt.Sprintf("%s/s/%s/%s", base, ix.MachineID, ix.SessionID))
+}
+
+// interactionClientOnlyGuidance determines whether an interaction cannot be reliably resolved via
+// Lark interactive controls (single-click buttons or Card 2.0 forms) and returns clear native-client guidance.
+// Multi-question and multi-select prompts on Persona-managed sessions are handled directly via Card 2.0 forms.
+func interactionClientOnlyGuidance(ix persona.Interaction) (bool, string) {
+	if isAntigravityDesktopInteraction(ix) {
+		return true, "Antigravity 桌面端原生弹窗暂不支持从飞书直接回写（点选不会生效且会反复重弹）。请回到 **Antigravity 桌面端** 完成确认，处理后本卡片会自动同步为已处理。"
+	}
+	if isCodexDesktopOrQueuedInteraction(ix) {
+		return true, "Codex 桌面端原生弹窗暂不支持从飞书或网页端直接回写（会卡在排队态）。请回到 **Codex 桌面端** 完成确认，处理后本卡片会自动同步为已处理。"
 	}
 	return false, ""
 }
@@ -708,9 +738,11 @@ func (e *Engine) invalidatePendingApprovalsForTask(ctx context.Context, taskID, 
 		reason = "所属任务已终止，该确认卡片已失效"
 	}
 	type staleCard struct {
-		qid       string
-		cardTitle string
-		cardMsgID string
+		qid           string
+		cardTitle     string
+		cardMsgID     string
+		contextMeta   string
+		promptSummary string
 	}
 	var stale []staleCard
 	e.mu.Lock()
@@ -721,9 +753,11 @@ func (e *Engine) invalidatePendingApprovalsForTask(ctx context.Context, taskID, 
 		if pq != nil && pq.taskID == taskID {
 			pq.claimed = true
 			stale = append(stale, staleCard{
-				qid:       qid,
-				cardTitle: pq.cardTitle,
-				cardMsgID: pq.cardMsgID,
+				qid:           qid,
+				cardTitle:     pq.cardTitle,
+				cardMsgID:     pq.cardMsgID,
+				contextMeta:   pq.contextMeta,
+				promptSummary: pq.promptSummary,
 			})
 			delete(e.pendingQ, qid)
 			e.cancelledQIDs[qid] = reason
@@ -745,7 +779,15 @@ func (e *Engine) invalidatePendingApprovalsForTask(ctx context.Context, taskID, 
 			if title == "" {
 				title = "审批确认"
 			}
-			_ = e.commandBot.PatchCard(patchCtx, sc.cardMsgID, cards.AnsweredCard(title+" · 已失效", reason))
+			_ = e.commandBot.PatchCard(patchCtx, sc.cardMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
+				Title:         title + " · 已失效",
+				Choice:        reason,
+				ContextMeta:   sc.contextMeta,
+				PromptSummary: sc.promptSummary,
+				SourceLabel:   "Lark 卡片",
+				RecordedAt:    e.now(),
+				IsVoid:        true,
+			}))
 		}
 	}
 }

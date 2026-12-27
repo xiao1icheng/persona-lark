@@ -106,68 +106,74 @@ func clip(s string, maxRunes int) string {
 func ProgressCard(title, status, current, body, taskID string, elapsed time.Duration) map[string]any {
 	statusLabel := status
 	color := "blue"
+	tagColor := "blue"
 	switch status {
 	case "queued":
-		statusLabel, color = "排队中", "grey"
+		statusLabel, color, tagColor = "排队中", "grey", "neutral"
 	case "running":
-		statusLabel, color = "进行中", "blue"
+		statusLabel, color, tagColor = "进行中", "blue", "blue"
 	case "waiting":
-		statusLabel, color = "等你拍板", "orange"
+		statusLabel, color, tagColor = "等你拍板", "orange", "orange"
 	case "done":
-		statusLabel, color = "已完成", "green"
+		statusLabel, color, tagColor = "已完成", "green", "green"
 	case "error":
-		statusLabel, color = "出错了", "red"
+		statusLabel, color, tagColor = "出错了", "red", "red"
 	case "stopped", "drained":
-		statusLabel, color = "已安全停止", "grey"
+		statusLabel, color, tagColor = "已安全停止", "grey", "neutral"
 	case "steered":
-		statusLabel, color = "已转入纠偏", "turquoise"
+		statusLabel, color, tagColor = "已转入纠偏", "turquoise", "turquoise"
 	case "interrupted":
-		statusLabel, color = "已中断（重启收口）", "orange"
+		statusLabel, color, tagColor = "已中断（重启收口）", "orange", "orange"
 	}
 
 	sec := int(elapsed.Seconds())
 	if sec < 0 {
 		sec = 0
 	}
-	lines := []string{fmt.Sprintf("**状态**：%s（%d 分 %d 秒）", statusLabel, sec/60, sec%60)}
+	durStr := fmt.Sprintf("%d 分 %d 秒", sec/60, sec%60)
+	lines := []string{fmt.Sprintf("**状态**：%s（%s）", statusLabel, durStr)}
 	if current != "" && (status == "queued" || status == "running" || status == "waiting") {
 		lines = append(lines, "**正在**："+clip(redact.Text(current), 200))
 	}
-	elems := []map[string]any{md(strings.Join(lines, "\n"))}
+	elems := []map[string]any{
+		highlightBox("grey-50", md(strings.Join(lines, "\n"))),
+	}
 	if strings.TrimSpace(body) != "" {
-		elems = append(elems, md(ClipCardMarkdown(SanitizeLarkMarkdown(redact.Text(body)), MaxCardBytes-4000)))
+		elems = append(elems, hrElem(), md(ClipCardMarkdown(SanitizeLarkMarkdown(redact.Text(body)), MaxCardBytes-4000)))
 	}
 	if taskID != "" && (status == "queued" || status == "running" || status == "waiting") {
-		elems = append(elems, button("停止任务", map[string]any{"kind": "stop", "task_id": taskID}, "danger"))
+		elems = append(elems, hrElem(), fullWidthButton("停止任务", map[string]any{"kind": "stop", "task_id": taskID}, "danger"))
 	}
-	return baseCard(title, color, elems)
+	elems = append(elems, mdNotation(fmt.Sprintf("<font color='grey'>Persona Lark · %s</font>", time.Now().Format("01/02 15:04"))))
+	return baseCardWithHeader(CardHeader{
+		Title:    title,
+		Subtitle: fmt.Sprintf("%s · 已用 %s", statusLabel, durStr),
+		Template: color,
+		Tags:     []HeaderTag{{Text: statusLabel, Color: tagColor}},
+	}, elems)
 }
 
 // ApprovalCard builds a Card 2.0 asking the owner to confirm an action, question, or plan.
 func ApprovalCard(cardTitle, template, questionID, prompt string, options []string) map[string]any {
-	elems := []map[string]any{md(clip(SanitizeLarkMarkdown(redact.Text(prompt)), 4000))}
-	for idx, opt := range options {
-		bt := "default"
-		if idx == 0 {
-			bt = "primary"
-		}
-		elems = append(elems, button(opt, map[string]any{
-			"kind":  "answer",
-			"id":    questionID,
-			"label": opt,
-		}, bt))
-	}
-	elems = append(elems, md("<font color='grey'>点按钮即可拍板，也可直接在本话题回复文字。</font>"))
-	return baseCard(cardTitle, template, elems)
+	return ApprovalCardWithSpec(ApprovalCardSpec{
+		Title:      cardTitle,
+		Template:   template,
+		QuestionID: questionID,
+		Body:       prompt,
+		Options:    OptionsFromStrings(options),
+	})
 }
 
 // AnsweredCard replaces an interactive ApprovalCard after the owner clicks a button or resolves it externally.
 func AnsweredCard(cardTitle, choice string) map[string]any {
-	if strings.TrimSpace(cardTitle) == "" {
-		cardTitle = "已收到拍板结果"
-	}
-	body := fmt.Sprintf("✅ **已确认**：%s\n\n<font color='grey'>已同步提交给 Persona 继续执行。</font>", clip(redact.Text(choice), 400))
-	return baseCard(cardTitle, "green", []map[string]any{md(body)})
+	isVoid := strings.Contains(cardTitle, "已失效")
+	isExternal := strings.Contains(choice, "已在 Persona 客户端")
+	return AnsweredCardWithSpec(AnsweredCardSpec{
+		Title:      cardTitle,
+		Choice:     choice,
+		IsVoid:     isVoid,
+		IsExternal: isExternal,
+	})
 }
 
 // TriageCard renders the signature "37 -> 2" morning/scheduled decision digest via Digest Bot.
@@ -841,17 +847,26 @@ func EngineStatusCard(st MultiTaskSummary, items []MultiTaskItem) map[string]any
 // TaskAlertCard renders an orange/red proactive alert card for stalled tasks, timeout warnings, or restart recovery.
 func TaskAlertCard(title, severity string, lines []string, taskID string) map[string]any {
 	color := "orange"
+	tag := HeaderTag{Text: "状态提醒", Color: "orange"}
+	subtitle := "请关注当前状态"
 	if severity == "critical" || severity == "red" {
 		color = "red"
+		tag = HeaderTag{Text: "需处理", Color: "red"}
+		subtitle = "请尽快核对并处理"
 	}
 	elems := []map[string]any{
 		md(ClipCardMarkdown(SanitizeLarkMarkdown(strings.Join(lines, "\n")), MaxCardBytes-2000)),
 	}
 	if taskID != "" {
-		elems = append(elems, button("停止任务", map[string]any{"kind": "stop", "task_id": taskID}, "danger"))
+		elems = append(elems, hrElem(), fullWidthButton("停止任务", map[string]any{"kind": "stop", "task_id": taskID}, "danger"))
 	}
-	elems = append(elems, md("<font color='grey'>PersonaHub 自动巡检提醒 · 随时发「进度」查全局状态。</font>"))
-	return baseCard(title, color, elems)
+	elems = append(elems, mdNotation(fmt.Sprintf("<font color='grey'>Persona Lark · %s · 随时发「进度」查全局状态</font>", time.Now().Format("01/02 15:04"))))
+	return baseCardWithHeader(CardHeader{
+		Title:    title,
+		Subtitle: subtitle,
+		Template: color,
+		Tags:     []HeaderTag{tag},
+	}, elems)
 }
 
 // QueueBoardMeta carries live queue concurrency and pending items for Lark /queue cards.
@@ -957,24 +972,11 @@ func QueueBoardCard(m QueueBoardMeta) map[string]any {
 
 // ApprovalReminderCard re-reminds the owner about an unanswered approval/decision card with direct action buttons.
 func ApprovalReminderCard(title, questionID, taskTitle string, waited time.Duration, options []string) map[string]any {
-	header := "待拍板催办提醒"
-	if strings.TrimSpace(title) != "" {
-		header = "待拍板催办 · " + clip(title, 36)
-	}
-	body := fmt.Sprintf("**任务**：%s\n**等待时长**：已等你拍板 **%s**，超时前仍可点击下方按钮或直接回复继续执行。",
-		clip(redact.Text(taskTitle), 80), fmtDurCN(waited))
-	elems := []map[string]any{md(body)}
-	for idx, opt := range options {
-		bt := "default"
-		if idx == 0 {
-			bt = "primary"
-		}
-		elems = append(elems, button(opt, map[string]any{
-			"kind":  "answer",
-			"id":    questionID,
-			"label": opt,
-		}, bt))
-	}
-	elems = append(elems, md("<font color='grey'>PersonaHub 自动催办 · 若已在电脑端确认请忽略。</font>"))
-	return baseCard(header, "orange", elems)
+	return ApprovalReminderCardWithSpec(ApprovalReminderSpec{
+		Title:      title,
+		QuestionID: questionID,
+		TaskTitle:  taskTitle,
+		Waited:     waited,
+		Options:    OptionsFromStrings(options),
+	})
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/xiao1icheng/persona-lark/internal/cards"
@@ -12,6 +13,7 @@ import (
 	"github.com/xiao1icheng/persona-lark/internal/redact"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -86,6 +88,12 @@ func formatSafeApprovalFailureReason(err error) string {
 	if errors.Is(err, errDesktopClientClickRequired) {
 		return errDesktopClientClickRequired.Error()
 	}
+	if errors.Is(err, errFormIncomplete) {
+		return errFormIncomplete.Error()
+	}
+	if errors.Is(err, errFormOtherMissingNote) {
+		return errFormOtherMissingNote.Error()
+	}
 	if errors.Is(err, persona.ErrInteractionQueued) {
 		return "Persona 已接收回答但处于排队等待态，尚未写入原客户端，请回客户端确认"
 	}
@@ -140,20 +148,143 @@ func (e *Engine) auditGlobalApprovalError(qid string, err error) {
 	_ = e.store.AddAudit("global_approval_error", msg)
 }
 
-func (e *Engine) patchApprovalWritebackFailure(ctx context.Context, patchMsgID, qid, label string, retryOpts []string, err error) {
+type formattedApproval struct {
+	title           string
+	subtitle        string
+	template        string
+	tag             *cards.HeaderTag
+	contextMeta     string
+	body            string
+	preview         string
+	questionKey     string
+	deadline        string
+	options         []cards.ApprovalOption
+	questions       []cards.ApprovalQuestion
+	isForm          bool
+	readOnlyOptions []string
+	clientTarget    string
+}
+
+type approvalPatchContext struct {
+	contextMeta   string
+	promptSummary string
+	deadline      string
+	options       []cards.ApprovalOption
+	questions     []cards.ApprovalQuestion
+	isForm        bool
+	multiChoices  []cards.AnsweredChoiceItem
+	customNote    string
+	clientTarget  string
+	sessionURL    string
+	sourceLabel   string
+	recordedAt    time.Time
+}
+
+func optionValues(opts []cards.ApprovalOption) []string {
+	if len(opts) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(opts))
+	for _, o := range opts {
+		v := strings.TrimSpace(o.Value)
+		if v == "" {
+			v = strings.TrimSpace(o.Label)
+		}
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func resolveStructuredOptions(details []cards.ApprovalOption, fallbackLabels []string) []cards.ApprovalOption {
+	if len(details) > 0 {
+		return cards.NormalizeApprovalOptions(details)
+	}
+	return cards.OptionsFromStrings(fallbackLabels)
+}
+
+func formatDeadlineHint(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.Local().Format("01/02 15:04") + " 前有效"
+		}
+	}
+	return ""
+}
+
+func interactionContextMetaLine(ix persona.Interaction) string {
+	var parts []string
+	if t := strings.TrimSpace(ix.TaskTitle); t != "" {
+		parts = append(parts, "任务："+clipRunes(redact.Text(t), 48))
+	}
+	if s := strings.TrimSpace(ix.SessionTitle); s != "" && !strings.EqualFold(s, strings.TrimSpace(ix.TaskTitle)) {
+		parts = append(parts, "会话："+clipRunes(redact.Text(s), 44))
+	}
+	if c := strings.TrimSpace(ix.CWD); c != "" {
+		parts = append(parts, "目录："+cwdDisplayName(c))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func persistPromptSummary(body string) string {
+	return clipRunes(strings.TrimSpace(redact.Text(body)), 1800)
+}
+
+func (e *Engine) patchApprovalWritebackFailure(ctx context.Context, patchMsgID, qid, label string, retryOpts []string, pctx approvalPatchContext, err error) {
 	if e.commandBot == nil || strings.TrimSpace(patchMsgID) == "" {
 		return
 	}
 	safeReason := formatSafeApprovalFailureReason(err)
+	opts := resolveStructuredOptions(pctx.options, retryOpts)
 	var errCard map[string]any
 	if errors.Is(err, errLegacyTaskNeedClientClick) {
-		errCard = cards.TaskAlertCard("需在 Persona 客户端处理", "warn", []string{
-			fmt.Sprintf("**你的选择**：%s", label),
-			"**说明**：该旧版持久化待拍板记录无法在飞书直接回写，请打开 **Persona 客户端 → 待你处理** 完成确认。",
-		}, "")
-	} else if len(retryOpts) > 0 && !errors.Is(err, errSupervisorUnavailable) {
-		errBody := fmt.Sprintf("⚠️ **回写失败，可直接重新点击按钮重试**（或在 Persona 客户端确认）\n\n- **你的选择**：%s\n- **失败原因**：%s", label, safeReason)
-		errCard = cards.ApprovalCard("拍板回写失败 · 请点击重试", "red", qid, errBody, retryOpts)
+		errCard = cards.ClientHandoffCardWithSpec(cards.ClientHandoffCardSpec{
+			Title:           "需在 Persona 客户端处理",
+			Subtitle:        "该旧版待拍板记录需回 Persona 客户端处理",
+			Template:        "orange",
+			Tag:             &cards.HeaderTag{Text: "需回 Persona", Color: "orange"},
+			QuestionID:      qid,
+			ContextMeta:     pctx.contextMeta,
+			Preview:         fmt.Sprintf("**你的选择**：%s", label),
+			ReasonNotice:    "该旧版持久化待拍板记录无法在飞书直接回写，请打开 **Persona 客户端 → 待你处理** 完成确认。",
+			FocusClient:     "persona",
+			FocusButtonText: "在 Mac 打开 Persona",
+			SessionURL:      pctx.sessionURL,
+			URLButtonText:   "打开 Persona 会话页",
+		})
+	} else if pctx.isForm && len(pctx.questions) > 0 && !errors.Is(err, errSupervisorUnavailable) {
+		banner := fmt.Sprintf("⚠️ **提交未成功，表单已保留可直接修改后重提**\n- **原因**：%s", safeReason)
+		errCard = cards.ApprovalFormCardWithSpec(cards.ApprovalFormCardSpec{
+			Title:       "拍板提交失败 · 请修改重试",
+			Subtitle:    "回写未成功 · 请核对后重新点击提交",
+			Template:    "red",
+			Tag:         &cards.HeaderTag{Text: "请重试", Color: "red"},
+			QuestionID:  qid,
+			ContextMeta: pctx.contextMeta,
+			Deadline:    pctx.deadline,
+			Questions:   pctx.questions,
+			ErrorBanner: banner,
+		})
+	} else if len(opts) > 0 && !errors.Is(err, errSupervisorUnavailable) {
+		errBody := fmt.Sprintf("⚠️ **回写失败，可直接重新点击下方按钮重试**（或在 Persona 客户端确认）\n\n- **你的选择**：%s\n- **失败原因**：%s", label, safeReason)
+		if ps := strings.TrimSpace(pctx.promptSummary); ps != "" {
+			errBody += "\n\n---\n\n" + clipRunes(ps, 1200)
+		}
+		errCard = cards.ApprovalCardWithSpec(cards.ApprovalCardSpec{
+			Title:       "拍板回写失败 · 请点击重试",
+			Subtitle:    "回写未成功 · 选项已保留，可直接重试",
+			Template:    "red",
+			Tag:         &cards.HeaderTag{Text: "请重试", Color: "red"},
+			QuestionID:  qid,
+			ContextMeta: pctx.contextMeta,
+			Body:        errBody,
+			Options:     opts,
+		})
 	} else {
 		errCard = cards.TaskAlertCard("拍板回写失败 · 请重试或在 Persona 确认", "warn", []string{
 			fmt.Sprintf("**你的选择**：%s", label),
@@ -169,8 +300,12 @@ func (e *Engine) patchApprovalWritebackFailure(ctx context.Context, patchMsgID, 
 //   - ErrPlanStateConflict: neutral conflict notice card (returns writeErr; never lies green)
 //   - other error: sanitized audit + red retry card retaining real buttons (returns writeErr)
 func (e *Engine) finalizeApprovalCardPatch(ctx context.Context, patchMsgID, baseTitle, qid, label string, retryOpts []string, writeErr error) error {
+	return e.finalizeApprovalCardPatchWithContext(ctx, patchMsgID, baseTitle, qid, label, retryOpts, approvalPatchContext{}, writeErr)
+}
+
+func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patchMsgID, baseTitle, qid, label string, retryOpts []string, pctx approvalPatchContext, writeErr error) error {
 	if baseTitle == "" {
-		baseTitle = "Persona 确认项"
+		baseTitle = "请你决定"
 	}
 	if errors.Is(writeErr, persona.ErrPlanAlreadyHandled) || errors.Is(writeErr, persona.ErrInteractionAlreadyHandled) {
 		if e.commandBot != nil && patchMsgID != "" {
@@ -187,24 +322,54 @@ func (e *Engine) finalizeApprovalCardPatch(ctx context.Context, patchMsgID, base
 	if errors.Is(writeErr, persona.ErrInteractionQueued) {
 		e.auditGlobalApprovalError(qid, writeErr)
 		if e.commandBot != nil && patchMsgID != "" {
-			lines := []string{
-				"**状态**：Persona 已接收回答但未能直接写入原客户端（当前处于排队等待态）。",
-				"请直接回到 **Codex / 原客户端** 点选确认；处理后本卡片会自动同步为已处理。",
+			target := NormalizeClientTarget(pctx.clientTarget)
+			if target == "" {
+				target = "codex"
 			}
+			preview := pctx.promptSummary
 			if strings.TrimSpace(label) != "" {
-				lines = append([]string{fmt.Sprintf("**你的选择**：%s", label)}, lines...)
+				preview = fmt.Sprintf("**你的选择**：%s", label)
 			}
-			_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.TaskAlertCard(baseTitle+" · 排队未送达，请回客户端确认", "warn", lines, ""))
+			_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.ClientHandoffCardWithSpec(cards.ClientHandoffCardSpec{
+				Title:           baseTitle,
+				Subtitle:        "回答处于排队未送达态 · 请回原客户端点选",
+				Template:        "orange",
+				Tag:             &cards.HeaderTag{Text: "需回客户端", Color: "orange"},
+				QuestionID:      qid,
+				ContextMeta:     pctx.contextMeta,
+				Preview:         preview,
+				DetailBody:      pctx.promptSummary,
+				ReasonNotice:    "Persona 已接收回答但未能直接写入原桌面客户端（处于排队等待态）。请直接回到 **Codex / 原客户端** 点选确认，处理后本卡片会自动同步为已处理。",
+				FocusClient:     target,
+				FocusButtonText: focusButtonLabelForClient(target),
+				SessionURL:      pctx.sessionURL,
+				URLButtonText:   "打开 Persona 会话页",
+			}))
 		}
 		return writeErr
 	}
 	if errors.Is(writeErr, errDesktopClientClickRequired) {
 		e.auditGlobalApprovalError(qid, writeErr)
 		if e.commandBot != nil && patchMsgID != "" {
-			_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.TaskAlertCard(baseTitle+" · 请回原客户端确认", "warn", []string{
-				"该交互属于桌面客户端会话或包含多题/多选，无法通过飞书按钮直接回写。",
-				"请回到 **Antigravity / Codex / Persona 原客户端** 完成确认；处理后本卡片会自动同步为已处理。",
-			}, ""))
+			target := NormalizeClientTarget(pctx.clientTarget)
+			if target == "" {
+				target = "persona"
+			}
+			_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.ClientHandoffCardWithSpec(cards.ClientHandoffCardSpec{
+				Title:           baseTitle,
+				Subtitle:        "桌面端原生弹窗无法从飞书直接回写 · 请回原客户端处理",
+				Template:        "orange",
+				Tag:             clientHandoffHeaderTag(target, false),
+				QuestionID:      qid,
+				ContextMeta:     pctx.contextMeta,
+				Preview:         clipRunes(strings.TrimSpace(pctx.promptSummary), 220),
+				DetailBody:      pctx.promptSummary,
+				ReasonNotice:    "该交互属于桌面客户端原生弹窗，无法通过飞书按钮直接回写。请回到 **" + ClientTargetDisplayName(target) + "** 完成确认，处理后本卡片会自动同步为已处理。",
+				FocusClient:     target,
+				FocusButtonText: focusButtonLabelForClient(target),
+				SessionURL:      pctx.sessionURL,
+				URLButtonText:   "打开 Persona 会话页",
+			}))
 		}
 		return writeErr
 	}
@@ -220,16 +385,52 @@ func (e *Engine) finalizeApprovalCardPatch(ctx context.Context, patchMsgID, base
 	if writeErr != nil {
 		e.auditGlobalApprovalError(qid, writeErr)
 		if e.commandBot != nil && patchMsgID != "" {
-			e.patchApprovalWritebackFailure(ctx, patchMsgID, qid, label, retryOpts, writeErr)
+			e.patchApprovalWritebackFailure(ctx, patchMsgID, qid, label, retryOpts, pctx, writeErr)
 		}
 		return writeErr
 	}
-	if e.commandBot != nil && patchMsgID != "" && label != "" {
-		cardTitle := baseTitle
-		if !strings.HasSuffix(cardTitle, "已确认") && cardTitle != "已收到拍板结果" {
-			cardTitle += " · 已确认"
+	if e.commandBot != nil && patchMsgID != "" && (label != "" || len(pctx.multiChoices) > 0) {
+		recordedAt := pctx.recordedAt
+		if recordedAt.IsZero() {
+			recordedAt = e.now()
 		}
-		_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCard(cardTitle, label))
+		srcLabel := strings.TrimSpace(pctx.sourceLabel)
+		if srcLabel == "" {
+			if len(pctx.multiChoices) > 0 {
+				srcLabel = "Lark 表单"
+			} else {
+				srcLabel = "Lark 卡片"
+			}
+		}
+		if len(pctx.multiChoices) > 0 {
+			_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
+				Title:         baseTitle,
+				MultiChoices:  pctx.multiChoices,
+				CustomNote:    pctx.customNote,
+				ContextMeta:   pctx.contextMeta,
+				PromptSummary: pctx.promptSummary,
+				SourceLabel:   srcLabel,
+				RecordedAt:    recordedAt,
+			}))
+		} else {
+			opts := resolveStructuredOptions(pctx.options, retryOpts)
+			optKey, matchedTitle, matchedDesc, matched := cards.MatchApprovalOption(opts, label)
+			choiceText := label
+			if matched && matchedTitle != "" {
+				choiceText = matchedTitle
+			}
+			_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
+				Title:             baseTitle,
+				Choice:            choiceText,
+				ChoiceDescription: matchedDesc,
+				OptionKey:         optKey,
+				CustomNote:        pctx.customNote,
+				ContextMeta:       pctx.contextMeta,
+				PromptSummary:     pctx.promptSummary,
+				SourceLabel:       srcLabel,
+				RecordedAt:        recordedAt,
+			}))
+		}
 	}
 	return nil
 }
@@ -456,55 +657,80 @@ func formatInteractionPrompt(ix persona.Interaction) (title, displayPrompt, ques
 }
 
 func formatInteractionPromptWithMode(ix persona.Interaction, forceClientOnly bool) (title, displayPrompt, questionKey string, opts []string) {
-	opts = []string{"允许继续", "拒绝"}
-	title = "Persona 请求确认"
-	questionKey = ix.Summary
-	displayPrompt = ix.Summary
-	ctxHdr := interactionContextHeader(ix)
-	prependCtx := func(body string) string {
-		body = strings.TrimSpace(body)
-		if ctxHdr == "" {
-			return body
-		}
+	fa := formatInteractionCardSpec(ix, forceClientOnly)
+	body := fa.body
+	if fa.contextMeta != "" {
 		if body == "" {
-			return ctxHdr
+			body = fa.contextMeta
+		} else {
+			body = fa.contextMeta + "\n\n" + body
 		}
-		return ctxHdr + "\n\n" + body
+	}
+	return fa.title, body, fa.questionKey, optionValues(fa.options)
+}
+
+func formatInteractionCardSpec(ix persona.Interaction, forceClientOnly bool) formattedApproval {
+	deadline := formatDeadlineHint(ix.ExpiresAt)
+	meta := interactionContextMetaLine(ix)
+	fa := formattedApproval{
+		title:       "请你决定",
+		template:    "blue",
+		contextMeta: meta,
+		body:        strings.TrimSpace(ix.Summary),
+		questionKey: ix.Summary,
+		deadline:    deadline,
+		options: []cards.ApprovalOption{
+			{Label: "允许继续", Value: "允许继续", Recommended: true},
+			{Label: "拒绝", Value: "拒绝"},
+		},
 	}
 
 	if ix.Kind == "permission" {
-		title = "Persona 操作审批"
-		if displayPrompt == "" {
-			displayPrompt = strings.TrimSpace(ix.ToolTitle + " " + ix.Command)
+		fa.title = "操作审批"
+		fa.subtitle = "需要你批准后才能继续执行"
+		fa.template = "orange"
+		fa.tag = &cards.HeaderTag{Text: "待审批", Color: "orange"}
+		if fa.body == "" {
+			fa.body = strings.TrimSpace(ix.ToolTitle + " " + ix.Command)
 		}
-		if displayPrompt == "" && ix.ToolName != "" {
-			displayPrompt = "请求执行工具：" + ix.ToolName
+		if fa.body == "" && ix.ToolName != "" {
+			fa.body = "请求执行工具：" + ix.ToolName
 		}
-		if ix.Reason != "" && !strings.Contains(displayPrompt, ix.Reason) {
-			displayPrompt = strings.TrimSpace(displayPrompt + "\n\n**说明**：" + ix.Reason)
+		if ix.Reason != "" && !strings.Contains(fa.body, ix.Reason) {
+			fa.body = strings.TrimSpace(fa.body + "\n\n**说明**：" + ix.Reason)
 		}
-		questionKey = displayPrompt
-		return title, prependCtx(displayPrompt), questionKey, opts
+		fa.questionKey = fa.body
+		return fa
 	}
 	if ix.Kind == "plan" {
-		title = "Persona 方案确认"
-		if displayPrompt == "" {
-			displayPrompt = "Agent 提交了执行方案等待确认。"
+		fa.title = "执行方案确认"
+		fa.subtitle = "请确认执行方案"
+		fa.template = "turquoise"
+		fa.tag = &cards.HeaderTag{Text: "待确认", Color: "turquoise"}
+		if fa.body == "" {
+			fa.body = "Agent 提交了执行方案等待确认。"
 		}
-		questionKey = displayPrompt
-		return title, prependCtx(displayPrompt), questionKey, []string{"批准执行", "拒绝"}
+		fa.questionKey = fa.body
+		fa.options = []cards.ApprovalOption{
+			{Label: "批准执行", Value: "批准执行", Recommended: true},
+			{Label: "拒绝", Value: "拒绝"},
+		}
+		return fa
 	}
 	if ix.Kind == "screen" {
-		title = "Persona 终端确认"
+		fa.title = "终端确认"
 		if t := strings.TrimSpace(ix.TaskTitle); t != "" {
-			title = "Persona 终端确认 · " + clipTitle(redact.Text(t))
+			fa.title = "终端确认 · " + clipTitle(redact.Text(t))
 		} else if s := strings.TrimSpace(ix.SessionTitle); s != "" {
-			title = "Persona 终端确认 · " + clipTitle(redact.Text(s))
+			fa.title = "终端确认 · " + clipTitle(redact.Text(s))
 		}
+		fa.subtitle = "终端正在等待选择"
+		fa.template = "orange"
+		fa.tag = &cards.HeaderTag{Text: "终端确认", Color: "orange"}
 		var sb strings.Builder
 		if ix.Dialog != nil {
 			if q := strings.TrimSpace(ix.Dialog.Question); q != "" {
-				questionKey = q
+				fa.questionKey = q
 				sb.WriteString("**" + redact.Text(q) + "**")
 			}
 			if d := strings.TrimSpace(ix.Dialog.Detail); d != "" {
@@ -513,7 +739,7 @@ func formatInteractionPromptWithMode(ix persona.Interaction, forceClientOnly boo
 				}
 				sb.WriteString(redact.Text(d))
 			}
-			var selectable []string
+			var selectable []cards.ApprovalOption
 			var descLines []string
 			hasFreeTextOnly := false
 			for _, opt := range ix.Dialog.Options {
@@ -524,31 +750,34 @@ func formatInteractionPromptWithMode(ix persona.Interaction, forceClientOnly boo
 				if lbl == "" {
 					continue
 				}
+				det := strings.TrimSpace(opt.Detail)
 				if strings.EqualFold(strings.TrimSpace(opt.Kind), "type_something") {
 					hasFreeTextOnly = true
 				} else if strings.TrimSpace(opt.Key) != "" {
-					selectable = append(selectable, lbl)
+					selectable = append(selectable, cards.ApprovalOption{
+						Label:       lbl,
+						Description: det,
+						Value:       lbl,
+					})
 				}
-				if det := strings.TrimSpace(opt.Detail); det != "" {
+				if det != "" {
 					descLines = append(descLines, fmt.Sprintf("- **%s**：%s", redact.Text(lbl), redact.Text(det)))
 				} else {
 					descLines = append(descLines, fmt.Sprintf("- **%s**", redact.Text(lbl)))
 				}
 			}
-			if len(descLines) > 0 {
-				if sb.Len() > 0 {
-					sb.WriteString("\n\n**终端选项：**\n")
-				}
-				sb.WriteString(strings.Join(descLines, "\n"))
-			}
-			if !ix.Secret && !ix.Dialog.Multi && !hasFreeTextOnly && len(selectable) > 0 && len(selectable) <= 4 {
-				opts = selectable
+			canSelectOnLark := !forceClientOnly && !ix.Secret && !ix.Dialog.Multi && !hasFreeTextOnly && len(selectable) > 0 && len(selectable) <= 4
+			if canSelectOnLark {
+				fa.options = selectable
 			} else {
-				// Requires typing, multi-select, or secret input -> guide owner to Persona client instead of fake buttons.
-				opts = nil
+				fa.options = nil
+				fa.readOnlyOptions = descLines
+				if q := strings.TrimSpace(ix.Dialog.Question); q != "" {
+					fa.preview = "**" + clipRunes(redact.Text(q), 200) + "**"
+				}
 			}
 		} else {
-			opts = nil
+			fa.options = nil
 			if tail := tailNonEmptyLines(redact.Text(ix.Screen), 10); tail != "" {
 				sb.WriteString("**终端最后输出：**\n```text\n" + clipRunes(tail, 600) + "\n```")
 			}
@@ -556,34 +785,52 @@ func formatInteractionPromptWithMode(ix persona.Interaction, forceClientOnly boo
 		if sb.Len() == 0 {
 			sb.WriteString("后台终端会话出现交互提示，需要确认。")
 		}
-		return title, prependCtx(sb.String()), questionKey, opts
+		fa.body = sb.String()
+		return fa
 	}
 	if ix.Kind == "question" && len(ix.Questions) > 0 {
 		q0 := ix.Questions[0]
-		title = "Persona 需要你拍板"
+		fa.title = "请你决定"
 		if h, ok := q0["header"].(string); ok && strings.TrimSpace(h) != "" {
-			title = "Persona 需要你拍板 · " + strings.TrimSpace(h)
+			fa.title = "请你决定 · " + strings.TrimSpace(h)
 		}
+		fa.subtitle = "请选择一项"
+		if ix.Reversible != nil && !*ix.Reversible {
+			fa.subtitle = "请选择一项 · 不可逆操作需明确确认"
+		}
+		fa.template = "blue"
+		fa.tag = &cards.HeaderTag{Text: "待拍板", Color: "blue"}
+
 		if q, ok := q0["question"].(string); ok && strings.TrimSpace(q) != "" {
-			questionKey = strings.TrimSpace(q)
+			fa.questionKey = strings.TrimSpace(q)
 		}
 		clientOnly, _ := interactionClientOnlyGuidance(ix)
 		if forceClientOnly {
 			clientOnly = true
 		}
+		fa.clientTarget = interactionClientTarget(ix)
 		multiQ := len(ix.Questions) > 1
-		listAllOptions := clientOnly || multiQ || isQuestionMultiSelect(q0)
 
 		var sb strings.Builder
-		var firstOpts []string
+		var structuredQs []cards.ApprovalQuestion
+		var readOnlyOpts []string
 		for idx, qItem := range ix.Questions {
 			if idx > 0 && sb.Len() > 0 {
 				sb.WriteString("\n\n---\n\n")
+			}
+			qHeader := ""
+			if h, ok := qItem["header"].(string); ok {
+				qHeader = strings.TrimSpace(h)
 			}
 			qText := ""
 			if q, ok := qItem["question"].(string); ok {
 				qText = strings.TrimSpace(q)
 			}
+			qBody := ""
+			if body, ok := qItem["body"].(string); ok {
+				qBody = strings.TrimSpace(body)
+			}
+			qMulti := isQuestionMultiSelect(qItem)
 			if qText != "" {
 				if multiQ {
 					sb.WriteString(fmt.Sprintf("**问题 %d/%d：%s**", idx+1, len(ix.Questions), qText))
@@ -591,21 +838,29 @@ func formatInteractionPromptWithMode(ix persona.Interaction, forceClientOnly boo
 					sb.WriteString("**" + qText + "**")
 				}
 			}
-			if body, ok := qItem["body"].(string); ok && strings.TrimSpace(body) != "" {
+			if qBody != "" {
 				if sb.Len() > 0 {
 					sb.WriteString("\n\n")
 				}
-				sb.WriteString(strings.TrimSpace(body))
+				sb.WriteString(qBody)
 			}
+			recLabel := ""
+			if r, ok := qItem["recommend"].(string); ok {
+				recLabel = strings.TrimSpace(r)
+			}
+			var qOpts []cards.ApprovalOption
 			if rawOpts, ok := qItem["options"].([]any); ok && len(rawOpts) > 0 {
-				var qOpts []string
-				var descLines []string
 				for _, ro := range rawOpts {
 					if s, ok := ro.(string); ok && strings.TrimSpace(s) != "" {
 						l := strings.TrimSpace(s)
-						qOpts = append(qOpts, l)
-						if listAllOptions {
-							descLines = append(descLines, fmt.Sprintf("- **%s**", l))
+						isRec := recLabel != "" && cards.IsOptionLabelMatch(l, recLabel)
+						qOpts = append(qOpts, cards.ApprovalOption{Label: l, Value: l, Recommended: isRec})
+						if clientOnly {
+							if multiQ {
+								readOnlyOpts = append(readOnlyOpts, fmt.Sprintf("- [Q%d] **%s**", idx+1, l))
+							} else {
+								readOnlyOpts = append(readOnlyOpts, fmt.Sprintf("- **%s**", l))
+							}
 						}
 					} else if m, ok := ro.(map[string]any); ok {
 						l := ""
@@ -615,66 +870,116 @@ func formatInteractionPromptWithMode(ix persona.Interaction, forceClientOnly boo
 							l = strings.TrimSpace(s)
 						}
 						if l != "" {
-							qOpts = append(qOpts, l)
-							if d, ok := m["description"].(string); ok && strings.TrimSpace(d) != "" {
-								descLines = append(descLines, fmt.Sprintf("- **%s**：%s", l, strings.TrimSpace(d)))
-							} else if listAllOptions {
-								descLines = append(descLines, fmt.Sprintf("- **%s**", l))
+							d := ""
+							if ds, ok := m["description"].(string); ok {
+								d = strings.TrimSpace(ds)
+							}
+							isRec := recLabel != "" && cards.IsOptionLabelMatch(l, recLabel)
+							qOpts = append(qOpts, cards.ApprovalOption{
+								Label:       l,
+								Description: d,
+								Recommended: isRec,
+								Value:       l,
+							})
+							if clientOnly {
+								prefix := "- "
+								if multiQ {
+									prefix = fmt.Sprintf("- [Q%d] ", idx+1)
+								}
+								if d != "" {
+									readOnlyOpts = append(readOnlyOpts, fmt.Sprintf("%s**%s**：%s", prefix, l, d))
+								} else {
+									readOnlyOpts = append(readOnlyOpts, fmt.Sprintf("%s**%s**", prefix, l))
+								}
 							}
 						}
 					}
 				}
-				if idx == 0 {
-					firstOpts = qOpts
-				}
-				if len(descLines) > 0 {
-					if sb.Len() > 0 {
-						if listAllOptions {
-							sb.WriteString("\n\n**可选方案：**\n")
-						} else {
-							sb.WriteString("\n\n**选项说明：**\n")
-						}
-					}
-					sb.WriteString(strings.Join(descLines, "\n"))
-				}
+			}
+			qKey := qText
+			if qKey == "" {
+				qKey = strings.TrimSpace(ix.Summary)
+			}
+			structuredQs = append(structuredQs, cards.ApprovalQuestion{
+				Key:         qKey,
+				Header:      qHeader,
+				Question:    qText,
+				Body:        qBody,
+				MultiSelect: qMulti,
+				Options:     qOpts,
+			})
+		}
+
+		if sb.Len() > 0 {
+			fa.body = sb.String()
+		}
+		fa.questions = structuredQs
+		fa.readOnlyOptions = readOnlyOpts
+
+		if len(structuredQs) > 0 {
+			firstQ := strings.TrimSpace(structuredQs[0].Question)
+			if firstQ == "" {
+				firstQ = strings.TrimSpace(structuredQs[0].Body)
+			}
+			if multiQ {
+				fa.preview = fmt.Sprintf("**共 %d 道待拍板问题**（首题：%s）", len(structuredQs), clipRunes(firstQ, 140))
+			} else if firstQ != "" {
+				fa.preview = "**" + clipRunes(firstQ, 220) + "**"
 			}
 		}
-		if sb.Len() > 0 {
-			displayPrompt = sb.String()
+
+		if clientOnly {
+			fa.options = nil
+			fa.isForm = false
+		} else if len(structuredQs) > 1 || structuredQs[0].MultiSelect || len(structuredQs[0].Options) == 0 {
+			fa.isForm = true
+			fa.options = nil
+			if len(structuredQs) > 1 {
+				fa.subtitle = fmt.Sprintf("共 %d 题 · 全部选完后一次提交", len(structuredQs))
+				fa.tag = &cards.HeaderTag{Text: fmt.Sprintf("共%d题待拍板", len(structuredQs)), Color: "blue"}
+			} else if structuredQs[0].MultiSelect {
+				fa.subtitle = "支持多选 · 勾选后点击提交"
+				fa.tag = &cards.HeaderTag{Text: "多选待拍板", Color: "blue"}
+			} else {
+				fa.subtitle = "填写决定后点击提交"
+			}
+		} else {
+			fa.options = structuredQs[0].Options
 		}
-		if clientOnly || multiQ || isQuestionMultiSelect(q0) {
-			opts = nil
-		} else if len(firstOpts) > 0 {
-			opts = firstOpts
-		}
-		return title, prependCtx(displayPrompt), questionKey, opts
+		return fa
 	}
 	if clientOnly, _ := interactionClientOnlyGuidance(ix); clientOnly || forceClientOnly {
-		opts = nil
-		return title, prependCtx(displayPrompt), questionKey, opts
+		fa.options = nil
+		return fa
 	}
 	// Unknown interaction kind (e.g. elicitation) with no structured choices: never emit a contextless card with fake buttons.
 	if ix.Kind != "question" {
-		opts = nil
-		if strings.TrimSpace(displayPrompt) == "" {
+		fa.options = nil
+		if strings.TrimSpace(fa.body) == "" {
 			kindLabel := strings.TrimSpace(ix.Kind)
 			if kindLabel == "" {
 				kindLabel = "unknown"
 			}
-			displayPrompt = fmt.Sprintf("后台会话收到 `%s` 类型交互请求，请打开 Persona 客户端查看并确认。", kindLabel)
+			fa.body = fmt.Sprintf("后台会话收到 `%s` 类型交互请求，请打开 Persona 客户端查看并确认。", kindLabel)
 		}
 	}
-	return title, prependCtx(displayPrompt), questionKey, opts
+	return fa
 }
 
 // formatTaskPlanPrompt renders a pending Persona task plan with concrete subtask titles so the owner can approve safely on mobile.
 func formatTaskPlanPrompt(pl persona.TaskPlan) (title, prompt string) {
-	title = "Persona 执行计划待确认"
+	fa := formatTaskPlanCardSpec(pl)
+	return fa.title, fa.body
+}
+
+func formatTaskPlanCardSpec(pl persona.TaskPlan) formattedApproval {
+	title := "执行计划待启动"
 	if t := strings.TrimSpace(pl.Title); t != "" {
-		title = "Persona 计划待启动 · " + t
+		title = "计划待启动 · " + t
 	}
+	subtitle := fmt.Sprintf("共 %d 个子任务待启动 · 确认后立即执行", len(pl.Tasks))
 	var lines []string
-	lines = append(lines, fmt.Sprintf("Persona 后台生成了包含 **%d** 个任务的执行计划，正在等你点「确认启动」：", len(pl.Tasks)))
+	lines = append(lines, fmt.Sprintf("已生成包含 **%d** 个子任务的执行计划，确认后立即按序开工：", len(pl.Tasks)))
 	for i, t := range pl.Tasks {
 		if i >= 6 {
 			lines = append(lines, fmt.Sprintf("- … 另有 %d 个子任务", len(pl.Tasks)-i))
@@ -696,12 +1001,22 @@ func formatTaskPlanPrompt(pl persona.TaskPlan) (title, prompt string) {
 		}
 		cwd, _ := t["cwd"].(string)
 		if strings.TrimSpace(cwd) != "" {
-			lines = append(lines, fmt.Sprintf("- **%d. %s**（目录：`%s`）", i+1, tTitle, cwdDisplayName(cwd)))
+			lines = append(lines, fmt.Sprintf("%d. **%s**（目录：`%s`）", i+1, tTitle, cwdDisplayName(cwd)))
 		} else {
-			lines = append(lines, fmt.Sprintf("- **%d. %s**", i+1, tTitle))
+			lines = append(lines, fmt.Sprintf("%d. **%s**", i+1, tTitle))
 		}
 	}
-	return title, strings.Join(lines, "\n")
+	return formattedApproval{
+		title:    title,
+		subtitle: subtitle,
+		template: "turquoise",
+		tag:      &cards.HeaderTag{Text: "待启动", Color: "turquoise"},
+		body:     strings.Join(lines, "\n"),
+		options: []cards.ApprovalOption{
+			{Label: "确认启动（推荐）", Value: "确认启动（推荐）", Recommended: true},
+			{Label: "暂不启动", Value: "暂不启动"},
+		},
+	}
 }
 
 func (e *Engine) buildTaskNeedCard(
@@ -768,8 +1083,11 @@ func (e *Engine) buildTaskNeedCard(
 
 	requiresClientClick := false
 	var opts []string
+	var optDetails []cards.ApprovalOption
 	var optDesc []string
+	recLabel := ""
 	if latestReview != nil {
+		recLabel = strings.TrimSpace(latestReview.Recommend)
 		for _, o := range latestReview.Options {
 			if o.GrantsExecute {
 				requiresClientClick = true
@@ -778,34 +1096,35 @@ func (e *Engine) buildTaskNeedCard(
 			if lbl == "" {
 				continue
 			}
+			leadsTo := strings.TrimSpace(o.LeadsTo)
+			isRec := recLabel != "" && cards.IsOptionLabelMatch(lbl, recLabel)
 			opts = append(opts, lbl)
-			if strings.TrimSpace(o.LeadsTo) != "" {
-				optDesc = append(optDesc, fmt.Sprintf("- **%s**：%s", lbl, strings.TrimSpace(o.LeadsTo)))
+			optDetails = append(optDetails, cards.ApprovalOption{
+				Label:       lbl,
+				Description: leadsTo,
+				Recommended: isRec,
+				Value:       lbl,
+			})
+			if leadsTo != "" {
+				optDesc = append(optDesc, fmt.Sprintf("- **%s**：%s", lbl, leadsTo))
 			}
 		}
 	}
 
-	var lines []string
-	lines = append(lines, fmt.Sprintf("**后台任务**：%s", taskTitle))
+	contextMeta := "后台任务：" + clipRunes(redact.Text(taskTitle), 64)
+	var bodyLines []string
 	if latestReview != nil {
 		if h := strings.TrimSpace(latestReview.Headline); h != "" {
-			lines = append(lines, fmt.Sprintf("**待拍板**：%s", h))
+			bodyLines = append(bodyLines, "**"+h+"**")
 		}
 		if r := strings.TrimSpace(latestReview.Reason); r != "" {
-			lines = append(lines, fmt.Sprintf("**原因**：%s", r))
+			bodyLines = append(bodyLines, fmt.Sprintf("**原因**：%s", r))
 		}
 		if c := strings.TrimSpace(latestReview.CostOfWaiting); c != "" {
-			lines = append(lines, fmt.Sprintf("**等待影响**：%s", c))
-		}
-		if recOpt := strings.TrimSpace(latestReview.Recommend); recOpt != "" {
-			lines = append(lines, fmt.Sprintf("**建议选择**：%s", recOpt))
+			bodyLines = append(bodyLines, fmt.Sprintf("**等待影响**：%s", c))
 		}
 	} else {
-		lines = append(lines, "该后台任务已进入「待你处理」状态，需要你拍板后才能继续推进。")
-	}
-	if len(optDesc) > 0 {
-		lines = append(lines, "", "**可选方案：**")
-		lines = append(lines, optDesc...)
+		bodyLines = append(bodyLines, "该后台任务已进入「待你处理」状态，需要你拍板后才能继续推进。")
 	}
 
 	// Verify or resolve supervisor machine ownership strictly matching supervisorID via Persona sessions.
@@ -844,12 +1163,15 @@ func (e *Engine) buildTaskNeedCard(
 		}
 	}
 
+	bodyText := strings.Join(bodyLines, "\n\n")
 	rec := globalApprovalRecord{
 		Key:                 key,
 		Kind:                "task_need",
-		Title:               cardTitle,
+		Title:               "请你决定 · " + clipTitle(redact.Text(taskTitle)),
 		TaskTitle:           taskTitle,
 		ChatID:              targetChat,
+		ContextMeta:         contextMeta,
+		PromptSummary:       persistPromptSummary(bodyText),
 		RequiresClientClick: requiresClientClick,
 		TaskID:              t.ID,
 		SupervisorSessionID: supervisorID,
@@ -863,15 +1185,48 @@ func (e *Engine) buildTaskNeedCard(
 	if requiresClientClick || supervisorID == "" || machineID == "" || len(opts) == 0 {
 		rec.RequiresClientClick = true
 		rec.SupervisorTargetVerified = false
-		if requiresClientClick {
-			lines = append(lines, "", "⚠️ **涉及只读权限解锁**：Persona 安全校验要求直接打开 **Persona 客户端 → 待你处理** 点击原卡片按钮确认（在聊天里回复文字无法解锁）。")
-		} else {
-			lines = append(lines, "", "请打开 **Persona 客户端 → 待你处理** 完成拍板；处理后本卡片会自动同步为已处理。")
-		}
+		rec.ClientTarget = "persona"
+		rec.Title = cardTitle
+		todoURL := ""
 		if base := strings.TrimRight(strings.TrimSpace(e.cfg.PersonaURL), "/"); base != "" {
-			lines = append(lines, fmt.Sprintf("直达路径：`%s/todos/%s`", base, t.ID))
+			todoURL = ValidatePersonaSessionURL(base, fmt.Sprintf("%s/todos/%s", base, t.ID))
 		}
-		return rec, cards.TaskAlertCard(cardTitle, "critical", lines, ""), false
+		rec.SessionURL = todoURL
+
+		tpl := "orange"
+		tag := &cards.HeaderTag{Text: "需回 Persona", Color: "orange"}
+		subtitle := "请回 Persona 客户端完成拍板 · 处理后自动同步"
+		reason := "请打开 **Persona 客户端 → 待你处理** 完成拍板；处理后本卡片会自动同步为已处理。"
+		if requiresClientClick {
+			tpl = "red"
+			tag = &cards.HeaderTag{Text: "需客户端授权", Color: "red"}
+			subtitle = "涉及只读权限解锁 · 需在 Persona 客户端点选授权"
+			reason = "⚠️ **涉及只读权限解锁**：Persona 安全校验要求直接打开 **Persona 客户端 → 待你处理** 点击原卡片按钮确认（在聊天里回复文字无法解锁）。"
+		}
+		preview := ""
+		if len(bodyLines) > 0 {
+			preview = bodyLines[0]
+		}
+		detail := strings.Join(bodyLines, "\n\n")
+		if recLabel != "" {
+			detail = strings.TrimSpace(detail + "\n\n**建议选择**：" + recLabel)
+		}
+		return rec, cards.ClientHandoffCardWithSpec(cards.ClientHandoffCardSpec{
+			Title:           cardTitle,
+			Subtitle:        subtitle,
+			Template:        tpl,
+			Tag:             tag,
+			QuestionID:      key,
+			ContextMeta:     contextMeta,
+			Preview:         preview,
+			DetailBody:      detail,
+			ReadOnlyOptions: optDesc,
+			ReasonNotice:    reason,
+			FocusClient:     "persona",
+			FocusButtonText: "在 Mac 打开 Persona",
+			SessionURL:      todoURL,
+			URLButtonText:   "打开 Persona 待办页",
+		}), false
 	}
 
 	roundToken := strings.TrimSpace(since)
@@ -882,5 +1237,328 @@ func (e *Engine) buildTaskNeedCard(
 	rec.QuestionID = qid
 	rec.SupervisorTargetVerified = true
 	rec.Options = append([]string(nil), opts...)
-	return rec, cards.ApprovalCard(cardTitle, "orange", qid, strings.Join(lines, "\n"), opts), false
+	rec.OptionDetails = append([]cards.ApprovalOption(nil), optDetails...)
+	return rec, cards.ApprovalCardWithSpec(cards.ApprovalCardSpec{
+		Title:       rec.Title,
+		Subtitle:    "请选择一项",
+		Template:    "blue",
+		Tag:         &cards.HeaderTag{Text: "待拍板", Color: "blue"},
+		QuestionID:  qid,
+		ContextMeta: contextMeta,
+		Body:        bodyText,
+		Options:     optDetails,
+	}), false
+}
+
+func focusButtonLabelForClient(target string) string {
+	switch NormalizeClientTarget(target) {
+	case "codex":
+		return "在 Mac 切到 Codex"
+	case "antigravity":
+		return "在 Mac 切到 Antigravity"
+	case "persona":
+		return "在 Mac 打开 Persona"
+	default:
+		return "在 Mac 切到原客户端"
+	}
+}
+
+func clientHandoffHeaderTag(target string, loopBroken bool) *cards.HeaderTag {
+	if loopBroken {
+		return &cards.HeaderTag{Text: "已熔断 · 回客户端", Color: "red"}
+	}
+	switch NormalizeClientTarget(target) {
+	case "codex":
+		return &cards.HeaderTag{Text: "需回 Codex 桌面端", Color: "orange"}
+	case "antigravity":
+		return &cards.HeaderTag{Text: "需回 AGY 桌面端", Color: "orange"}
+	default:
+		return &cards.HeaderTag{Text: "需回 Persona 客户端", Color: "orange"}
+	}
+}
+
+func buildInteractionClientHandoffCard(fa formattedApproval, ix persona.Interaction, guidance, personaURL string, loopBroken bool) map[string]any {
+	target := NormalizeClientTarget(fa.clientTarget)
+	if target == "" {
+		target = interactionClientTarget(ix)
+	}
+	sessionURL := interactionSessionURL(personaURL, ix)
+
+	suffix := ""
+	if idx := strings.Index(fa.title, "·"); idx >= 0 {
+		if tail := strings.TrimSpace(fa.title[idx+len("·"):]); tail != "" && !strings.Contains(tail, "请回原客户端") {
+			suffix = clipRunes(tail, 32)
+		}
+	}
+
+	var cardTitle string
+	switch target {
+	case "codex":
+		cardTitle = "Codex 桌面端等待确认"
+	case "antigravity":
+		cardTitle = "Antigravity 桌面端等待确认"
+	default:
+		cardTitle = strings.TrimSpace(fa.title)
+		if cardTitle == "" || cardTitle == "请你决定" {
+			cardTitle = "Persona 客户端等待确认"
+		}
+	}
+	if suffix != "" && !strings.Contains(cardTitle, suffix) {
+		cardTitle += " · " + suffix
+	}
+	if loopBroken && !strings.Contains(cardTitle, "请回原客户端") {
+		cardTitle += " · 请回原客户端确认"
+	}
+
+	tpl := "orange"
+	subtitle := "此弹窗无法在飞书直接点选 · 请回" + ClientTargetDisplayName(target) + "处理"
+	if loopBroken {
+		tpl = "red"
+		subtitle = "远程回写未生效（已熔断）· 请直接回原客户端确认"
+	}
+
+	preview := strings.TrimSpace(fa.preview)
+	if preview == "" {
+		preview = clipRunes(strings.TrimSpace(fa.body), 220)
+	}
+	reason := strings.TrimSpace(guidance)
+	if reason == "" {
+		reason = "请回到 **" + ClientTargetDisplayName(target) + "** 完成确认，处理后本卡片会自动同步为已处理。"
+	}
+
+	return cards.ClientHandoffCardWithSpec(cards.ClientHandoffCardSpec{
+		Title:           cardTitle,
+		Subtitle:        subtitle,
+		Template:        tpl,
+		Tag:             clientHandoffHeaderTag(target, loopBroken),
+		QuestionID:      ix.ID,
+		ContextMeta:     fa.contextMeta,
+		Preview:         preview,
+		DetailBody:      fa.body,
+		ReadOnlyOptions: fa.readOnlyOptions,
+		ReasonNotice:    reason,
+		FocusClient:     target,
+		FocusButtonText: focusButtonLabelForClient(target),
+		SessionURL:      sessionURL,
+		URLButtonText:   "打开 Persona 会话页",
+	})
+}
+
+func parseFormFieldTokens(raw any) []string {
+	switch v := raw.(type) {
+	case nil:
+		return nil
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if t := strings.TrimSpace(item); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				if t := strings.TrimSpace(s); t != "" {
+					out = append(out, t)
+				}
+			}
+		}
+		return out
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return nil
+		}
+		if strings.HasPrefix(s, "[") {
+			var arr []string
+			if json.Unmarshal([]byte(s), &arr) == nil {
+				return parseFormFieldTokens(arr)
+			}
+		}
+		return []string{s}
+	default:
+		return nil
+	}
+}
+
+func parseMultiSelectTokens(raw any) []string {
+	switch v := raw.(type) {
+	case []string, []any:
+		return parseFormFieldTokens(v)
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return nil
+		}
+		if strings.HasPrefix(s, "[") {
+			var arr []string
+			if json.Unmarshal([]byte(s), &arr) == nil {
+				return parseFormFieldTokens(arr)
+			}
+		}
+		// Standalone or comma-joined token list from Lark multi_select_static (index values never contain commas).
+		parts := strings.Split(s, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if t := strings.TrimSpace(p); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// extractFormSubmissionAnswers maps Lark Card 2.0 form_value fields (q_0..q_n and optional custom_note)
+// back to exact Persona ResolveInteraction answers map keys and human-readable answered summary items.
+// Multi-select answers are joined with ", " to match Persona's runtime parser exactly.
+func extractFormSubmissionAnswers(questions []cards.ApprovalQuestion, formValues map[string]any) (answers map[string]string, customNote string, choices []cards.AnsweredChoiceItem, err error) {
+	if len(questions) == 0 {
+		return nil, "", nil, errFormIncomplete
+	}
+	if formValues == nil {
+		return nil, "", nil, errFormIncomplete
+	}
+	if rawNote, ok := formValues["custom_note"].(string); ok {
+		customNote = strings.TrimSpace(rawNote)
+	}
+
+	answers = make(map[string]string, len(questions))
+	choices = make([]cards.AnsweredChoiceItem, 0, len(questions))
+
+	for idx, q := range questions {
+		fieldName := fmt.Sprintf("q_%d", idx)
+		qKey := strings.TrimSpace(q.Key)
+		if qKey == "" {
+			qKey = strings.TrimSpace(q.Question)
+		}
+		if qKey == "" {
+			qKey = strings.TrimSpace(q.Header)
+		}
+		if qKey == "" {
+			qKey = fmt.Sprintf("问题 %d", idx+1)
+		}
+		qDisplay := strings.TrimSpace(q.Question)
+		if qDisplay == "" {
+			qDisplay = qKey
+		}
+
+		opts := cards.NormalizeApprovalOptions(q.Options)
+		if len(opts) == 0 {
+			toks := parseFormFieldTokens(formValues[fieldName])
+			if len(toks) == 0 || strings.TrimSpace(toks[0]) == "" {
+				return nil, customNote, nil, errFormIncomplete
+			}
+			txt := strings.TrimSpace(toks[0])
+			answers[qKey] = txt
+			choices = append(choices, cards.AnsweredChoiceItem{Question: qDisplay, Choice: txt})
+			continue
+		}
+
+		if q.MultiSelect {
+			rawToks := parseMultiSelectTokens(formValues[fieldName])
+			if len(rawToks) == 0 {
+				return nil, customNote, nil, errFormIncomplete
+			}
+			seen := map[string]bool{}
+			var resolvedVals []string
+			var displayVals []string
+			usedOther := false
+			for _, tok := range rawToks {
+				if tok == cards.ApprovalFormOtherValue {
+					usedOther = true
+					continue
+				}
+				val, disp := resolveFormOptionToken(opts, tok)
+				if val == "" || seen[val] {
+					continue
+				}
+				seen[val] = true
+				resolvedVals = append(resolvedVals, val)
+				displayVals = append(displayVals, disp)
+			}
+			if usedOther {
+				if customNote == "" {
+					return nil, "", nil, errFormOtherMissingNote
+				}
+				if !seen[customNote] {
+					seen[customNote] = true
+					resolvedVals = append(resolvedVals, customNote)
+					displayVals = append(displayVals, "其他 · "+customNote)
+				}
+			}
+			if len(resolvedVals) == 0 {
+				return nil, customNote, nil, errFormIncomplete
+			}
+			answers[qKey] = strings.Join(resolvedVals, ", ")
+			choices = append(choices, cards.AnsweredChoiceItem{
+				Question: qDisplay,
+				Choice:   strings.Join(displayVals, "；"),
+			})
+			continue
+		}
+
+		toks := parseFormFieldTokens(formValues[fieldName])
+		if len(toks) == 0 {
+			return nil, customNote, nil, errFormIncomplete
+		}
+		tok := strings.TrimSpace(toks[0])
+		if tok == "" {
+			return nil, customNote, nil, errFormIncomplete
+		}
+		if tok == cards.ApprovalFormOtherValue {
+			if customNote == "" {
+				return nil, "", nil, errFormOtherMissingNote
+			}
+			answers[qKey] = customNote
+			choices = append(choices, cards.AnsweredChoiceItem{
+				Question: qDisplay,
+				Choice:   "其他 · " + customNote,
+			})
+			continue
+		}
+		val, disp := resolveFormOptionToken(opts, tok)
+		if val == "" {
+			return nil, customNote, nil, errFormIncomplete
+		}
+		answers[qKey] = val
+		choices = append(choices, cards.AnsweredChoiceItem{
+			Question: qDisplay,
+			Choice:   disp,
+		})
+	}
+	return answers, customNote, choices, nil
+}
+
+func resolveFormOptionToken(opts []cards.ApprovalOption, tok string) (exactValue, displayLabel string) {
+	t := strings.TrimSpace(tok)
+	if t == "" {
+		return "", ""
+	}
+	if n, err := strconv.Atoi(t); err == nil && n >= 0 && n < len(opts) {
+		o := opts[n]
+		letter := string(rune('A' + n))
+		if n >= 26 {
+			letter = fmt.Sprintf("%d", n+1)
+		}
+		_, title, _, matched := cards.MatchApprovalOption(opts, o.Value)
+		if !matched || title == "" {
+			title = o.Label
+		}
+		return o.Value, letter + " · " + title
+	}
+	if optKey, title, _, matched := cards.MatchApprovalOption(opts, t); matched {
+		for _, o := range opts {
+			if strings.EqualFold(o.Value, t) || strings.EqualFold(o.Label, t) || cards.IsOptionLabelMatch(o.Label, t) {
+				if optKey != "" {
+					return o.Value, optKey + " · " + title
+				}
+				return o.Value, title
+			}
+		}
+	}
+	return t, t
 }

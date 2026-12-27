@@ -93,21 +93,25 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			return nil
 		}
 		pq := e.pendingQ[act.QuestionID]
-		var pqCardTitle, pqCardMsgID string
+		var pqCardTitle, pqCardMsgID, pqContextMeta, pqPromptSummary string
 		var pqAnswerCh chan string
 		var pqWritebackCh chan error
 		var pqDeferPatch bool
 		var pqOpts []string
+		var pqOptDetails []cards.ApprovalOption
 		heldResolving := false
 		if pq != nil && !pq.claimed {
 			pq.claimed = true
 			delete(e.pendingQ, act.QuestionID)
 			pqCardTitle = pq.cardTitle
 			pqCardMsgID = pq.cardMsgID
+			pqContextMeta = pq.contextMeta
+			pqPromptSummary = pq.promptSummary
 			pqAnswerCh = pq.answerCh
 			pqWritebackCh = pq.writebackCh
 			pqDeferPatch = pq.deferPatch
 			pqOpts = append([]string(nil), pq.options...)
+			pqOptDetails = append([]cards.ApprovalOption(nil), pq.optionDetails...)
 			if pqDeferPatch && act.QuestionID != "" {
 				e.resolvingQIDs[act.QuestionID] = true
 				heldResolving = true
@@ -124,7 +128,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			defer e.clearResolvingQID(act.QuestionID)
 		}
 
-		baseTitle := "已收到拍板结果"
+		baseTitle := "请你决定"
 		patchMsgID := act.MessageID
 		if pqAnswerCh != nil {
 			if pqCardTitle != "" {
@@ -137,6 +141,13 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			case pqAnswerCh <- act.Label:
 			default:
 			}
+			pctx := approvalPatchContext{
+				contextMeta:   pqContextMeta,
+				promptSummary: pqPromptSummary,
+				options:       resolveStructuredOptions(pqOptDetails, pqOpts),
+				sourceLabel:   "Lark 卡片",
+				recordedAt:    e.now(),
+			}
 			if pqDeferPatch && pqWritebackCh != nil {
 				wbCtx, wbCancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())
 				var writeErr error
@@ -148,20 +159,36 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 				wbCancel()
 				patchCtx, patchCancel := context.WithTimeout(ctx, defaultCardPatchTimeout)
 				defer patchCancel()
-				return e.finalizeApprovalCardPatch(patchCtx, patchMsgID, baseTitle, act.QuestionID, act.Label, pqOpts, writeErr)
+				return e.finalizeApprovalCardPatchWithContext(patchCtx, patchMsgID, baseTitle, act.QuestionID, act.Label, pqOpts, pctx, writeErr)
 			}
 			if e.commandBot != nil && patchMsgID != "" && act.Label != "" {
-				cardTitle := baseTitle
-				if pqCardTitle != "" {
-					cardTitle = pqCardTitle + " · 已确认"
+				optKey, matchedTitle, matchedDesc, matched := cards.MatchApprovalOption(pctx.options, act.Label)
+				choiceText := act.Label
+				if matched && matchedTitle != "" {
+					choiceText = matchedTitle
 				}
-				_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCard(cardTitle, act.Label))
+				_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
+					Title:             baseTitle,
+					Choice:            choiceText,
+					ChoiceDescription: matchedDesc,
+					OptionKey:         optKey,
+					ContextMeta:       pqContextMeta,
+					PromptSummary:     pqPromptSummary,
+					SourceLabel:       "Lark 卡片",
+					RecordedAt:        e.now(),
+				}))
 			}
 			return nil
 		} else if act.QuestionID != "" {
 			if reason, cancelled := e.isApprovalCancelled(act.QuestionID); cancelled {
 				if e.commandBot != nil && patchMsgID != "" {
-					_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCard("审批确认 · 已失效", reason))
+					_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
+						Title:       "审批确认 · 已失效",
+						Choice:      reason,
+						SourceLabel: "Lark 卡片",
+						RecordedAt:  e.now(),
+						IsVoid:      true,
+					}))
 				}
 				_ = e.store.AddAudit("approval_cancelled_blocked", fmt.Sprintf("拦截已取消任务的孤儿审批卡点击（ref=%s）", safeAuditRef(act.QuestionID)))
 				return nil
@@ -172,7 +199,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			// Restart-safe & global-approval fallback: resolve directly against Persona Hub with
 			// an independent timeout so a stalled Hub call cannot hang card callbacks indefinitely.
 			wbCtx, wbCancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())
-			gTitle, gMsgID, gOpts, handledExternally, resolveErr := e.resolveGlobalOrDetachedAnswer(wbCtx, act.QuestionID, act.Label)
+			gTitle, gMsgID, gOpts, gCtx, handledExternally, resolveErr := e.resolveGlobalOrDetachedAnswer(wbCtx, act.QuestionID, act.Label)
 			wbCancel()
 			if gTitle != "" {
 				baseTitle = gTitle
@@ -185,8 +212,208 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			}
 			patchCtx, patchCancel := context.WithTimeout(ctx, defaultCardPatchTimeout)
 			defer patchCancel()
-			return e.finalizeApprovalCardPatch(patchCtx, patchMsgID, baseTitle, act.QuestionID, act.Label, gOpts, resolveErr)
+			return e.finalizeApprovalCardPatchWithContext(patchCtx, patchMsgID, baseTitle, act.QuestionID, act.Label, gOpts, gCtx, resolveErr)
 		}
+		return nil
+
+	case "answer_form":
+		if strings.TrimSpace(act.QuestionID) == "" && strings.TrimSpace(act.MessageID) != "" {
+			e.mu.Lock()
+			for qid, cand := range e.pendingQ {
+				if cand != nil && !cand.claimed && cand.cardMsgID == act.MessageID {
+					act.QuestionID = qid
+					break
+				}
+			}
+			e.mu.Unlock()
+			if strings.TrimSpace(act.QuestionID) == "" {
+				snap := e.snapshotGlobalApprovalsState()
+				for _, rec := range snap.Items {
+					if rec.CardMsgID == act.MessageID && strings.TrimSpace(rec.QuestionID) != "" {
+						act.QuestionID = rec.QuestionID
+						break
+					}
+				}
+			}
+		}
+		e.mu.Lock()
+		if e.resolvingQIDs == nil {
+			e.resolvingQIDs = map[string]bool{}
+		}
+		if act.QuestionID != "" && e.resolvingQIDs[act.QuestionID] {
+			e.mu.Unlock()
+			return nil
+		}
+		pq := e.pendingQ[act.QuestionID]
+		if pq != nil && !pq.claimed && pq.formAnswerCh != nil {
+			pqQuestions := cloneApprovalQuestions(pq.questions)
+			pqCardTitle := pq.cardTitle
+			pqCardMsgID := pq.cardMsgID
+			pqContextMeta := pq.contextMeta
+			pqPromptSummary := pq.promptSummary
+			pqDeadline := pq.deadline
+			answers, customNote, choices, valErr := extractFormSubmissionAnswers(pqQuestions, act.FormValues)
+			if valErr != nil {
+				// Keep pq alive in e.pendingQ so the owner can fix missing fields and resubmit immediately.
+				e.mu.Unlock()
+				patchMsgID := act.MessageID
+				if patchMsgID == "" {
+					patchMsgID = pqCardMsgID
+				}
+				baseTitle := pqCardTitle
+				if baseTitle == "" {
+					baseTitle = "请你决定"
+				}
+				patchCtx, patchCancel := context.WithTimeout(ctx, defaultCardPatchTimeout)
+				defer patchCancel()
+				return e.finalizeApprovalCardPatchWithContext(patchCtx, patchMsgID, baseTitle, act.QuestionID, "", nil, approvalPatchContext{
+					contextMeta:   pqContextMeta,
+					promptSummary: pqPromptSummary,
+					deadline:      pqDeadline,
+					questions:     pqQuestions,
+					isForm:        true,
+					sourceLabel:   "Lark 表单",
+					recordedAt:    e.now(),
+				}, valErr)
+			}
+			pq.claimed = true
+			delete(e.pendingQ, act.QuestionID)
+			pqFormCh := pq.formAnswerCh
+			pqWritebackCh := pq.writebackCh
+			pqDeferPatch := pq.deferPatch
+			heldResolving := false
+			if pqDeferPatch && act.QuestionID != "" {
+				e.resolvingQIDs[act.QuestionID] = true
+				heldResolving = true
+			}
+			e.mu.Unlock()
+			if heldResolving {
+				defer e.clearResolvingQID(act.QuestionID)
+			}
+
+			baseTitle := pqCardTitle
+			if baseTitle == "" {
+				baseTitle = "请你决定"
+			}
+			patchMsgID := act.MessageID
+			if patchMsgID == "" {
+				patchMsgID = pqCardMsgID
+			}
+			select {
+			case pqFormCh <- formAnswerSubmission{answers: answers, customNote: customNote, choices: choices}:
+			default:
+			}
+			pctx := approvalPatchContext{
+				contextMeta:   pqContextMeta,
+				promptSummary: pqPromptSummary,
+				deadline:      pqDeadline,
+				questions:     pqQuestions,
+				isForm:        true,
+				multiChoices:  choices,
+				customNote:    customNote,
+				sourceLabel:   "Lark 表单",
+				recordedAt:    e.now(),
+			}
+			if pqDeferPatch && pqWritebackCh != nil {
+				wbCtx, wbCancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())
+				var writeErr error
+				select {
+				case writeErr = <-pqWritebackCh:
+				case <-wbCtx.Done():
+					writeErr = wbCtx.Err()
+				}
+				wbCancel()
+				patchCtx, patchCancel := context.WithTimeout(ctx, defaultCardPatchTimeout)
+				defer patchCancel()
+				return e.finalizeApprovalCardPatchWithContext(patchCtx, patchMsgID, baseTitle, act.QuestionID, "", nil, pctx, writeErr)
+			}
+			if e.commandBot != nil && patchMsgID != "" {
+				_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
+					Title:         baseTitle,
+					MultiChoices:  choices,
+					CustomNote:    customNote,
+					ContextMeta:   pqContextMeta,
+					PromptSummary: pqPromptSummary,
+					SourceLabel:   "Lark 表单",
+					RecordedAt:    e.now(),
+				}))
+			}
+			return nil
+		}
+		heldResolving := false
+		if act.QuestionID != "" && !strings.HasPrefix(act.QuestionID, "sa-") {
+			e.resolvingQIDs[act.QuestionID] = true
+			heldResolving = true
+		}
+		e.mu.Unlock()
+		if heldResolving {
+			defer e.clearResolvingQID(act.QuestionID)
+		}
+
+		baseTitle := "请你决定"
+		patchMsgID := act.MessageID
+		if act.QuestionID != "" {
+			if reason, cancelled := e.isApprovalCancelled(act.QuestionID); cancelled {
+				if e.commandBot != nil && patchMsgID != "" {
+					_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
+						Title:       "审批确认 · 已失效",
+						Choice:      reason,
+						SourceLabel: "Lark 表单",
+						RecordedAt:  e.now(),
+						IsVoid:      true,
+					}))
+				}
+				_ = e.store.AddAudit("approval_cancelled_blocked", fmt.Sprintf("拦截已取消任务的孤儿表单提交（ref=%s）", safeAuditRef(act.QuestionID)))
+				return nil
+			}
+			if e.isRecentlyResolved(act.QuestionID, e.now()) && !e.isGlobalApprovalTracked(act.QuestionID) {
+				return nil
+			}
+			wbCtx, wbCancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())
+			gTitle, gMsgID, gCtx, handledExternally, resolveErr := e.resolveGlobalOrDetachedFormAnswer(wbCtx, act.QuestionID, act.FormValues)
+			wbCancel()
+			if gTitle != "" {
+				baseTitle = gTitle
+			}
+			if patchMsgID == "" && gMsgID != "" {
+				patchMsgID = gMsgID
+			}
+			if handledExternally {
+				return nil
+			}
+			patchCtx, patchCancel := context.WithTimeout(ctx, defaultCardPatchTimeout)
+			defer patchCancel()
+			return e.finalizeApprovalCardPatchWithContext(patchCtx, patchMsgID, baseTitle, act.QuestionID, "", nil, gCtx, resolveErr)
+		}
+		return nil
+
+	case "focus_client":
+		target := NormalizeClientTarget(act.Client)
+		if target == "" {
+			return errors.New("unsupported desktop client target")
+		}
+		validatedURL := ""
+		if act.QuestionID != "" {
+			snap := e.snapshotGlobalApprovalsState()
+			for k, rec := range snap.Items {
+				if rec.QuestionID == act.QuestionID || k == act.QuestionID || k == "ix:"+act.QuestionID {
+					validatedURL = ValidatePersonaSessionURL(e.cfg.PersonaURL, rec.SessionURL)
+					break
+				}
+			}
+		}
+		if validatedURL == "" && e.cfg != nil {
+			validatedURL = ValidatePersonaSessionURL(e.cfg.PersonaURL, strings.TrimSpace(e.cfg.PersonaURL))
+		}
+		focusFn := e.focusClientFn
+		if focusFn == nil {
+			focusFn = focusLocalDesktopClient
+		}
+		if err := focusFn(ctx, target, validatedURL); err != nil {
+			_ = e.store.AddAudit("focus_client_error", fmt.Sprintf("本机切到客户端失败（target=%s）", target))
+			return err
+		}
+		_ = e.store.AddAudit("focus_client", fmt.Sprintf("已按飞书卡片操作切到本机客户端（target=%s）", target))
 		return nil
 
 	case "triage_approve":

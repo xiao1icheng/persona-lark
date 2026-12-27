@@ -288,6 +288,11 @@ func extractCardButtonActions(t *testing.T, card map[string]any) []cardButtonAct
 						}
 					}
 				}
+				if val, ok := node["value"].(map[string]any); ok && act.kind == "" {
+					act.kind, _ = val["kind"].(string)
+					act.questionID, _ = val["id"].(string)
+					act.label, _ = val["label"].(string)
+				}
 				out = append(out, act)
 			}
 			for _, child := range node {
@@ -300,6 +305,17 @@ func extractCardButtonActions(t *testing.T, card map[string]any) []cardButtonAct
 		}
 	}
 	walk(root)
+	return out
+}
+
+func extractAnswerButtonActions(t *testing.T, card map[string]any) []cardButtonAction {
+	t.Helper()
+	var out []cardButtonAction
+	for _, b := range extractCardButtonActions(t, card) {
+		if b.kind == "answer" || b.kind == "answer_form" {
+			out = append(out, b)
+		}
+	}
 	return out
 }
 
@@ -641,8 +657,8 @@ func TestGlobalApprovalsNeedsYouTasksSplitEscalationVsNormalReply(t *testing.T) 
 	if !strings.Contains(string(escJSON), "涉及只读权限解锁") || !strings.Contains(string(escJSON), "/todos/todo_escalate") {
 		t.Fatalf("expected explicit client-click escalation alert, got: %s", escJSON)
 	}
-	if len(extractCardButtonActions(t, escEv.card)) != 0 {
-		t.Fatalf("grants_execute escalation card must NOT expose fake interactive buttons")
+	if len(extractAnswerButtonActions(t, escEv.card)) != 0 {
+		t.Fatalf("grants_execute escalation card must NOT expose fake answer buttons")
 	}
 
 	round1QID := "taskask:todo_normal@2026-12-24T03:00:00Z"
@@ -2645,8 +2661,8 @@ func TestHardeningLegacyTaskNeedClickMessageClearClientGuidance(t *testing.T) {
 	if !strings.Contains(string(patchRaw), "需在 Persona 客户端处理") {
 		t.Fatalf("expected clear '需在 Persona 客户端处理' guidance card, got: %s", patchRaw)
 	}
-	if btns := extractCardButtonActions(t, patchEv.card); len(btns) != 0 {
-		t.Fatalf("legacy client-only guidance card must NOT render misleading retry buttons, got %+v", btns)
+	if btns := extractAnswerButtonActions(t, patchEv.card); len(btns) != 0 {
+		t.Fatalf("legacy client-only guidance card must NOT render misleading answer retry buttons, got %+v", btns)
 	}
 }
 
@@ -2694,8 +2710,8 @@ func TestDesktopAndMultiQuestionInteractionHardeningAndLoopBreaker(t *testing.T)
 			t.Fatalf("expected 1 read-only client notice card, got %d", sent)
 		}
 		ev := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "antigravity desktop card")
-		if btns := extractCardButtonActions(t, ev.card); len(btns) != 0 {
-			t.Fatalf("Antigravity Desktop card must NOT render fake clickable buttons, got %+v", btns)
+		if btns := extractAnswerButtonActions(t, ev.card); len(btns) != 0 {
+			t.Fatalf("Antigravity Desktop card must NOT render fake answer buttons, got %+v", btns)
 		}
 		raw, _ := json.Marshal(ev.card)
 		body := string(raw)
@@ -2704,7 +2720,8 @@ func TestDesktopAndMultiQuestionInteractionHardeningAndLoopBreaker(t *testing.T)
 			"问题 2/2",
 			"直接按 2.0.11+182 打包",
 			"智能助手发包 + 本人回复",
-			"Antigravity 客户端",
+			"Antigravity 桌面端",
+			"在 Mac 切到 Antigravity",
 		} {
 			if !strings.Contains(body, want) {
 				t.Fatalf("expected card body to contain %q, got: %s", want, body)
@@ -2823,12 +2840,14 @@ func TestDesktopAndMultiQuestionInteractionHardeningAndLoopBreaker(t *testing.T)
 		evDesk := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "codex desktop card")
 		evCLI := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "codex cli card")
 
-		if btns := extractCardButtonActions(t, evDesk.card); len(btns) != 0 {
-			t.Fatalf("Codex Desktop UUID card must NOT have fake buttons, got %+v", btns)
+		if btns := extractAnswerButtonActions(t, evDesk.card); len(btns) != 0 {
+			t.Fatalf("Codex Desktop UUID card must NOT have fake answer buttons, got %+v", btns)
 		}
 		deskRaw, _ := json.Marshal(evDesk.card)
-		if !strings.Contains(string(deskRaw), "Codex 客户端") {
-			t.Fatalf("expected Codex 客户端 guidance, got: %s", deskRaw)
+		for _, want := range []string{"Codex 桌面端", "在 Mac 切到 Codex"} {
+			if !strings.Contains(string(deskRaw), want) {
+				t.Fatalf("expected %q guidance, got: %s", want, deskRaw)
+			}
 		}
 		assertRetryButtonsPresent(t, evCLI.card, "cxq_cli_202", "允许补建", "先不补建")
 
@@ -2841,8 +2860,8 @@ func TestDesktopAndMultiQuestionInteractionHardeningAndLoopBreaker(t *testing.T)
 			t.Fatalf("expected ErrInteractionQueued on HTTP 202, got %v", err)
 		}
 		queuedPatch := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "queued 202 patch")
-		if btns := extractCardButtonActions(t, queuedPatch.card); len(btns) != 0 {
-			t.Fatalf("queued 202 card must degrade to client notice without fake buttons, got %+v", btns)
+		if btns := extractAnswerButtonActions(t, queuedPatch.card); len(btns) != 0 {
+			t.Fatalf("queued 202 card must degrade to client notice without answer buttons, got %+v", btns)
 		}
 		queuedRaw, _ := json.Marshal(queuedPatch.card)
 		if !strings.Contains(string(queuedRaw), "排队未送达") || strings.Contains(string(queuedRaw), "已确认") {
@@ -2872,8 +2891,11 @@ func TestDesktopAndMultiQuestionInteractionHardeningAndLoopBreaker(t *testing.T)
 		}
 	})
 
-	t.Run("multi_question_and_multi_select_render_all_options_client_only", func(t *testing.T) {
-		bot := &monitorFakeBot{sentCh: make(chan fakeCardEvent, 8)}
+	t.Run("multi_question_and_multi_select_render_interactive_form_and_submit", func(t *testing.T) {
+		bot := &monitorFakeBot{
+			sentCh:    make(chan fakeCardEvent, 8),
+			patchedCh: make(chan fakeCardEvent, 8),
+		}
 		p := newGlobalApprovalPersona()
 		p.interactions = []persona.Interaction{
 			{
@@ -2915,23 +2937,61 @@ func TestDesktopAndMultiQuestionInteractionHardeningAndLoopBreaker(t *testing.T)
 		if sent := eng.RunMonitorTick(t.Context(), base); sent != 3 {
 			t.Fatalf("expected 3 cards sent, got %d", sent)
 		}
-		evMultiQ := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "multi-question card")
-		evMultiSel := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "multi-select card")
+		evMultiQ := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "multi-question form card")
+		evMultiSel := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "multi-select form card")
 		evSingle := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "single-question card")
 
-		if btns := extractCardButtonActions(t, evMultiQ.card); len(btns) != 0 {
-			t.Fatalf("multi-question card must NOT emit partial single-question buttons, got %+v", btns)
+		mqBtns := extractAnswerButtonActions(t, evMultiQ.card)
+		if len(mqBtns) != 1 || mqBtns[0].kind != "answer_form" || mqBtns[0].questionID != "ix_multi_q" {
+			t.Fatalf("multi-question card must emit a single answer_form submit button, got %+v", mqBtns)
 		}
 		mqRaw, _ := json.Marshal(evMultiQ.card)
-		for _, want := range []string{"第一题：发版窗口？", "第二题：通知范围？", "今晚发布", "全员群"} {
+		for _, want := range []string{`"tag":"form"`, `"tag":"select_static"`, `"name":"q_0"`, `"name":"q_1"`, "第一题：发版窗口？", "第二题：通知范围？", "今晚发布", "全员群"} {
 			if !strings.Contains(string(mqRaw), want) {
 				t.Fatalf("multi-question card missing %q: %s", want, mqRaw)
 			}
 		}
-		if btns := extractCardButtonActions(t, evMultiSel.card); len(btns) != 0 {
-			t.Fatalf("multi-select card must NOT emit single-select buttons, got %+v", btns)
+
+		msBtns := extractAnswerButtonActions(t, evMultiSel.card)
+		if len(msBtns) != 1 || msBtns[0].kind != "answer_form" || msBtns[0].questionID != "ix_multi_sel" {
+			t.Fatalf("multi-select card must emit a single answer_form submit button, got %+v", msBtns)
 		}
-		// Counter-example: normal single-question single-select MUST keep clickable buttons!
+		msRaw, _ := json.Marshal(evMultiSel.card)
+		for _, want := range []string{`"tag":"form"`, `"tag":"multi_select_static"`, `"name":"q_0"`, "财务桥", "库存桥"} {
+			if !strings.Contains(string(msRaw), want) {
+				t.Fatalf("multi-select card missing %q: %s", want, msRaw)
+			}
+		}
+
+		// Submit multi-question form -> resolves Persona with both answers in one call!
+		if err := eng.HandleCardAction(t.Context(), CardAction{
+			EventID: "ev_mq_submit", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+			MessageID: evMultiQ.msgID, Kind: "answer_form", QuestionID: "ix_multi_q",
+			FormValues: map[string]any{"q_0": "0", "q_1": "1"},
+		}); err != nil {
+			t.Fatalf("multi-question form submit failed: %v", err)
+		}
+		_ = waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "multi-question green patch")
+		mqAnswers, _ := p.resolvedIx["ix_multi_q"]["answers"].(map[string]string)
+		if mqAnswers["第一题：发版窗口？"] != "今晚发布" || mqAnswers["第二题：通知范围？"] != "全员群" {
+			t.Fatalf("unexpected Persona multi-question answers: %#v", p.resolvedIx["ix_multi_q"])
+		}
+
+		// Submit multi-select form -> resolves Persona with ", "-joined labels!
+		if err := eng.HandleCardAction(t.Context(), CardAction{
+			EventID: "ev_ms_submit", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+			MessageID: evMultiSel.msgID, Kind: "answer_form", QuestionID: "ix_multi_sel",
+			FormValues: map[string]any{"q_0": []any{"0", "1"}},
+		}); err != nil {
+			t.Fatalf("multi-select form submit failed: %v", err)
+		}
+		_ = waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "multi-select green patch")
+		msAnswers, _ := p.resolvedIx["ix_multi_sel"]["answers"].(map[string]string)
+		if msAnswers["勾选要包含的模块"] != "财务桥, 库存桥" {
+			t.Fatalf("expected ', '-joined multi-select answer, got %#v", p.resolvedIx["ix_multi_sel"])
+		}
+
+		// Counter-example: normal single-question single-select MUST keep direct clickable buttons!
 		assertRetryButtonsPresent(t, evSingle.card, "ix_single_ok", "确认合并", "暂缓")
 	})
 
@@ -2992,8 +3052,8 @@ func TestDesktopAndMultiQuestionInteractionHardeningAndLoopBreaker(t *testing.T)
 		if loopPatch.msgID != ev1.msgID {
 			t.Fatalf("expected loop breaker to patch existing card %q, got %q", ev1.msgID, loopPatch.msgID)
 		}
-		if btns := extractCardButtonActions(t, loopPatch.card); len(btns) != 0 {
-			t.Fatalf("loop-broken card MUST NOT render clickable buttons, got %+v", btns)
+		if btns := extractAnswerButtonActions(t, loopPatch.card); len(btns) != 0 {
+			t.Fatalf("loop-broken card MUST NOT render clickable answer buttons, got %+v", btns)
 		}
 		loopRaw, _ := json.Marshal(loopPatch.card)
 		for _, want := range []string{"已熔断", "执行灰度", "取消"} {
@@ -3041,8 +3101,8 @@ func TestDesktopAndMultiQuestionInteractionHardeningAndLoopBreaker(t *testing.T)
 			t.Fatalf("stale desktop click MUST NOT call ResolveInteraction")
 		}
 		stalePatch := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "stale desktop patch")
-		if btns := extractCardButtonActions(t, stalePatch.card); len(btns) != 0 {
-			t.Fatalf("stale desktop degraded card must have zero buttons, got %+v", btns)
+		if btns := extractAnswerButtonActions(t, stalePatch.card); len(btns) != 0 {
+			t.Fatalf("stale desktop degraded card must have zero answer buttons, got %+v", btns)
 		}
 
 		// Subcase C: 409 Conflict while still pending keeps tracking record and does NOT re-push duplicate!

@@ -415,9 +415,19 @@ func runBridge(args []string) {
 			go func() {
 				_ = cardStream.Run(lCtx, func(ev map[string]any) {
 					if act, ok := parseCardAction(ev); ok {
+						if act.Kind == "answer_form" || act.Kind == "focus_client" {
+							fmt.Fprintf(os.Stderr, "[bridge] received card action kind=%s has_qid=%v form_fields=%d msg=%s\n", act.Kind, act.QuestionID != "", len(act.FormValues), act.MessageID)
+						}
 						eng.DispatchCardActionAsync(lCtx, act, func(err error) {
 							fmt.Fprintf(os.Stderr, "[bridge] card action %s rejected: %v\n", act.Kind, err)
 						})
+					} else {
+						tag, _ := ev["action_tag"].(string)
+						name, _ := ev["action_name"].(string)
+						mid, _ := ev["message_id"].(string)
+						rawVal, _ := ev["action_value"].(string)
+						hasForm := ev["form_value"] != nil && strings.TrimSpace(fmt.Sprint(ev["form_value"])) != ""
+						fmt.Fprintf(os.Stderr, "[bridge] ignored card callback tag=%s name=%s has_val=%v has_form=%v msg=%s\n", tag, name, strings.TrimSpace(rawVal) != "", hasForm, mid)
 					}
 				})
 			}()

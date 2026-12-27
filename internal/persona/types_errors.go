@@ -397,6 +397,8 @@ type Interaction struct {
 	AnswerWaitReason string             `json:"answer_wait_reason,omitempty"`
 	CanQueueAnswer   bool               `json:"can_queue_answer,omitempty"`
 	CreatedAt        string             `json:"created_at,omitempty"`
+	ExpiresAt        string             `json:"expires_at,omitempty"`
+	Reversible       *bool              `json:"reversible,omitempty"`
 	DecisionClass    string             `json:"decision_class,omitempty"`
 	Summary          string             `json:"summary"`
 	ToolTitle        string             `json:"tool_title"`
