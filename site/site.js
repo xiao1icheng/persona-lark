@@ -47,6 +47,7 @@ const film = $('#film')
 const player = $('#film video')
 const openFilm = $('#open-film')
 openFilm.href = watch.href
+$('#film .bili').onclick = () => player.pause()
 watch.onclick = event => {
   if (!film.showModal || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
   event.preventDefault()

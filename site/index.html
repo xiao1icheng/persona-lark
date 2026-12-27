@@ -7,13 +7,13 @@
   <title>Persona Lark · 在飞书里，指挥 AI 团队</title>
   <meta name="description" content="把飞书消息交给本机的 AI 团队。用 Persona Lark 分工排查问题、确认执行计划、调整进行中的任务。支持 macOS、Windows 和 Linux。">
   <link rel="icon" href="assets/mark.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="site.css?v=film">
+  <link rel="stylesheet" href="site.css?v=bilibili">
   <script>
     try {
       if (localStorage.getItem('pl_aurora_theme') === 'dark') document.documentElement.dataset.theme = 'dark'
     } catch {}
   </script>
-  <script src="site.js?v=film" defer></script>
+  <script src="site.js?v=bilibili" defer></script>
 </head>
 <body id="top">
   <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="symbols" aria-hidden="true">
@@ -58,7 +58,7 @@
         </div>
         <div class="platforms">macOS <i></i> Windows <i></i> Linux <span></span> <a href="https://github.com/xiao1icheng/persona-lark/blob/main/LICENSE" data-en="MIT License">MIT 开源</a></div>
       </div>
-      <a class="art" id="watch" href="assets/persona-lark-demo.mp4" aria-haspopup="dialog" aria-controls="film">
+      <div class="art">
       <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="680" height="540" viewBox="0 0 680 540" fill="#191a19">
         <defs>
           <path id="spark" d="M0-24Q3-3 19 0Q3 3 0 24Q-3 3-19 0Q-3-3 0-24"/>
@@ -168,16 +168,24 @@
           </g>
         </g>
       </svg>
-        <span class="play">
-          <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="16" fill="var(--orange)"/><path d="M12 8.5 24 16l-12 7.5Z" fill="var(--ink)"/></svg>
-          <span data-en="Watch video">看演示视频</span>
-          <time datetime="PT1M21S">1:21</time>
-        </span>
-      </a>
+        <a id="watch" href="assets/persona-lark-demo.mp4" aria-haspopup="dialog" aria-controls="film">
+          <span class="play">
+            <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="16" fill="var(--orange)"/><path d="M12 8.5 24 16l-12 7.5Z" fill="var(--ink)"/></svg>
+            <span data-en="Watch video">看演示视频</span>
+            <time datetime="PT1M21S">1:21</time>
+          </span>
+        </a>
+        <a class="bili" href="https://www.bilibili.com/video/BV13y2Gz9Esn/" target="_blank" rel="noopener">
+          <span data-en="Watch on Bilibili">去 B 站观看</span><svg class="icon" aria-hidden="true"><use href="#out"/></svg>
+        </a>
+      </div>
     </section>
     <dialog id="film" aria-labelledby="film-title">
       <form method="dialog">
         <strong id="film-title" data-en="Debug an export issue from Lark">用飞书排查订单导出问题</strong>
+        <a class="bili" href="https://www.bilibili.com/video/BV13y2Gz9Esn/" target="_blank" rel="noopener">
+          <span data-en="Bilibili">去 B 站观看</span><svg class="icon" aria-hidden="true"><use href="#out"/></svg>
+        </a>
         <button autofocus><span data-en="Close">关闭</span> <span aria-hidden="true">×</span></button>
       </form>
       <video controls playsinline preload="none" aria-labelledby="film-title">

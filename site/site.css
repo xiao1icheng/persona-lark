@@ -92,22 +92,34 @@ p { font-size:17px; line-height:1.75; color:var(--body); text-wrap:pretty }
 .platforms span { height:14px; width:1px; background:var(--line); margin-inline:4px }
 .art { width:105%; margin-left:-3%; display:block; position:relative; container-type:inline-size }
 .art>svg { display:block; width:100%; height:auto }
+#watch { position:absolute; inset:0 }
 .play {
   position:absolute;
-  top:74%; left:50.3%;
-  transform:translate(-50%,-50%);
+  bottom:25%; left:50.3%;
+  transform:translateX(-50%);
   display:flex; align-items:center; gap:.5em;
   background:var(--paper); color:var(--ink);
   font-size:clamp(12px,3.35cqw,23px);
   font-weight:700; white-space:nowrap;
-  padding:.55em .85em .55em .6em;
+  padding:min(.55em,1.5cqw) .85em min(.55em,1.5cqw) .6em;
   border-radius:99px;
   box-shadow:0 .17em 0 var(--ink);
   transition:transform .18s;
 }
 .play svg { width:1.55em; height:1.55em }
 .play time { font:600 .8em var(--mono); color:#575852 }
-.art:is(:hover,:focus-visible) .play { transform:translate(-50%,-55%) scale(1.04) }
+#watch:is(:hover,:focus-visible) .play { transform:translate(-50%,-5%) scale(1.04) }
+.bili {
+  display:inline-flex; align-items:center; gap:.3em;
+  font-weight:600; white-space:nowrap;
+}
+.bili:hover span { text-decoration:underline; text-underline-offset:.2em }
+.bili .icon { width:1em; height:1em }
+.art .bili {
+  position:absolute; top:76%; left:50.3%; transform:translateX(-50%);
+  color:var(--paper); font-size:clamp(12px,2.75cqw,19px);
+  line-height:1.15; padding:.5em .8em;
+}
 [data-theme=dark] .art { filter:drop-shadow(0 0 1px #ffffffb0) }
 
 /* Desk illustration */
@@ -233,6 +245,7 @@ html:has(#film[open]) { overflow:hidden }
 }
 #film::backdrop { background:#11120fee }
 #film form { margin:0; min-height:54px; padding:0 12px 0 18px; gap:10px; font-size:clamp(13px,2vw,17px) }
+#film .bili { margin-left:auto; min-height:42px }
 #film button { display:flex; align-items:center; gap:6px; min-height:42px; padding:0 6px; white-space:nowrap }
 #film button:hover { color:var(--orange) }
 #film button span:last-child { font-size:1.6em }
