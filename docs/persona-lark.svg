@@ -1,7 +1,7 @@
 <!-- xiaolicheng · Persona Lark -->
 <svg id="motion" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 548" width="1200" height="548" fill="#191a19" role="img" aria-labelledby="title description">
-  <title id="title">Persona Lark · 在飞书里，指挥 AI 团队。</title>
-  <desc id="description">研发同学收到导出数量有误的反馈，戴耳机的 AI 助手在一旁招手。</desc>
+  <title id="title">Persona Lark · 在飞书里，指挥 AI 团队。播放演示视频，时长 1 分 21 秒。</title>
+  <desc id="description">128 条订单只导出了 20 条，看看研发同学怎么用飞书让本机 AI 排查、修复和复测。</desc>
   <style>
     text { font-family:"Helvetica Neue",Arial,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif }
     .headline { font-size:94px; font-weight:900; letter-spacing:-4px; stroke:currentColor; stroke-width:2px }
@@ -29,13 +29,24 @@
     @keyframes trail-dash { to{stroke-dashoffset:-120} }
   </style>
   <rect width="1200" height="548" rx="22" fill="#f5f1e8"/>
-  <g transform="translate(62 65)">
+  <g transform="translate(62 43)">
     <path stroke="#ff5226" stroke-width="4.5" transform="rotate(-9 20 20)" d="M20 0V40M1 14L39 26M8 36L32 4M8 4L32 36M39 14L1 26"/>
     <text x="53" y="34" font-size="42" font-weight="bold" letter-spacing="-1.7">Persona Lark</text>
   </g>
   <g class="headline" color="#191a19">
-    <text x="55" y="241">在飞书里，</text>
-    <text x="55" y="353">指挥<tspan x="249" fill="#ff5226" color="#ff5226">AI 团队。</tspan></text>
+    <text x="55" y="194">在飞书里，</text>
+    <text x="55" y="302">指挥<tspan x="249" fill="#ff5226" color="#ff5226">AI 团队。</tspan></text>
+  </g>
+  <!-- The entire cover links to the film. -->
+  <g transform="translate(62 343)">
+    <path id="stub" d="M15 0H265a10 10 0 0 0 20 0H410q15 0 15 15V67q0 15-15 15H285a10 10 0 0 0-20 0H15Q0 82 0 67V15Q0 0 15 0Z" transform="translate(5 6)"/>
+    <use href="#stub" transform="translate(-5 -6)" class="ink accent" stroke-width="3.5"/>
+    <path d="M275 20V64" stroke="#191a19" stroke-width="3" stroke-dasharray="6 6"/>
+    <circle cx="44" cy="41" r="28"/>
+    <path d="M37 27L58 41L37 55Z" class="paper"/>
+    <text x="88" y="55" font-size="40" font-weight="800">播放视频</text>
+    <text x="350" y="54" font-size="36" font-weight="700" text-anchor="middle" style="font-family:Menlo,Consolas,monospace">01:21</text>
+    <path d="M445 16l17-15m-13 35 25-4m-28 25 17 9" class="ink line" style="stroke-width:6"/>
   </g>
   <g transform="translate(596 12) scale(.84)">
     <defs>

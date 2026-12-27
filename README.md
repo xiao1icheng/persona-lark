@@ -5,10 +5,10 @@
   <a href="#快速开始">快速开始</a>
 </p>
 
-<a href="https://xiao1icheng.github.io/persona-lark/">
+<a href="https://xiao1icheng.github.io/persona-lark/assets/persona-lark-demo.mp4" title="播放演示视频 · 1 分 21 秒">
   <picture>
     <source media="(prefers-reduced-motion: no-preference)" srcset="docs/persona-lark.svg#motion">
-    <img src="docs/persona-lark.svg" width="100%" alt="Persona Lark · 在飞书里，指挥 AI 团队。">
+    <img src="docs/persona-lark.svg" width="100%" alt="播放 Persona Lark 演示视频（1 分 21 秒）· 在飞书里排查 128 条订单只导出 20 条的问题">
   </picture>
 </a>
 
