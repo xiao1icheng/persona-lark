@@ -95,6 +95,14 @@ func (s *stubStandalone) Run(_ context.Context, req standalone.RunRequest, onChu
 	}, nil
 }
 
+// The worker can still be writing its audit after the task is marked done.
+func drainHandoffEngine(t *testing.T, eng *Engine) {
+	t.Helper()
+	if err := eng.Drain(3 * time.Second); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestMidFlightQuotaAutoHandoffToAlternateRole(t *testing.T) {
 	tmp := t.TempDir()
 	cfg := config.Default(tmp)
@@ -110,6 +118,7 @@ func TestMidFlightQuotaAutoHandoffToAlternateRole(t *testing.T) {
 	mp := &handoffMockPersona{failFirst: true}
 	bot := &verifyingMockBot{remoteID: "om_card_1", verifyExist: true}
 	eng := NewEngine(cfg, st, mp, bot, bot)
+	defer drainHandoffEngine(t, eng)
 
 	tid, err := eng.HandleMessage(context.Background(), InboundMessage{
 		EventID:      "ev_ho_1",
@@ -161,6 +170,7 @@ func TestAutoFallbackToStandaloneWhenPersonaOffline(t *testing.T) {
 	sa := &stubStandalone{}
 	bot := &verifyingMockBot{remoteID: "om_sa_1", verifyExist: true}
 	eng := NewEngine(cfg, st, mp, bot, bot)
+	defer drainHandoffEngine(t, eng)
 	eng.SetStandaloneRunner(sa)
 
 	tid, err := eng.HandleMessage(context.Background(), InboundMessage{
@@ -222,6 +232,7 @@ func TestPureStandaloneZeroPersonaWriteApprovalGate(t *testing.T) {
 	bot := &verifyingMockBot{remoteID: "om_sa_wr", verifyExist: true}
 	// Pass persona = nil to prove pure standalone mode never panics on askOwner!
 	eng := NewEngine(cfg, st, nil, bot, bot)
+	defer drainHandoffEngine(t, eng)
 	eng.SetStandaloneRunner(sa)
 
 	tid, err := eng.HandleMessage(context.Background(), InboundMessage{
