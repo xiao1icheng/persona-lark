@@ -127,8 +127,11 @@ type personaLiveCache struct {
 }
 
 type mergedPersonaQueue struct {
+	queued                []queueTaskView
 	running               []queueTaskView
 	waiting               []queueTaskView
+	personaQueued         int
+	personaQueuedTasks    int
 	personaRunning        int
 	personaWaiting        int
 	personaDeferred       int
@@ -471,12 +474,16 @@ func (s *Server) fetchPersonaLiveSnapshotWithClient(ctx context.Context, pc *per
 }
 
 func mergePersonaLiveQueue(snap store.QueueSnapshot, live personaLiveSnapshot) mergedPersonaQueue {
+	localQueued := wrapLocalQueueTasks(snap.Queued)
 	running := wrapLocalQueueTasks(snap.Running)
 	waiting := wrapLocalQueueTasks(snap.Waiting)
 
-	seenIDs := make(map[string]bool, len(running)+len(waiting)+len(live.Tasks))
+	seenIDs := make(map[string]bool, len(localQueued)+len(running)+len(waiting)+len(live.Tasks))
 	localRunningSess := make(map[string]bool, len(running))
 	localWaitingSess := make(map[string]bool, len(waiting))
+	for _, q := range localQueued {
+		seenIDs[q.TaskID] = true
+	}
 	for _, r := range running {
 		seenIDs[r.TaskID] = true
 		if sid := strings.TrimSpace(r.PersonaSessionID); sid != "" {
@@ -492,6 +499,7 @@ func mergePersonaLiveQueue(snap store.QueueSnapshot, live personaLiveSnapshot) m
 
 	todoRunningSess := map[string]bool{}
 	todoWaitingSess := map[string]bool{}
+	var personaQueuedViews []queueTaskView
 	out := mergedPersonaQueue{}
 
 	// 1. Persona background tasks (/api/v1/tasks)
@@ -526,6 +534,11 @@ func mergePersonaLiveQueue(snap store.QueueSnapshot, live personaLiveSnapshot) m
 					todoRunningSess[sid] = true
 				}
 			}
+		} else if pt.IsQueued() {
+			personaQueuedViews = append(personaQueuedViews, personaTaskToQueueView(pt, "queued", live.HubURL))
+			seenIDs[pid] = true
+			out.personaQueued++
+			out.personaQueuedTasks++
 		} else if pt.IsExternalWait() {
 			out.personaDeferred++
 		}
@@ -594,6 +607,14 @@ func mergePersonaLiveQueue(snap store.QueueSnapshot, live personaLiveSnapshot) m
 		out.personaActiveSessions++
 	}
 
+	sort.Slice(personaQueuedViews, func(i, j int) bool {
+		if !personaQueuedViews[i].UpdatedAt.Equal(personaQueuedViews[j].UpdatedAt) {
+			return personaQueuedViews[i].UpdatedAt.After(personaQueuedViews[j].UpdatedAt)
+		}
+		return personaQueuedViews[i].TaskID < personaQueuedViews[j].TaskID
+	})
+	queued := append(localQueued, personaQueuedViews...)
+
 	sort.Slice(running, func(i, j int) bool {
 		if !running[i].UpdatedAt.Equal(running[j].UpdatedAt) {
 			return running[i].UpdatedAt.After(running[j].UpdatedAt)
@@ -607,6 +628,7 @@ func mergePersonaLiveQueue(snap store.QueueSnapshot, live personaLiveSnapshot) m
 		return waiting[i].TaskID < waiting[j].TaskID
 	})
 
+	out.queued = queued
 	out.running = running
 	out.waiting = waiting
 	return out
@@ -687,6 +709,8 @@ func (s *Server) buildQueueResponse(ctx context.Context) map[string]any {
 		"serialize_same_cwd":      effectiveSerialize,
 		"active_slots":            bridgeActiveSlots,
 		"bridge_active_slots":     bridgeActiveSlots,
+		"persona_queued":          merged.personaQueued,
+		"persona_queued_tasks":    merged.personaQueuedTasks,
 		"persona_running":         merged.personaRunning,
 		"persona_waiting":         merged.personaWaiting,
 		"persona_deferred":        merged.personaDeferred,
@@ -706,7 +730,10 @@ func (s *Server) buildQueueResponse(ctx context.Context) map[string]any {
 		"available_roles":         s.availableQueueRoles(),
 		"counts": map[string]int{
 			"backlog":                 len(snap.Backlog),
-			"queued":                  len(snap.Queued),
+			"queued":                  len(merged.queued),
+			"bridge_queued":           len(snap.Queued),
+			"persona_queued":          merged.personaQueued,
+			"persona_queued_tasks":    merged.personaQueuedTasks,
 			"running":                 len(merged.running),
 			"bridge_running":          bridgeActiveSlots,
 			"persona_running":         merged.personaRunning,
@@ -721,7 +748,7 @@ func (s *Server) buildQueueResponse(ctx context.Context) map[string]any {
 			"finished":                len(snap.Finished),
 		},
 		"backlog":  snap.Backlog,
-		"queued":   snap.Queued,
+		"queued":   merged.queued,
 		"running":  merged.running,
 		"waiting":  merged.waiting,
 		"finished": snap.Finished,

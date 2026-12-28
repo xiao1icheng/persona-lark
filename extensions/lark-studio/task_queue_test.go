@@ -253,12 +253,21 @@ func TestTaskQueuePersonaPageAllVersionsAndActions(t *testing.T) {
 		t.Fatalf("expected SerializeSameCWD=false after toggle, got %v", qState.Control.SerializeSameCWD)
 	}
 
-	// Verify degraded/stale Persona warning + new Persona sources (interaction/plan/session) render cleanly across versions.
+	// Verify degraded/stale Persona warning + new Persona sources (queued/interaction/plan/session) render cleanly across versions.
 	mu.Lock()
 	qState.PersonaOnline = false
 	qState.PersonaStale = true
 	qState.PersonaError = "拉取 Persona 实时状态失败（后台任务超时），当前展示 8 秒前缓存"
 	qState.PersonaDeferred = 2
+	qState.PersonaQueued = 1
+	qState.PersonaQueuedTasks = 1
+	qState.PersonaRunningTasks = 1
+	qState.PersonaActiveSessions = 1
+	qState.PersonaRunning = 2
+	qState.Queued = append(qState.Queued, studioQueueTask{
+		TaskID: "todo_q_swap", Title: "DPSG-1301 Day 1 核验", CWD: "tiger-odoo", Role: "Persona 后台",
+		Source: "persona", Status: "queued", CurrentStep: "Persona 准入排队：交换区已用 10.8 GiB", ReadOnlyQueue: true,
+	})
 	qState.Running = append(qState.Running, studioQueueTask{
 		TaskID: "sess:s1", Title: "独立主脑会话", CWD: "Persona 会话", Role: "agy@backup1",
 		Source: "persona_session", Status: "running", CurrentStep: "分析中", ReadOnlyQueue: true,
@@ -292,6 +301,12 @@ func TestTaskQueuePersonaPageAllVersionsAndActions(t *testing.T) {
 			raw, _ := json.Marshal(v)
 			if !strings.Contains(string(raw), "Persona 拉取超时（暂展示缓存）") {
 				t.Fatalf("degraded view missing visible stale warning: %s", string(raw))
+			}
+			if !strings.Contains(string(raw), "Persona 后台有 1 个任务处于准入排队") {
+				t.Fatalf("view missing visible Persona queued admission banner: %s", string(raw))
+			}
+			if tab == "pending" && (!strings.Contains(string(raw), "Persona · 准入排队") || strings.Contains(string(raw), "qt_act:cancel:todo_q_swap")) {
+				t.Fatalf("pending tab queued persona badge/actions mismatch: %s", string(raw))
 			}
 			if tab == "waiting" && (!strings.Contains(string(raw), "Persona · 待启动计划") || strings.Contains(string(raw), "qt_act:stop:ix:ix1")) {
 				t.Fatalf("waiting tab badges/actions mismatch: %s", string(raw))

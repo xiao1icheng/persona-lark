@@ -67,6 +67,8 @@ type studioQueueResponse struct {
 	SerializeSameCWD      *bool                 `json:"serialize_same_cwd,omitempty"`
 	ActiveSlots           int                   `json:"active_slots"`
 	BridgeActiveSlots     int                   `json:"bridge_active_slots"`
+	PersonaQueued         int                   `json:"persona_queued"`
+	PersonaQueuedTasks    int                   `json:"persona_queued_tasks"`
 	PersonaRunning        int                   `json:"persona_running"`
 	PersonaWaiting        int                   `json:"persona_waiting"`
 	PersonaDeferred       int                   `json:"persona_deferred"`
@@ -170,6 +172,10 @@ func (a *app) taskQueueView(ctx context.Context, r *ext.UIRequest) (*wire.View, 
 	if resp.Control.Paused || resp.Shrinking {
 		slotTone = wire.ToneCaution
 	}
+	queuedTone := wire.ToneNeutral
+	if resp.PersonaQueued > 0 {
+		queuedTone = wire.ToneCaution
+	}
 	waitTone := wire.ToneNeutral
 	if len(resp.Waiting) > 0 {
 		waitTone = wire.ToneDanger
@@ -183,13 +189,29 @@ func (a *app) taskQueueView(ctx context.Context, r *ext.UIRequest) (*wire.View, 
 					Stats: []wire.Stat{
 						{Label: "总执行中", Value: fmt.Sprint(len(resp.Running)), Tone: runTone},
 						{Label: "桥接槽位", Value: fmt.Sprintf("%d/%d", resp.ActiveSlots, maxConc), Tone: slotTone},
-						{Label: "排队待执行", Value: fmt.Sprint(len(resp.Queued))},
+						{Label: "排队待执行", Value: fmt.Sprint(len(resp.Queued)), Tone: queuedTone},
 						{Label: "等待拍板", Value: fmt.Sprint(len(resp.Waiting)), Tone: waitTone},
 						{Label: "暂存区", Value: fmt.Sprint(len(resp.Backlog))},
 					},
 				},
 			},
 		},
+	}
+	if resp.PersonaQueued > 0 {
+		sections = append(sections, wire.Section{
+			Items: []wire.Component{
+				{
+					Type:      wire.ComponentRow,
+					Key:       "q_persona_queued_warn",
+					Title:     fmt.Sprintf("Persona 后台有 %d 个任务处于准入排队", resp.PersonaQueued),
+					Subtitle:  "已派发但暂未启动（常见原因为本机内存/Swap 触及准入红线），可在「待执行」页查看原因，资源释放后将自动启动",
+					Icon:      "clock",
+					IconColor: rowIconColor(r, wire.ColorOrange),
+					Badge:     &wire.Badge{Text: "准入排队", Tone: wire.ToneCaution},
+					Action:    &wire.Action{ID: "q_refresh"},
+				},
+			},
+		})
 	}
 	if !resp.PersonaOnline || strings.TrimSpace(resp.PersonaError) != "" {
 		warnTitle := "Persona 实时状态同步异常"
@@ -276,8 +298,20 @@ func (a *app) queueControlsSection(r *ext.UIRequest, resp studioQueueResponse) w
 	concSub := fmt.Sprintf("仅控飞书桥接入口（当前 %d / %d）；Persona 后台任务异步运行不占桥接槽 · 热生效不重启", resp.ActiveSlots, maxConc)
 	if resp.Shrinking {
 		concSub = fmt.Sprintf("缩容收敛中：桥接当前在跑 %d > 目标 %d，等待自然释放", resp.ActiveSlots, maxConc)
-	} else if resp.PersonaRunning > 0 {
-		concSub = fmt.Sprintf("桥接槽位占用 %d / %d（另有 %d 个 Persona 后台异步任务在跑，不占桥接槽）· 热生效不重启", resp.ActiveSlots, maxConc, resp.PersonaRunning)
+	} else if resp.PersonaRunning > 0 || resp.PersonaQueued > 0 {
+		var parts []string
+		if resp.PersonaRunning > 0 {
+			if resp.PersonaRunningTasks > 0 || resp.PersonaActiveSessions > 0 {
+				parts = append(parts, fmt.Sprintf("另有 %d 个 Persona 后台异步任务在跑（任务 %d · 活跃会话 %d）",
+					resp.PersonaRunning, resp.PersonaRunningTasks, resp.PersonaActiveSessions))
+			} else {
+				parts = append(parts, fmt.Sprintf("另有 %d 个 Persona 后台异步任务在跑", resp.PersonaRunning))
+			}
+		}
+		if resp.PersonaQueued > 0 {
+			parts = append(parts, fmt.Sprintf("%d 个 Persona 任务准入排队中", resp.PersonaQueued))
+		}
+		concSub = fmt.Sprintf("桥接槽位占用 %d / %d（%s，不占桥接槽）· 热生效不重启", resp.ActiveSlots, maxConc, strings.Join(parts, "，"))
 	}
 	pauseSub := "开启：有空位自动按优先级取队首开工；关闭：暂停新派发，在途照常收尾"
 	if resp.Control.Paused {
@@ -440,10 +474,14 @@ func (a *app) queueListSection(r *ext.UIRequest, s taskQueueState, title, icon s
 				badgeText = "Persona · 活跃会话"
 				badgeTone = wire.TonePositive
 			default:
-				if t.Status == "waiting" {
+				switch t.Status {
+				case "waiting":
 					badgeText = "Persona · 待拍板"
 					badgeTone = wire.ToneDanger
-				} else {
+				case "queued":
+					badgeText = "Persona · 准入排队"
+					badgeTone = wire.ToneCaution
+				default:
 					badgeText = "Persona · 执行中"
 					badgeTone = wire.TonePositive
 				}

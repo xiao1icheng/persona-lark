@@ -476,3 +476,109 @@ func TestStudioQueueSettingsTogglesSerializeSameCWDAndPreservesAcrossUpdates(t *
 		t.Fatalf("unexpected control state: %+v", ctrl)
 	}
 }
+
+func TestStudioQueueSurfacesPersonaQueuedTasksAndPaginates(t *testing.T) {
+	personaMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/health":
+			_, _ = w.Write([]byte(`{"ok":true,"version":"0.26.0"}`))
+		case "/api/v1/tasks":
+			if r.URL.Query().Get("cursor") == "" {
+				// Page 1: queued by phase, queued by execution_state+idle, external wait, plus cursor to page 2.
+				_, _ = w.Write([]byte(`{"tasks":[
+					{"id":"todo_q_phase","title":"拉取归档云效缺陷","phase":"queued","project":"tiger-op","queue_reason":"交换区已用 10.8 GiB（上限 10.2 GiB）","updated_at":"2026-12-28T04:17:02Z"},
+					{"id":"todo_q_exec","title":"DPSG-1301 Day 1 核验","phase":"idle","execution_state":"queued","idle":{"reason":"admission","detail":"等待本机 Swap 释放"},"project":"tiger-odoo","updated_at":"2026-12-28T04:18:40Z"},
+					{"id":"todo_ext_only","title":"等财务书面确认","phase":"waiting","wait":{"kind":"external","reason":"等回复"},"updated_at":"2026-12-28T03:00:00Z"}
+				],"next_cursor":"page-2"}`))
+				return
+			}
+			if r.URL.Query().Get("cursor") == "page-2" {
+				// Page 2: queued by wait.kind=admission + running rework task + duplicate ID that must be deduplicated.
+				_, _ = w.Write([]byte(`{"tasks":[
+					{"id":"todo_q_phase","title":"重复项应被去重","phase":"queued","updated_at":"2026-12-28T04:17:02Z"},
+					{"id":"todo_q_wait_adm","title":"第2页准入排队任务","phase":"waiting","wait":{"kind":"assistant-tasks.admission_swap_memory","reason":"Swap 超限"},"project":"tiger-op","updated_at":"2026-12-28T04:19:00Z"},
+					{"id":"todo_done_err","title":"已完工但带旧报错不应入排队","phase":"done","start_error":"old err","updated_at":"2026-12-28T04:19:30Z"},
+					{"id":"todo_stale_done_at","title":"历史已结start_failed不应入排队","phase":"idle","idle":{"reason":"start_failed"},"done_at":"2026-12-24T11:07:34Z","updated_at":"2026-12-24T11:07:34Z"},
+					{"id":"todo_rework_p2","title":"第2页返工任务","phase":"rework","project":"tiger-odoo","updated_at":"2026-12-28T04:20:00Z"}
+				],"next_cursor":""}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"tasks":[]}`))
+		case "/api/v1/sessions":
+			_, _ = w.Write([]byte(`{"sessions":[]}`))
+		case "/api/v1/interactions":
+			_, _ = w.Write([]byte(`{"interactions":[]}`))
+		case "/api/v1/task-plans":
+			_, _ = w.Write([]byte(`{"plans":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer personaMock.Close()
+
+	srv, h := newQueueTestStudio(t)
+	srv.listPersonaTasks = nil
+	if err := os.MkdirAll(srv.cfg.PersonaHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srv.cfg.PersonaHome, "hub.json"), []byte(`{"token":"test-hub-tok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv.cfg.PersonaURL = personaMock.URL
+	tok := srv.SessionToken()
+
+	// Seed 1 local bridge queued task to verify merged ordering (bridge first, then Persona queued desc).
+	if _, _, err := srv.store.CreateQueuedTask(store.TaskRecord{
+		TaskID:   "tsk_local_q1",
+		Title:    "本地桥接排队任务",
+		Prompt:   "run local",
+		CWD:      "/tmp/demo",
+		Priority: "P0",
+		Status:   "queued",
+	}, 20); err != nil {
+		t.Fatal(err)
+	}
+
+	code, resp := doQueueJSON(t, h, tok, http.MethodGet, "/api/queue", nil)
+	if code != 200 || resp["ok"] != true {
+		t.Fatalf("GET /api/queue failed: %d %+v", code, resp)
+	}
+	if got := int(resp["persona_queued"].(float64)); got != 3 {
+		t.Fatalf("expected persona_queued=3 (deduped across 2 pages), got %d (queued=%+v)", got, resp["queued"])
+	}
+	if got := int(resp["persona_running"].(float64)); got != 1 {
+		t.Fatalf("expected persona_running=1 (page-2 rework task), got %d", got)
+	}
+	if got := int(resp["persona_deferred"].(float64)); got != 1 {
+		t.Fatalf("expected persona_deferred=1 (external wait only), got %d", got)
+	}
+	queued := resp["queued"].([]any)
+	if len(queued) != 4 {
+		t.Fatalf("expected 4 total queued tasks (1 bridge + 3 persona), got %d", len(queued))
+	}
+	first := queued[0].(map[string]any)
+	if first["task_id"] != "tsk_local_q1" {
+		t.Fatalf("bridge queued task must remain ordered first, got %v", first["task_id"])
+	}
+	counts := resp["counts"].(map[string]any)
+	if int(counts["queued"].(float64)) != 4 || int(counts["bridge_queued"].(float64)) != 1 || int(counts["persona_queued"].(float64)) != 3 {
+		t.Fatalf("unexpected counts breakdown: %+v", counts)
+	}
+
+	// Verify /api/overview queue_summary agrees on queued counts.
+	ovCode, ovResp := doQueueJSON(t, h, tok, http.MethodGet, "/api/overview", nil)
+	if ovCode != 200 {
+		t.Fatalf("GET /api/overview failed: %d", ovCode)
+	}
+	qs := ovResp["queue_summary"].(map[string]any)
+	if int(qs["queued"].(float64)) != 4 || int(qs["bridge_queued"].(float64)) != 1 || int(qs["persona_queued"].(float64)) != 3 {
+		t.Fatalf("overview queue_summary mismatch: %+v", qs)
+	}
+
+	// Persona-managed queued todo must reject bridge cancel action cleanly.
+	ac, ar := doQueueJSON(t, h, tok, http.MethodPost, "/api/queue/tasks/action", map[string]any{"task_id": "todo_q_phase", "action": "cancel"})
+	if ac != http.StatusBadRequest || !strings.Contains(ar["error"].(string), "Persona 后台") {
+		t.Fatalf("expected friendly Persona-managed rejection for queued todo, got %d %+v", ac, ar)
+	}
+}

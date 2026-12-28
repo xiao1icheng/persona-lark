@@ -122,16 +122,51 @@ func (c *Client) ListTaskPlans(ctx context.Context, sessionID string) ([]TaskPla
 	return plans, nil
 }
 
-// ListTasks fetches Persona Hub tasks from GET /api/v1/tasks.
+// ListTasks fetches Persona Hub tasks from GET /api/v1/tasks (paging up to 5 pages of 200 rows
+// so active/queued tasks are never truncated behind historical closed tasks).
 func (c *Client) ListTasks(ctx context.Context) ([]TaskSummary, error) {
-	var out struct {
-		Tasks []TaskSummary `json:"tasks"`
+	const (
+		pageLimit = 200
+		maxPages  = 5
+	)
+	var all []TaskSummary
+	seenIDs := map[string]bool{}
+	seenCursors := map[string]bool{}
+	cursor := ""
+	for page := 0; page < maxPages; page++ {
+		path := fmt.Sprintf("/api/v1/tasks?limit=%d", pageLimit)
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		var out struct {
+			Tasks      []TaskSummary `json:"tasks"`
+			NextCursor string        `json:"next_cursor"`
+		}
+		_, err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+		if err != nil {
+			if page > 0 && len(all) > 0 {
+				return all, nil
+			}
+			return nil, err
+		}
+		for _, t := range out.Tasks {
+			tid := strings.TrimSpace(t.ID)
+			if tid != "" {
+				if seenIDs[tid] {
+					continue
+				}
+				seenIDs[tid] = true
+			}
+			all = append(all, t)
+		}
+		next := strings.TrimSpace(out.NextCursor)
+		if next == "" || seenCursors[next] {
+			break
+		}
+		seenCursors[next] = true
+		cursor = next
 	}
-	_, err := c.doJSON(ctx, http.MethodGet, "/api/v1/tasks", nil, &out)
-	if err != nil {
-		return nil, err
-	}
-	return out.Tasks, nil
+	return all, nil
 }
 
 // GetTask fetches full details (including supervision reviews and options) for one task from GET /api/v1/tasks/{id}.

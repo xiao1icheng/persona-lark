@@ -119,13 +119,17 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	qSnap := s.store.GetQueueSnapshot(cfg.MaxConcurrent, cfg.EffectiveQueue().MaxQueueSize, 1)
 	effectiveSerialize := qSnap.Control.EffectiveSerializeSameCWD(cfg.EffectiveNotifications().SerializeSameCWD)
 	hubURL, hubSource := persona.ResolveHubURL(cfg.PersonaHome, cfg.PersonaURL)
-	personaRunning, personaWaiting, personaDeferred := 0, 0, 0
+	personaQueued, personaRunning, personaWaiting, personaDeferred := 0, 0, 0, 0
+	personaRunningTasks, personaActiveSessions := 0, 0
 	personaQueueErr := ""
 	personaQueueStale := false
 	if personaOnline || s.listPersonaTasks != nil || s.fetchPersonaLive != nil {
 		live := s.fetchPersonaLiveSnapshotWithClient(ctx, pc, hubURL)
 		merged := mergePersonaLiveQueue(qSnap, live)
+		personaQueued = merged.personaQueued
 		personaRunning = merged.personaRunning
+		personaRunningTasks = merged.personaRunningTasks
+		personaActiveSessions = merged.personaActiveSessions
 		personaWaiting = merged.personaWaiting
 		personaDeferred = merged.personaDeferred
 		personaQueueErr = live.ErrorSummary
@@ -143,20 +147,24 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"ok":      true,
 		"version": s.version,
 		"queue_summary": map[string]any{
-			"max_concurrent":     qSnap.Control.MaxConcurrent,
-			"max_queue_size":     qSnap.Control.MaxQueueSize,
-			"paused":             qSnap.Control.Paused,
-			"serialize_same_cwd": effectiveSerialize,
-			"running":            len(qSnap.Running) + personaRunning,
-			"bridge_running":     len(qSnap.Running),
-			"persona_running":    personaRunning,
-			"waiting":            len(qSnap.Waiting) + personaWaiting,
-			"persona_waiting":    personaWaiting,
-			"persona_deferred":   personaDeferred,
-			"persona_stale":      personaQueueStale,
-			"persona_error":      personaQueueErr,
-			"queued":             len(qSnap.Queued),
-			"backlog":            len(qSnap.Backlog),
+			"max_concurrent":          qSnap.Control.MaxConcurrent,
+			"max_queue_size":          qSnap.Control.MaxQueueSize,
+			"paused":                  qSnap.Control.Paused,
+			"serialize_same_cwd":      effectiveSerialize,
+			"running":                 len(qSnap.Running) + personaRunning,
+			"bridge_running":          len(qSnap.Running),
+			"persona_running":         personaRunning,
+			"persona_running_tasks":   personaRunningTasks,
+			"persona_active_sessions": personaActiveSessions,
+			"waiting":                 len(qSnap.Waiting) + personaWaiting,
+			"persona_waiting":         personaWaiting,
+			"persona_deferred":        personaDeferred,
+			"persona_stale":           personaQueueStale,
+			"persona_error":           personaQueueErr,
+			"queued":                  len(qSnap.Queued) + personaQueued,
+			"bridge_queued":           len(qSnap.Queued),
+			"persona_queued":          personaQueued,
+			"backlog":                 len(qSnap.Backlog),
 		},
 		"persona_online":       personaOnline,
 		"persona_version":      personaVer,
