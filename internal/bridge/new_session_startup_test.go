@@ -279,6 +279,12 @@ func TestQueueBoardCardIncludesLivePersonaBackgroundTasks(t *testing.T) {
 				Working: &persona.TaskWorking{Reason: "reviewing"},
 			},
 			{
+				ID:          "todo_queued_swap",
+				Title:       "DPSG-1301 Day 1 隔离库核验",
+				Phase:       "queued",
+				QueueReason: "交换区已用 10.8 GiB（上限 10.2 GiB）",
+			},
+			{
 				ID:    "todo_ext",
 				Title: "等同事回复",
 				Phase: "waiting",
@@ -294,6 +300,9 @@ func TestQueueBoardCardIncludesLivePersonaBackgroundTasks(t *testing.T) {
 	body := string(raw)
 	if !strings.Contains(body, "Persona 后台 `2`") || !strings.Contains(body, "DPSG-1181 双红队复审") {
 		t.Fatalf("queue board card missing live Persona background task: %s", body)
+	}
+	if !strings.Contains(body, "Persona 准入排队 `1`") || !strings.Contains(body, "DPSG-1301 Day 1 隔离库核验") || !strings.Contains(body, "10.8 GiB") {
+		t.Fatalf("queue board card missing Persona queued task or reason: %s", body)
 	}
 	if strings.Contains(body, "sk-1234567890abcdefghijklmnop") {
 		t.Fatalf("secret leaked unredacted into queue board card: %s", body)

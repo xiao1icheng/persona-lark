@@ -18,12 +18,19 @@ type TaskWorking struct {
 	Since  string `json:"since,omitempty"`
 }
 
-// TaskWait describes why a Persona task is waiting on an external party or upstream dependency.
+// TaskWait describes why a Persona task is waiting on an external party, upstream dependency, or admission queue.
 type TaskWait struct {
-	Kind   string `json:"kind,omitempty"` // external | dependency | ...
+	Kind   string `json:"kind,omitempty"` // external | dependency | admission | queued | ...
 	Reason string `json:"reason,omitempty"`
 	WakeAt string `json:"wake_at,omitempty"`
 	Until  string `json:"until,omitempty"`
+}
+
+// TaskIdle describes why an open Persona task is idle or queued (e.g. admission/placement queue or failed_start).
+type TaskIdle struct {
+	Reason string `json:"reason,omitempty"`
+	Detail string `json:"detail,omitempty"`
+	Since  string `json:"since,omitempty"`
 }
 
 // TaskPipelineSeat captures one verification seat inside a parallel review stage.
@@ -59,27 +66,45 @@ type TaskRolePipeline struct {
 
 // TaskSummary summarizes one task from GET /api/v1/tasks.
 type TaskSummary struct {
-	ID           string            `json:"id"`
-	Manager      string            `json:"manager,omitempty"`
-	Title        string            `json:"title"`
-	Phase        string            `json:"phase"`
-	CreatedAt    string            `json:"created_at,omitempty"`
-	UpdatedAt    string            `json:"updated_at,omitempty"`
-	Project      string            `json:"project,omitempty"`
-	Priority     string            `json:"priority,omitempty"`
-	AskPending   bool              `json:"ask_pending,omitempty"`
-	Needs        *TaskNeeds        `json:"needs,omitempty"`
-	Working      *TaskWorking      `json:"working,omitempty"`
-	Wait         *TaskWait         `json:"wait,omitempty"`
-	RolePipeline *TaskRolePipeline `json:"role_pipeline,omitempty"`
-	Supervisor   string            `json:"supervisor,omitempty"`
-	Conversation string            `json:"conversation,omitempty"`
-	Supervision  *TaskSupervision  `json:"supervision,omitempty"`
-	Agents       []TaskAgentRef    `json:"agents,omitempty"`
+	ID             string            `json:"id"`
+	Manager        string            `json:"manager,omitempty"`
+	Title          string            `json:"title"`
+	Phase          string            `json:"phase"`
+	ExecutionState string            `json:"execution_state,omitempty"`
+	CreatedAt      string            `json:"created_at,omitempty"`
+	UpdatedAt      string            `json:"updated_at,omitempty"`
+	DoneAt         string            `json:"done_at,omitempty"`
+	CancelledAt    string            `json:"cancelled_at,omitempty"`
+	Project        string            `json:"project,omitempty"`
+	Priority       string            `json:"priority,omitempty"`
+	AskPending     bool              `json:"ask_pending,omitempty"`
+	Needs          *TaskNeeds        `json:"needs,omitempty"`
+	Working        *TaskWorking      `json:"working,omitempty"`
+	Wait           *TaskWait         `json:"wait,omitempty"`
+	Idle           *TaskIdle         `json:"idle,omitempty"`
+	StartError     string            `json:"start_error,omitempty"`
+	QueueReason    string            `json:"queue_reason,omitempty"`
+	RolePipeline   *TaskRolePipeline `json:"role_pipeline,omitempty"`
+	Supervisor     string            `json:"supervisor,omitempty"`
+	Conversation   string            `json:"conversation,omitempty"`
+	Supervision    *TaskSupervision  `json:"supervision,omitempty"`
+	Agents         []TaskAgentRef    `json:"agents,omitempty"`
+}
+
+// isNonZeroTimestamp reports whether an RFC3339 timestamp field carries a real non-zero time.
+func isNonZeroTimestamp(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasPrefix(s, "0001-01-01") {
+		return false
+	}
+	return true
 }
 
 // IsTerminal reports whether the Persona task has finished or been closed.
 func (t TaskSummary) IsTerminal() bool {
+	if isNonZeroTimestamp(t.DoneAt) || isNonZeroTimestamp(t.CancelledAt) {
+		return true
+	}
 	switch strings.ToLower(strings.TrimSpace(t.Phase)) {
 	case "done", "completed", "cancelled", "canceled", "archived", "dismissed", "closed":
 		return true
@@ -122,17 +147,54 @@ func (t TaskSummary) IsRunning() bool {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(t.Phase)) {
-	case "working", "running", "preparing", "reviewing", "in_progress", "executing":
+	case "working", "running", "preparing", "reviewing", "in_progress", "executing", "rework":
 		return true
 	default:
 		return false
 	}
 }
 
-// IsExternalWait reports whether this Persona task is parked waiting on an external party or dependency
-// (as opposed to waiting on the owner's own approval).
-func (t TaskSummary) IsExternalWait() bool {
+// IsQueued reports whether this Persona task has been dispatched but is waiting in Persona's
+// admission/placement queue (or blocked from starting by machine resources like Swap/memory).
+func (t TaskSummary) IsQueued() bool {
 	if t.IsTerminal() || t.NeedsOwnerApproval() || t.IsRunning() {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(t.Phase)) {
+	case "queued", "pending", "starting", "admitting", "placement", "waiting_slot", "start_failed", "failed_start":
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(t.ExecutionState)) {
+	case "queued", "starting", "start_failed":
+		return true
+	}
+	if t.Idle != nil {
+		r := strings.ToLower(strings.TrimSpace(t.Idle.Reason))
+		switch r {
+		case "queued", "admission", "placement", "starting", "failed_start", "start_failed", "waiting_slot", "capacity", "swap", "memory":
+			return true
+		}
+		if strings.Contains(r, "admission") || strings.Contains(r, "placement") || strings.Contains(r, "queued") || strings.Contains(r, "failed_start") || strings.Contains(r, "start_fail") {
+			return true
+		}
+	}
+	if t.Wait != nil {
+		k := strings.ToLower(strings.TrimSpace(t.Wait.Kind))
+		switch k {
+		case "queued", "queue", "admission", "placement", "resource", "slot", "capacity", "swap", "memory", "failed_start", "start_failed":
+			return true
+		}
+		if strings.Contains(k, "admission") || strings.Contains(k, "placement") || strings.Contains(k, "queued") || strings.Contains(k, "failed_start") || strings.Contains(k, "start_fail") {
+			return true
+		}
+	}
+	return strings.TrimSpace(t.QueueReason) != "" || strings.TrimSpace(t.StartError) != ""
+}
+
+// IsExternalWait reports whether this Persona task is parked waiting on an external party or dependency
+// (as opposed to waiting on the owner's own approval or Persona resource admission queue).
+func (t TaskSummary) IsExternalWait() bool {
+	if t.IsTerminal() || t.NeedsOwnerApproval() || t.IsRunning() || t.IsQueued() {
 		return false
 	}
 	if strings.EqualFold(strings.TrimSpace(t.Phase), "waiting") {
@@ -194,6 +256,28 @@ func (t TaskSummary) ProgressSummary() string {
 			return "等待拍板（" + strings.TrimSpace(t.Needs.Kind) + "）"
 		}
 		return "等待拍板确认"
+	}
+	if t.IsQueued() {
+		for _, reason := range []string{
+			strings.TrimSpace(t.QueueReason),
+			strings.TrimSpace(t.StartError),
+		} {
+			if reason != "" {
+				return "Persona 准入排队：" + reason
+			}
+		}
+		if t.Idle != nil {
+			if d := strings.TrimSpace(t.Idle.Detail); d != "" {
+				return "Persona 准入排队：" + d
+			}
+			if r := strings.TrimSpace(t.Idle.Reason); r != "" {
+				return "Persona 准入排队（" + r + "）"
+			}
+		}
+		if t.Wait != nil && strings.TrimSpace(t.Wait.Reason) != "" {
+			return "Persona 准入排队：" + strings.TrimSpace(t.Wait.Reason)
+		}
+		return "Persona 准入排队等待启动"
 	}
 	if rp := t.RolePipeline; rp != nil && rp.Total > 0 {
 		cur := rp.Current + 1

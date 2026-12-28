@@ -968,8 +968,10 @@ type QueueBoardMeta struct {
 	PersonaRunning     int
 	WaitingCount       int
 	PersonaWaiting     int
+	PersonaQueued      int
 	PersonaError       string
 	PersonaActiveLines []string
+	PersonaQueuedLines []string
 	Queued             []store.TaskRecord
 	Backlog            []store.TaskRecord
 }
@@ -1006,10 +1008,15 @@ func QueueBoardCard(m QueueBoardMeta) map[string]any {
 	}
 	totalRunning := m.RunningCount + m.PersonaRunning
 	totalWaiting := m.WaitingCount + m.PersonaWaiting
-	distLine := fmt.Sprintf("**看板分布**：执行中 `%d` · 待拍板 `%d` · 排队待执行 `%d` · 暂存区 `%d`", totalRunning, totalWaiting, len(m.Queued), len(m.Backlog))
+	totalQueued := len(m.Queued) + m.PersonaQueued
+	queuedPart := fmt.Sprintf("排队待执行 `%d`", totalQueued)
+	if m.PersonaQueued > 0 {
+		queuedPart = fmt.Sprintf("排队待执行 `%d`（桥接 `%d` · Persona 准入排队 `%d`）", totalQueued, len(m.Queued), m.PersonaQueued)
+	}
+	distLine := fmt.Sprintf("**看板分布**：执行中 `%d` · 待拍板 `%d` · %s · 暂存区 `%d`", totalRunning, totalWaiting, queuedPart, len(m.Backlog))
 	if m.PersonaRunning > 0 {
-		distLine = fmt.Sprintf("**看板分布**：执行中 `%d`（桥接 `%d` · Persona 后台 `%d`）· 待拍板 `%d` · 排队待执行 `%d` · 暂存区 `%d`",
-			totalRunning, m.RunningCount, m.PersonaRunning, totalWaiting, len(m.Queued), len(m.Backlog))
+		distLine = fmt.Sprintf("**看板分布**：执行中 `%d`（桥接 `%d` · Persona 后台 `%d`）· 待拍板 `%d` · %s · 暂存区 `%d`",
+			totalRunning, m.RunningCount, m.PersonaRunning, totalWaiting, queuedPart, len(m.Backlog))
 	}
 	cwdLockText := "已关闭（允许同目录真并发）"
 	if m.SerializeSameCWD {
@@ -1028,6 +1035,16 @@ func QueueBoardCard(m QueueBoardMeta) map[string]any {
 		for i, item := range m.PersonaActiveLines {
 			if i >= 5 {
 				lines = append(lines, fmt.Sprintf("- …其余 %d 项请在侧边栏看板查看", len(m.PersonaActiveLines)-5))
+				break
+			}
+			lines = append(lines, "- "+SanitizeLarkMarkdown(item))
+		}
+	}
+	if len(m.PersonaQueuedLines) > 0 {
+		lines = append(lines, "", "**Persona 准入排队中（未启动）**：")
+		for i, item := range m.PersonaQueuedLines {
+			if i >= 5 {
+				lines = append(lines, fmt.Sprintf("- …其余 %d 项请在侧边栏看板查看", len(m.PersonaQueuedLines)-5))
 				break
 			}
 			lines = append(lines, "- "+SanitizeLarkMarkdown(item))

@@ -419,10 +419,12 @@ func (e *Engine) buildQueueBoardCard() map[string]any {
 	e.mu.Lock()
 	serializeSameCWD := qc.EffectiveSerializeSameCWD(e.cfg.EffectiveNotifications().SerializeSameCWD)
 	e.mu.Unlock()
+	personaQueued := 0
 	personaRunning := 0
 	personaWaiting := 0
 	personaError := ""
 	var personaLines []string
+	var personaQueuedLines []string
 
 	localRunningSess := map[string]bool{}
 	localWaitingSess := map[string]bool{}
@@ -530,6 +532,14 @@ func (e *Engine) buildQueueBoardCard() map[string]any {
 						title = pt.ID
 					}
 					personaLines = append(personaLines, redact.Text(fmt.Sprintf("%s（%s）", title, pt.ProgressSummary())))
+				} else if pt.IsQueued() {
+					personaQueued++
+					seenTodoIDs[strings.TrimSpace(pt.ID)] = true
+					title := strings.TrimSpace(pt.Title)
+					if title == "" {
+						title = pt.ID
+					}
+					personaQueuedLines = append(personaQueuedLines, redact.Text(fmt.Sprintf("%s（%s）", title, pt.ProgressSummary())))
 				}
 			}
 		}
@@ -602,8 +612,10 @@ func (e *Engine) buildQueueBoardCard() map[string]any {
 		PersonaRunning:     personaRunning,
 		WaitingCount:       len(snap.Waiting),
 		PersonaWaiting:     personaWaiting,
+		PersonaQueued:      personaQueued,
 		PersonaError:       personaError,
 		PersonaActiveLines: personaLines,
+		PersonaQueuedLines: personaQueuedLines,
 		Queued:             snap.Queued,
 		Backlog:            snap.Backlog,
 	})
