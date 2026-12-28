@@ -95,7 +95,13 @@ Persona Lark (${VERSION}) for macOS
    - 3 步绑定飞书机器人、注册 launchd 开机双后台服务（本地 API 端口被占用自动顺延防冲突）并发测试卡。
 3. 关闭桌面管家窗口不会停止后台服务；个人配置与密钥保存在 ~/.persona-lark（老用户自动平滑沿用 ~/.persona-lark-studio）。
 EOF
-hdiutil create -volname "Persona Lark ${VERSION}" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null
+if [[ "$(uname -s)" == Darwin ]]; then
+  hdiutil create -volname "Persona Lark ${VERSION}" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null
+else
+  # CI cross-compiles both Darwin targets on Linux, without a hosted Mac or a mount.
+  go -C "$ROOT/packaging/macos" tool mkdmg -mode udzo \
+    -name "Persona Lark ${VERSION}" -src "$STAGE_DIR" -out "$DMG_PATH"
+fi
 
 echo "[6/6] 生成 SHA-256 校验指纹..."
 (cd "$ROOT/dist" && shasum -a 256 "$(basename "$BIN_PATH")" "$(basename "$DMG_PATH")" > SHA256SUMS-macos.txt)

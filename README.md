@@ -152,7 +152,9 @@ STUDIO_INBOX_DEBOUNCE_SEC=12 \
 
 从仓库根目录运行 `go run ./cmd/persona-lark leak-check --dir .` 检查敏感信息。按目标平台选择对应的 [macOS](packaging/build-macos.sh)、[Linux](packaging/build-linux.sh) 或 [Windows](packaging/build-windows.sh) 打包脚本。
 
-推送 `v*` 标签会触发[发行工作流](.github/workflows/release.yml)，运行泄露检查、脚本检查和 Go 竞态测试，并生成各平台安装包与校验文件。
+推送形如 `v2.6.2` 的新版本标签会触发[发行工作流](.github/workflows/release.yml)。泄露检查、脚本检查和 Go 竞态测试通过后，Ubuntu 构建 macOS 双架构 DMG 和 Linux 压缩包，Windows 构建安装程序和便携包。工作流核对全部 9 个文件与各平台的 SHA-256，再将它们和校验清单一起发布到 GitHub Releases。
+
+手动运行此工作流可演练打包和校验。下载 `release-bundle` 即可验收，演练不会创建或覆盖 Release。
 
 项目将[聊天渠道](internal/channel/)、[任务执行器](internal/executor/)与[状态存储](internal/store/)分开实现。目前接入的聊天平台为飞书和 Lark。更多细节见[工程架构](docs/ARCHITECTURE.md)。
 
