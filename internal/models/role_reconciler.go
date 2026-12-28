@@ -82,6 +82,7 @@ type ReconcilerState struct {
 	Suspended         map[string]SuspendedCandidate `json:"suspended"`
 	Baselines         map[string]RoleBaseline       `json:"baselines,omitempty"`
 	SuspendedPurposes map[string]SuspendedPurpose   `json:"suspended_purposes,omitempty"`
+	SentAlertKeys     map[string]time.Time          `json:"sent_alert_keys,omitempty"`
 	LastCheckedAt     *time.Time                    `json:"last_checked_at,omitempty"`
 	LastRefreshAt     *time.Time                    `json:"last_refresh_at,omitempty"`
 	LastChangedAt     *time.Time                    `json:"last_changed_at,omitempty"`
@@ -118,6 +119,7 @@ func LoadReconcilerState(st *store.Store) ReconcilerState {
 		Suspended:         map[string]SuspendedCandidate{},
 		Baselines:         map[string]RoleBaseline{},
 		SuspendedPurposes: map[string]SuspendedPurpose{},
+		SentAlertKeys:     map[string]time.Time{},
 		LauncherSummary:   map[string]string{},
 	}
 	if st == nil {
@@ -132,6 +134,9 @@ func LoadReconcilerState(st *store.Store) ReconcilerState {
 	}
 	if out.SuspendedPurposes == nil {
 		out.SuspendedPurposes = map[string]SuspendedPurpose{}
+	}
+	if out.SentAlertKeys == nil {
+		out.SentAlertKeys = map[string]time.Time{}
 	}
 	if out.LauncherSummary == nil {
 		out.LauncherSummary = map[string]string{}
@@ -152,6 +157,9 @@ func SaveReconcilerState(st *store.Store, state ReconcilerState) error {
 	}
 	if state.SuspendedPurposes == nil {
 		state.SuspendedPurposes = map[string]SuspendedPurpose{}
+	}
+	if state.SentAlertKeys == nil {
+		state.SentAlertKeys = map[string]time.Time{}
 	}
 	return st.SetJSON(launcherReconcilerKVKey, state)
 }
@@ -868,19 +876,22 @@ func RunPersonaLauncherReconciler(
 	if len(res.SuspendedChanges) > 0 || len(res.RestoredChanges) > 0 {
 		tCh := now
 		state.LastChangedAt = &tCh
-		summaryMsg := formatReconcileSummary(res.SuspendedChanges, res.RestoredChanges)
+		summaryMsg := formatReconcileSummary(res.SuspendedChanges, res.RestoredChanges, now)
 		state.LastSummary = summaryMsg
 		if st != nil {
 			_ = st.AddAudit("launcher_reconcile", summaryMsg)
 		}
 		if notifyFn != nil {
-			title := "多模型号池自动调优通知"
-			if len(res.RestoredChanges) > 0 && len(res.SuspendedChanges) == 0 {
-				title = "额度重置自动恢复通知"
-			} else if len(res.SuspendedChanges) > 0 && len(res.RestoredChanges) == 0 {
-				title = "耗尽账号自动摘除通知"
+			notifySusp, notifyRest := filterUnnotifiedReconcileChanges(&state, res.SuspendedChanges, res.RestoredChanges, now)
+			if len(notifySusp) > 0 || len(notifyRest) > 0 {
+				title := "多模型号池自动调优通知"
+				if len(notifyRest) > 0 && len(notifySusp) == 0 {
+					title = "额度重置自动恢复通知"
+				} else if len(notifySusp) > 0 && len(notifyRest) == 0 {
+					title = "耗尽账号自动摘除通知"
+				}
+				notifyFn(title, formatReconcileSummary(notifySusp, notifyRest, now))
 			}
-			notifyFn(title, summaryMsg)
 		}
 	}
 
@@ -890,6 +901,7 @@ func RunPersonaLauncherReconciler(
 		latest := LoadReconcilerState(st)
 		state.Suspended = latest.Suspended
 		state.SuspendedPurposes = latest.SuspendedPurposes
+		state.SentAlertKeys = latest.SentAlertKeys
 		for rk, lb := range latest.Baselines {
 			if _, exists := state.Baselines[rk]; !exists {
 				state.Baselines[rk] = lb
@@ -966,6 +978,7 @@ func purposeAllowsProvider(p persona.ModelPurpose, providerID string) bool {
 func pickHealthyPurposeReplacement(
 	p persona.ModelPurpose,
 	curLauncher string,
+	excludeLaunchers map[string]bool,
 	launchers []persona.LauncherInfo,
 	roles map[string]map[string]any,
 	usageMap map[string]persona.UsageAccount,
@@ -977,7 +990,7 @@ func pickHealthyPurposeReplacement(
 
 	isHealthy := func(launcher, modelHint string) bool {
 		lk := strings.ToLower(strings.TrimSpace(launcher))
-		if lk == "" || strings.EqualFold(lk, curLauncher) {
+		if lk == "" || strings.EqualFold(lk, curLauncher) || excludeLaunchers[lk] {
 			return false
 		}
 		if !purposeAllowsProvider(p, "launcher."+launcher) {
@@ -1033,6 +1046,9 @@ func pickHealthyPurposeReplacement(
 	}
 
 	// 2. Cross-family fallback from matching Persona role candidates (guarantees valid model/effort pairing).
+	// Critically, evaluate candidate health using the EXACT model that will be written to repl["model"]
+	// (empty for purposes like agent.new that omit model), preventing ping-pong loops where Step 2 checks
+	// with a permissive role model hint while Step B later evaluates the persisted override with model="".
 	roleOrder := []string{"dev1", "dev3", "review1", "review2", "fast"}
 	switch p.ID {
 	case "review.code", "review.plan":
@@ -1052,14 +1068,18 @@ func pickHealthyPurposeReplacement(
 		for _, c := range cands {
 			ln := candidateLauncher(c)
 			cm := candidateModel(c)
-			if !isHealthy(ln, cm) {
+			effectiveModel := cm
+			if p.ID == "agent.new" || !purposeAllowsField(p, "model") {
+				effectiveModel = ""
+			}
+			if !isHealthy(ln, effectiveModel) {
 				continue
 			}
 			repl := map[string]any{"provider": "launcher." + ln}
-			if cm != "" && p.ID != "agent.new" {
-				repl["model"] = cm
+			if effectiveModel != "" {
+				repl["model"] = effectiveModel
 			}
-			if eff := candidateEffort(c); eff != "" && p.ID != "agent.new" {
+			if eff := candidateEffort(c); eff != "" && p.ID != "agent.new" && purposeAllowsField(p, "effort") {
 				repl["effort"] = eff
 			}
 			if pm, ok := p.Override["permission_mode"].(string); ok && strings.TrimSpace(pm) != "" {
@@ -1197,7 +1217,15 @@ func reconcileModelConfigPurposes(
 		if !ev.Exhausted {
 			continue
 		}
-		replLauncher, replOverride, found := pickHealthyPurposeReplacement(p, curLauncher, launchers, roles, usageMap, healthMap, now)
+		// Never re-select the purpose's still-suspended original launcher (whose resets_at has not recovered)
+		// or any launcher actively suspended with an unexpired resets_at matching this purpose's check.
+		excludeLaunchers := map[string]bool{lk: true}
+		if existing, already := state.SuspendedPurposes[p.ID]; already {
+			if origLK := strings.ToLower(strings.TrimSpace(existing.OriginalLauncher)); origLK != "" {
+				excludeLaunchers[origLK] = true
+			}
+		}
+		replLauncher, replOverride, found := pickHealthyPurposeReplacement(p, curLauncher, excludeLaunchers, launchers, roles, usageMap, healthMap, now)
 		if !found {
 			continue
 		}
@@ -1231,6 +1259,110 @@ func reconcileModelConfigPurposes(
 	return suspended, restored, errs
 }
 
+func filterUnnotifiedReconcileChanges(state *ReconcilerState, suspended, restored []ReconcileChange, now time.Time) (notifySusp, notifyRest []ReconcileChange) {
+	if state.SentAlertKeys == nil {
+		state.SentAlertKeys = map[string]time.Time{}
+	}
+	// Prune expired alert dedup entries while keeping active multi-day resets_at locks intact.
+	for k, ts := range state.SentAlertKeys {
+		if strings.HasPrefix(k, "suspend:") {
+			restPart := strings.TrimPrefix(k, "suspend:")
+			if idx := strings.IndexByte(restPart, ':'); idx >= 0 {
+				rStr := restPart[idx+1:]
+				if rt, err := time.Parse(time.RFC3339Nano, rStr); err == nil {
+					if now.After(rt.Add(24 * time.Hour)) {
+						delete(state.SentAlertKeys, k)
+					}
+					continue
+				}
+			}
+		}
+		if now.Sub(ts) > 48*time.Hour {
+			delete(state.SentAlertKeys, k)
+		}
+	}
+	for _, c := range restored {
+		lk := strings.ToLower(strings.TrimSpace(c.Launcher))
+		if lk == "" {
+			continue
+		}
+		// Clear prior suspend alert locks for this launcher once it genuinely recovers.
+		prefix := "suspend:" + lk + ":"
+		for k := range state.SentAlertKeys {
+			if strings.HasPrefix(k, prefix) {
+				delete(state.SentAlertKeys, k)
+			}
+		}
+		rk := "restore:" + lk
+		if prev, ok := state.SentAlertKeys[rk]; ok && now.Sub(prev) < 10*time.Minute {
+			continue
+		}
+		notifyRest = append(notifyRest, c)
+	}
+	for _, c := range notifyRest {
+		lk := strings.ToLower(strings.TrimSpace(c.Launcher))
+		if lk != "" {
+			state.SentAlertKeys["restore:"+lk] = now
+		}
+	}
+	// Deduplicate suspend alerts per (launcher, resets_at) so the same exhaustion window never spams repeated cards.
+	markSuspendKeys := map[string]bool{}
+	for _, c := range suspended {
+		lk := strings.ToLower(strings.TrimSpace(c.Launcher))
+		if lk == "" {
+			continue
+		}
+		r := strings.TrimSpace(c.ResetsAt)
+		if r != "" {
+			sk := "suspend:" + lk + ":" + r
+			if _, seen := state.SentAlertKeys[sk]; seen {
+				continue
+			}
+			markSuspendKeys[sk] = true
+		} else {
+			sk := "suspend:" + lk + ":noreset"
+			if prev, seen := state.SentAlertKeys[sk]; seen && now.Sub(prev) < 30*time.Minute {
+				continue
+			}
+			markSuspendKeys[sk] = true
+		}
+		notifySusp = append(notifySusp, c)
+	}
+	for _, c := range notifySusp {
+		if lk := strings.ToLower(strings.TrimSpace(c.Launcher)); lk != "" {
+			delete(state.SentAlertKeys, "restore:"+lk)
+		}
+	}
+	for sk := range markSuspendKeys {
+		state.SentAlertKeys[sk] = now
+	}
+	return notifySusp, notifyRest
+}
+
+func formatResetTimeDisplay(raw string, now time.Time) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	rt, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		rt, err = time.Parse(time.RFC3339, s)
+		if err != nil {
+			return s
+		}
+	}
+	localRT := rt.In(time.Local)
+	localNow := now.In(time.Local)
+	if localRT.Year() == localNow.Year() && localRT.YearDay() == localNow.YearDay() {
+		return "今天 " + localRT.Format("15:04")
+	}
+	tomorrow := localNow.AddDate(0, 0, 1)
+	if localRT.Year() == tomorrow.Year() && localRT.YearDay() == tomorrow.YearDay() {
+		return "明天 " + localRT.Format("15:04")
+	}
+	return localRT.Format("01-02 15:04")
+}
+
 func formatTargetLabel(roleID string) string {
 	if strings.HasPrefix(roleID, "purpose:") {
 		return "用途 " + strings.TrimPrefix(roleID, "purpose:")
@@ -1238,7 +1370,7 @@ func formatTargetLabel(roleID string) string {
 	return "@" + roleID
 }
 
-func formatReconcileSummary(suspended, restored []ReconcileChange) string {
+func formatReconcileSummary(suspended, restored []ReconcileChange, now time.Time) string {
 	var parts []string
 	if len(restored) > 0 {
 		byLauncher := map[string][]string{}
@@ -1271,7 +1403,7 @@ func formatReconcileSummary(suspended, restored []ReconcileChange) string {
 		for _, l := range lNames {
 			extra := ""
 			if r := resetMap[l]; r != "" {
-				extra = fmt.Sprintf("，额度重置（%s）后自动恢复", r)
+				extra = fmt.Sprintf("，额度重置（%s）后自动恢复", formatResetTimeDisplay(r, now))
 			}
 			parts = append(parts, fmt.Sprintf("已暂时摘除耗尽账号 `%s`（涉及 %d 项配置：%s%s）", l, len(byLauncher[l]), strings.Join(byLauncher[l], "、"), extra))
 		}

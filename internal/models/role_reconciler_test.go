@@ -647,3 +647,152 @@ func TestPersonaLauncherReconcilerModelConfigPurposesEvictAndAutoRestore(t *test
 		t.Fatalf("agent.new did not auto-restore exact original override without stale fields: %+v", api.purposes[1].Override)
 	}
 }
+
+func TestPersonaLauncherReconcilerAgentNewNoPingPongAndAlertDedup(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default(tmp)
+	cfg.Models.AutoFailoverEnabled = true
+	t0 := time.Date(2026, 12, 28, 8, 40, 0, 0, time.UTC)
+	resetShort := t0.Add(72 * time.Minute).Format(time.RFC3339)
+	resetLong := t0.Add(28 * time.Hour).Format(time.RFC3339)
+
+	api := &fakePurposeReconcilerAPI{
+		fakeReconcilerAPI: fakeReconcilerAPI{
+			revision: 1,
+			launchers: []persona.LauncherInfo{
+				{Name: "agy", Agent: "agy"},
+				{Name: "agy@backup1", Agent: "agy"},
+				{Name: "agy@backup2", Agent: "agy"},
+				{Name: "codex-second", Agent: "codex"},
+			},
+			accounts: []persona.UsageAccount{
+				{
+					ID: "a0", Provider: "agy", MachineLaunchers: map[string][]string{"m1": {"agy"}}, SampledAt: t0.Format(time.RFC3339),
+					Windows: []persona.UsageAccountWindow{
+						{Label: "5h", UsedPercent: 7.6, Model: "Gemini Models", ResetsAt: t0.Add(4 * time.Hour).Format(time.RFC3339)},
+						{Label: "5h", UsedPercent: 100, Model: "Claude and GPT models", ResetsAt: resetShort},
+					},
+				},
+				{
+					ID: "a1", Provider: "agy", MachineLaunchers: map[string][]string{"m1": {"agy@backup1"}}, SampledAt: t0.Format(time.RFC3339),
+					Windows: []persona.UsageAccountWindow{
+						{Label: "5h", UsedPercent: 1.0, Model: "Gemini Models", ResetsAt: t0.Add(4 * time.Hour).Format(time.RFC3339)},
+						{Label: "7d", UsedPercent: 100, Model: "Claude and GPT models", ResetsAt: resetLong},
+					},
+				},
+				{
+					ID: "a2", Provider: "agy", MachineLaunchers: map[string][]string{"m1": {"agy@backup2"}}, SampledAt: t0.Format(time.RFC3339),
+					Windows: []persona.UsageAccountWindow{
+						{Label: "5h", UsedPercent: 7.7, Model: "Gemini Models", ResetsAt: t0.Add(4 * time.Hour).Format(time.RFC3339)},
+						{Label: "5h", UsedPercent: 100, Model: "Claude and GPT models", ResetsAt: resetShort},
+					},
+				},
+				{
+					ID: "c2", Provider: "codex", MachineLaunchers: map[string][]string{"m1": {"codex-second"}}, SampledAt: t0.Format(time.RFC3339),
+					Windows: []persona.UsageAccountWindow{{Label: "7d", UsedPercent: 24}},
+				},
+			},
+			roles: map[string]map[string]any{
+				"dev1": {
+					"launcher": "agy@backup1",
+					"model":    "gemini-4-neon-xhigh",
+					"candidates": []any{
+						map[string]any{"launcher": "agy@backup1", "model": "gemini-4-neon-xhigh"},
+						map[string]any{"launcher": "agy", "model": "gemini-4-neon-xhigh"},
+						map[string]any{"launcher": "agy@backup2", "model": "gemini-4-neon-xhigh"},
+						map[string]any{"launcher": "codex-second", "model": "gpt-6.3-astra", "effort": "xhigh"},
+					},
+				},
+			},
+		},
+		purposes: []persona.ModelPurpose{
+			{
+				ID:          "agent.new",
+				Revision:    1,
+				Fields:      []string{"provider", "model", "effort", "permission_mode"},
+				ProviderIDs: []string{"launcher.agy", "launcher.agy@backup1", "launcher.agy@backup2", "launcher.codex-second"},
+				Override:    map[string]any{"provider": "launcher.agy@backup1"},
+			},
+		},
+	}
+
+	var alerts []string
+	notify := func(title, body string) { alerts = append(alerts, title+"|"+body) }
+
+	// 1. Only Claude/GPT sub-window is 100% while Gemini is 1%..8% -> agent.new stays on agy@backup1, zero evictions, zero alerts.
+	res1 := RunPersonaLauncherReconciler(context.Background(), cfg, st, api, tmp, notify, t0)
+	if len(res1.SuspendedChanges) != 0 || len(alerts) != 0 || api.purposes[0].Override["provider"] != "launcher.agy@backup1" {
+		t.Fatalf("healthy Gemini agy@backup1 must not be evicted by Claude/GPT sub-window: susp=%+v alerts=%v override=%+v", res1.SuspendedChanges, alerts, api.purposes[0].Override)
+	}
+
+	// 2. Now ALL 3 agy Gemini windows hit 100% -> agent.new MUST fall back cleanly to codex-second (never ping-pong among exhausted agy accounts).
+	api.accounts[0].Windows[0].UsedPercent = 100
+	api.accounts[0].Windows[0].ResetsAt = resetShort
+	api.accounts[1].Windows[0].UsedPercent = 100
+	api.accounts[1].Windows[0].ResetsAt = resetLong
+	api.accounts[2].Windows[0].UsedPercent = 100
+	api.accounts[2].Windows[0].ResetsAt = resetShort
+
+	res2 := RunPersonaLauncherReconciler(context.Background(), cfg, st, api, tmp, notify, t0.Add(2*time.Minute))
+	if api.purposes[0].Override["provider"] != "launcher.codex-second" {
+		t.Fatalf("expected agent.new redirected cleanly to healthy codex-second, got %+v", api.purposes[0].Override)
+	}
+	if len(alerts) != 1 {
+		t.Fatalf("expected exactly 1 suspend alert, got %d: %v", len(alerts), alerts)
+	}
+	if strings.Contains(alerts[0], "T09:") || strings.Contains(alerts[0], "Z）") {
+		t.Fatalf("expected localized reset time instead of raw UTC RFC3339, got %q", alerts[0])
+	}
+	if len(res2.State.SuspendedPurposes) != 1 || res2.State.SuspendedPurposes["agent.new"].OriginalLauncher != "agy@backup1" {
+		t.Fatalf("expected agent.new original launcher preserved as agy@backup1, got %+v", res2.State.SuspendedPurposes)
+	}
+
+	// 3. Repeated 2-minute ticks while still exhausted -> ZERO mutations, ZERO ping-pong, ZERO duplicate alerts!
+	for _, dt := range []time.Duration{4 * time.Minute, 6 * time.Minute, 8 * time.Minute} {
+		r := RunPersonaLauncherReconciler(context.Background(), cfg, st, api, tmp, notify, t0.Add(dt))
+		if len(r.SuspendedChanges) != 0 || len(r.RestoredChanges) != 0 || api.purposes[0].Override["provider"] != "launcher.codex-second" {
+			t.Fatalf("unexpected churn at +%v: susp=%+v rest=%+v override=%+v", dt, r.SuspendedChanges, r.RestoredChanges, api.purposes[0].Override)
+		}
+	}
+	if len(alerts) != 1 {
+		t.Fatalf("expected still 1 total alert without spam, got %d: %v", len(alerts), alerts)
+	}
+
+	// 4. Adversarial: even if dev1 had a healthy Claude-only candidate on an agy account whose Gemini is 100%,
+	//    pickHealthyPurposeReplacement MUST check agent.new with effectiveModel="" (matching what it writes) and refuse to pick it.
+	api.accounts[0].Windows[1].UsedPercent = 10 // Claude healthy on agy, but Gemini still 100%!
+	api.roles["dev1"]["candidates"] = []any{
+		map[string]any{"launcher": "agy", "model": "claude-opus-5"},
+		map[string]any{"launcher": "codex-second", "model": "gpt-6.3-astra"},
+	}
+	api.purposes[0].Override = map[string]any{"provider": "launcher.agy@backup1"}
+	repl, _, ok := pickHealthyPurposeReplacement(
+		api.purposes[0], "agy@backup1", map[string]bool{"agy@backup1": true},
+		api.launchers, api.roles,
+		persona.ResolveLauncherUsageMap(api.accounts, api.launchers, tmp, nil),
+		nil, t0.Add(10*time.Minute),
+	)
+	if !ok || repl != "codex-second" {
+		t.Fatalf("expected agent.new replacement to skip Gemini-exhausted agy even when dev1 candidate specifies healthy claude-opus-5, got ok=%v repl=%q", ok, repl)
+	}
+
+	// 5. Alert dedup check: re-evicting the exact same (launcher, resets_at) before reset suppresses duplicate alert;
+	//    once restored and later exhausted on a NEW resets_at, a fresh alert IS emitted.
+	state := LoadReconcilerState(st)
+	ns1, _ := filterUnnotifiedReconcileChanges(&state, []ReconcileChange{{Action: "suspend", RoleID: "purpose:agent.new", Launcher: "agy@backup1", ResetsAt: resetLong}}, nil, t0.Add(12*time.Minute))
+	if len(ns1) != 0 {
+		t.Fatalf("duplicate suspend for same (launcher, resets_at) must be suppressed, got %+v", ns1)
+	}
+	_, nr1 := filterUnnotifiedReconcileChanges(&state, nil, []ReconcileChange{{Action: "restore", RoleID: "purpose:agent.new", Launcher: "agy@backup1"}}, t0.Add(29*time.Hour))
+	if len(nr1) != 1 {
+		t.Fatalf("restore alert must be emitted once, got %+v", nr1)
+	}
+	ns2, _ := filterUnnotifiedReconcileChanges(&state, []ReconcileChange{{Action: "suspend", RoleID: "purpose:agent.new", Launcher: "agy@backup1", ResetsAt: t0.Add(60 * time.Hour).Format(time.RFC3339)}}, nil, t0.Add(30*time.Hour))
+	if len(ns2) != 1 {
+		t.Fatalf("fresh exhaustion with new resets_at after recovery must alert again, got %+v", ns2)
+	}
+}

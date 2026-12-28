@@ -405,6 +405,27 @@ func healthLimitAppliesToModel(health *LauncherHealthRecord, modelHint string) b
 	return true
 }
 
+// effectiveQuotaModelHint resolves the default model-family filter when no explicit model is given.
+// Antigravity (agy) accounts track native Gemini quotas separately from auxiliary Claude/GPT windows;
+// when no explicit model is specified and Gemini windows are present, evaluate the native Gemini
+// quota so an exhausted Claude/GPT sub-window does not falsely evict healthy Gemini accounts.
+func effectiveQuotaModelHint(acc *UsageAccount, modelHint string) string {
+	mh := strings.TrimSpace(modelHint)
+	if mh != "" || acc == nil {
+		return mh
+	}
+	prov := strings.ToLower(strings.TrimSpace(acc.Provider))
+	if prov != "antigravity" && prov != "agy" {
+		return ""
+	}
+	for _, w := range acc.Windows {
+		if strings.Contains(strings.ToLower(w.Model), "gemini") {
+			return "gemini"
+		}
+	}
+	return ""
+}
+
 // EvaluateLauncherQuota evaluates whether a launcher (optionally for a specific candidate model)
 // is currently exhausted, recovered, or needs a fresh Persona usage poll.
 func EvaluateLauncherQuota(acc *UsageAccount, health *LauncherHealthRecord, modelHint string, now time.Time) LauncherQuotaEval {
@@ -412,6 +433,7 @@ func EvaluateLauncherQuota(acc *UsageAccount, health *LauncherHealthRecord, mode
 		now = time.Now().UTC()
 	}
 	now = now.UTC()
+	modelHint = effectiveQuotaModelHint(acc, modelHint)
 	out := LauncherQuotaEval{}
 
 	// 1. Check Persona runtime launcher health (e.g., failing / usage_limit).

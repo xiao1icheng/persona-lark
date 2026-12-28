@@ -135,8 +135,33 @@ func TestEvaluateLauncherQuotaModelFilteringAndHysteresis(t *testing.T) {
 	if evGem := EvaluateLauncherQuota(agyAcc, nil, "gemini-4-neon-xhigh", now); evGem.Exhausted || !evGem.Recovered {
 		t.Fatalf("expected Gemini candidate healthy when only Claude/GPT is 100%%, got %+v", evGem)
 	}
+	// Empty modelHint on Antigravity defaults to native Gemini quota when Gemini windows exist.
+	if evDefault := EvaluateLauncherQuota(agyAcc, nil, "", now); evDefault.Exhausted || !evDefault.Recovered {
+		t.Fatalf("expected Antigravity empty modelHint to default to healthy Gemini window, got %+v", evDefault)
+	}
 	if evCla := EvaluateLauncherQuota(agyAcc, nil, "claude-opus-5", now); !evCla.Exhausted {
 		t.Fatalf("expected Claude candidate exhausted when Claude/GPT is 100%%, got %+v", evCla)
+	}
+	// Antigravity account with Gemini 100% and empty modelHint MUST still be marked exhausted.
+	agyGemExhausted := &UsageAccount{
+		Provider: "antigravity",
+		Windows: []UsageAccountWindow{
+			{Label: "5h", UsedPercent: 100, Model: "Gemini Models", ResetsAt: now.Add(2 * time.Hour).Format(time.RFC3339)},
+			{Label: "7d", UsedPercent: 20, Model: "Claude and GPT models", ResetsAt: now.Add(48 * time.Hour).Format(time.RFC3339)},
+		},
+	}
+	if evGemOut := EvaluateLauncherQuota(agyGemExhausted, nil, "", now); !evGemOut.Exhausted || evGemOut.ResetsAt == "" {
+		t.Fatalf("expected Antigravity empty modelHint exhausted when Gemini is 100%%, got %+v", evGemOut)
+	}
+	// Antigravity account with ONLY Claude/GPT windows (no Gemini window) falls back to all windows.
+	agyNoGem := &UsageAccount{
+		Provider: "antigravity",
+		Windows: []UsageAccountWindow{
+			{Label: "5h", UsedPercent: 100, Model: "Claude and GPT models", ResetsAt: now.Add(2 * time.Hour).Format(time.RFC3339)},
+		},
+	}
+	if evNoGem := EvaluateLauncherQuota(agyNoGem, nil, "", now); !evNoGem.Exhausted {
+		t.Fatalf("expected Antigravity without Gemini windows to evaluate remaining windows, got %+v", evNoGem)
 	}
 
 	// 3. Hysteresis band: 97% is neither exhausted nor recovered.
