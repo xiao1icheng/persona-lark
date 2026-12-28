@@ -143,9 +143,14 @@ func (m *queuedRecordingMessenger) PatchCard(_ context.Context, _ string, card m
 
 func TestMainBrainDispatcherPolicyEmbeddedInMainPrompt(t *testing.T) {
 	eng, _, _, _ := newTestEngine(t, &fakePersona{finalText: "ok"}, false)
-	mainPrompt := eng.buildInitialPromptForRole("/Users/x/Tiger/projects", "帮我排查问题", "main")
+	mainPrompt := eng.buildInitialPromptForRole("/Users/x/Tiger/projects", "请查看我刚发来的飞书附件/合并转发内容并协助分析", "main")
 	if !strings.Contains(mainPrompt, prompts.MainBrainDispatcherPolicy) {
 		t.Fatalf("main initial prompt missing MainBrainDispatcherPolicy:\n%s", mainPrompt)
+	}
+	for _, want := range []string{"必须调用 ask_user 弹出交互选择卡", "ask_user", "待拍板必弹选择卡铁律", "file does not exist", "wait: false"} {
+		if !strings.Contains(mainPrompt, want) {
+			t.Fatalf("main initial prompt missing mandatory ask_user clause %q:\n%s", want, mainPrompt)
+		}
 	}
 	fastPrompt := eng.buildInitialPromptForRole("/Users/x/Tiger/projects", "查一下状态", "fast")
 	if strings.Contains(fastPrompt, prompts.MainBrainDispatcherPolicy) {

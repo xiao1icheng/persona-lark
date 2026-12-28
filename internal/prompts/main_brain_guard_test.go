@@ -12,9 +12,30 @@ import (
 )
 
 func TestMainBrainDispatcherPolicyRequiredClauses(t *testing.T) {
-	for _, want := range []string{"task_plan", "WorkAgent", "invoke_subagent", "swarm", "schedule", "sleep", "ask_user"} {
+	for _, want := range []string{
+		"task_plan", "WorkAgent", "invoke_subagent", "swarm", "schedule", "sleep", "ask_user",
+		"待拍板必弹选择卡铁律", "飞书转发/附件分析", "decision_scope", "wait: false", "body_format",
+		"file does not exist", "保持中性不标 recommend",
+	} {
 		if !strings.Contains(MainBrainDispatcherPolicy, want) {
 			t.Fatalf("MainBrainDispatcherPolicy missing %q", want)
+		}
+	}
+	for _, want := range []string{
+		"待拍板必弹", "ask_user", "file does not exist", "call_mcp_tool",
+		"decision_scope", "why_owner", "prior_decision", "new_context",
+		"reversible", "wait", "questions", "body_format", "label", "description", "recommend",
+	} {
+		if !strings.Contains(MainBrainRuleMarkdownAGY, want) {
+			t.Fatalf("MainBrainRuleMarkdownAGY missing %q", want)
+		}
+	}
+	for _, want := range []string{
+		"待拍板必弹", "mcp__persona__ask_user", "decision_scope", "why_owner",
+		"prior_decision", "new_context", "reversible", "wait: false", "questions", "body_format", "recommend",
+	} {
+		if !strings.Contains(MainBrainRuleMarkdownClaude, want) {
+			t.Fatalf("MainBrainRuleMarkdownClaude missing %q", want)
 		}
 	}
 }
@@ -97,6 +118,23 @@ func TestEnsurePersonaMainBrainGuardLifecycleAndMerge(t *testing.T) {
 	updated2, paths2, err := EnsurePersonaMainBrainGuard(pHome)
 	if err != nil || updated2 || len(paths2) != 0 {
 		t.Fatalf("expected idempotent no-op, got updated=%v paths=%v err=%v", updated2, paths2, err)
+	}
+
+	// 3b. Verify both installed rules contain the ask_user mandatory card contract and upgrade stale rules in place.
+	agyRulePath := filepath.Join(assistantDir, ".agents", "rules", MainBrainRuleFileName)
+	claudeRulePath := filepath.Join(assistantDir, ".claude", "rules", MainBrainRuleFileName)
+	if err := os.WriteFile(agyRulePath, []byte("# legacy rule without ask_user contract\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	updatedUpgrade, upgradePaths, err := EnsurePersonaMainBrainGuard(pHome)
+	if err != nil || !updatedUpgrade || len(upgradePaths) != 1 || upgradePaths[0] != agyRulePath {
+		t.Fatalf("expected stale AGY rule to be upgraded in place, got updated=%v paths=%v err=%v", updatedUpgrade, upgradePaths, err)
+	}
+	if rawAGYRule, _ := os.ReadFile(agyRulePath); !strings.Contains(string(rawAGYRule), "file does not exist") || !strings.Contains(string(rawAGYRule), "decision_scope") {
+		t.Fatalf("upgraded AGY rule missing ask_user schema fallback")
+	}
+	if rawClaudeRule, _ := os.ReadFile(claudeRulePath); !strings.Contains(string(rawClaudeRule), "mcp__persona__ask_user") {
+		t.Fatalf("installed Claude rule missing mcp__persona__ask_user clause")
 	}
 
 	// 4. Malformed user hooks.json must fail safely without clobbering.

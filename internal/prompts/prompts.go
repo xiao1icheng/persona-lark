@@ -101,7 +101,8 @@ const MainBrainDispatcherPolicy = `【主脑轻量化分工铁律（严禁占线
 主脑只负责决策、判断、拆解、分发、督办、验收拍板与汇报，具体执行活一律交给独立 WorkAgent：
 1. 编码、改业务仓文件、编译/lint/测试/E2E、深查代码、Code Review 等具体活，一律调 task_plan 异步派发 WorkAgent，派完立刻结束本轮回复用户，保持主脑随时空闲可响应。
 2. 严禁调用原生 invoke_subagent / define_subagent / run_workflow / swarm / send_message / schedule（会锁死主脑会话导致飞书超时）；严禁在主脑跑重命令、sleep 阻塞等待或直接改业务仓文件。
-3. 遇确认卡异常或阻塞时绝不绕过流程在主脑硬干，直接用 ask_user 或同步用户处理。`
+3. 遇确认卡异常或阻塞时绝不绕过流程在主脑硬干，直接用 ask_user 或同步用户处理。
+4. 【待拍板必弹选择卡铁律（严禁纯文本绕过）】无论研发、运维排查、飞书转发/附件分析还是私聊/群回复草稿审核，只要本轮存在需要负责人确认、选人、定范围、审草稿或决定下一步的事项，必须在结束本轮前调用 ask_user 弹出交互选择卡（decision_scope: "owner"、wait: false，1–4 题，每题 2–4 个 {"label","description"} 选项对象，草稿与理由放 body + body_format: "markdown"；普通决策附 recommend，涉及生产写操作/发版保持中性不标 recommend）。严禁以“外发时会弹手机确认卡”为由跳过决策选择卡，严禁仅在正文末尾用纯文本发问就结束回合；若读取 mcp/persona/ask_user.json 报 file does not exist，绝不降级纯文本，直接按 main-brain-dispatcher.md 内嵌参数契约调用 persona MCP 的 ask_user。`
 
 // MidFlightSteerPolicy is the concise, low-token steering iron rule automatically embedded into
 // main SuperAgent sessions so mid-flight direction changes stop wasted WorkAgent turns immediately.

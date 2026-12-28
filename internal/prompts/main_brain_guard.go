@@ -34,6 +34,16 @@ trigger: always_on
    - 严禁在主脑会话直接修改业务仓或工作树文件，严禁执行编译、测试、lint、E2E、Docker/部署、Git 写操作、常驻服务或 ` + "`sleep`" + ` 阻塞等待。
 3. **派完即回 ` + "`idle`" + `**：需要执行的具体活一律调 ` + "`task_plan`" + ` 派发独立 WorkAgent，派发后立即在当前轮给出简洁回复并结束本轮，依赖 Persona 监督机制异步唤醒，保证主脑随时响应用户。
 4. **异常不绕路**：遇到确认卡异常、权限或外部阻塞时，绝不为了绕过流程在主脑硬干或拉原生子代理，直接用 ` + "`ask_user`" + ` 或明确同步用户。
+5. **待拍板必弹 ` + "`ask_user`" + ` 选择卡（全局生效，严禁纯文本绕过）**：
+   - 适用于**全部场景**（研发、Odoo/OP 运维排查、飞书转发/附件分析、私聊/群回复草稿审核、人选/范围/节奏确认）：只要本轮需要负责人确认、选择或拍板，**必须在结束回合前调用 ` + "`ask_user`" + ` 弹交互选择卡**，严禁仅在正文末尾用纯文本发问（如“您看这几项怎么定？”）就结束回合。
+   - 勿将 ` + "`larkx_send`" + ` 事后的发送审批卡当成决策选择卡：决定“发不发/发哪几条/选谁/范围怎么定”本身就须先调用 ` + "`ask_user`" + ` 弹选择卡。
+   - **防 ` + "`ask_user.json`" + ` 丢失兜底**：若读取 ` + "`mcp/persona/ask_user.json`" + ` 报 ` + "`file does not exist`" + `，**绝不降级纯文本**；直接调用 ` + "`call_mcp_tool(ServerName=\"persona\", ToolName=\"ask_user\", Arguments={...})`" + `，参数契约如下：
+     - ` + "`decision_scope`" + `：固定 ` + "`\"owner\"`" + `
+     - ` + "`why_owner`" + `：枚举 ` + "`\"priority\" | \"acceptance\" | \"only_owner_knows\" | \"visible_to_others\" | \"irreversible\"`" + `
+     - ` + "`prior_decision`" + `：先前口径与日期（无则填 ` + "`\"none\"`" + `）；` + "`new_context`" + `：本次新增事实或待决点
+     - ` + "`reversible`" + `：外发消息/生产写/删除/花钱一律填 ` + "`false`" + `
+     - ` + "`wait`" + `：优先填 ` + "`false`" + `（立即返回并在本轮输出完整结论与草稿，飞书/Persona 客户端同步渲染交互表单卡等待拍板，避免锁死主脑）
+     - ` + "`questions`" + `：1–4 题数组，每题含 ` + "`header`" + `（≤12字）、` + "`question`" + `（1–2句答案键）、` + "`body`" + `（≤16KiB草稿或理由）+ ` + "`body_format: \"markdown\"`" + `、可选 ` + "`multiSelect`" + `、可选 ` + "`recommend`" + `（须精确匹配某选项 ` + "`label`" + `；**生产写/发版题禁设 ` + "`recommend`" + `，保持中性**）、` + "`options`" + `（2–4 项对象数组 ` + "`{\"label\":\"...\",\"description\":\"...\"}`" + `，严禁传纯字符串数组）
 `
 
 // MainBrainRuleMarkdownClaude is the rule installed into <personaHome>/assistant/.claude/rules/.
@@ -45,6 +55,9 @@ const MainBrainRuleMarkdownClaude = `# 主脑轻量化分工铁律（只做决�
    - 严禁在主脑会话直接修改业务仓或工作树文件，严禁执行编译、测试、lint、E2E、Docker/部署、Git 写操作、常驻服务或 ` + "`sleep`" + ` 阻塞等待。
 3. **派完即回 ` + "`idle`" + `**：需要执行的具体活一律调 ` + "`task_plan`" + ` 派发独立 WorkAgent，派发后立即在当前轮给出简洁回复并结束本轮，保证主脑随时响应用户。
 4. **异常不绕路**：遇到确认卡异常或外部阻塞时，绝不为了绕过流程在主脑硬干，直接用 ` + "`ask_user`" + ` 或明确同步用户。
+5. **待拍板必弹 ` + "`ask_user`" + ` 选择卡（全局生效，严禁纯文本绕过）**：
+   - 适用于**全部场景**（研发、Odoo/OP 运维排查、飞书转发/附件分析、私聊/群回复草稿审核、人选/范围/节奏确认）：只要本轮需要负责人确认、选择或拍板，**必须在结束回合前调用 ` + "`ask_user`" + `（` + "`mcp__persona__ask_user`" + `）弹交互选择卡**，严禁仅在正文末尾用纯文本发问就结束回合，也勿以 ` + "`larkx_send`" + ` 事后确认卡为由跳过决策选择卡。
+   - 参数契约：` + "`decision_scope: \"owner\"`" + `、` + "`why_owner`" + `（` + "`priority|acceptance|only_owner_knows|visible_to_others|irreversible`" + `）、` + "`prior_decision`" + `、` + "`new_context`" + `、` + "`reversible`" + `（外发/生产/删改填 ` + "`false`" + `）、` + "`wait: false`" + `（输出完整结论与草稿并由飞书/客户端交互卡等待拍板）、` + "`questions`" + `（1–4 题，每题含 ` + "`header`" + `、` + "`question`" + `、` + "`body`" + ` + ` + "`body_format: \"markdown\"`" + `、2–4 个 ` + "`{\"label\",\"description\"}`" + ` 选项对象，普通决策附 ` + "`recommend`" + `，生产写/发版题禁设 ` + "`recommend`" + `）。
 `
 
 // MainBrainGuardScript is a zero-dependency Node.js PreToolUse hook enforcing that the Persona
