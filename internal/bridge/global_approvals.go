@@ -49,10 +49,33 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 	liveTaskNeed := map[string]bool{}
 	ixOK, taskOK := false, false
 
-	// 1. Global pending interactions (ask_user / plan / long-stuck permission).
+	// 1. Global pending interactions (ask_user / plan / permission).
 	if ixList, err := e.persona.ListInteractions(syncCtx); err == nil {
 		ixOK = true
 		seenPermIDs := map[string]bool{}
+		var assistantSessions map[string]bool
+		assistantSessionsLoaded := false
+		loadAssistantSessions := func() map[string]bool {
+			if assistantSessionsLoaded {
+				return assistantSessions
+			}
+			assistantSessionsLoaded = true
+			assistantSessions = map[string]bool{}
+			if sessions, sErr := e.persona.ListSessions(syncCtx, 100); sErr == nil {
+				for _, s := range sessions {
+					if !s.Assistant {
+						continue
+					}
+					if sid := strings.TrimSpace(s.SessionID); sid != "" {
+						assistantSessions[sid] = true
+					}
+					if sid := strings.TrimSpace(s.ID); sid != "" {
+						assistantSessions[sid] = true
+					}
+				}
+			}
+			return assistantSessions
+		}
 		liveByFP := map[string]persona.Interaction{}
 		for _, ix := range ixList {
 			if strings.TrimSpace(ix.ID) == "" || isNoiseScreenInteraction(ix) {
@@ -200,24 +223,37 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				}
 				continue
 			}
-			// Internal worker permissions are usually auto-approved by Persona's supervisor within seconds.
-			// Wait a short grace period before forwarding raw permission prompts to Lark to avoid noise storms.
-			if ix.Kind == "permission" {
-				seenPermIDs[ix.ID] = true
-				e.mu.Lock()
-				if e.permFirstSeen == nil {
-					e.permFirstSeen = map[string]time.Time{}
+			// Internal worker permissions are usually auto-approved by Persona's supervisor within seconds,
+			// so they wait permissionGracePeriod before forwarding to Lark. Assistant/main-chat prompts
+			// and explicit owner-approval native tools (e.g. watch_source, schedule_routine, outbound sends)
+			// will never be auto-approved and are forwarded immediately.
+			if strings.EqualFold(strings.TrimSpace(ix.Kind), "permission") {
+				immediate := isImmediatePermissionInteraction(ix, nil)
+				if !immediate && strings.TrimSpace(ix.SessionID) != "" {
+					immediate = isImmediatePermissionInteraction(ix, loadAssistantSessions())
 				}
-				first, ok := e.permFirstSeen[ix.ID]
-				if !ok {
-					e.permFirstSeen[ix.ID] = now
+				if !immediate {
+					if createdAt, ok := parseInteractionCreatedAt(ix.CreatedAt); ok && !createdAt.After(now) && now.Sub(createdAt) >= permissionGracePeriod {
+						immediate = true
+					}
+				}
+				if !immediate {
+					seenPermIDs[ix.ID] = true
+					e.mu.Lock()
+					if e.permFirstSeen == nil {
+						e.permFirstSeen = map[string]time.Time{}
+					}
+					first, ok := e.permFirstSeen[ix.ID]
+					if !ok {
+						e.permFirstSeen[ix.ID] = now
+						e.mu.Unlock()
+						continue
+					}
+					waited := now.Sub(first)
 					e.mu.Unlock()
-					continue
-				}
-				waited := now.Sub(first)
-				e.mu.Unlock()
-				if waited < permissionGracePeriod {
-					continue
+					if waited < permissionGracePeriod {
+						continue
+					}
 				}
 			}
 

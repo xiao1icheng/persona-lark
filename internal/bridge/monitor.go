@@ -427,7 +427,7 @@ func (e *Engine) ReconcileOnStartup(ctx context.Context) int {
 // StartProgressMonitor runs periodic stall/timeout/approval reminders and global Persona approval syncing.
 func (e *Engine) StartProgressMonitor(ctx context.Context, tickInterval time.Duration) {
 	if tickInterval <= 0 {
-		tickInterval = 30 * time.Second
+		tickInterval = 10 * time.Second
 	}
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()

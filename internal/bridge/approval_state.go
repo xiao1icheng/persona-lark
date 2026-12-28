@@ -15,7 +15,7 @@ import (
 
 const (
 	globalApprovalsKVKey         = "bridge:global_approvals_v1"
-	permissionGracePeriod        = 35 * time.Second
+	permissionGracePeriod        = 15 * time.Second
 	pollErrorLogCooldown         = 10 * time.Minute
 	maxTaskSupervisorInspect     = 8
 	maxPlanFallbackSessions      = 12
@@ -653,6 +653,88 @@ func shouldLoopBreakOnFingerprint(ix persona.Interaction) bool {
 	default:
 		return false
 	}
+}
+
+var immediatePermissionTools = map[string]bool{
+	"watch_source":      true,
+	"schedule_routine":  true,
+	"delete_routine":    true,
+	"schedule_followup": true,
+	"cancel_followup":   true,
+	"larkx_send":        true,
+	"larkx_send_dm":     true,
+	"larkx_edit":        true,
+	"larkx_recall":      true,
+	"send_email":        true,
+	"mail_send":         true,
+	"imessage_send":     true,
+}
+
+var immediatePermissionTitleMarkers = []string{
+	"盯事规则",
+	"定时任务",
+	"发送飞书",
+	"编辑飞书",
+	"撤回飞书",
+	"watch rule",
+	"watch source",
+}
+
+func normalizePermissionToolBase(toolName string) string {
+	low := strings.ToLower(strings.TrimSpace(toolName))
+	if low == "" {
+		return ""
+	}
+	for _, sep := range []string{"__", "/", ":", "."} {
+		if idx := strings.LastIndex(low, sep); idx >= 0 && idx+len(sep) < len(low) {
+			low = low[idx+len(sep):]
+		}
+	}
+	return strings.TrimSpace(low)
+}
+
+func isAssistantSessionCWD(cwd string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimRight(strings.TrimSpace(cwd), "/\\"), "\\", "/"))
+	return norm == ".persona/assistant" || strings.HasSuffix(norm, "/.persona/assistant")
+}
+
+// isImmediatePermissionInteraction reports whether a permission prompt comes from the Persona
+// assistant conversation itself or an explicit owner-approval tool (e.g. watch_source / routine /
+// outbound messaging) that will never be auto-approved by a background supervisor and must be
+// forwarded to Lark immediately without waiting for permissionGracePeriod.
+func isImmediatePermissionInteraction(ix persona.Interaction, assistantSessions map[string]bool) bool {
+	if sid := strings.TrimSpace(ix.SessionID); sid != "" && assistantSessions[sid] {
+		return true
+	}
+	if isAssistantSessionCWD(ix.CWD) {
+		return true
+	}
+	if base := normalizePermissionToolBase(ix.ToolName); base != "" && immediatePermissionTools[base] {
+		return true
+	}
+	titleLow := strings.ToLower(strings.TrimSpace(ix.ToolTitle))
+	if titleLow != "" {
+		for _, marker := range immediatePermissionTitleMarkers {
+			if strings.Contains(titleLow, marker) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseInteractionCreatedAt(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
 }
 
 // isKnownGroupChat reports whether chatID is a configured group chat or read-only team feed chat.

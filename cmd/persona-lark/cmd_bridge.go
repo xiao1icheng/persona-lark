@@ -467,7 +467,7 @@ func runBridge(args []string) {
 		}
 		go eng.StartOutboxWorker(lCtx, 5*time.Second)
 		go eng.StartQueueDispatcher(lCtx, 1*time.Second)
-		go eng.StartProgressMonitor(lCtx, 30*time.Second)
+		go eng.StartProgressMonitor(lCtx, 10*time.Second)
 		go sched.Run(lCtx)
 
 		// Background QuotaGuard + Persona launcher reconciler loop (leader-only).

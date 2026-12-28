@@ -583,12 +583,95 @@ func TestGlobalApprovalsPermissionGracePeriodSuppressesTransientNoise(t *testing
 	if sent := eng.RunMonitorTick(t.Context(), t0); sent != 0 {
 		t.Fatalf("expected 0 cards on initial permission sight, got %d", sent)
 	}
-	if sent := eng.RunMonitorTick(t.Context(), t0.Add(20*time.Second)); sent != 0 {
-		t.Fatalf("expected 0 cards within grace period, got %d", sent)
+	if sent := eng.RunMonitorTick(t.Context(), t0.Add(10*time.Second)); sent != 0 {
+		t.Fatalf("expected 0 cards within 15s grace period, got %d", sent)
 	}
-	if sent := eng.RunMonitorTick(t.Context(), t0.Add(40*time.Second)); sent != 1 {
-		t.Fatalf("expected permission card forwarded after grace period, got %d", sent)
+	if sent := eng.RunMonitorTick(t.Context(), t0.Add(20*time.Second)); sent != 1 {
+		t.Fatalf("expected permission card forwarded after 15s grace period, got %d", sent)
 	}
+}
+
+func TestGlobalApprovalsImmediatePermissionBypassForAssistantAndNativeTools(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 13, 35, 0, 0, time.Local)
+
+	t.Run("assistant session permission pushes on first tick without grace delay", func(t *testing.T) {
+		bot := &monitorFakeBot{
+			sentCh:    make(chan fakeCardEvent, 4),
+			patchedCh: make(chan fakeCardEvent, 4),
+		}
+		p := newGlobalApprovalPersona()
+		p.sessions = []persona.SessionSummary{
+			{SessionID: "agy-main-new", MachineID: "mac1", Assistant: true, Status: "working"},
+		}
+		p.interactions = []persona.Interaction{
+			{ID: "ix_assist_1", SessionID: "agy-main-new", Kind: "permission", ToolName: "custom_local_write", ToolTitle: "本地更改"},
+		}
+
+		eng, _, _ := newMonitorTestEngine(t, bot, p)
+		if sent := eng.RunMonitorTick(t.Context(), t0); sent != 1 {
+			t.Fatalf("expected assistant permission forwarded immediately on first tick, got %d", sent)
+		}
+		ev := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "assistant immediate permission card")
+		assertRetryButtonsPresent(t, ev.card, "ix_assist_1", "允许继续", "拒绝")
+
+		// Verify remote resolve writeback works end-to-end and subsequent tick does not duplicate.
+		if err := eng.HandleCardAction(t.Context(), CardAction{
+			EventID: "ev_assist_allow", SenderOpenID: "ou_owner", ChatID: "oc_owner",
+			MessageID: ev.msgID, Kind: "answer", QuestionID: "ix_assist_1", Label: "允许继续",
+		}); err != nil {
+			t.Fatalf("expected resolve writeback ok, got %v", err)
+		}
+		_ = waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "assistant permission resolved patch")
+		if sent := eng.RunMonitorTick(t.Context(), t0.Add(10*time.Second)); sent != 0 {
+			t.Fatalf("expected no duplicate card after resolve, got %d", sent)
+		}
+	})
+
+	t.Run("assistant CWD and Persona native tools push immediately without sessions lookup", func(t *testing.T) {
+		bot := &monitorFakeBot{}
+		p := newGlobalApprovalPersona()
+		p.interactions = []persona.Interaction{
+			{ID: "ix_cwd_assist", SessionID: "agy-unknown", CWD: "/srv/demo/.persona/assistant/", Kind: "permission", ToolName: "Bash", Command: "echo hi"},
+			{ID: "ix_watch_tool", SessionID: "ses_other_1", Kind: "permission", ToolName: "persona__watch_source", ToolTitle: "允许使用 盯事规则?"},
+			{ID: "ix_watch_title", SessionID: "ses_other_2", Kind: "permission", ToolTitle: "盯事规则"},
+			{ID: "ix_routine_tool", SessionID: "ses_other_3", Kind: "permission", ToolName: "schedule_routine", ToolTitle: "定时任务"},
+			{ID: "ix_lark_dm", SessionID: "ses_other_4", Kind: "permission", ToolName: "mcp__larkx__larkx_send_dm"},
+		}
+
+		eng, _, _ := newMonitorTestEngine(t, bot, p)
+		if sent := eng.RunMonitorTick(t.Context(), t0); sent != 5 {
+			t.Fatalf("expected all 5 immediate permission cards forwarded on first tick, got %d", sent)
+		}
+	})
+
+	t.Run("worker permission respects CreatedAt age and rejects clock skew, malformed dates, and lookalike CWD", func(t *testing.T) {
+		bot := &monitorFakeBot{}
+		p := newGlobalApprovalPersona()
+		p.interactions = []persona.Interaction{
+			// Already older than 15s -> forward immediately even on first sight (e.g. after bridge restart).
+			{ID: "ix_worker_aged", SessionID: "ses_worker_old", Kind: "permission", ToolName: "Bash", CreatedAt: t0.Add(-20 * time.Second).Format(time.RFC3339)},
+			// Fresh 5s old -> suppressed at t0 and +9s (14s old), forwarded at +10s (15s old).
+			{ID: "ix_worker_fresh", SessionID: "ses_worker_fresh", Kind: "permission", ToolName: "Bash", CreatedAt: t0.Add(-5 * time.Second).Format(time.RFC3339)},
+			// Future clock skew + lookalike CWD must NOT bypass grace period.
+			{ID: "ix_worker_future", SessionID: "ses_worker_future", CWD: "/srv/demo/.persona/assistant-worktree", Kind: "permission", ToolName: "Bash", CreatedAt: t0.Add(5 * time.Minute).Format(time.RFC3339)},
+			// Malformed CreatedAt safely falls back to permFirstSeen.
+			{ID: "ix_worker_bad_ts", SessionID: "ses_worker_bad_ts", Kind: "permission", ToolName: "Edit", CreatedAt: "not-a-timestamp"},
+		}
+
+		eng, _, _ := newMonitorTestEngine(t, bot, p)
+		if sent := eng.RunMonitorTick(t.Context(), t0); sent != 1 {
+			t.Fatalf("expected only pre-aged worker permission forwarded on first tick, got %d", sent)
+		}
+		if sent := eng.RunMonitorTick(t.Context(), t0.Add(9*time.Second)); sent != 0 {
+			t.Fatalf("expected fresh (14s), future-skewed, and malformed-ts permissions suppressed at +9s, got %d", sent)
+		}
+		if sent := eng.RunMonitorTick(t.Context(), t0.Add(10*time.Second)); sent != 1 {
+			t.Fatalf("expected fresh worker permission forwarded once CreatedAt age reaches 15s at +10s, got %d", sent)
+		}
+		if sent := eng.RunMonitorTick(t.Context(), t0.Add(16*time.Second)); sent != 2 {
+			t.Fatalf("expected remaining 2 worker permissions forwarded after 15s permFirstSeen grace at +16s, got %d", sent)
+		}
+	})
 }
 
 // Restored regression from 2b2c117 + R3-6 consecutive rounds: grants_execute escalation alert vs interactive normal reply.
