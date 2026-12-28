@@ -90,7 +90,7 @@ func (e *Engine) SyncQueueControl() store.QueueControl {
 	// Honor cross-process stop/cancel requests written by Studio or Persona Sidebar.
 	for _, rec := range e.store.ListActiveTasks() {
 		if rec.CancelRequested {
-			e.cancelTaskByID(context.Background(), rec.TaskID, "已在任务队列看板中手动停止")
+			e.honorStopRequest(rec.TaskID)
 		}
 	}
 	return qc
@@ -257,7 +257,7 @@ func (e *Engine) dispatchReadyTasks() int {
 			continue
 		}
 		if rec.CancelRequested {
-			e.cancelTaskByID(context.Background(), rec.TaskID, "已在任务队列看板中取消")
+			_ = e.cancelTaskByID(context.Background(), rec.TaskID, "已在任务队列看板中取消", true)
 			continue
 		}
 
@@ -370,61 +370,40 @@ func (e *Engine) finishTaskTracking(taskID string) {
 	}
 }
 
-func (e *Engine) cancelTaskByID(ctx context.Context, taskID, summary string) {
-	if summary == "" {
-		summary = "已手动停止"
-	}
-	// Persist the stopped state and manual-stop summary BEFORE canceling the task context
-	// so the worker goroutine's cancellation branch observes Status=="stopped" and never overwrites
-	// the owner's stop summary with a generic cancellation or timeout error.
-	var rec store.TaskRecord
-	var ok, shouldStop, wasActive bool
-	var machineID, sessionID string
-	if rec, ok = e.store.GetTask(taskID); ok {
-		wasActive = rec.Status == "running" || rec.Status == "waiting"
-		machineID = rec.PersonaMachineID
-		sessionID = rec.PersonaSessionID
-		if rec.Status != "done" && rec.Status != "stopped" {
-			shouldStop = true
-			rec.Status = "stopped"
-			rec.QueuePos = 0
-			rec.CancelRequested = false
-			rec.LastSummary = summary
-			_ = e.store.UpsertTask(rec)
-		} else {
-			e.store.ClearCancelRequested(taskID)
-		}
-	}
+func (e *Engine) honorStopRequest(taskID string) {
+	_ = e.cancelTaskByID(context.Background(), taskID, "已在任务队列看板中手动停止", true)
+}
 
-	e.invalidatePendingApprovalsForTask(ctx, taskID, "所属任务已停止，该确认卡片已自动失效")
-
+func (e *Engine) cancelTaskByID(ctx context.Context, taskID, summary string, requestedOnly bool) error {
+	// Snapshot the cancel function before marking the task retryable.
 	e.mu.Lock()
 	cancel := e.cancels[taskID]
 	e.mu.Unlock()
+
+	rec, wasActive, err := e.store.StopTask(taskID, summary, requestedOnly)
+	if err != nil || rec.TaskID == "" {
+		return err
+	}
+	e.invalidatePendingApprovalsForTask(ctx, taskID, "所属任务已停止，该确认卡片已自动失效")
 	if cancel != nil {
 		cancel()
 	}
 
-	if ok {
-		interrupted := false
-		if wasActive && machineID != "" && sessionID != "" {
-			if si, hasSI := e.persona.(SessionInterrupter); hasSI {
-				intCtx, intCancel := context.WithTimeout(ctx, 5*time.Second)
-				err := si.InterruptSession(intCtx, machineID, sessionID)
-				intCancel()
-				if err == nil {
-					interrupted = true
+	if wasActive && rec.PersonaMachineID != "" && rec.PersonaSessionID != "" {
+		if si, ok := e.persona.(SessionInterrupter); ok {
+			intCtx, intCancel := context.WithTimeout(ctx, 5*time.Second)
+			err := si.InterruptSession(intCtx, rec.PersonaMachineID, rec.PersonaSessionID)
+			intCancel()
+			if err == nil {
+				rec.LastSummary = summary + "（已向 Persona 发送中断信号）"
+				if err := e.store.UpsertTask(rec); err != nil {
+					return err
 				}
 			}
 		}
-		if shouldStop {
-			if interrupted {
-				rec.LastSummary = summary + "（已向 Persona 发送中断信号）"
-				_ = e.store.UpsertTask(rec)
-			}
-			cardCtx, cardCancel := context.WithTimeout(ctx, 10*time.Second)
-			e.deliverFinalCard(cardCtx, rec, rec.LastSummary)
-			cardCancel()
-		}
 	}
+	cardCtx, cardCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cardCancel()
+	e.deliverFinalCard(cardCtx, rec, rec.LastSummary)
+	return nil
 }

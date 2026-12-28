@@ -480,9 +480,7 @@ func TestAdversarialSlowReplyCardNeverClobberedByDispatcher(t *testing.T) {
 	bot := &coalesceFakeBot{replyDelay: 120 * time.Millisecond}
 	eng, st, _ := newCoalesceTestSetup(t, fp, bot)
 
-	dispCtx, cancelDisp := context.WithCancel(context.Background())
-	defer cancelDisp()
-	go eng.StartQueueDispatcher(dispCtx, 10*time.Millisecond)
+	startTestQueueDispatcher(t, eng, 10*time.Millisecond)
 
 	tid, err := eng.HandleMessage(context.Background(), InboundMessage{
 		EventID: "ev_rc1", MessageID: "om_rc_root", ChatID: "oc_p2p", ChatType: "p2p",

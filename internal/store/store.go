@@ -19,6 +19,9 @@ import (
 // in ambiguous "unknown" state without explicit owner force confirmation.
 var ErrOutboxUnknownRequiresForce = errors.New("该条消息处于结果未知状态（unknown），为防重复发送禁止直接重试；请先点“回读核验”或在确认未送达后强制重发")
 
+// ErrTaskStopped prevents a late worker from publishing a result for a stopped or retried task.
+var ErrTaskStopped = errors.New("任务已停止或重新排队")
+
 // TaskRecord tracks one delegated command-lane or queued-kanban task and its Persona session binding.
 type TaskRecord struct {
 	TaskID           string    `json:"task_id"`
@@ -37,6 +40,7 @@ type TaskRecord struct {
 	Priority         string    `json:"priority,omitempty"`         // P0 | P1 | P2 (default P1)
 	Order            int64     `json:"order,omitempty"`            // manual sort key (smaller runs first)
 	Source           string    `json:"source,omitempty"`           // lark | studio | sidebar | vip_radar
+	Attempt          uint64    `json:"attempt,omitempty"`          // incremented on retry, independent of queue order
 	CancelRequested  bool      `json:"cancel_requested,omitempty"` // cross-process stop request for running/waiting tasks
 	CurrentStep      string    `json:"current_step,omitempty"`
 	QueuePos         int       `json:"queue_pos,omitempty"`
@@ -364,10 +368,26 @@ func (s *Store) MarkEventOnce(eventID string) (bool, error) {
 	return created, err
 }
 
-// UpsertTask saves a task record atomically, preserving already-recorded card IDs against stale overwrites.
+// UpsertTask merges worker updates with queue decisions and card IDs under the file lock.
 func (s *Store) UpsertTask(t TaskRecord) error {
 	return s.withWriteLock(func() (bool, error) {
 		if prev, exists := s.data.Tasks[t.TaskID]; exists {
+			if prev.Status == "steered" && t.Status != "steered" {
+				return false, errors.New("任务已被纠偏")
+			}
+			// Only the stop handler's own current snapshot can add its interrupt receipt.
+			if prev.Attempt != t.Attempt || (prev.Status == "stopped" && (t.Status != "stopped" || !t.UpdatedAt.Equal(prev.UpdatedAt))) {
+				return false, ErrTaskStopped
+			}
+			// Studio owns the pending stop. Merge a late session binding so the
+			// dispatcher can interrupt it, but never let a result bury the request.
+			if prev.CancelRequested && t.Status != "steered" {
+				if t.Status != "running" && t.Status != "waiting" {
+					return false, ErrTaskStopped
+				}
+				t.CancelRequested = true
+				t.CurrentStep = prev.CurrentStep
+			}
 			if t.ProgressCardID == "" && prev.ProgressCardID != "" {
 				t.ProgressCardID = prev.ProgressCardID
 			}

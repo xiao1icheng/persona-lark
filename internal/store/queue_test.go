@@ -125,3 +125,39 @@ func TestReconcileStaleTasksPreservesBacklogAndResumableQueued(t *testing.T) {
 		t.Fatalf("backlog task must survive restart, got %q", got.Status)
 	}
 }
+
+func TestStopRequestSurvivesStaleWorkerWrites(t *testing.T) {
+	for _, status := range []string{"running", "waiting"} {
+		t.Run(status, func(t *testing.T) {
+			worker, err := Open(filepath.Join(t.TempDir(), "state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			studio, err := Open(worker.Path())
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := TaskRecord{TaskID: "slow", Status: status, Prompt: "work"}
+			if err := worker.UpsertTask(rec); err != nil {
+				t.Fatal(err)
+			}
+			req, err := studio.MutateQueueTask(rec.TaskID, "stop", TaskMutation{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec.PersonaSessionID = "late-session"
+			rec.CurrentStep = "progress"
+			if err := worker.UpsertTask(rec); err != nil {
+				t.Fatal(err)
+			}
+			for _, next := range []string{status, "done", "error"} {
+				rec.Status = next
+				_ = worker.UpsertTask(rec)
+				got, _ := studio.GetTask(rec.TaskID)
+				if !got.CancelRequested || got.Status != status || got.CurrentStep != req.CurrentStep || got.PersonaSessionID != "late-session" {
+					t.Fatalf("after %s: status=%s pending=%t step=%q session=%q", next, got.Status, got.CancelRequested, got.CurrentStep, got.PersonaSessionID)
+				}
+			}
+		})
+	}
+}

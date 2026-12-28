@@ -189,6 +189,15 @@ func newQueueTestEngine(t *testing.T, maxConc int, p PersonaAPI) (*Engine, *stor
 	return eng, st, bot
 }
 
+// Cancel before cleanup, then join the dispatch loop before Drain and TempDir teardown.
+func startTestQueueDispatcher(t *testing.T, eng *Engine, tick time.Duration) {
+	t.Helper()
+	ctx := t.Context()
+	var dispatcher sync.WaitGroup
+	dispatcher.Go(func() { eng.StartQueueDispatcher(ctx, tick) })
+	t.Cleanup(dispatcher.Wait)
+}
+
 func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
 	t.Helper()
 	dl := time.Now().Add(timeout)
@@ -426,12 +435,8 @@ func TestCrossProcessCancelAndRestartRecoveryAndLarkQueueCommands(t *testing.T) 
 	if n := eng2.ReconcileOnStartup(context.Background()); n != 0 {
 		t.Fatalf("expected 0 reconciled tasks when only resumable queued/backlog exist, got %d", n)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(func() {
-		cancel()
-		_ = eng2.Drain(3 * time.Second)
-	})
-	go eng2.StartQueueDispatcher(ctx, 30*time.Millisecond)
+	t.Cleanup(func() { _ = eng2.Drain(3 * time.Second) })
+	startTestQueueDispatcher(t, eng2, 30*time.Millisecond)
 	waitUntil(t, 2*time.Second, func() bool {
 		r, _ := st.GetTask("tsk_survive")
 		return r.Status == "done"
@@ -530,5 +535,117 @@ func TestHotToggleSerializeSameCWDUnlocksTrueParallelismAndRaceFree(t *testing.T
 	reloaded, err = config.Load(eng.cfg.StudioHome)
 	if err != nil || reloaded.EffectiveNotifications().SerializeSameCWD {
 		t.Fatalf("expected config.json serialize_same_cwd=false after /queue cwdlock off, got cfg=%+v err=%v", reloaded, err)
+	}
+}
+
+type delayedStartPersona struct {
+	*gatedPersona
+	starting chan struct{}
+	resume   chan struct{}
+}
+
+func (p *delayedStartPersona) StartConversation(ctx context.Context, prompt, clientMsgID string) (string, string, error) {
+	close(p.starting)
+	select {
+	case <-p.resume:
+		return p.gatedPersona.StartConversation(ctx, prompt, clientMsgID)
+	case <-ctx.Done():
+		return "", "", ctx.Err()
+	}
+}
+
+func TestQueueStopDuringSessionStart(t *testing.T) {
+	p := &delayedStartPersona{newGatedPersona(), make(chan struct{}), make(chan struct{})}
+	gate := make(chan struct{})
+	p.gates["slow"] = gate
+	eng, st, _ := newQueueTestEngine(t, 1, p)
+	defer close(gate)
+	release := sync.OnceFunc(func() { close(p.resume) })
+	defer release()
+
+	studio, err := store.Open(st.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, _, err := studio.CreateQueuedTask(store.TaskRecord{Prompt: "slow", Status: "queued"}, 0)
+	if err != nil || eng.RunDispatchPass() != 1 {
+		t.Fatalf("dispatch: %v", err)
+	}
+	select {
+	case <-p.starting:
+	case <-time.After(3 * time.Second):
+		t.Fatal("session did not start")
+	}
+	for range 2 {
+		if _, err := studio.MutateQueueTask(task.TaskID, "stop", store.TaskMutation{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release()
+	waitUntil(t, 3*time.Second, func() bool {
+		r, _ := studio.GetTask(task.TaskID)
+		return r.PersonaSessionID != ""
+	}, "session binding should survive the stop request")
+	late, _ := studio.GetTask(task.TaskID)
+	if !late.CancelRequested {
+		t.Fatal("late session write erased the stop request")
+	}
+
+	var syncs sync.WaitGroup
+	for range 4 {
+		syncs.Go(func() { eng.SyncQueueControl() })
+	}
+	syncs.Wait()
+	waitUntil(t, 3*time.Second, func() bool {
+		return !eng.isTaskInFlight(task.TaskID) && eng.slotPool.InUse() == 0
+	}, "stop did not release the slot")
+	_ = st.UpsertTask(late)
+	got, _ := studio.GetTask(task.TaskID)
+	if got.Status != "stopped" || got.CancelRequested || !strings.Contains(got.LastSummary, "手动停止") || p.interrupted.Load() != 1 {
+		t.Fatalf("status=%s pending=%t summary=%q interrupts=%d", got.Status, got.CancelRequested, got.LastSummary, p.interrupted.Load())
+	}
+}
+
+func TestQueueStopWinsOverLateResultAndRetry(t *testing.T) {
+	eng, st, bot := newQueueTestEngine(t, 1, newGatedPersona())
+	rec := store.TaskRecord{TaskID: "late", Status: "running", Prompt: "work", ProgressCardID: "card"}
+	if err := st.UpsertTask(rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.MutateQueueTask(rec.TaskID, "stop", store.TaskMutation{}); err != nil {
+		t.Fatal(err)
+	}
+	rec.Status = "done"
+	eng.finishTurn(t.Context(), rec, false, "task_done", "late result")
+	stopped, _ := st.GetTask(rec.TaskID)
+	if stopped.Status != "stopped" || stopped.CancelRequested || bot.patched != 1 {
+		t.Fatalf("expected only the stop notification, status=%s patches=%d", stopped.Status, bot.patched)
+	}
+
+	if _, err := st.MutateQueueTask(rec.TaskID, "retry", store.TaskMutation{}); err != nil {
+		t.Fatal(err)
+	}
+	// A stale queue snapshot, a delayed interrupt receipt and an old worker
+	// result must all leave the new attempt alone.
+	eng.honorStopRequest(rec.TaskID)
+	_ = st.UpsertTask(stopped)
+	eng.finishTurn(t.Context(), rec, false, "task_done", "late result")
+	retry, _ := st.GetTask(rec.TaskID)
+	if retry.Status != "queued" || retry.CancelRequested || retry.LastSummary != "" || bot.patched != 1 {
+		t.Fatalf("retry overwritten: status=%s summary=%q patches=%d", retry.Status, retry.LastSummary, bot.patched)
+	}
+	for _, entry := range st.ListAudit(20) {
+		if entry.Kind == "task_done" {
+			t.Fatal("stale result published a completion audit")
+		}
+	}
+	if eng.RunDispatchPass() != 1 {
+		t.Fatal("retry was not dispatched")
+	}
+	if err := eng.Drain(3 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if final, _ := st.GetTask(rec.TaskID); final.Status != "done" || eng.slotPool.InUse() != 0 {
+		t.Fatalf("retry failed: status=%s slots=%d", final.Status, eng.slotPool.InUse())
 	}
 }

@@ -76,8 +76,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 
 	switch act.Kind {
 	case "stop":
-		e.cancelTaskByID(ctx, act.TaskID, "已由负责人在飞书手动停止")
-		return nil
+		return e.cancelTaskByID(ctx, act.TaskID, "已由负责人在飞书手动停止", false)
 
 	case "queue_pause", "queue_resume":
 		paused := act.Kind == "queue_pause"

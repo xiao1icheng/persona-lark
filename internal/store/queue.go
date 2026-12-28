@@ -512,6 +512,7 @@ func (s *Store) MutateQueueTask(taskID, action string, opts TaskMutation) (TaskR
 				t.Status = "queued"
 				t.CurrentStep = "已重新入队，等待空闲槽位执行"
 			}
+			t.Attempt++
 			t.CancelRequested = false
 			t.LastSummary = ""
 			t.PersonaSessionID = ""
@@ -542,16 +543,27 @@ func (s *Store) MutateQueueTask(taskID, action string, opts TaskMutation) (TaskR
 	return updated, err
 }
 
-// ClearCancelRequested clears CancelRequested after Bridge has honored the stop signal.
-func (s *Store) ClearCancelRequested(taskID string) {
-	_ = s.withWriteLock(func() (bool, error) {
+// StopTask claims a stop and snapshots the latest session under the same file lock.
+// A zero record means another dispatcher already handled it or the request expired.
+func (s *Store) StopTask(taskID, summary string, requestedOnly bool) (stopped TaskRecord, wasActive bool, err error) {
+	err = s.withWriteLock(func() (bool, error) {
 		t, ok := s.data.Tasks[taskID]
-		if !ok || !t.CancelRequested {
+		if !ok || (requestedOnly && !t.CancelRequested) {
 			return false, nil
 		}
+		wasActive = t.Status == "running" || t.Status == "waiting"
+		if !wasActive && t.Status != "queued" && t.Status != "backlog" {
+			return false, nil
+		}
+		t.Status = "stopped"
+		t.QueuePos = 0
 		t.CancelRequested = false
+		t.CurrentStep = ""
+		t.LastSummary = summary
 		t.UpdatedAt = time.Now()
 		s.data.Tasks[taskID] = t
+		stopped = t
 		return true, nil
 	})
+	return
 }

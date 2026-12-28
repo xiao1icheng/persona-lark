@@ -119,7 +119,9 @@ func (e *Engine) runTrackedTask(rec store.TaskRecord, releaseCoordinator func())
 	rec.Status = "running"
 	rec.QueuePos = 0
 	rec.CancelRequested = false
-	_ = e.store.UpsertTask(rec)
+	if err := e.store.UpsertTask(rec); err != nil {
+		return
+	}
 	execCfg := e.cfg.EffectiveExecution()
 
 	// Automatically move linked pending Yunxiao Req workitems to 「处理中」 when non-readonly implementation begins.
@@ -148,8 +150,7 @@ func (e *Engine) runTrackedTask(rec store.TaskRecord, releaseCoordinator func())
 	if e.persona == nil {
 		rec.Status = "error"
 		rec.LastSummary = "Persona Hub 未连接，且当前执行模式为严格 persona 模式（可在控制台切换为 auto_fallback 或 standalone）"
-		_ = e.store.UpsertTask(rec)
-		e.deliverFinalCard(ctx, rec, rec.LastSummary)
+		e.finishTurn(ctx, rec, false, "", "")
 		return
 	}
 
@@ -295,8 +296,7 @@ func (e *Engine) runTrackedTask(rec store.TaskRecord, releaseCoordinator func())
 			}
 			rec.Status = "stopped"
 			rec.LastSummary = "任务已取消"
-			_ = e.store.UpsertTask(rec)
-			e.deliverFinalCard(ctx, rec, rec.LastSummary)
+			e.finishTurn(ctx, rec, false, "", "")
 			return
 		}
 		// Automatic hot-fallback to standalone CLI runner when Persona Hub is unreachable/overloaded.
@@ -314,15 +314,16 @@ func (e *Engine) runTrackedTask(rec store.TaskRecord, releaseCoordinator func())
 		}
 		rec.Status = "error"
 		rec.LastSummary = redact.Text(err.Error())
-		_ = e.store.UpsertTask(rec)
-		e.deliverFinalCard(ctx, rec, rec.LastSummary)
+		e.finishTurn(ctx, rec, false, "", "")
 		return
 	}
 	if e.isTaskSteered(rec.TaskID) {
 		return
 	}
-	if latest, ok := e.store.GetTask(rec.TaskID); ok && (latest.Status == "stopped" || latest.Status == "steered") {
-		if latest.Status == "stopped" && rec.PersonaMachineID != "" && rec.PersonaSessionID != "" {
+	// If stop won the lock before StartConversation returned, the dispatcher
+	// could not see this session. Interrupt it here instead of reviving the task.
+	if err := e.store.UpsertTask(rec); err != nil {
+		if errors.Is(err, store.ErrTaskStopped) && rec.PersonaMachineID != "" && rec.PersonaSessionID != "" {
 			if si, hasSI := e.persona.(SessionInterrupter); hasSI {
 				intCtx, intCancel := context.WithTimeout(context.Background(), 3*time.Second)
 				_ = si.InterruptSession(intCtx, rec.PersonaMachineID, rec.PersonaSessionID)
@@ -331,7 +332,6 @@ func (e *Engine) runTrackedTask(rec store.TaskRecord, releaseCoordinator func())
 		}
 		return
 	}
-	_ = e.store.UpsertTask(rec)
 
 	pollInterval := time.Duration(e.cfg.PollIntervalS * float64(time.Second))
 	if pollInterval < 50*time.Millisecond {
@@ -383,8 +383,7 @@ func (e *Engine) runTrackedTask(rec store.TaskRecord, releaseCoordinator func())
 				rec.Status = "error"
 				rec.LastSummary = "任务等待超时或被取消"
 			}
-			_ = e.store.UpsertTask(rec)
-			e.deliverFinalCard(ctx, rec, rec.LastSummary)
+			e.finishTurn(ctx, rec, false, "", "")
 			return
 		}
 
@@ -655,26 +654,26 @@ func (e *Engine) runTrackedTask(rec store.TaskRecord, releaseCoordinator func())
 				}
 			}
 
+			var event, detail string
 			if status == "error" || isQuotaErr || standalone.IsAPIError(lastText) {
 				rec.Status = "error"
 				rec.LastSummary = redact.Text(lastText)
 				if rec.LastSummary == "" {
 					rec.LastSummary = "Persona 执行结束但返回异常状态"
 				}
-				_ = e.store.AddAudit("task_error", fmt.Sprintf("任务失败 %s (%s)", rec.TaskID, rec.Title))
+				event, detail = "task_error", fmt.Sprintf("任务失败 %s (%s)", rec.TaskID, rec.Title)
 			} else {
 				rec.Status = "done"
 				if lastText == "" {
 					lastText = "任务已完成。"
 				}
 				rec.LastSummary = redact.Text(lastText)
-				_ = e.store.AddAudit("task_done", fmt.Sprintf("完成任务 %s (%s)", rec.TaskID, rec.Title))
+				event, detail = "task_done", fmt.Sprintf("完成任务 %s (%s)", rec.TaskID, rec.Title)
 			}
 			if e.isTaskSteered(rec.TaskID) {
 				return
 			}
-			e.deliverFinalCardWithNotify(ctx, rec, rec.LastSummary, hadInteraction)
-			_ = e.store.UpsertTask(rec)
+			e.finishTurn(ctx, rec, hadInteraction, event, detail)
 			return
 		}
 
@@ -682,5 +681,33 @@ func (e *Engine) runTrackedTask(rec store.TaskRecord, releaseCoordinator func())
 		case <-ctx.Done():
 		case <-time.After(pollInterval):
 		}
+	}
+}
+
+// A reply to a completed task must be able to resolve its final card ID. Keep
+// delivery before "done", then recheck stop ownership under the store write lock.
+func (e *Engine) finishTurn(ctx context.Context, rec store.TaskRecord, notify bool, event, detail string) {
+	if rec.Status == "done" {
+		current, ok := e.store.GetTask(rec.TaskID)
+		if !ok || current.Attempt != rec.Attempt || current.Status == "stopped" || current.Status == "steered" {
+			return
+		}
+		if current.CancelRequested {
+			e.honorStopRequest(rec.TaskID)
+			return
+		}
+		e.deliverFinalCardWithNotify(ctx, rec, rec.LastSummary, notify)
+	}
+	if err := e.store.UpsertTask(rec); err != nil {
+		if errors.Is(err, store.ErrTaskStopped) {
+			e.honorStopRequest(rec.TaskID)
+		}
+		return
+	}
+	if event != "" {
+		_ = e.store.AddAudit(event, detail)
+	}
+	if rec.Status != "done" {
+		e.deliverFinalCardWithNotify(ctx, rec, rec.LastSummary, notify)
 	}
 }

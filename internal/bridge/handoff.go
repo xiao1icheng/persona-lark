@@ -461,8 +461,7 @@ func (e *Engine) runStandaloneTask(ctx context.Context, rec *store.TaskRecord, p
 	if runner == nil {
 		rec.Status = "error"
 		rec.LastSummary = "独立轻量引擎未挂载，且 Persona 不可用"
-		_ = e.store.UpsertTask(*rec)
-		e.deliverFinalCard(ctx, *rec, rec.LastSummary)
+		e.finishTurn(ctx, *rec, false, "", "")
 		return
 	}
 
@@ -480,8 +479,7 @@ func (e *Engine) runStandaloneTask(ctx context.Context, rec *store.TaskRecord, p
 		if !ok || strings.Contains(ans, "取消") {
 			rec.Status = "stopped"
 			rec.LastSummary = "已取消独立轻量引擎执行（等待 Persona 恢复或手动重试）。"
-			_ = e.store.UpsertTask(*rec)
-			e.deliverFinalCardWithNotify(ctx, *rec, rec.LastSummary, true)
+			e.finishTurn(ctx, *rec, true, "", "")
 			return
 		}
 		if strings.Contains(ans, "允许当前工作区执行") {
@@ -547,9 +545,8 @@ func (e *Engine) runStandaloneTask(ctx context.Context, rec *store.TaskRecord, p
 		}
 		rec.Status = "error"
 		rec.LastSummary = fmt.Sprintf("独立轻量引擎执行失败：%s", redact.Text(err.Error()))
-		_ = e.store.AddAudit("standalone_error", fmt.Sprintf("独立引擎任务失败 %s：%s", rec.TaskID, redact.Text(err.Error())))
-		_ = e.store.UpsertTask(*rec)
-		e.deliverFinalCardWithNotify(ctx, *rec, rec.LastSummary, hadInteraction)
+		e.finishTurn(ctx, *rec, hadInteraction, "standalone_error",
+			fmt.Sprintf("独立引擎任务失败 %s：%s", rec.TaskID, redact.Text(err.Error())))
 		return
 	}
 
@@ -565,7 +562,6 @@ func (e *Engine) runStandaloneTask(ctx context.Context, rec *store.TaskRecord, p
 	}
 	rec.LastSummary = fmt.Sprintf("%s\n\n<font color='grey'>引擎：%s（%s · %.1fs）</font>",
 		res.Output, engineTag, modeNote, float64(res.DurationMS)/1000.0)
-	_ = e.store.AddAudit("standalone_done", fmt.Sprintf("独立轻量引擎完成任务 %s（%s）", rec.TaskID, engineTag))
-	e.deliverFinalCardWithNotify(ctx, *rec, rec.LastSummary, hadInteraction)
-	_ = e.store.UpsertTask(*rec)
+	e.finishTurn(ctx, *rec, hadInteraction, "standalone_done",
+		fmt.Sprintf("独立轻量引擎完成任务 %s（%s）", rec.TaskID, engineTag))
 }
