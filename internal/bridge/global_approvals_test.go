@@ -3172,3 +3172,62 @@ func TestDesktopAndMultiQuestionInteractionHardeningAndLoopBreaker(t *testing.T)
 		assertRetryButtonsPresent(t, evP2.card, "ix_perm_2", "允许继续", "拒绝")
 	})
 }
+
+// Use the real paginated client for task discovery, with local stand-ins for delivery and details.
+type pagedTaskPersona struct {
+	*globalApprovalPersona
+	client *persona.Client
+}
+
+func (p *pagedTaskPersona) ListTasks(ctx context.Context) ([]persona.TaskSummary, error) {
+	return p.client.ListTasks(ctx)
+}
+
+func TestPartialTaskPagesCannotResolveApproval(t *testing.T) {
+	var round atomic.Int32
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("cursor") == "" {
+			fmt.Fprint(w, `{"tasks":[{"id":"pending","phase":"queued"}],"next_cursor":"page+2"}`)
+			return
+		}
+		if r.URL.Query().Get("cursor") != "page+2" {
+			t.Error("cursor was not preserved")
+		}
+		switch round.Load() {
+		case 1:
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		case 2:
+			fmt.Fprint(w, `{"tasks":[],"next_cursor":"page+2"}`)
+		case 3:
+			fmt.Fprint(w, `{"tasks":[{"id":"decision","phase":"needs_you","done_at":"2026-12-27T10:12:00Z"}]}`)
+		default:
+			fmt.Fprint(w, `{"tasks":[{"id":"decision","phase":"needs_you"}]}`)
+		}
+	}))
+	defer hub.Close()
+	client, err := persona.NewClient(hub.URL, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &pagedTaskPersona{newGlobalApprovalPersona(), client}
+	p.taskDetails["decision"] = &persona.TaskDetail{}
+	p.taskDetails["pending"] = &persona.TaskDetail{}
+	bot := &monitorFakeBot{sentCh: make(chan fakeCardEvent, 4), patchedCh: make(chan fakeCardEvent, 4)}
+	eng, _, _ := newMonitorTestEngine(t, bot, p)
+	base := time.Now()
+	if sent := eng.RunMonitorTick(t.Context(), base); sent != 1 {
+		t.Fatalf("expected one approval from page two, got %d", sent)
+	}
+	for _, n := range []int32{1, 2, 0, 3} {
+		round.Store(n)
+		eng.RunMonitorTick(t.Context(), base.Add(time.Minute))
+		remaining := len(eng.snapshotGlobalApprovalsState().Items)
+		if n == 3 {
+			if remaining != 0 || len(bot.patchedCh) != 1 {
+				t.Fatalf("done task must resolve once: remaining=%d patches=%d", remaining, len(bot.patchedCh))
+			}
+		} else if remaining != 1 || len(bot.patchedCh) != 0 || len(bot.sentCh) != 1 {
+			t.Fatalf("round %d lost or duplicated a live decision: remaining=%d patches=%d sends=%d", n, remaining, len(bot.patchedCh), len(bot.sentCh))
+		}
+	}
+}

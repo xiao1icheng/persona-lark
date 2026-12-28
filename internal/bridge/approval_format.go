@@ -642,15 +642,6 @@ func (e *Engine) recordPlanSchemaDiagnostic(source string, pl persona.TaskPlan, 
 	fmt.Fprintf(os.Stderr, "[bridge] %s\n", msg)
 }
 
-func isTerminalTaskPhase(phase string) bool {
-	switch strings.ToLower(strings.TrimSpace(phase)) {
-	case "done", "closed", "completed", "cancelled", "canceled", "archived":
-		return true
-	default:
-		return false
-	}
-}
-
 // formatInteractionPrompt renders a Persona interaction into card title, markdown body, question key, and button options.
 func formatInteractionPrompt(ix persona.Interaction) (title, displayPrompt, questionKey string, opts []string) {
 	return formatInteractionPromptWithMode(ix, false)

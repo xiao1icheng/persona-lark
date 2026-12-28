@@ -4,10 +4,12 @@ package persona
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -894,5 +896,41 @@ func TestResolveInteractionHTTPStatusSemantics(t *testing.T) {
 	listBody = `{"error":"hub overloaded"}`
 	if err := c.ResolveInteraction(ctx, "ix_conflict_list_fail", map[string]any{"answers": map[string]string{"q": "a"}}); !errors.Is(err, ErrInteractionConflict) {
 		t.Fatalf("expected fail-closed ErrInteractionConflict when 409 verification fails, got %v", err)
+	}
+}
+
+func TestListTasksIncompletePages(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		body      string
+		wantPages int
+	}{
+		{"no task field", `{}`, 2},
+		{"missing ID", `{"tasks":[{"phase":"needs_you"}]}`, 2},
+		{"repeated cursor", `{"tasks":[],"next_cursor":"1"}`, 2},
+		{"page limit", "", 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pages atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				page := pages.Add(1)
+				if page == 1 {
+					fmt.Fprint(w, `{"tasks":[{"id":"a","phase":"queued"}],"next_cursor":"1"}`)
+				} else if tc.body != "" {
+					fmt.Fprint(w, tc.body)
+				} else {
+					fmt.Fprintf(w, `{"tasks":[],"next_cursor":"%d"}`, page)
+				}
+			}))
+			defer server.Close()
+			client, err := NewClient(server.URL, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tasks, err := client.ListTasks(t.Context())
+			if err == nil || len(tasks) != 1 || tasks[0].ID != "a" || int(pages.Load()) != tc.wantPages {
+				t.Fatalf("expected partial results and error after %d pages, got %d rows, %d pages, err=%v", tc.wantPages, len(tasks), pages.Load(), err)
+			}
+		})
 	}
 }

@@ -122,8 +122,8 @@ func (c *Client) ListTaskPlans(ctx context.Context, sessionID string) ([]TaskPla
 	return plans, nil
 }
 
-// ListTasks fetches Persona Hub tasks from GET /api/v1/tasks (paging up to 5 pages of 200 rows
-// so active/queued tasks are never truncated behind historical closed tasks).
+// ListTasks returns the pages read so far and a non-nil error for incomplete
+// snapshots. Missing tasks only imply resolution after a complete traversal.
 func (c *Client) ListTasks(ctx context.Context) ([]TaskSummary, error) {
 	const (
 		pageLimit = 200
@@ -144,29 +144,33 @@ func (c *Client) ListTasks(ctx context.Context) ([]TaskSummary, error) {
 		}
 		_, err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 		if err != nil {
-			if page > 0 && len(all) > 0 {
-				return all, nil
-			}
-			return nil, err
+			return all, err
+		}
+		if out.Tasks == nil {
+			return all, &APIError{Kind: ErrKindDecodeSchema}
 		}
 		for _, t := range out.Tasks {
 			tid := strings.TrimSpace(t.ID)
-			if tid != "" {
-				if seenIDs[tid] {
-					continue
-				}
-				seenIDs[tid] = true
+			if tid == "" {
+				return all, &APIError{Kind: ErrKindDecodeSchema}
 			}
+			if seenIDs[tid] {
+				continue
+			}
+			seenIDs[tid] = true
 			all = append(all, t)
 		}
 		next := strings.TrimSpace(out.NextCursor)
-		if next == "" || seenCursors[next] {
-			break
+		if next == "" {
+			return all, nil
+		}
+		if seenCursors[next] {
+			return all, &APIError{Kind: ErrKindDecodeSchema}
 		}
 		seenCursors[next] = true
 		cursor = next
 	}
-	return all, nil
+	return all, fmt.Errorf("Persona task list exceeds %d pages", maxPages)
 }
 
 // GetTask fetches full details (including supervision reviews and options) for one task from GET /api/v1/tasks/{id}.

@@ -344,10 +344,10 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 	inspector, hasInspector := e.persona.(GlobalTaskInspector)
 	var allTasks []persona.TaskSummary
 	if hasInspector {
-		if tasks, err := inspector.ListTasks(syncCtx); err == nil {
-			taskOK = true
-			allTasks = tasks
-		} else {
+		var err error
+		allTasks, err = inspector.ListTasks(syncCtx)
+		taskOK = err == nil
+		if err != nil {
 			e.recordGlobalPollError("ListTasks", err, now)
 		}
 	}
@@ -427,9 +427,10 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 	}
 
 	// 3. Global background tasks waiting on owner decision (phase == "needs_you").
-	if hasInspector && taskOK {
+	// A partial page can confirm a pending decision, but cannot clear an unseen one.
+	if hasInspector {
 		for _, t := range allTasks {
-			if strings.TrimSpace(t.ID) == "" || strings.ToLower(strings.TrimSpace(t.Phase)) != "needs_you" {
+			if strings.TrimSpace(t.ID) == "" || t.IsTerminal() || strings.ToLower(strings.TrimSpace(t.Phase)) != "needs_you" {
 				continue
 			}
 			since := ""

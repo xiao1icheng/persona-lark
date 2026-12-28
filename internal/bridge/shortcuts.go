@@ -500,9 +500,9 @@ func (e *Engine) buildQueueBoardCard() map[string]any {
 		todoRunningSess := map[string]bool{}
 		todoWaitingSess := map[string]bool{}
 		seenTodoIDs := map[string]bool{}
-		if hasTasks && tasksErr == nil {
+		if hasTasks {
 			for _, pt := range tasks {
-				if pt.IsTerminal() {
+				if strings.TrimSpace(pt.ID) == "" || pt.IsTerminal() {
 					continue
 				}
 				if pt.NeedsOwnerApproval() {

@@ -369,10 +369,11 @@ func (e *Engine) collectGlobalTaskPlans(
 	if hasInspector {
 		if !taskOK {
 			discoveryOK = false
-		} else {
+		}
+		if len(allTasks) > 0 {
 			openTasks := make([]persona.TaskSummary, 0, len(allTasks))
 			for _, t := range allTasks {
-				if strings.TrimSpace(t.ID) == "" || isTerminalTaskPhase(t.Phase) {
+				if strings.TrimSpace(t.ID) == "" || t.IsTerminal() {
 					continue
 				}
 				openTasks = append(openTasks, t)
