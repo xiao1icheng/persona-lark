@@ -1,34 +1,51 @@
+# Author: xiaolicheng
 name: Deploy GitHub Pages
 
 on:
   push:
     branches: ["main"]
   workflow_dispatch:
+  # The release uses GITHUB_TOKEN. Run from main, the branch allowed to deploy Pages.
+  workflow_run:
+    workflows: ["Multi-OS Release Build"]
+    types: [completed]
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: "pages"
+  group: pages-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  build:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check release rendering
+        run: python3 -B -m unittest discover -s packaging -p test_build_site.py
+      - name: Generate downloads from the latest published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 packaging/build_site.py
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist/site
+
   deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
-      - name: Upload site artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: "site"
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
