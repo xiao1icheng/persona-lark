@@ -437,3 +437,98 @@ func TestCrossProcessCancelAndRestartRecoveryAndLarkQueueCommands(t *testing.T) 
 		return r.Status == "done"
 	}, "persisted queued task should auto-resume after restart")
 }
+
+func TestHotToggleSerializeSameCWDUnlocksTrueParallelismAndRaceFree(t *testing.T) {
+	gp := newGatedPersona()
+	gates := make([]chan struct{}, 4)
+	for i := 0; i < 4; i++ {
+		gates[i] = make(chan struct{})
+		gp.gates[string(rune('A'+i))+"_SAME_CWD"] = gates[i]
+	}
+
+	eng, st, _ := newQueueTestEngine(t, 4, gp)
+	// Confirm default serialize_same_cwd=true serializes 4 write tasks on the exact same default directory to 1.
+	for i := 0; i < 4; i++ {
+		name := string(rune('A'+i)) + "_SAME_CWD"
+		_, _, err := st.CreateQueuedTask(store.TaskRecord{
+			TaskID: "tsk_same_" + string(rune('a'+i)),
+			Title:  name,
+			Prompt: name,
+			CWD:    "/tmp/shared-default-projects",
+			Role:   "main",
+			Status: "queued",
+		}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	eng.RunDispatchPass()
+	waitUntil(t, 2*time.Second, func() bool { return eng.Status().ActiveTasks == 1 }, "expected exactly 1 active task under serialize_same_cwd=true")
+	time.Sleep(80 * time.Millisecond)
+	if got := eng.Status().ActiveTasks; got != 1 {
+		t.Fatalf("expected same-CWD serialization to cap active tasks at 1, got %d", got)
+	}
+
+	// Simulate cross-process hot disable (as Studio / Sidebar switch does) + SyncQueueControl + concurrent monitor tick.
+	off := false
+	if _, err := st.UpdateQueueControlWithCWDLock(4, 0, nil, nil, nil, &off); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 5; i++ {
+			eng.SyncQueueControl()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 5; i++ {
+			_ = eng.Status()
+		}
+	}()
+	wg.Wait()
+	eng.RunDispatchPass()
+
+	// Without restarting Bridge, all 4 tasks on the same CWD must immediately execute in parallel!
+	waitUntil(t, 3*time.Second, func() bool {
+		return eng.Status().ActiveTasks == 4 && gp.maxActive.Load() >= 4
+	}, "expected all 4 same-CWD tasks to run in parallel after disabling serialize_same_cwd")
+	if eng.Status().SerializeSameCWD {
+		t.Fatalf("expected Status().SerializeSameCWD == false")
+	}
+
+	for _, ch := range gates {
+		close(ch)
+	}
+	waitUntil(t, 3*time.Second, func() bool { return eng.Status().ActiveTasks == 0 }, "expected all 4 parallel tasks to finish with 0 leaked slots")
+
+	// Also verify Lark `/queue cwdlock on` and `/queue cwdlock off` commands persist to both store & config.json.
+	if _, err := eng.HandleMessage(context.Background(), InboundMessage{
+		EventID: "ev_cwd_on", MessageID: "m_cwd_on", ChatID: "oc_owner", ChatType: "p2p",
+		SenderOpenID: "owner_001", Text: "/queue cwdlock on",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !eng.Status().SerializeSameCWD {
+		t.Fatalf("expected /queue cwdlock on to enable SerializeSameCWD")
+	}
+	reloaded, err := config.Load(eng.cfg.StudioHome)
+	if err != nil || !reloaded.EffectiveNotifications().SerializeSameCWD {
+		t.Fatalf("expected config.json serialize_same_cwd=true after /queue cwdlock on, got cfg=%+v err=%v", reloaded, err)
+	}
+	if _, err := eng.HandleMessage(context.Background(), InboundMessage{
+		EventID: "ev_cwd_off", MessageID: "m_cwd_off", ChatID: "oc_owner", ChatType: "p2p",
+		SenderOpenID: "owner_001", Text: "/queue cwdlock off",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if eng.Status().SerializeSameCWD {
+		t.Fatalf("expected /queue cwdlock off to disable SerializeSameCWD")
+	}
+	reloaded, err = config.Load(eng.cfg.StudioHome)
+	if err != nil || reloaded.EffectiveNotifications().SerializeSameCWD {
+		t.Fatalf("expected config.json serialize_same_cwd=false after /queue cwdlock off, got cfg=%+v err=%v", reloaded, err)
+	}
+}

@@ -110,10 +110,11 @@ type RuntimeStatus struct {
 	ActiveTasks    int   `json:"active_tasks"`
 	PendingAnswers int   `json:"pending_answers"`
 	PendingOutbox  int   `json:"pending_outbox"`
-	MaxConcurrent  int   `json:"max_concurrent"`
-	MaxQueueSize   int   `json:"max_queue_size,omitempty"`
-	QueuePaused    bool  `json:"queue_paused,omitempty"`
-	Shrinking      bool  `json:"shrinking,omitempty"`
+	MaxConcurrent    int   `json:"max_concurrent"`
+	MaxQueueSize     int   `json:"max_queue_size,omitempty"`
+	QueuePaused      bool  `json:"queue_paused,omitempty"`
+	SerializeSameCWD bool  `json:"serialize_same_cwd"`
+	Shrinking        bool  `json:"shrinking,omitempty"`
 	QueuedTasks    int   `json:"queued_tasks,omitempty"`
 	BacklogTasks   int   `json:"backlog_tasks,omitempty"`
 	LeaderEpoch    int64 `json:"leader_epoch,omitempty"`
@@ -273,21 +274,23 @@ func (e *Engine) isInboundPending(msgID string) bool {
 func (e *Engine) Status() RuntimeStatus {
 	e.mu.Lock()
 	pq := len(e.pendingQ)
+	serCWD := e.cfg.EffectiveNotifications().SerializeSameCWD
 	e.mu.Unlock()
 	snap := e.store.GetQueueSnapshot(e.slotPool.Limit(), int(e.maxQueueSize.Load()), 1)
 	return RuntimeStatus{
-		Draining:       e.draining.Load(),
-		ActiveTasks:    e.slotPool.InUse(),
-		PendingAnswers: pq,
-		PendingOutbox:  e.store.PendingOutboxCount(),
-		MaxConcurrent:  e.slotPool.Limit(),
-		MaxQueueSize:   snap.Control.MaxQueueSize,
-		QueuePaused:    e.queuePaused.Load(),
-		Shrinking:      e.slotPool.IsShrinking(),
-		QueuedTasks:    len(snap.Queued),
-		BacklogTasks:   len(snap.Backlog),
-		LeaderEpoch:    e.leaderEpoch.Load(),
-		WriteGateOpen:  e.store.WriteGateStatus().Open,
+		Draining:         e.draining.Load(),
+		ActiveTasks:      e.slotPool.InUse(),
+		PendingAnswers:   pq,
+		PendingOutbox:    e.store.PendingOutboxCount(),
+		MaxConcurrent:    e.slotPool.Limit(),
+		MaxQueueSize:     snap.Control.MaxQueueSize,
+		QueuePaused:      e.queuePaused.Load(),
+		SerializeSameCWD: snap.Control.EffectiveSerializeSameCWD(serCWD),
+		Shrinking:        e.slotPool.IsShrinking(),
+		QueuedTasks:      len(snap.Queued),
+		BacklogTasks:     len(snap.Backlog),
+		LeaderEpoch:      e.leaderEpoch.Load(),
+		WriteGateOpen:    e.store.WriteGateStatus().Open,
 	}
 }
 

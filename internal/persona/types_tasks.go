@@ -75,6 +75,7 @@ type TaskSummary struct {
 	Supervisor   string            `json:"supervisor,omitempty"`
 	Conversation string            `json:"conversation,omitempty"`
 	Supervision  *TaskSupervision  `json:"supervision,omitempty"`
+	Agents       []TaskAgentRef    `json:"agents,omitempty"`
 }
 
 // IsTerminal reports whether the Persona task has finished or been closed.
@@ -120,7 +121,24 @@ func (t TaskSummary) IsRunning() bool {
 	if t.IsTerminal() || t.NeedsOwnerApproval() {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(t.Phase), "working")
+	switch strings.ToLower(strings.TrimSpace(t.Phase)) {
+	case "working", "running", "preparing", "reviewing", "in_progress", "executing":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsExternalWait reports whether this Persona task is parked waiting on an external party or dependency
+// (as opposed to waiting on the owner's own approval).
+func (t TaskSummary) IsExternalWait() bool {
+	if t.IsTerminal() || t.NeedsOwnerApproval() || t.IsRunning() {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(t.Phase), "waiting") {
+		return true
+	}
+	return t.Wait != nil && (strings.TrimSpace(t.Wait.Kind) != "" || strings.TrimSpace(t.Wait.Reason) != "")
 }
 
 // CurrentStage returns the currently active role_pipeline stage when available.

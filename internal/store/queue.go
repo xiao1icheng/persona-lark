@@ -16,10 +16,20 @@ var ErrQueueFull = errors.New("等待队列已满")
 
 // QueueControl holds cross-process hot-adjustable queue settings shared between Studio and Bridge.
 type QueueControl struct {
-	MaxConcurrent int       `json:"max_concurrent,omitempty"` // 1..16; 0 falls back to config.json
-	MaxQueueSize  int       `json:"max_queue_size,omitempty"` // 0 = unlimited; 1..200
-	Paused        bool      `json:"paused,omitempty"`         // true freezes dispatching queued tasks
-	UpdatedAt     time.Time `json:"updated_at,omitempty"`
+	MaxConcurrent    int       `json:"max_concurrent,omitempty"`     // 1..16; 0 falls back to config.json
+	MaxQueueSize     int       `json:"max_queue_size,omitempty"`     // 0 = unlimited; 1..200
+	Paused           bool      `json:"paused,omitempty"`             // true freezes dispatching queued tasks
+	SerializeSameCWD *bool     `json:"serialize_same_cwd,omitempty"` // nil falls back to config.json notifications.serialize_same_cwd
+	UpdatedAt        time.Time `json:"updated_at,omitempty"`
+}
+
+// EffectiveSerializeSameCWD returns the active same-CWD write serialization flag,
+// falling back to cfgDefault when QueueControl has not explicitly overridden it.
+func (c QueueControl) EffectiveSerializeSameCWD(cfgDefault bool) bool {
+	if c.SerializeSameCWD != nil {
+		return *c.SerializeSameCWD
+	}
+	return cfgDefault
 }
 
 // QueueSnapshot is a grouped view of all kanban columns plus live queue control settings.
@@ -127,14 +137,23 @@ func (s *Store) GetQueueControl(defaultMaxConc, defaultMaxQueue int) QueueContro
 				out.MaxQueueSize = qc.MaxQueueSize
 			}
 			out.Paused = qc.Paused
+			if qc.SerializeSameCWD != nil {
+				v := *qc.SerializeSameCWD
+				out.SerializeSameCWD = &v
+			}
 			out.UpdatedAt = qc.UpdatedAt
 		}
 	})
 	return out
 }
 
-// UpdateQueueControl atomically updates hot-adjustable queue settings.
+// UpdateQueueControl atomically updates hot-adjustable queue settings while preserving SerializeSameCWD.
 func (s *Store) UpdateQueueControl(defaultMaxConc, defaultMaxQueue int, maxConc, maxQueue *int, paused *bool) (QueueControl, error) {
+	return s.UpdateQueueControlWithCWDLock(defaultMaxConc, defaultMaxQueue, maxConc, maxQueue, paused, nil)
+}
+
+// UpdateQueueControlWithCWDLock atomically updates hot-adjustable queue settings including SerializeSameCWD.
+func (s *Store) UpdateQueueControlWithCWDLock(defaultMaxConc, defaultMaxQueue int, maxConc, maxQueue *int, paused, serializeSameCWD *bool) (QueueControl, error) {
 	if maxConc != nil && (*maxConc < 1 || *maxConc > 16) {
 		return QueueControl{}, errors.New("同时执行并发数必须在 1 到 16 之间")
 	}
@@ -162,6 +181,10 @@ func (s *Store) UpdateQueueControl(defaultMaxConc, defaultMaxQueue int, maxConc,
 				cur.MaxQueueSize = qc.MaxQueueSize
 			}
 			cur.Paused = qc.Paused
+			if qc.SerializeSameCWD != nil {
+				v := *qc.SerializeSameCWD
+				cur.SerializeSameCWD = &v
+			}
 		}
 		if maxConc != nil {
 			cur.MaxConcurrent = *maxConc
@@ -172,9 +195,17 @@ func (s *Store) UpdateQueueControl(defaultMaxConc, defaultMaxQueue int, maxConc,
 		if paused != nil {
 			cur.Paused = *paused
 		}
+		if serializeSameCWD != nil {
+			v := *serializeSameCWD
+			cur.SerializeSameCWD = &v
+		}
 		cur.UpdatedAt = time.Now().UTC()
 		s.data.QueueControl = &cur
 		result = cur
+		if cur.SerializeSameCWD != nil {
+			v := *cur.SerializeSameCWD
+			result.SerializeSameCWD = &v
+		}
 		return true, nil
 	})
 	return result, err

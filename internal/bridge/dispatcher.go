@@ -18,17 +18,24 @@ func (e *Engine) SyncQueueControl() store.QueueControl {
 	e.mu.Lock()
 	defConc := e.cfg.MaxConcurrent
 	defCap := e.cfg.EffectiveQueue().MaxQueueSize
+	prevSerialize := e.cfg.EffectiveNotifications().SerializeSameCWD
 	studioHome := strings.TrimSpace(e.cfg.StudioHome)
 	e.mu.Unlock()
 
+	diskSerialize := prevSerialize
+	configReloaded := false
+	var configModTime time.Time
 	// Reload config.json if modified on disk (cross-process update from Studio).
 	if studioHome != "" {
 		cfgPath := config.ConfigPath(studioHome)
 		if fi, err := os.Stat(cfgPath); err == nil {
 			mod := fi.ModTime().UnixNano()
-			if mod != e.lastConfigMod.Load() {
+			prevMod := e.lastConfigMod.Load()
+			if mod != prevMod {
 				if loaded, lErr := config.Load(studioHome); lErr == nil && loaded != nil {
 					e.lastConfigMod.Store(mod)
+					configReloaded = prevMod != 0
+					configModTime = fi.ModTime()
 					var qCopy *config.QueueConfig
 					if loaded.Queue != nil {
 						q := *loaded.Queue
@@ -38,18 +45,41 @@ func (e *Engine) SyncQueueControl() store.QueueControl {
 						}
 						qCopy = &q
 					}
+					nCopy := loaded.EffectiveNotifications()
 					e.mu.Lock()
 					e.cfg.MaxConcurrent = loaded.MaxConcurrent
 					e.cfg.Queue = qCopy
+					e.cfg.Notifications = &nCopy
 					e.mu.Unlock()
 					defConc = loaded.MaxConcurrent
 					defCap = loaded.EffectiveQueue().MaxQueueSize
+					diskSerialize = nCopy.SerializeSameCWD
 				}
 			}
 		}
 	}
 
 	qc := e.store.GetQueueControl(defConc, defCap)
+	effectiveSerialize := qc.EffectiveSerializeSameCWD(diskSerialize)
+	if configReloaded && (qc.UpdatedAt.IsZero() || configModTime.After(qc.UpdatedAt)) {
+		effectiveSerialize = diskSerialize
+	}
+	e.mu.Lock()
+	nNext := e.cfg.EffectiveNotifications()
+	curSerialize := nNext.SerializeSameCWD
+	nNext.SerializeSameCWD = effectiveSerialize
+	e.cfg.Notifications = &nNext
+	e.mu.Unlock()
+	if curSerialize != effectiveSerialize {
+		stateLabel := "已关闭（允许同目录并行）"
+		if effectiveSerialize {
+			stateLabel = "已开启（同目录写任务串行）"
+		}
+		_ = e.store.AddAudit("queue_cwd_lock", "同目录写任务串行锁热调整："+stateLabel)
+	}
+	vSer := effectiveSerialize
+	qc.SerializeSameCWD = &vSer
+
 	oldLim, newLim, changed := e.slotPool.SetLimit(qc.MaxConcurrent)
 	if changed {
 		_ = e.store.AddAudit("queue_resize", fmt.Sprintf("并发队列槽位热调整：%d → %d（当前在途 %d）", oldLim, newLim, e.slotPool.InUse()))
@@ -68,17 +98,22 @@ func (e *Engine) SyncQueueControl() store.QueueControl {
 
 // UpdateQueueSettings updates hot-adjustable queue parameters in store + config.json and triggers dispatch.
 func (e *Engine) UpdateQueueSettings(maxConc, maxQueue *int, paused *bool) (store.QueueControl, error) {
+	return e.UpdateQueueSettingsWithCWDLock(maxConc, maxQueue, paused, nil)
+}
+
+// UpdateQueueSettingsWithCWDLock updates hot-adjustable queue parameters including SerializeSameCWD.
+func (e *Engine) UpdateQueueSettingsWithCWDLock(maxConc, maxQueue *int, paused, serializeSameCWD *bool) (store.QueueControl, error) {
 	e.mu.Lock()
 	defConc := e.cfg.MaxConcurrent
 	defCap := e.cfg.EffectiveQueue().MaxQueueSize
 	studioHome := e.cfg.StudioHome
 	e.mu.Unlock()
 
-	qc, err := e.store.UpdateQueueControl(defConc, defCap, maxConc, maxQueue, paused)
+	qc, err := e.store.UpdateQueueControlWithCWDLock(defConc, defCap, maxConc, maxQueue, paused, serializeSameCWD)
 	if err != nil {
 		return store.QueueControl{}, err
 	}
-	if maxConc != nil || maxQueue != nil {
+	if maxConc != nil || maxQueue != nil || serializeSameCWD != nil {
 		e.mu.Lock()
 		if maxConc != nil {
 			e.cfg.MaxConcurrent = *maxConc
@@ -88,6 +123,11 @@ func (e *Engine) UpdateQueueSettings(maxConc, maxQueue *int, paused *bool) (stor
 				e.cfg.Queue = config.DefaultQueue()
 			}
 			e.cfg.Queue.MaxQueueSize = *maxQueue
+		}
+		if serializeSameCWD != nil {
+			n := e.cfg.EffectiveNotifications()
+			n.SerializeSameCWD = *serializeSameCWD
+			e.cfg.Notifications = &n
 		}
 		e.mu.Unlock()
 		if strings.TrimSpace(studioHome) != "" {
@@ -102,6 +142,11 @@ func (e *Engine) UpdateQueueSettings(maxConc, maxQueue *int, paused *bool) (stor
 							disk.Queue = config.DefaultQueue()
 						}
 						disk.Queue.MaxQueueSize = *maxQueue
+					}
+					if serializeSameCWD != nil {
+						n := disk.EffectiveNotifications()
+						n.SerializeSameCWD = *serializeSameCWD
+						disk.Notifications = &n
 					}
 					return nil
 				})
@@ -119,6 +164,11 @@ func (e *Engine) UpdateQueueSettings(maxConc, maxQueue *int, paused *bool) (stor
 		e.dispatchReadyTasks()
 	}
 	return qc, nil
+}
+
+// SetSerializeSameCWD hot-toggles same-directory write serialization without restarting Bridge.
+func (e *Engine) SetSerializeSameCWD(enabled bool) (store.QueueControl, error) {
+	return e.UpdateQueueSettingsWithCWDLock(nil, nil, nil, &enabled)
 }
 
 // SetMaxConcurrent hot-resizes the live concurrency slot limit (1..16) and immediately wakes queued work if expanded.
@@ -197,7 +247,9 @@ func (e *Engine) dispatchReadyTasks() int {
 	if len(queued) == 0 {
 		return 0
 	}
-	ncfg := e.cfg.EffectiveNotifications()
+	e.mu.Lock()
+	serializeSameCWD := e.cfg.EffectiveNotifications().SerializeSameCWD
+	e.mu.Unlock()
 	launched := 0
 
 	for _, rec := range queued {
@@ -224,7 +276,7 @@ func (e *Engine) dispatchReadyTasks() int {
 			continue
 		}
 		cwdKey := ""
-		if !rec.ReadOnly && ncfg.SerializeSameCWD {
+		if !rec.ReadOnly && serializeSameCWD {
 			cwdKey = normalizeCWDKey(rec.CWD)
 			if cwdKey != "" && e.isCWDBusyLocked(cwdKey) {
 				holder := e.cwdOwners[cwdKey]

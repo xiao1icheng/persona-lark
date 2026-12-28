@@ -124,30 +124,7 @@ func (e *Engine) saveGlobalApprovalsState(st globalApprovalsState) {
 // isNoiseScreenInteraction returns true for non-blocking terminal CLI nag/upsell prompts
 // (such as Codex's "Approaching rate limits / Switch to <cheap model>") that must not spam Lark approval cards.
 func isNoiseScreenInteraction(ix persona.Interaction) bool {
-	if !strings.EqualFold(strings.TrimSpace(ix.Kind), "screen") {
-		return false
-	}
-	var parts []string
-	if ix.Dialog != nil {
-		parts = append(parts, ix.Dialog.Question, ix.Dialog.Detail)
-		for _, opt := range ix.Dialog.Options {
-			parts = append(parts, opt.Label, opt.Detail)
-		}
-	}
-	if len(parts) == 0 && strings.TrimSpace(ix.Screen) != "" {
-		parts = append(parts, tailNonEmptyLines(ix.Screen, 12))
-	}
-	combined := strings.ToLower(strings.Join(parts, "\n"))
-	if strings.Contains(combined, "approaching rate limits") &&
-		(strings.Contains(combined, "keep current model") ||
-			strings.Contains(combined, "lower credit usage") ||
-			strings.Contains(combined, "switch to ")) {
-		return true
-	}
-	if strings.Contains(combined, "hide future rate limit reminders about switching models") {
-		return true
-	}
-	return false
+	return persona.IsNoiseScreenInteraction(ix)
 }
 
 func tailNonEmptyLines(raw string, maxLines int) string {

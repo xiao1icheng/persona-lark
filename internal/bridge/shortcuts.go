@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xiao1icheng/persona-lark/internal/cards"
@@ -241,7 +242,7 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 	case lower == "/progress" || lower == "进度" || lower == "任务进度" || lower == "/workers":
 		if e.commandBot != nil {
 			summary, items := e.buildMultiTaskView(e.now())
-			ncfg := e.cfg.EffectiveNotifications()
+			ncfg := e.effectiveNotifications()
 			card := cards.MultiTaskProgressCard(e.now().Local().Format("01-02 15:04"), items, summary, true, ncfg.ProgressIntervalMin)
 			_, _ = e.commandBot.SendCard(ctx, msg.ChatID, card)
 		}
@@ -414,26 +415,177 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 func (e *Engine) buildQueueBoardCard() map[string]any {
 	qc := e.SyncQueueControl()
 	snap := e.store.GetQueueSnapshot(qc.MaxConcurrent, qc.MaxQueueSize, 5)
+	e.mu.Lock()
+	serializeSameCWD := qc.EffectiveSerializeSameCWD(e.cfg.EffectiveNotifications().SerializeSameCWD)
+	e.mu.Unlock()
 	personaRunning := 0
 	personaWaiting := 0
+	personaError := ""
 	var personaLines []string
-	if inspector, ok := e.persona.(interface {
-		ListTasks(ctx context.Context) ([]persona.TaskSummary, error)
-	}); ok && inspector != nil {
-		pctx, pcancel := context.WithTimeout(context.Background(), 2*time.Second)
-		tasks, err := inspector.ListTasks(pctx)
-		pcancel()
-		if err == nil {
+
+	localRunningSess := map[string]bool{}
+	localWaitingSess := map[string]bool{}
+	for _, r := range snap.Running {
+		if sid := strings.TrimSpace(r.PersonaSessionID); sid != "" {
+			localRunningSess[sid] = true
+		}
+	}
+	for _, w := range snap.Waiting {
+		if sid := strings.TrimSpace(w.PersonaSessionID); sid != "" {
+			localWaitingSess[sid] = true
+		}
+	}
+
+	if e.persona != nil {
+		pctx, pcancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer pcancel()
+
+		var (
+			wg        sync.WaitGroup
+			tasks     []persona.TaskSummary
+			tasksErr  error
+			hasTasks  bool
+			sessions  []persona.SessionSummary
+			sessErr   error
+			ixList    []persona.Interaction
+			ixErr     error
+			plans     []persona.TaskPlan
+			plansErr  error
+		)
+		if inspector, ok := e.persona.(interface {
+			ListTasks(ctx context.Context) ([]persona.TaskSummary, error)
+		}); ok && inspector != nil {
+			hasTasks = true
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tasks, tasksErr = inspector.ListTasks(pctx)
+			}()
+		}
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			sessions, sessErr = e.persona.ListSessions(pctx, 100)
+		}()
+		go func() {
+			defer wg.Done()
+			ixList, ixErr = e.persona.ListInteractions(pctx)
+		}()
+		go func() {
+			defer wg.Done()
+			plans, plansErr = e.persona.ListTaskPlans(pctx, "")
+		}()
+		wg.Wait()
+
+		var errParts []string
+		if hasTasks && tasksErr != nil {
+			errParts = append(errParts, "后台任务")
+		}
+		if sessErr != nil {
+			errParts = append(errParts, "活跃会话")
+		}
+		if ixErr != nil {
+			errParts = append(errParts, "待确认交互")
+		}
+		if plansErr != nil {
+			errParts = append(errParts, "待启动计划")
+		}
+		if len(errParts) > 0 {
+			personaError = "部分 Persona 状态拉取超时/失败（" + strings.Join(errParts, "、") + "）"
+		}
+
+		todoRunningSess := map[string]bool{}
+		todoWaitingSess := map[string]bool{}
+		seenTodoIDs := map[string]bool{}
+		if hasTasks && tasksErr == nil {
 			for _, pt := range tasks {
+				if pt.IsTerminal() {
+					continue
+				}
 				if pt.NeedsOwnerApproval() {
 					personaWaiting++
+					seenTodoIDs[strings.TrimSpace(pt.ID)] = true
+					for _, sid := range pt.PlanDiscoveryConversations() {
+						todoWaitingSess[sid] = true
+					}
+					for _, ag := range pt.Agents {
+						if sid := strings.TrimSpace(ag.SessionID); sid != "" {
+							todoWaitingSess[sid] = true
+						}
+					}
 				} else if pt.IsRunning() {
 					personaRunning++
+					seenTodoIDs[strings.TrimSpace(pt.ID)] = true
+					for _, sid := range pt.PlanDiscoveryConversations() {
+						todoRunningSess[sid] = true
+					}
+					for _, ag := range pt.Agents {
+						if sid := strings.TrimSpace(ag.SessionID); sid != "" {
+							todoRunningSess[sid] = true
+						}
+					}
 					title := strings.TrimSpace(pt.Title)
 					if title == "" {
 						title = pt.ID
 					}
 					personaLines = append(personaLines, redact.Text(fmt.Sprintf("%s（%s）", title, pt.ProgressSummary())))
+				}
+			}
+		}
+		if ixErr == nil {
+			seenIx := map[string]bool{}
+			for _, ix := range ixList {
+				id := strings.TrimSpace(ix.ID)
+				if id == "" || seenIx[id] || persona.IsNoiseScreenInteraction(ix) {
+					continue
+				}
+				sid := strings.TrimSpace(ix.SessionID)
+				if sid != "" && (localWaitingSess[sid] || todoWaitingSess[sid]) {
+					continue
+				}
+				seenIx[id] = true
+				personaWaiting++
+			}
+		}
+		if plansErr == nil {
+			seenPlans := map[string]bool{}
+			for _, pl := range plans {
+				pid := pl.ResolvedID()
+				if pid == "" || seenPlans[pid] || !pl.NeedsStartApproval() || pl.IsClosed() || pl.HasStartedOrTerminalEvidence() {
+					continue
+				}
+				cid := pl.ResolvedConversationID()
+				if cid != "" && (localWaitingSess[cid] || todoWaitingSess[cid]) {
+					continue
+				}
+				seenPlans[pid] = true
+				personaWaiting++
+			}
+		}
+		if sessErr == nil {
+			seenSess := map[string]bool{}
+			for _, s := range sessions {
+				sid := strings.TrimSpace(s.ResolvedID())
+				if sid == "" || seenSess[sid] || !s.IsRunning() {
+					continue
+				}
+				if localRunningSess[sid] || localWaitingSess[sid] || todoRunningSess[sid] || todoWaitingSess[sid] {
+					continue
+				}
+				if tid := s.ResolvedTodoID(); tid != "" && seenTodoIDs[tid] {
+					continue
+				}
+				seenSess[sid] = true
+				personaRunning++
+				title := strings.TrimSpace(s.Title)
+				if title == "" {
+					title = "Persona 活跃会话"
+				}
+				act := strings.TrimSpace(s.ResolvedActivity())
+				if act != "" {
+					personaLines = append(personaLines, redact.Text(fmt.Sprintf("%s（%s）", title, act)))
+				} else {
+					personaLines = append(personaLines, redact.Text(title+"（会话执行中）"))
 				}
 			}
 		}
@@ -444,10 +596,12 @@ func (e *Engine) buildQueueBoardCard() map[string]any {
 		Shrinking:          e.slotPool.IsShrinking(),
 		MaxQueueSize:       snap.Control.MaxQueueSize,
 		Paused:             snap.Control.Paused,
+		SerializeSameCWD:   serializeSameCWD,
 		RunningCount:       len(snap.Running),
 		PersonaRunning:     personaRunning,
 		WaitingCount:       len(snap.Waiting),
 		PersonaWaiting:     personaWaiting,
+		PersonaError:       personaError,
 		PersonaActiveLines: personaLines,
 		Queued:             snap.Queued,
 		Backlog:            snap.Backlog,
@@ -513,6 +667,25 @@ func (e *Engine) handleQueueCommand(ctx context.Context, msg InboundMessage, raw
 		}
 		_, _ = e.commandBot.SendCard(ctx, msg.ChatID, e.buildQueueBoardCard())
 
+	case "cwdlock", "lock", "serialize":
+		argLow := strings.ToLower(strings.TrimSpace(arg))
+		switch argLow {
+		case "on", "true", "1", "开", "开启":
+			if _, err := e.SetSerializeSameCWD(true); err != nil {
+				_, _ = e.commandBot.SendText(ctx, msg.ChatID, "切换同目录写锁失败："+err.Error())
+				return
+			}
+			_, _ = e.commandBot.SendCard(ctx, msg.ChatID, e.buildQueueBoardCard())
+		case "off", "false", "0", "关", "关闭":
+			if _, err := e.SetSerializeSameCWD(false); err != nil {
+				_, _ = e.commandBot.SendText(ctx, msg.ChatID, "切换同目录写锁失败："+err.Error())
+				return
+			}
+			_, _ = e.commandBot.SendCard(ctx, msg.ChatID, e.buildQueueBoardCard())
+		default:
+			_, _ = e.commandBot.SendText(ctx, msg.ChatID, "用法：`/queue cwdlock off`（关闭同目录串行锁，释放真并发）或 `/queue cwdlock on`（开启同目录写任务串行）")
+		}
+
 	case "pause", "stop":
 		if _, err := e.SetQueuePaused(true); err != nil {
 			_, _ = e.commandBot.SendText(ctx, msg.ChatID, "暂停派发失败："+err.Error())
@@ -528,7 +701,7 @@ func (e *Engine) handleQueueCommand(ctx context.Context, msg InboundMessage, raw
 		_, _ = e.commandBot.SendCard(ctx, msg.ChatID, e.buildQueueBoardCard())
 
 	default:
-		_, _ = e.commandBot.SendText(ctx, msg.ChatID, "队列快捷指令：\n- `/queue` — 查看队列与槽位看板卡\n- `/queue size <1-16>` — 实时热调同时执行并发数\n- `/queue cap <0-200>` — 设置等待队列上限（0=不限）\n- `/queue pause` / `/queue resume` — 暂停/恢复自动派发\n- `/queue add <任务内容>` — 存入暂存区（backlog），待手动入队")
+		_, _ = e.commandBot.SendText(ctx, msg.ChatID, "队列快捷指令：\n- `/queue` — 查看队列与槽位看板卡\n- `/queue size <1-16>` — 实时热调同时执行并发数\n- `/queue cap <0-200>` — 设置等待队列上限（0=不限）\n- `/queue cwdlock on|off` — 开启/关闭同目录写任务串行锁\n- `/queue pause` / `/queue resume` — 暂停/恢复自动派发\n- `/queue add <任务内容>` — 存入暂存区（backlog），待手动入队")
 	}
 }
 

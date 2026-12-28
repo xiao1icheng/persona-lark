@@ -313,9 +313,41 @@ type SessionSummary struct {
 	Activity            string `json:"activity"`
 	CurrentSummary      string `json:"current_summary"`
 	ActivitySummary     string `json:"activity_summary"`
-	Assistant           bool   `json:"assistant"`
-	PendingInteractions int    `json:"pending_interactions"`
-	UpdatedAt           string `json:"updated_at"`
+	Assistant           bool            `json:"assistant"`
+	PendingInteractions int             `json:"pending_interactions"`
+	TodoID              string          `json:"todo_id,omitempty"`
+	Todo                json.RawMessage `json:"todo,omitempty"`
+	TaskID              string          `json:"task_id,omitempty"`
+	UpdatedAt           string          `json:"updated_at"`
+}
+
+func (s SessionSummary) ResolvedTodoID() string {
+	for _, cand := range []string{s.TodoID, s.TaskID} {
+		if t := strings.TrimSpace(cand); t != "" {
+			return t
+		}
+	}
+	raw := strings.TrimSpace(string(s.Todo))
+	if raw == "" || raw == "null" {
+		return ""
+	}
+	var str string
+	if json.Unmarshal(s.Todo, &str) == nil && strings.TrimSpace(str) != "" {
+		return strings.TrimSpace(str)
+	}
+	var obj struct {
+		ID     string `json:"id"`
+		TodoID string `json:"todo_id"`
+	}
+	if json.Unmarshal(s.Todo, &obj) == nil {
+		if t := strings.TrimSpace(obj.ID); t != "" {
+			return t
+		}
+		if t := strings.TrimSpace(obj.TodoID); t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 func (s SessionSummary) ResolvedID() string {
@@ -340,6 +372,17 @@ func (s SessionSummary) ResolvedActivity() string {
 		}
 	}
 	return ""
+}
+
+// IsRunning reports whether this Persona session is actively executing a turn right now.
+func (s SessionSummary) IsRunning() bool {
+	for _, cand := range []string{s.Status, s.State} {
+		switch strings.ToLower(strings.TrimSpace(cand)) {
+		case "working", "running", "in_progress", "executing":
+			return true
+		}
+	}
+	return false
 }
 
 // Item represents one message or tool event in /sessions/{mid}/{sid}/items.
@@ -410,4 +453,94 @@ type Interaction struct {
 	Secret           bool               `json:"secret,omitempty"`
 	Questions        []map[string]any   `json:"questions"`
 	ToolInput        map[string]any     `json:"tool_input"`
+}
+
+// KindLabel returns a concise human-readable Chinese label for the interaction kind.
+func (ix Interaction) KindLabel() string {
+	switch strings.ToLower(strings.TrimSpace(ix.Kind)) {
+	case "question":
+		return "提问确认"
+	case "permission":
+		return "权限确认"
+	case "plan":
+		return "计划确认"
+	case "screen":
+		return "终端确认"
+	case "elicitation":
+		return "信息补充"
+	default:
+		return "待确认"
+	}
+}
+
+// DisplayTitle picks the most informative human-readable title available on an Interaction.
+func (ix Interaction) DisplayTitle() string {
+	for _, cand := range []string{
+		ix.TaskTitle,
+		ix.SessionTitle,
+		ix.Summary,
+		ix.ToolTitle,
+		ix.Reason,
+	} {
+		if t := strings.TrimSpace(cand); t != "" {
+			return t
+		}
+	}
+	if ix.Dialog != nil && strings.TrimSpace(ix.Dialog.Question) != "" {
+		return strings.TrimSpace(ix.Dialog.Question)
+	}
+	for _, q := range ix.Questions {
+		for _, k := range []string{"question", "title", "prompt", "header"} {
+			if s, ok := q[k].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	if strings.TrimSpace(ix.ToolName) != "" {
+		return strings.TrimSpace(ix.ToolName)
+	}
+	return "Persona 待确认项"
+}
+
+func tailNonEmptyLines(raw string, maxLines int) string {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	var clean []string
+	for _, l := range lines {
+		if t := strings.TrimSpace(l); t != "" {
+			clean = append(clean, t)
+		}
+	}
+	if len(clean) > maxLines {
+		clean = clean[len(clean)-maxLines:]
+	}
+	return strings.Join(clean, "\n")
+}
+
+// IsNoiseScreenInteraction reports whether a terminal screen interaction is a non-blocking
+// CLI rate-limit/upsell menu rather than a real owner decision.
+func IsNoiseScreenInteraction(ix Interaction) bool {
+	if !strings.EqualFold(strings.TrimSpace(ix.Kind), "screen") {
+		return false
+	}
+	var parts []string
+	if ix.Dialog != nil {
+		parts = append(parts, ix.Dialog.Question, ix.Dialog.Detail)
+		for _, opt := range ix.Dialog.Options {
+			parts = append(parts, opt.Label, opt.Detail)
+		}
+	}
+	if len(parts) == 0 && strings.TrimSpace(ix.Screen) != "" {
+		parts = append(parts, tailNonEmptyLines(ix.Screen, 12))
+	}
+	combined := strings.ToLower(strings.Join(parts, "\n"))
+	if strings.Contains(combined, "approaching rate limits") &&
+		(strings.Contains(combined, "keep current model") ||
+			strings.Contains(combined, "lower credit usage") ||
+			strings.Contains(combined, "switch to ")) {
+		return true
+	}
+	if strings.Contains(combined, "hide future rate limit reminders about switching models") {
+		return true
+	}
+	return false
 }

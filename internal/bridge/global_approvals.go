@@ -468,7 +468,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 
 	// 4. Sync external resolutions (with durable pending-patch retry) & re-remind unanswered cards.
 	// Re-snapshot latest state under lock so we never clobber concurrent HandleCardAction mutations.
-	ncfg := e.cfg.EffectiveNotifications()
+	ncfg := e.effectiveNotifications()
 	remindDur := time.Duration(ncfg.ApprovalRemindMin) * time.Minute
 	const remindCooldown = 30 * time.Minute
 

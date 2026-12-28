@@ -19,10 +19,11 @@ type taskQueueState struct {
 }
 
 type studioQueueControl struct {
-	MaxConcurrent int    `json:"max_concurrent"`
-	MaxQueueSize  int    `json:"max_queue_size"`
-	Paused        bool   `json:"paused"`
-	UpdatedAt     string `json:"updated_at"`
+	MaxConcurrent    int    `json:"max_concurrent"`
+	MaxQueueSize     int    `json:"max_queue_size"`
+	Paused           bool   `json:"paused"`
+	SerializeSameCWD *bool  `json:"serialize_same_cwd,omitempty"`
+	UpdatedAt        string `json:"updated_at"`
 }
 
 type studioQueueTask struct {
@@ -46,7 +47,8 @@ type studioQueueTask struct {
 }
 
 func (t studioQueueTask) isPersonaManaged() bool {
-	return t.ReadOnlyQueue || strings.EqualFold(strings.TrimSpace(t.Source), "persona")
+	src := strings.ToLower(strings.TrimSpace(t.Source))
+	return t.ReadOnlyQueue || src == "persona" || strings.HasPrefix(src, "persona_")
 }
 
 type studioAvailableRole struct {
@@ -58,25 +60,45 @@ type studioAvailableRole struct {
 }
 
 type studioQueueResponse struct {
-	OK                bool                  `json:"ok"`
-	Error             string                `json:"error"`
-	Message           string                `json:"message"`
-	Control           studioQueueControl    `json:"control"`
-	ActiveSlots       int                   `json:"active_slots"`
-	BridgeActiveSlots int                   `json:"bridge_active_slots"`
-	PersonaRunning    int                   `json:"persona_running"`
-	PersonaWaiting    int                   `json:"persona_waiting"`
-	PersonaOnline     bool                  `json:"persona_online"`
-	PersonaURL        string                `json:"persona_url"`
-	Shrinking         bool                  `json:"shrinking"`
-	DefaultCWD        string                `json:"default_cwd"`
-	Workspaces        map[string]string     `json:"workspaces"`
-	AvailableRoles    []studioAvailableRole `json:"available_roles"`
-	Backlog           []studioQueueTask     `json:"backlog"`
-	Queued            []studioQueueTask     `json:"queued"`
-	Running           []studioQueueTask     `json:"running"`
-	Waiting           []studioQueueTask     `json:"waiting"`
-	Finished          []studioQueueTask     `json:"finished"`
+	OK                    bool                  `json:"ok"`
+	Error                 string                `json:"error"`
+	Message               string                `json:"message"`
+	Control               studioQueueControl    `json:"control"`
+	SerializeSameCWD      *bool                 `json:"serialize_same_cwd,omitempty"`
+	ActiveSlots           int                   `json:"active_slots"`
+	BridgeActiveSlots     int                   `json:"bridge_active_slots"`
+	PersonaRunning        int                   `json:"persona_running"`
+	PersonaWaiting        int                   `json:"persona_waiting"`
+	PersonaDeferred       int                   `json:"persona_deferred"`
+	PersonaRunningTasks   int                   `json:"persona_running_tasks"`
+	PersonaActiveSessions int                   `json:"persona_active_sessions"`
+	PersonaWaitingTasks   int                   `json:"persona_waiting_tasks"`
+	PersonaInteractions   int                   `json:"persona_interactions"`
+	PersonaPlans          int                   `json:"persona_plans"`
+	PersonaOnline         bool                  `json:"persona_online"`
+	PersonaStale          bool                  `json:"persona_stale"`
+	PersonaError          string                `json:"persona_error"`
+	PersonaSyncedAt       string                `json:"persona_synced_at"`
+	PersonaURL            string                `json:"persona_url"`
+	Shrinking             bool                  `json:"shrinking"`
+	DefaultCWD            string                `json:"default_cwd"`
+	Workspaces            map[string]string     `json:"workspaces"`
+	AvailableRoles        []studioAvailableRole `json:"available_roles"`
+	Backlog               []studioQueueTask     `json:"backlog"`
+	Queued                []studioQueueTask     `json:"queued"`
+	Running               []studioQueueTask     `json:"running"`
+	Waiting               []studioQueueTask     `json:"waiting"`
+	Finished              []studioQueueTask     `json:"finished"`
+}
+
+func (r studioQueueResponse) effectiveSerializeSameCWD() bool {
+	if r.Control.SerializeSameCWD != nil {
+		return *r.Control.SerializeSameCWD
+	}
+	if r.SerializeSameCWD != nil {
+		return *r.SerializeSameCWD
+	}
+	return true
 }
 
 func normalizeQueueTab(t string) string {
@@ -159,7 +181,7 @@ func (a *app) taskQueueView(ctx context.Context, r *ext.UIRequest) (*wire.View, 
 				{
 					Type: wire.ComponentStatGrid,
 					Stats: []wire.Stat{
-						{Label: "执行中", Value: fmt.Sprint(len(resp.Running)), Tone: runTone},
+						{Label: "总执行中", Value: fmt.Sprint(len(resp.Running)), Tone: runTone},
 						{Label: "桥接槽位", Value: fmt.Sprintf("%d/%d", resp.ActiveSlots, maxConc), Tone: slotTone},
 						{Label: "排队待执行", Value: fmt.Sprint(len(resp.Queued))},
 						{Label: "等待拍板", Value: fmt.Sprint(len(resp.Waiting)), Tone: waitTone},
@@ -168,8 +190,29 @@ func (a *app) taskQueueView(ctx context.Context, r *ext.UIRequest) (*wire.View, 
 				},
 			},
 		},
-		a.queueControlsSection(r, resp),
 	}
+	if !resp.PersonaOnline || strings.TrimSpace(resp.PersonaError) != "" {
+		warnTitle := "Persona 实时状态同步异常"
+		if resp.PersonaStale {
+			warnTitle = "Persona 拉取超时（暂展示缓存）"
+		}
+		warnSub := nonEmpty(strings.TrimSpace(resp.PersonaError), "暂未获取到 Persona 后台任务与待拍板数据，当前仅展示桥接本地队列")
+		sections = append(sections, wire.Section{
+			Items: []wire.Component{
+				{
+					Type:      wire.ComponentRow,
+					Key:       "q_persona_warn",
+					Title:     warnTitle,
+					Subtitle:  warnSub,
+					Icon:      "warning",
+					IconColor: rowIconColor(r, wire.ColorOrange),
+					Badge:     &wire.Badge{Text: "点击刷新", Tone: wire.ToneCaution},
+					Action:    &wire.Action{ID: "q_refresh"},
+				},
+			},
+		})
+	}
+	sections = append(sections, a.queueControlsSection(r, resp))
 
 	switch s.Tab {
 	case "running":
@@ -191,10 +234,11 @@ func (a *app) taskQueueView(ctx context.Context, r *ext.UIRequest) (*wire.View, 
 	}
 
 	v := &wire.View{
-		Title:    "任务队列看板",
-		State:    ext.EncodeState(s),
-		NoCache:  true,
-		Sections: sections,
+		Title:        "任务队列看板",
+		State:        ext.EncodeState(s),
+		NoCache:      true,
+		RefreshAfter: 30,
+		Sections:     sections,
 	}
 	if r.UIVersion >= 3 {
 		pendingBadge := ""
@@ -229,15 +273,22 @@ func (a *app) queueControlsSection(r *ext.UIRequest, resp studioQueueResponse) w
 	if maxConc < 1 {
 		maxConc = 3
 	}
-	concSub := fmt.Sprintf("桥接槽位占用 %d / %d · 热生效不重启，调小柔性收敛不强杀", resp.ActiveSlots, maxConc)
+	concSub := fmt.Sprintf("仅控飞书桥接入口（当前 %d / %d）；Persona 后台任务异步运行不占桥接槽 · 热生效不重启", resp.ActiveSlots, maxConc)
 	if resp.Shrinking {
 		concSub = fmt.Sprintf("缩容收敛中：桥接当前在跑 %d > 目标 %d，等待自然释放", resp.ActiveSlots, maxConc)
 	} else if resp.PersonaRunning > 0 {
-		concSub = fmt.Sprintf("桥接槽位占用 %d / %d（另有 %d 个 Persona 后台异步任务在跑）· 热生效不重启", resp.ActiveSlots, maxConc, resp.PersonaRunning)
+		concSub = fmt.Sprintf("桥接槽位占用 %d / %d（另有 %d 个 Persona 后台异步任务在跑，不占桥接槽）· 热生效不重启", resp.ActiveSlots, maxConc, resp.PersonaRunning)
 	}
 	pauseSub := "开启：有空位自动按优先级取队首开工；关闭：暂停新派发，在途照常收尾"
 	if resp.Control.Paused {
 		pauseSub = "当前已暂停自动派发，可自由整理队列后再恢复"
+	}
+	serializeCWD := resp.effectiveSerializeSameCWD()
+	cwdLockSub := "已关闭（推荐）：同目录飞书消息可按并发槽位真正并行，适配 Persona 独立 worktree"
+	cwdLockColor := wire.ColorGreen
+	if serializeCWD {
+		cwdLockSub = "已开启：同目录写任务逐条串行防撞车；若默认都落同一目录，实际并发会被压成 1"
+		cwdLockColor = wire.ColorOrange
 	}
 
 	items := []wire.Component{}
@@ -276,6 +327,20 @@ func (a *app) queueControlsSection(r *ext.UIRequest, resp studioQueueResponse) w
 					Action: wire.Action{ID: "q_toggle_pause"},
 				},
 			},
+			wire.Component{
+				Type:      wire.ComponentRow,
+				Key:       "q_ctrl_cwd_lock",
+				Title:     "同目录写任务串行锁",
+				Subtitle:  cwdLockSub,
+				Icon:      "lock",
+				IconColor: rowIconColor(r, cwdLockColor),
+				Control: &wire.RowControl{
+					Kind:   wire.RowControlKindSwitch,
+					Name:   "q_serialize_same_cwd",
+					On:     serializeCWD,
+					Action: wire.Action{ID: "q_toggle_cwd_lock"},
+				},
+			},
 		)
 	} else {
 		items = append(items,
@@ -291,6 +356,11 @@ func (a *app) queueControlsSection(r *ext.UIRequest, resp studioQueueResponse) w
 				Type:   wire.ComponentButton,
 				Title:  map[bool]string{true: "恢复自动派发", false: "暂停自动派发"}[resp.Control.Paused],
 				Action: &wire.Action{ID: "q_toggle_pause"},
+			},
+			wire.Component{
+				Type:   wire.ComponentButton,
+				Title:  map[bool]string{true: "关闭同目录写锁（释放并行）", false: "开启同目录写锁"}[serializeCWD],
+				Action: &wire.Action{ID: "q_toggle_cwd_lock"},
 			},
 		)
 	}
@@ -313,12 +383,21 @@ func (a *app) queueControlsSection(r *ext.UIRequest, resp studioQueueResponse) w
 			Title:  "应用等待上限",
 			Action: &wire.Action{ID: "q_set_cap", Submit: true},
 		},
+		wire.Component{
+			Type:   wire.ComponentButton,
+			Title:  "立即刷新实时状态",
+			Action: &wire.Action{ID: "q_refresh"},
+		},
 	)
 
+	footer := "调节后 1–2 秒内对 Bridge 实时生效；本页每 30 秒自动刷新；满员任务自动落入暂存区，绝不丢单。"
+	if resp.PersonaDeferred > 0 {
+		footer = fmt.Sprintf("调节后 1–2 秒内对 Bridge 实时生效；本页每 30 秒自动刷新；另有 %d 项 Persona 任务等待外部回复/依赖（不占待拍板）。", resp.PersonaDeferred)
+	}
 	return wire.Section{
 		Title:  "处理队列大小与派发控制",
 		Icon:   sectionIcon(r, "settings"),
-		Footer: "调节后 1–2 秒内对 Bridge 实时生效；满员任务自动落入暂存区，绝不丢单。",
+		Footer: footer,
 		Items:  items,
 	}
 }
@@ -350,12 +429,24 @@ func (a *app) queueListSection(r *ext.UIRequest, s taskQueueState, title, icon s
 		badgeText := pri
 		badgeTone := priorityTone(pri)
 		if t.isPersonaManaged() {
-			if t.Status == "waiting" {
+			switch strings.ToLower(strings.TrimSpace(t.Source)) {
+			case "persona_plan":
+				badgeText = "Persona · 待启动计划"
+				badgeTone = wire.ToneDanger
+			case "persona_interaction":
 				badgeText = "Persona · 待拍板"
 				badgeTone = wire.ToneDanger
-			} else {
-				badgeText = "Persona · 执行中"
+			case "persona_session":
+				badgeText = "Persona · 活跃会话"
 				badgeTone = wire.TonePositive
+			default:
+				if t.Status == "waiting" {
+					badgeText = "Persona · 待拍板"
+					badgeTone = wire.ToneDanger
+				} else {
+					badgeText = "Persona · 执行中"
+					badgeTone = wire.TonePositive
+				}
 			}
 		} else if t.Status != "queued" && t.Status != "backlog" {
 			badgeText = pri + " · " + t.Status
@@ -489,7 +580,16 @@ func (a *app) taskQueueDetailView(r *ext.UIRequest, s taskQueueState, resp studi
 
 	sourceLabel := nonEmpty(target.Source, "-")
 	if target.isPersonaManaged() {
-		sourceLabel = "Persona 后台异步任务"
+		switch strings.ToLower(strings.TrimSpace(target.Source)) {
+		case "persona_interaction":
+			sourceLabel = "Persona 待确认交互"
+		case "persona_plan":
+			sourceLabel = "Persona 待启动计划"
+		case "persona_session":
+			sourceLabel = "Persona 活跃会话"
+		default:
+			sourceLabel = "Persona 后台异步任务"
+		}
 	}
 	mdBody := fmt.Sprintf("**%s**\n\n- **编号**：`%s`\n- **状态**：`%s`　｜　**优先级**：`%s`\n- **项目 / 工作区**：`%s`　｜　**角色**：`%s`\n- **来源**：`%s`",
 		nonEmpty(target.Title, target.TaskID), target.TaskID, target.Status, nonEmpty(target.Priority, "P1"),
@@ -549,9 +649,10 @@ func (a *app) taskQueueDetailView(r *ext.UIRequest, s taskQueueState, resp studi
 	}
 
 	return &wire.View{
-		Title:   clipRunes(nonEmpty(target.Title, target.TaskID), 24),
-		State:   ext.EncodeState(s),
-		NoCache: true,
+		Title:        clipRunes(nonEmpty(target.Title, target.TaskID), 24),
+		State:        ext.EncodeState(s),
+		NoCache:      true,
+		RefreshAfter: 30,
 		Sections: []wire.Section{
 			{Title: "任务信息", Icon: sectionIcon(r, "doc"), Items: []wire.Component{{Type: wire.ComponentMarkdown, Text: mdBody}}},
 			{Title: "调度操作", Icon: sectionIcon(r, "settings"), Items: actItems},
@@ -631,6 +732,16 @@ func (a *app) taskQueueAction(ctx context.Context, r *ext.UIRequest) (*wire.Acti
 			return renderToast("切换派发状态失败：" + err.Error())
 		}
 		return renderToast(nonEmpty(resp.Message, "已更新队列派发状态"))
+
+	case r.Action == "q_toggle_cwd_lock":
+		var cur studioQueueResponse
+		_ = a.callStudioAPI(ctx, http.MethodGet, "/api/queue", nil, &cur)
+		wantLock := switchTarget(r.Values, "q_serialize_same_cwd", !cur.effectiveSerializeSameCWD())
+		var resp studioQueueResponse
+		if err := a.callStudioAPI(ctx, http.MethodPost, "/api/queue/settings", map[string]any{"serialize_same_cwd": wantLock}, &resp); err != nil {
+			return renderToast("切换同目录写锁失败：" + err.Error())
+		}
+		return renderToast(nonEmpty(resp.Message, "已更新同目录写任务串行锁状态"))
 
 	case strings.HasPrefix(r.Action, "q_create:"):
 		target := strings.TrimPrefix(r.Action, "q_create:")

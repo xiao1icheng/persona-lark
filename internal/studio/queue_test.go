@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/xiao1icheng/persona-lark/internal/config"
@@ -330,5 +332,147 @@ func TestStudioQueueMergesLivePersonaTasksAndFiltersNoise(t *testing.T) {
 	qs := ovResp["queue_summary"].(map[string]any)
 	if int(qs["running"].(float64)) != 5 || int(qs["persona_running"].(float64)) != 4 || int(qs["waiting"].(float64)) != 1 {
 		t.Fatalf("unexpected overview queue_summary: %+v", qs)
+	}
+}
+
+func TestStudioQueueAggregatesAllFourPersonaSourcesDeduplicatesAndCaches(t *testing.T) {
+	var failAll atomic.Bool
+	personaMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failAll.Load() {
+			http.Error(w, "upstream overloaded", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/health":
+			_, _ = w.Write([]byte(`{"ok":true,"version":"0.26.0"}`))
+		case "/api/v1/tasks":
+			_, _ = w.Write([]byte(`{"tasks":[
+				{"id":"todo_work_1","title":"DPSG-958 异构复审","phase":"working","project":"tiger-odoo","conversation":"sess_todo_1","agents":[{"machine_id":"m1","session_id":"sess_todo_worker_1"}],"updated_at":"2026-12-28T01:00:00Z"},
+				{"id":"todo_prep_2","title":"DPSG-1317 准备构建","phase":"preparing","project":"tiger-op","updated_at":"2026-12-28T00:59:00Z"},
+				{"id":"todo_need_3","title":"DPSG-1200 方案待拍板","phase":"needs_you","project":"crm","conversation":"sess_need_3","needs":{"kind":"decision"},"updated_at":"2026-12-28T00:58:00Z"},
+				{"id":"todo_ext_4","title":"等外部回复","phase":"waiting","wait":{"kind":"external"},"updated_at":"2026-12-28T00:57:00Z"}
+			]}`))
+		case "/api/v1/sessions":
+			_, _ = w.Write([]byte(`{"sessions":[
+				{"session_id":"sess_todo_1","machine_id":"m1","title":"已由todo覆盖","status":"working","launcher":"codex-second","updated_at":"2026-12-28T01:00:00Z"},
+				{"session_id":"sess_todo_worker_1","machine_id":"m1","title":"已由todo.agents覆盖","status":"working","launcher":"agy@backup1","updated_at":"2026-12-28T01:00:00Z"},
+				{"session_id":"sess_todo_by_field","machine_id":"m1","title":"已由todo_id字段覆盖","todo_id":"todo_prep_2","status":"working","launcher":"agy@backup1","updated_at":"2026-12-28T01:00:00Z"},
+				{"session_id":"sess_todo_by_obj","machine_id":"m1","title":"已由todo对象覆盖","todo":{"id":"todo_work_1","title":"DPSG-958"},"status":"working","launcher":"agy@backup1","updated_at":"2026-12-28T01:00:00Z"},
+				{"session_id":"sess_standalone_run","machine_id":"m1","title":"独立主脑调研会话","status":"working","launcher":"agy@backup1","activity":"正在分析日志","updated_at":"2026-12-28T01:01:00Z"},
+				{"session_id":"sess_idle_ignore","machine_id":"m1","title":"保活空闲会话","status":"idle","launcher":"codex-second","updated_at":"2026-12-28T00:10:00Z"}
+			]}`))
+		case "/api/v1/interactions":
+			_, _ = w.Write([]byte(`{"interactions":[
+				{"id":"ix_real_q","machine_id":"m1","session_id":"sess_detached_q","kind":"question","task_title":"DPSG-1317 推送确认","summary":"是否放行推送？","agent_label":"@dev3","created_at":"2026-12-28T01:02:00Z"},
+				{"id":"ix_dup_need","machine_id":"m1","session_id":"sess_need_3","kind":"question","task_title":"重复确认","summary":"已由todo_need_3覆盖"},
+				{"id":"ix_noise_screen","machine_id":"m1","session_id":"sess_other","kind":"screen","dialog":{"question":"Approaching rate limits","options":[{"label":"Keep current model"}]}}
+			]}`))
+		case "/api/v1/task-plans":
+			_, _ = w.Write([]byte(`{"plans":[
+				{"id":"plan_pending_1","state":"pending","title":"OP前端修复计划","conversation_id":"sess_plan_1","tasks":[{"title":"step1"},{"title":"step2"}],"updated_at":"2026-12-28T01:03:00Z"},
+				{"id":"plan_closed_2","state":"dismissed","title":"已拒绝计划","conversation_id":"sess_plan_2","tasks":[{"title":"step1"}]}
+			]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer personaMock.Close()
+
+	srv, h := newQueueTestStudio(t)
+	srv.listPersonaTasks = nil // use REAL HTTP concurrent 4-source fetch!
+	if err := os.MkdirAll(srv.cfg.PersonaHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srv.cfg.PersonaHome, "hub.json"), []byte(`{"token":"test-hub-tok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv.cfg.PersonaURL = personaMock.URL
+	tok := srv.SessionToken()
+
+	code, resp := doQueueJSON(t, h, tok, http.MethodGet, "/api/queue", nil)
+	if code != 200 || resp["ok"] != true {
+		t.Fatalf("GET /api/queue failed: %d %+v", code, resp)
+	}
+	if resp["persona_online"] != true || resp["persona_stale"] != false || resp["persona_error"] != "" {
+		t.Fatalf("expected healthy live persona state, got online=%v stale=%v err=%q", resp["persona_online"], resp["persona_stale"], resp["persona_error"])
+	}
+	// Running = 2 todos (working + preparing) + 1 standalone working session (deduplicated sess_todo_1, excluded idle) = 3
+	if got := int(resp["persona_running"].(float64)); got != 3 {
+		t.Fatalf("expected persona_running=3, got %d (running=%+v)", got, resp["running"])
+	}
+	if got := int(resp["persona_active_sessions"].(float64)); got != 1 {
+		t.Fatalf("expected persona_active_sessions=1, got %d", got)
+	}
+	// Waiting = 1 needs_you todo + 1 real interaction (filtered noise screen & deduplicated ix_dup_need) + 1 pending plan = 3
+	if got := int(resp["persona_waiting"].(float64)); got != 3 {
+		t.Fatalf("expected persona_waiting=3, got %d (waiting=%+v)", got, resp["waiting"])
+	}
+	if got := int(resp["persona_interactions"].(float64)); got != 1 || int(resp["persona_plans"].(float64)) != 1 {
+		t.Fatalf("expected interactions=1 plans=1, got %v / %v", resp["persona_interactions"], resp["persona_plans"])
+	}
+	if got := int(resp["persona_deferred"].(float64)); got != 1 {
+		t.Fatalf("expected persona_deferred=1 (external wait), got %d", got)
+	}
+
+	// Verify /api/overview queue_summary agrees with /api/queue 100%.
+	ovCode, ovResp := doQueueJSON(t, h, tok, http.MethodGet, "/api/overview", nil)
+	if ovCode != 200 {
+		t.Fatalf("GET /api/overview failed: %d", ovCode)
+	}
+	qs := ovResp["queue_summary"].(map[string]any)
+	if int(qs["persona_running"].(float64)) != 3 || int(qs["persona_waiting"].(float64)) != 3 || int(qs["persona_deferred"].(float64)) != 1 {
+		t.Fatalf("overview queue_summary mismatch: %+v", qs)
+	}
+
+	// Persona-managed interaction/plan/session IDs must be rejected gracefully on bridge task actions.
+	for _, pid := range []string{"ix:ix_real_q", "plan:plan_pending_1", "sess:sess_standalone_run"} {
+		ac, ar := doQueueJSON(t, h, tok, http.MethodPost, "/api/queue/tasks/action", map[string]any{"task_id": pid, "action": "stop"})
+		if ac != http.StatusBadRequest || !strings.Contains(ar["error"].(string), "Persona 后台") {
+			t.Fatalf("expected friendly Persona-managed rejection for %s, got code=%d resp=%+v", pid, ac, ar)
+		}
+	}
+
+	// Adversarial failure test: Persona Hub starts returning 503 on all endpoints.
+	// Must NOT silently drop counts to 0 -> must serve cached snapshot with persona_stale=true + persona_error!
+	failAll.Store(true)
+	code2, resp2 := doQueueJSON(t, h, tok, http.MethodGet, "/api/queue", nil)
+	if code2 != 200 || resp2["ok"] != true {
+		t.Fatalf("degraded GET /api/queue failed: %d %+v", code2, resp2)
+	}
+	if resp2["persona_online"] != false || resp2["persona_stale"] != true || strings.TrimSpace(resp2["persona_error"].(string)) == "" {
+		t.Fatalf("expected stale cache warning on upstream failure, got online=%v stale=%v err=%q", resp2["persona_online"], resp2["persona_stale"], resp2["persona_error"])
+	}
+	if int(resp2["persona_running"].(float64)) != 3 || int(resp2["persona_waiting"].(float64)) != 3 {
+		t.Fatalf("stale cache must preserve last-known-good counts (3/3), got %v/%v", resp2["persona_running"], resp2["persona_waiting"])
+	}
+}
+
+func TestStudioQueueSettingsTogglesSerializeSameCWDAndPreservesAcrossUpdates(t *testing.T) {
+	srv, h := newQueueTestStudio(t)
+	tok := srv.SessionToken()
+
+	// Toggle serialize_same_cwd -> false via /api/queue/settings.
+	code, resp := doQueueJSON(t, h, tok, http.MethodPost, "/api/queue/settings", map[string]any{
+		"serialize_same_cwd": false,
+	})
+	if code != 200 || resp["ok"] != true || resp["serialize_same_cwd"] != false {
+		t.Fatalf("failed to disable serialize_same_cwd: code=%d resp=%+v", code, resp)
+	}
+	reloaded, err := config.Load(srv.cfg.StudioHome)
+	if err != nil || reloaded.EffectiveNotifications().SerializeSameCWD {
+		t.Fatalf("config.json not persisted with serialize_same_cwd=false: cfg=%+v err=%v", reloaded, err)
+	}
+
+	// Updating max_concurrent alone must NOT clobber serialize_same_cwd back to true!
+	code, resp = doQueueJSON(t, h, tok, http.MethodPost, "/api/queue/settings", map[string]any{
+		"max_concurrent": 8,
+	})
+	if code != 200 || resp["serialize_same_cwd"] != false {
+		t.Fatalf("max_concurrent update clobbered serialize_same_cwd: %+v", resp)
+	}
+	ctrl := resp["control"].(map[string]any)
+	if int(ctrl["max_concurrent"].(float64)) != 8 || ctrl["serialize_same_cwd"] != false {
+		t.Fatalf("unexpected control state: %+v", ctrl)
 	}
 }

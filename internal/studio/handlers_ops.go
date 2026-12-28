@@ -117,17 +117,19 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	failoverState := models.LoadFailoverState(s.store)
 	archiveStats := archive.Open(cfg.StudioHome).Stats()
 	qSnap := s.store.GetQueueSnapshot(cfg.MaxConcurrent, cfg.EffectiveQueue().MaxQueueSize, 1)
+	effectiveSerialize := qSnap.Control.EffectiveSerializeSameCWD(cfg.EffectiveNotifications().SerializeSameCWD)
 	hubURL, hubSource := persona.ResolveHubURL(cfg.PersonaHome, cfg.PersonaURL)
-	personaRunning, personaWaiting := 0, 0
-	if personaOnline || s.listPersonaTasks != nil {
-		pTasks, _, _ := s.fetchLivePersonaTasksWithClient(ctx, pc, hubURL)
-		for _, pt := range pTasks {
-			if pt.NeedsOwnerApproval() {
-				personaWaiting++
-			} else if pt.IsRunning() {
-				personaRunning++
-			}
-		}
+	personaRunning, personaWaiting, personaDeferred := 0, 0, 0
+	personaQueueErr := ""
+	personaQueueStale := false
+	if personaOnline || s.listPersonaTasks != nil || s.fetchPersonaLive != nil {
+		live := s.fetchPersonaLiveSnapshotWithClient(ctx, pc, hubURL)
+		merged := mergePersonaLiveQueue(qSnap, live)
+		personaRunning = merged.personaRunning
+		personaWaiting = merged.personaWaiting
+		personaDeferred = merged.personaDeferred
+		personaQueueErr = live.ErrorSummary
+		personaQueueStale = live.Stale
 	}
 	workRoles := cfg.EffectiveWorkRoles()
 	workRolesEnabled := 0
@@ -141,16 +143,20 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"ok":      true,
 		"version": s.version,
 		"queue_summary": map[string]any{
-			"max_concurrent":  qSnap.Control.MaxConcurrent,
-			"max_queue_size":  qSnap.Control.MaxQueueSize,
-			"paused":          qSnap.Control.Paused,
-			"running":         len(qSnap.Running) + personaRunning,
-			"bridge_running":  len(qSnap.Running),
-			"persona_running": personaRunning,
-			"waiting":         len(qSnap.Waiting) + personaWaiting,
-			"persona_waiting": personaWaiting,
-			"queued":          len(qSnap.Queued),
-			"backlog":         len(qSnap.Backlog),
+			"max_concurrent":     qSnap.Control.MaxConcurrent,
+			"max_queue_size":     qSnap.Control.MaxQueueSize,
+			"paused":             qSnap.Control.Paused,
+			"serialize_same_cwd": effectiveSerialize,
+			"running":            len(qSnap.Running) + personaRunning,
+			"bridge_running":     len(qSnap.Running),
+			"persona_running":    personaRunning,
+			"waiting":            len(qSnap.Waiting) + personaWaiting,
+			"persona_waiting":    personaWaiting,
+			"persona_deferred":   personaDeferred,
+			"persona_stale":      personaQueueStale,
+			"persona_error":      personaQueueErr,
+			"queued":             len(qSnap.Queued),
+			"backlog":            len(qSnap.Backlog),
 		},
 		"persona_online":       personaOnline,
 		"persona_version":      personaVer,

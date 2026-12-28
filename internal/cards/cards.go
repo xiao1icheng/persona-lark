@@ -876,10 +876,12 @@ type QueueBoardMeta struct {
 	Shrinking          bool
 	MaxQueueSize       int
 	Paused             bool
+	SerializeSameCWD   bool
 	RunningCount       int
 	PersonaRunning     int
 	WaitingCount       int
 	PersonaWaiting     int
+	PersonaError       string
 	PersonaActiveLines []string
 	Queued             []store.TaskRecord
 	Backlog            []store.TaskRecord
@@ -922,10 +924,17 @@ func QueueBoardCard(m QueueBoardMeta) map[string]any {
 		distLine = fmt.Sprintf("**看板分布**：执行中 `%d`（桥接 `%d` · Persona 后台 `%d`）· 待拍板 `%d` · 排队待执行 `%d` · 暂存区 `%d`",
 			totalRunning, m.RunningCount, m.PersonaRunning, totalWaiting, len(m.Queued), len(m.Backlog))
 	}
+	cwdLockText := "已关闭（允许同目录真并发）"
+	if m.SerializeSameCWD {
+		cwdLockText = "已开启（同目录写任务串行）"
+	}
 	lines := []string{
-		fmt.Sprintf("**派发状态**：%s", stateLabel),
+		fmt.Sprintf("**派发状态**：%s　｜　**同目录写锁**：%s", stateLabel, cwdLockText),
 		fmt.Sprintf("**桥接并发槽位**：`%s` **%d / %d**　｜　**等待上限**：%s", slotsBar.String(), m.ActiveSlots, m.MaxSlots, capText),
 		distLine,
+	}
+	if strings.TrimSpace(m.PersonaError) != "" {
+		lines = append(lines, "⚠️ **Persona 状态提醒**："+SanitizeLarkMarkdown(strings.TrimSpace(m.PersonaError)))
 	}
 	if len(m.PersonaActiveLines) > 0 {
 		lines = append(lines, "", "**Persona 后台执行中**：")
@@ -959,7 +968,7 @@ func QueueBoardCard(m QueueBoardMeta) map[string]any {
 			lines = append(lines, fmt.Sprintf("- `[%s]` %s（`%s`）", pri, SanitizeLarkMarkdown(t.Title), t.TaskID))
 		}
 	}
-	lines = append(lines, "", "快捷调参：`/queue size <1-16>` · `/queue cap <0-200>` · `/queue add <任务>`")
+	lines = append(lines, "", "快捷调参：`/queue size <1-16>` · `/queue cap <0-200>` · `/queue cwdlock on|off` · `/queue add <任务>`")
 
 	elems := []map[string]any{md(strings.Join(lines, "\n"))}
 	if m.Paused {

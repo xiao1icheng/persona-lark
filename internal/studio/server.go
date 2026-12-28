@@ -40,11 +40,18 @@ type Server struct {
 	binPath            string
 	presetsDir         string
 	simQuotaPct        int // < 0 means use real Persona quota windows (never fake)
-	oauthMgr           *oauthLoginManager
-	handoffs           *personaHandoffStore
-	issuePersonaWebURL func(ctx context.Context, hubURL, deviceName string) (string, error)
-	dispatchPersona    func(ctx context.Context, prompt, clientMsgID string) (machineID, sessionID string, err error)
-	listPersonaTasks   func(ctx context.Context) (tasks []persona.TaskSummary, hubURL string, online bool)
+	oauthMgr            *oauthLoginManager
+	handoffs            *personaHandoffStore
+	personaClientMu     sync.Mutex
+	personaClient       *persona.Client
+	personaClientURL    string
+	personaClientTok    string
+	personaQueueCacheMu sync.Mutex
+	personaQueueCache   *personaLiveCache
+	issuePersonaWebURL  func(ctx context.Context, hubURL, deviceName string) (string, error)
+	dispatchPersona     func(ctx context.Context, prompt, clientMsgID string) (machineID, sessionID string, err error)
+	listPersonaTasks    func(ctx context.Context) (tasks []persona.TaskSummary, hubURL string, online bool)
+	fetchPersonaLive    func(ctx context.Context) personaLiveSnapshot
 }
 
 // NewServer initializes the local Studio control center server.

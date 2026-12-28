@@ -60,9 +60,10 @@ func TestTaskQueuePersonaPageAllVersionsAndActions(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(qState)
 		case "/api/queue/settings":
 			var req struct {
-				MaxConcurrent *int  `json:"max_concurrent"`
-				MaxQueueSize  *int  `json:"max_queue_size"`
-				Paused        *bool `json:"paused"`
+				MaxConcurrent    *int  `json:"max_concurrent"`
+				MaxQueueSize     *int  `json:"max_queue_size"`
+				Paused           *bool `json:"paused"`
+				SerializeSameCWD *bool `json:"serialize_same_cwd"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			if req.MaxConcurrent != nil {
@@ -73,6 +74,11 @@ func TestTaskQueuePersonaPageAllVersionsAndActions(t *testing.T) {
 			}
 			if req.Paused != nil {
 				qState.Control.Paused = *req.Paused
+			}
+			if req.SerializeSameCWD != nil {
+				v := *req.SerializeSameCWD
+				qState.Control.SerializeSameCWD = &v
+				qState.SerializeSameCWD = &v
 			}
 			qState.Message = "已更新队列配置"
 			_ = json.NewEncoder(w).Encode(qState)
@@ -222,6 +228,78 @@ func TestTaskQueuePersonaPageAllVersionsAndActions(t *testing.T) {
 		},
 	}); err != nil {
 		t.Fatalf("qt_act failed: %v", err)
+	}
+
+	// Verify 30s auto-refresh is enabled on main view & detail view.
+	if rv6.RefreshAfter < 30 {
+		t.Fatalf("expected RefreshAfter >= 30 on task queue board, got %d", rv6.RefreshAfter)
+	}
+
+	// Toggle同目录写任务串行锁 -> false via q_toggle_cwd_lock and verify CheckView passes.
+	cwdRes, err := a.taskQueueAction(context.Background(), &ext.UIRequest{
+		UIParams: wire.UIParams{
+			UIVersion: 6,
+			Action:    "q_toggle_cwd_lock",
+			Values:    map[string]string{"q_serialize_same_cwd": "false"},
+		},
+	})
+	if err != nil || cwdRes.View == nil {
+		t.Fatalf("q_toggle_cwd_lock failed: %v", err)
+	}
+	if err := wire.CheckView(cwdRes.View); err != nil {
+		t.Fatalf("post-cwd-lock CheckView failed: %v", err)
+	}
+	if qState.Control.SerializeSameCWD == nil || *qState.Control.SerializeSameCWD != false {
+		t.Fatalf("expected SerializeSameCWD=false after toggle, got %v", qState.Control.SerializeSameCWD)
+	}
+
+	// Verify degraded/stale Persona warning + new Persona sources (interaction/plan/session) render cleanly across versions.
+	mu.Lock()
+	qState.PersonaOnline = false
+	qState.PersonaStale = true
+	qState.PersonaError = "拉取 Persona 实时状态失败（后台任务超时），当前展示 8 秒前缓存"
+	qState.PersonaDeferred = 2
+	qState.Running = append(qState.Running, studioQueueTask{
+		TaskID: "sess:s1", Title: "独立主脑会话", CWD: "Persona 会话", Role: "agy@backup1",
+		Source: "persona_session", Status: "running", CurrentStep: "分析中", ReadOnlyQueue: true,
+	})
+	qState.Waiting = append(qState.Waiting,
+		studioQueueTask{
+			TaskID: "ix:ix1", Title: "推送确认", CWD: "Persona 会话", Role: "@dev3",
+			Source: "persona_interaction", Status: "waiting", CurrentStep: "等待拍板 · 提问确认", ReadOnlyQueue: true,
+		},
+		studioQueueTask{
+			TaskID: "plan:pl1", Title: "待审计划", CWD: "Persona 计划", Role: "Persona 计划",
+			Source: "persona_plan", Status: "waiting", CurrentStep: "待批准启动（共 2 步）", ReadOnlyQueue: true,
+		},
+	)
+	mu.Unlock()
+
+	for _, ver := range []int{1, 3, 6, 18} {
+		for _, tab := range []string{"pending", "running", "waiting"} {
+			v, err := a.taskQueueView(context.Background(), &ext.UIRequest{
+				UIParams: wire.UIParams{
+					UIVersion: ver,
+					State:     ext.EncodeState(taskQueueState{Tab: tab}),
+				},
+			})
+			if err != nil {
+				t.Fatalf("degraded ver=%d tab=%s err: %v", ver, tab, err)
+			}
+			if err := wire.CheckView(v); err != nil {
+				t.Fatalf("degraded ver=%d tab=%s failed CheckView: %v", ver, tab, err)
+			}
+			raw, _ := json.Marshal(v)
+			if !strings.Contains(string(raw), "Persona 拉取超时（暂展示缓存）") {
+				t.Fatalf("degraded view missing visible stale warning: %s", string(raw))
+			}
+			if tab == "waiting" && (!strings.Contains(string(raw), "Persona · 待启动计划") || strings.Contains(string(raw), "qt_act:stop:ix:ix1")) {
+				t.Fatalf("waiting tab badges/actions mismatch: %s", string(raw))
+			}
+			if tab == "running" && (!strings.Contains(string(raw), "Persona · 活跃会话") || strings.Contains(string(raw), "qt_act:stop:sess:s1")) {
+				t.Fatalf("running tab badges/actions mismatch: %s", string(raw))
+			}
+		}
 	}
 }
 

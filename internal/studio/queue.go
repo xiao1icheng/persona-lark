@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xiao1icheng/persona-lark/internal/config"
@@ -99,35 +100,516 @@ func personaTaskToQueueView(pt persona.TaskSummary, status, hubURL string) queue
 	}
 }
 
-func (s *Server) fetchLivePersonaTasks(ctx context.Context) ([]persona.TaskSummary, string, bool) {
+const (
+	personaQueueFetchTimeout = 5 * time.Second
+	personaQueueCacheTTL     = 60 * time.Second
+)
+
+type personaLiveSnapshot struct {
+	HubURL         string
+	Online         bool
+	Stale          bool
+	ErrorSummary   string
+	SyncedAt       time.Time
+	Tasks          []persona.TaskSummary
+	Sessions       []persona.SessionSummary
+	Interactions   []persona.Interaction
+	Plans          []persona.TaskPlan
+	TasksOK        bool
+	SessionsOK     bool
+	InteractionsOK bool
+	PlansOK        bool
+}
+
+type personaLiveCache struct {
+	snap     personaLiveSnapshot
+	cachedAt time.Time
+}
+
+type mergedPersonaQueue struct {
+	running               []queueTaskView
+	waiting               []queueTaskView
+	personaRunning        int
+	personaWaiting        int
+	personaDeferred       int
+	personaRunningTasks   int
+	personaActiveSessions int
+	personaWaitingTasks   int
+	personaInteractions   int
+	personaPlans          int
+}
+
+func personaSessionExternalURL(hubURL, machineID, sessionID string) string {
+	base := strings.TrimRight(strings.TrimSpace(hubURL), "/")
+	if base == "" {
+		return ""
+	}
+	mid := strings.TrimSpace(machineID)
+	sid := strings.TrimSpace(sessionID)
+	if mid != "" && sid != "" {
+		return base + "/s/" + url.PathEscape(mid) + "/" + url.PathEscape(sid)
+	}
+	return base
+}
+
+func personaInteractionToQueueView(ix persona.Interaction, hubURL string) queueTaskView {
+	cwd := strings.TrimSpace(ix.CWD)
+	if cwd == "" {
+		cwd = "Persona 会话"
+	}
+	role := strings.TrimSpace(ix.AgentLabel)
+	if role == "" {
+		role = strings.TrimSpace(ix.Agent)
+	}
+	if role == "" {
+		role = "Persona 确认"
+	}
+	createdAt := parsePersonaTaskTime(ix.CreatedAt)
+	summaryParts := []string{}
+	if s := strings.TrimSpace(ix.Summary); s != "" {
+		summaryParts = append(summaryParts, s)
+	}
+	if r := strings.TrimSpace(ix.Reason); r != "" && r != strings.TrimSpace(ix.Summary) {
+		summaryParts = append(summaryParts, r)
+	}
+	if ix.Dialog != nil && strings.TrimSpace(ix.Dialog.Question) != "" {
+		summaryParts = append(summaryParts, strings.TrimSpace(ix.Dialog.Question))
+	}
+	return queueTaskView{
+		TaskRecord: store.TaskRecord{
+			TaskID:           "ix:" + strings.TrimSpace(ix.ID),
+			Title:            redact.Text(clipTextRunes(ix.DisplayTitle(), 80)),
+			CWD:              redact.Text(cwd),
+			Role:             redact.Text(role),
+			Priority:         "P0",
+			Source:           "persona_interaction",
+			Status:           "waiting",
+			CurrentStep:      "等待拍板 · " + ix.KindLabel(),
+			LastSummary:      redact.Text(clipTextRunes(strings.Join(summaryParts, "\n"), 300)),
+			EngineUsed:       "persona",
+			PersonaMachineID: strings.TrimSpace(ix.MachineID),
+			PersonaSessionID: strings.TrimSpace(ix.SessionID),
+			CreatedAt:        createdAt,
+			UpdatedAt:        createdAt,
+		},
+		ReadOnlyQueue: true,
+		ExternalURL:   personaSessionExternalURL(hubURL, ix.MachineID, ix.SessionID),
+		PersonaPhase:  "interaction:" + strings.ToLower(strings.TrimSpace(ix.Kind)),
+	}
+}
+
+func personaPlanToQueueView(pl persona.TaskPlan, hubURL string) queueTaskView {
+	title := strings.TrimSpace(pl.Title)
+	if title == "" {
+		title = "待批准启动的任务计划"
+	}
+	stepCount := len(pl.Tasks)
+	stepText := "待批准启动"
+	if stepCount > 0 {
+		stepText = fmt.Sprintf("待批准启动（共 %d 步）", stepCount)
+	}
+	updatedAt := parsePersonaTaskTime(pl.UpdatedAt)
+	extURL := strings.TrimRight(strings.TrimSpace(hubURL), "/")
+	return queueTaskView{
+		TaskRecord: store.TaskRecord{
+			TaskID:           "plan:" + pl.ResolvedID(),
+			Title:            redact.Text(clipTextRunes(title, 80)),
+			CWD:              "Persona 计划",
+			Role:             "Persona 计划",
+			Priority:         "P0",
+			Source:           "persona_plan",
+			Status:           "waiting",
+			CurrentStep:      stepText,
+			EngineUsed:       "persona",
+			PersonaSessionID: pl.ResolvedConversationID(),
+			CreatedAt:        updatedAt,
+			UpdatedAt:        updatedAt,
+		},
+		ReadOnlyQueue: true,
+		ExternalURL:   extURL,
+		PersonaPhase:  "plan_pending",
+	}
+}
+
+func personaSessionToQueueView(sess persona.SessionSummary, hubURL string) queueTaskView {
+	title := strings.TrimSpace(sess.Title)
+	if title == "" {
+		title = "Persona 活跃会话"
+	}
+	role := strings.TrimSpace(sess.Launcher)
+	if role == "" {
+		role = "Persona 会话"
+	}
+	step := strings.TrimSpace(sess.ResolvedActivity())
+	if step == "" {
+		step = "Persona 活跃会话执行中"
+	}
+	updatedAt := parsePersonaTaskTime(sess.UpdatedAt)
+	return queueTaskView{
+		TaskRecord: store.TaskRecord{
+			TaskID:           "sess:" + strings.TrimSpace(sess.ResolvedID()),
+			Title:            redact.Text(clipTextRunes(title, 80)),
+			CWD:              "Persona 会话",
+			Role:             redact.Text(role),
+			Priority:         "P1",
+			Source:           "persona_session",
+			Status:           "running",
+			CurrentStep:      redact.Text(clipTextRunes(step, 120)),
+			EngineUsed:       "persona",
+			PersonaMachineID: strings.TrimSpace(sess.ResolvedMachine()),
+			PersonaSessionID: strings.TrimSpace(sess.ResolvedID()),
+			CreatedAt:        updatedAt,
+			UpdatedAt:        updatedAt,
+		},
+		ReadOnlyQueue: true,
+		ExternalURL:   personaSessionExternalURL(hubURL, sess.ResolvedMachine(), sess.ResolvedID()),
+		PersonaPhase:  "session_working",
+	}
+}
+
+func (s *Server) getSharedPersonaClient(cfg *config.Config) (*persona.Client, string, error) {
+	hubURL, _ := persona.ResolveHubURL(cfg.PersonaHome, cfg.PersonaURL)
+	tok, err := persona.ResolveHubToken(cfg.PersonaHome)
+	if err != nil {
+		return nil, hubURL, err
+	}
+	s.personaClientMu.Lock()
+	defer s.personaClientMu.Unlock()
+	if s.personaClient != nil && s.personaClientURL == hubURL && s.personaClientTok == tok {
+		return s.personaClient, hubURL, nil
+	}
+	pc, err := persona.NewClient(hubURL, tok)
+	if err != nil {
+		return nil, hubURL, err
+	}
+	s.personaClient = pc
+	s.personaClientURL = hubURL
+	s.personaClientTok = tok
+	return pc, hubURL, nil
+}
+
+func classifyShortErrLabel(err error) string {
+	kind, code := persona.ClassifyError(err)
+	switch kind {
+	case persona.ErrKindTimeout:
+		return "超时"
+	case persona.ErrKindAuth:
+		return "鉴权失败"
+	case persona.ErrKindNetwork:
+		return "连接失败"
+	case persona.ErrKindHTTP4xx, persona.ErrKindHTTP5xx:
+		if code > 0 {
+			return fmt.Sprintf("HTTP %d", code)
+		}
+		return "接口错误"
+	default:
+		return "拉取失败"
+	}
+}
+
+func (s *Server) cachedPersonaLiveFallback(hubURL, errSummary string) personaLiveSnapshot {
+	s.personaQueueCacheMu.Lock()
+	cached := s.personaQueueCache
+	s.personaQueueCacheMu.Unlock()
+	if cached != nil && time.Since(cached.cachedAt) <= personaQueueCacheTTL {
+		out := cached.snap
+		if out.HubURL == "" {
+			out.HubURL = hubURL
+		}
+		out.Online = false
+		out.Stale = true
+		ageSec := int(time.Since(cached.cachedAt).Seconds())
+		if ageSec < 1 {
+			ageSec = 1
+		}
+		out.ErrorSummary = fmt.Sprintf("%s，当前展示 %d 秒前缓存", errSummary, ageSec)
+		return out
+	}
+	return personaLiveSnapshot{
+		HubURL:       hubURL,
+		Online:       false,
+		Stale:        false,
+		ErrorSummary: errSummary,
+	}
+}
+
+func (s *Server) fetchPersonaLiveSnapshot(ctx context.Context) personaLiveSnapshot {
+	if s.fetchPersonaLive != nil {
+		return s.fetchPersonaLive(ctx)
+	}
 	if s.listPersonaTasks != nil {
-		return s.listPersonaTasks(ctx)
+		tasks, hubURL, online := s.listPersonaTasks(ctx)
+		snap := personaLiveSnapshot{
+			HubURL:   hubURL,
+			Online:   online,
+			Tasks:    tasks,
+			TasksOK:  online,
+			SyncedAt: time.Now().UTC(),
+		}
+		if !online {
+			snap.ErrorSummary = "Persona 后台暂不可达"
+		}
+		return snap
 	}
 	s.mu.Lock()
 	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
-	hubURL, _ := persona.ResolveHubURL(cfg.PersonaHome, cfg.PersonaURL)
-	pc, err := persona.NewFromConfig(&cfg)
+	pc, hubURL, err := s.getSharedPersonaClient(&cfg)
 	if err != nil {
-		return nil, hubURL, false
+		return s.cachedPersonaLiveFallback(hubURL, "未连接到本机 Persona Hub")
 	}
-	return s.fetchLivePersonaTasksWithClient(ctx, pc, hubURL)
+	return s.fetchPersonaLiveSnapshotWithClient(ctx, pc, hubURL)
 }
 
-func (s *Server) fetchLivePersonaTasksWithClient(ctx context.Context, pc *persona.Client, hubURL string) ([]persona.TaskSummary, string, bool) {
+func (s *Server) fetchPersonaLiveSnapshotWithClient(ctx context.Context, pc *persona.Client, hubURL string) personaLiveSnapshot {
+	if s.fetchPersonaLive != nil {
+		return s.fetchPersonaLive(ctx)
+	}
 	if s.listPersonaTasks != nil {
-		return s.listPersonaTasks(ctx)
+		tasks, urlOut, online := s.listPersonaTasks(ctx)
+		if urlOut == "" {
+			urlOut = hubURL
+		}
+		snap := personaLiveSnapshot{
+			HubURL:   urlOut,
+			Online:   online,
+			Tasks:    tasks,
+			TasksOK:  online,
+			SyncedAt: time.Now().UTC(),
+		}
+		if !online {
+			snap.ErrorSummary = "Persona 后台暂不可达"
+		}
+		return snap
 	}
 	if pc == nil {
-		return nil, hubURL, false
+		return s.cachedPersonaLiveFallback(hubURL, "Persona Hub 未连接")
 	}
-	tctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+
+	tctx, cancel := context.WithTimeout(ctx, personaQueueFetchTimeout)
 	defer cancel()
-	tasks, err := pc.ListTasks(tctx)
-	if err != nil {
-		return nil, hubURL, false
+
+	var (
+		wg       sync.WaitGroup
+		tasks    []persona.TaskSummary
+		tasksErr error
+		sessions []persona.SessionSummary
+		sessErr  error
+		ixList   []persona.Interaction
+		ixErr    error
+		plans    []persona.TaskPlan
+		plansErr error
+	)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		tasks, tasksErr = pc.ListTasks(tctx)
+	}()
+	go func() {
+		defer wg.Done()
+		sessions, sessErr = pc.ListSessions(tctx, 100)
+	}()
+	go func() {
+		defer wg.Done()
+		ixList, ixErr = pc.ListInteractions(tctx)
+	}()
+	go func() {
+		defer wg.Done()
+		plans, plansErr = pc.ListTaskPlans(tctx, "")
+	}()
+	wg.Wait()
+
+	tasksOK := tasksErr == nil
+	sessOK := sessErr == nil
+	ixOK := ixErr == nil
+	plansOK := plansErr == nil
+
+	var errParts []string
+	if tasksErr != nil {
+		errParts = append(errParts, "后台任务"+classifyShortErrLabel(tasksErr))
 	}
-	return tasks, hubURL, true
+	if sessErr != nil {
+		errParts = append(errParts, "活跃会话"+classifyShortErrLabel(sessErr))
+	}
+	if ixErr != nil {
+		errParts = append(errParts, "待确认交互"+classifyShortErrLabel(ixErr))
+	}
+	if plansErr != nil {
+		errParts = append(errParts, "待启动计划"+classifyShortErrLabel(plansErr))
+	}
+
+	if !tasksOK && !sessOK && !ixOK && !plansOK {
+		reason := "拉取 Persona 实时状态失败"
+		if len(errParts) > 0 {
+			reason = "拉取 Persona 实时状态失败（" + strings.Join(errParts, "、") + "）"
+		}
+		return s.cachedPersonaLiveFallback(hubURL, reason)
+	}
+
+	now := time.Now().UTC()
+	snap := personaLiveSnapshot{
+		HubURL:         hubURL,
+		Online:         true,
+		SyncedAt:       now,
+		Tasks:          tasks,
+		Sessions:       sessions,
+		Interactions:   ixList,
+		Plans:          plans,
+		TasksOK:        tasksOK,
+		SessionsOK:     sessOK,
+		InteractionsOK: ixOK,
+		PlansOK:        plansOK,
+	}
+	if len(errParts) > 0 {
+		snap.ErrorSummary = "部分 Persona 数据拉取异常（" + strings.Join(errParts, "、") + "）"
+	}
+
+	s.personaQueueCacheMu.Lock()
+	s.personaQueueCache = &personaLiveCache{snap: snap, cachedAt: now}
+	s.personaQueueCacheMu.Unlock()
+	return snap
+}
+
+func mergePersonaLiveQueue(snap store.QueueSnapshot, live personaLiveSnapshot) mergedPersonaQueue {
+	running := wrapLocalQueueTasks(snap.Running)
+	waiting := wrapLocalQueueTasks(snap.Waiting)
+
+	seenIDs := make(map[string]bool, len(running)+len(waiting)+len(live.Tasks))
+	localRunningSess := make(map[string]bool, len(running))
+	localWaitingSess := make(map[string]bool, len(waiting))
+	for _, r := range running {
+		seenIDs[r.TaskID] = true
+		if sid := strings.TrimSpace(r.PersonaSessionID); sid != "" {
+			localRunningSess[sid] = true
+		}
+	}
+	for _, w := range waiting {
+		seenIDs[w.TaskID] = true
+		if sid := strings.TrimSpace(w.PersonaSessionID); sid != "" {
+			localWaitingSess[sid] = true
+		}
+	}
+
+	todoRunningSess := map[string]bool{}
+	todoWaitingSess := map[string]bool{}
+	out := mergedPersonaQueue{}
+
+	// 1. Persona background tasks (/api/v1/tasks)
+	for _, pt := range live.Tasks {
+		pid := strings.TrimSpace(pt.ID)
+		if pid == "" || seenIDs[pid] || pt.IsTerminal() {
+			continue
+		}
+		if pt.NeedsOwnerApproval() {
+			waiting = append(waiting, personaTaskToQueueView(pt, "waiting", live.HubURL))
+			seenIDs[pid] = true
+			out.personaWaiting++
+			out.personaWaitingTasks++
+			for _, sid := range pt.PlanDiscoveryConversations() {
+				todoWaitingSess[sid] = true
+			}
+			for _, ag := range pt.Agents {
+				if sid := strings.TrimSpace(ag.SessionID); sid != "" {
+					todoWaitingSess[sid] = true
+				}
+			}
+		} else if pt.IsRunning() {
+			running = append(running, personaTaskToQueueView(pt, "running", live.HubURL))
+			seenIDs[pid] = true
+			out.personaRunning++
+			out.personaRunningTasks++
+			for _, sid := range pt.PlanDiscoveryConversations() {
+				todoRunningSess[sid] = true
+			}
+			for _, ag := range pt.Agents {
+				if sid := strings.TrimSpace(ag.SessionID); sid != "" {
+					todoRunningSess[sid] = true
+				}
+			}
+		} else if pt.IsExternalWait() {
+			out.personaDeferred++
+		}
+	}
+
+	// 2. Persona pending interactions (/api/v1/interactions)
+	interactionPlanSess := map[string]bool{}
+	for _, ix := range live.Interactions {
+		id := strings.TrimSpace(ix.ID)
+		if id == "" || persona.IsNoiseScreenInteraction(ix) {
+			continue
+		}
+		key := "ix:" + id
+		if seenIDs[key] {
+			continue
+		}
+		sid := strings.TrimSpace(ix.SessionID)
+		if sid != "" && (localWaitingSess[sid] || todoWaitingSess[sid]) {
+			continue
+		}
+		waiting = append(waiting, personaInteractionToQueueView(ix, live.HubURL))
+		seenIDs[key] = true
+		out.personaWaiting++
+		out.personaInteractions++
+		if sid != "" && strings.EqualFold(strings.TrimSpace(ix.Kind), "plan") {
+			interactionPlanSess[sid] = true
+		}
+	}
+
+	// 3. Persona pending task plans (/api/v1/task-plans)
+	for _, pl := range live.Plans {
+		pid := pl.ResolvedID()
+		if pid == "" || !pl.NeedsStartApproval() || pl.IsClosed() || pl.HasStartedOrTerminalEvidence() {
+			continue
+		}
+		key := "plan:" + pid
+		if seenIDs[key] {
+			continue
+		}
+		cid := pl.ResolvedConversationID()
+		if cid != "" && (localWaitingSess[cid] || todoWaitingSess[cid] || interactionPlanSess[cid]) {
+			continue
+		}
+		waiting = append(waiting, personaPlanToQueueView(pl, live.HubURL))
+		seenIDs[key] = true
+		out.personaWaiting++
+		out.personaPlans++
+	}
+
+	// 4. Persona actively working standalone/worker sessions (/api/v1/sessions)
+	for _, sess := range live.Sessions {
+		sid := strings.TrimSpace(sess.ResolvedID())
+		if sid == "" || !sess.IsRunning() {
+			continue
+		}
+		key := "sess:" + sid
+		if seenIDs[key] || localRunningSess[sid] || localWaitingSess[sid] || todoRunningSess[sid] || todoWaitingSess[sid] {
+			continue
+		}
+		if tid := sess.ResolvedTodoID(); tid != "" && seenIDs[tid] {
+			continue
+		}
+		running = append(running, personaSessionToQueueView(sess, live.HubURL))
+		seenIDs[key] = true
+		out.personaRunning++
+		out.personaActiveSessions++
+	}
+
+	sort.Slice(running, func(i, j int) bool {
+		if !running[i].UpdatedAt.Equal(running[j].UpdatedAt) {
+			return running[i].UpdatedAt.After(running[j].UpdatedAt)
+		}
+		return running[i].TaskID < running[j].TaskID
+	})
+	sort.Slice(waiting, func(i, j int) bool {
+		if !waiting[i].UpdatedAt.Equal(waiting[j].UpdatedAt) {
+			return waiting[i].UpdatedAt.After(waiting[j].UpdatedAt)
+		}
+		return waiting[i].TaskID < waiting[j].TaskID
+	})
+
+	out.running = running
+	out.waiting = waiting
+	return out
 }
 
 func (s *Server) queueConfigDefaults() (maxConc, maxQueue int, defaultCWD string, workspaces map[string]string) {
@@ -144,6 +626,12 @@ func (s *Server) queueConfigDefaults() (maxConc, maxQueue int, defaultCWD string
 		workspaces[k] = v
 	}
 	return maxConc, maxQueue, defaultCWD, workspaces
+}
+
+func (s *Server) queueSerializeSameCWDDefault() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.EffectiveNotifications().SerializeSameCWD
 }
 
 func (s *Server) availableQueueRoles() []map[string]any {
@@ -176,79 +664,66 @@ func (s *Server) availableQueueRoles() []map[string]any {
 
 func (s *Server) buildQueueResponse(ctx context.Context) map[string]any {
 	defConc, defCap, defaultCWD, workspaces := s.queueConfigDefaults()
+	defSerialize := s.queueSerializeSameCWDDefault()
 	snap := s.store.GetQueueSnapshot(defConc, defCap, 50)
+	effectiveSerialize := snap.Control.EffectiveSerializeSameCWD(defSerialize)
+	vSer := effectiveSerialize
+	snap.Control.SerializeSameCWD = &vSer
+
 	bridgeActiveSlots := len(snap.Running)
 	shrinking := bridgeActiveSlots > snap.Control.MaxConcurrent
 
-	running := wrapLocalQueueTasks(snap.Running)
-	waiting := wrapLocalQueueTasks(snap.Waiting)
-	seenIDs := make(map[string]bool, len(running)+len(waiting))
-	for _, r := range running {
-		seenIDs[r.TaskID] = true
-	}
-	for _, w := range waiting {
-		seenIDs[w.TaskID] = true
-	}
+	live := s.fetchPersonaLiveSnapshot(ctx)
+	merged := mergePersonaLiveQueue(snap, live)
 
-	personaRunning := 0
-	personaWaiting := 0
-	pTasks, hubURL, personaOnline := s.fetchLivePersonaTasks(ctx)
-	for _, pt := range pTasks {
-		pid := strings.TrimSpace(pt.ID)
-		if pid == "" || seenIDs[pid] {
-			continue
-		}
-		if pt.NeedsOwnerApproval() {
-			waiting = append(waiting, personaTaskToQueueView(pt, "waiting", hubURL))
-			seenIDs[pid] = true
-			personaWaiting++
-		} else if pt.IsRunning() {
-			running = append(running, personaTaskToQueueView(pt, "running", hubURL))
-			seenIDs[pid] = true
-			personaRunning++
-		}
+	syncedAt := ""
+	if !live.SyncedAt.IsZero() {
+		syncedAt = live.SyncedAt.UTC().Format(time.RFC3339)
 	}
-
-	sort.Slice(running, func(i, j int) bool {
-		if !running[i].UpdatedAt.Equal(running[j].UpdatedAt) {
-			return running[i].UpdatedAt.After(running[j].UpdatedAt)
-		}
-		return running[i].TaskID < running[j].TaskID
-	})
-	sort.Slice(waiting, func(i, j int) bool {
-		if !waiting[i].UpdatedAt.Equal(waiting[j].UpdatedAt) {
-			return waiting[i].UpdatedAt.After(waiting[j].UpdatedAt)
-		}
-		return waiting[i].TaskID < waiting[j].TaskID
-	})
 
 	return map[string]any{
-		"ok":                  true,
-		"control":             snap.Control,
-		"active_slots":        bridgeActiveSlots,
-		"bridge_active_slots": bridgeActiveSlots,
-		"persona_running":     personaRunning,
-		"persona_waiting":     personaWaiting,
-		"persona_online":      personaOnline,
-		"persona_url":         hubURL,
-		"shrinking":           shrinking,
-		"default_cwd":         defaultCWD,
-		"workspaces":          workspaces,
-		"available_roles":     s.availableQueueRoles(),
+		"ok":                      true,
+		"control":                 snap.Control,
+		"serialize_same_cwd":      effectiveSerialize,
+		"active_slots":            bridgeActiveSlots,
+		"bridge_active_slots":     bridgeActiveSlots,
+		"persona_running":         merged.personaRunning,
+		"persona_waiting":         merged.personaWaiting,
+		"persona_deferred":        merged.personaDeferred,
+		"persona_running_tasks":   merged.personaRunningTasks,
+		"persona_active_sessions": merged.personaActiveSessions,
+		"persona_waiting_tasks":   merged.personaWaitingTasks,
+		"persona_interactions":    merged.personaInteractions,
+		"persona_plans":           merged.personaPlans,
+		"persona_online":          live.Online,
+		"persona_stale":           live.Stale,
+		"persona_error":           live.ErrorSummary,
+		"persona_synced_at":       syncedAt,
+		"persona_url":             live.HubURL,
+		"shrinking":               shrinking,
+		"default_cwd":             defaultCWD,
+		"workspaces":              workspaces,
+		"available_roles":         s.availableQueueRoles(),
 		"counts": map[string]int{
-			"backlog":         len(snap.Backlog),
-			"queued":          len(snap.Queued),
-			"running":         len(running),
-			"bridge_running":  bridgeActiveSlots,
-			"persona_running": personaRunning,
-			"waiting":         len(waiting),
-			"persona_waiting": personaWaiting,
-			"finished":        len(snap.Finished),
+			"backlog":                 len(snap.Backlog),
+			"queued":                  len(snap.Queued),
+			"running":                 len(merged.running),
+			"bridge_running":          bridgeActiveSlots,
+			"persona_running":         merged.personaRunning,
+			"persona_running_tasks":   merged.personaRunningTasks,
+			"persona_active_sessions": merged.personaActiveSessions,
+			"waiting":                 len(merged.waiting),
+			"persona_waiting":         merged.personaWaiting,
+			"persona_waiting_tasks":   merged.personaWaitingTasks,
+			"persona_interactions":    merged.personaInteractions,
+			"persona_plans":           merged.personaPlans,
+			"persona_deferred":        merged.personaDeferred,
+			"finished":                len(snap.Finished),
 		},
 		"backlog":  snap.Backlog,
 		"queued":   snap.Queued,
-		"running":  running,
-		"waiting":  waiting,
+		"running":  merged.running,
+		"waiting":  merged.waiting,
 		"finished": snap.Finished,
 	}
 }
@@ -321,28 +796,29 @@ func (s *Server) handleQueueSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		MaxConcurrent *int  `json:"max_concurrent"`
-		MaxQueueSize  *int  `json:"max_queue_size"`
-		Paused        *bool `json:"paused"`
+		MaxConcurrent    *int  `json:"max_concurrent"`
+		MaxQueueSize     *int  `json:"max_queue_size"`
+		Paused           *bool `json:"paused"`
+		SerializeSameCWD *bool `json:"serialize_same_cwd"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
 		return
 	}
-	if req.MaxConcurrent == nil && req.MaxQueueSize == nil && req.Paused == nil {
+	if req.MaxConcurrent == nil && req.MaxQueueSize == nil && req.Paused == nil && req.SerializeSameCWD == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请至少提供一项待修改参数"})
 		return
 	}
 
 	defConc, defCap, _, _ := s.queueConfigDefaults()
-	ctrl, err := s.store.UpdateQueueControl(defConc, defCap, req.MaxConcurrent, req.MaxQueueSize, req.Paused)
+	ctrl, err := s.store.UpdateQueueControlWithCWDLock(defConc, defCap, req.MaxConcurrent, req.MaxQueueSize, req.Paused, req.SerializeSameCWD)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 
 	// Sync persistent config.json so both fresh restarts and bridge config reloads match.
-	if req.MaxConcurrent != nil || req.MaxQueueSize != nil {
+	if req.MaxConcurrent != nil || req.MaxQueueSize != nil || req.SerializeSameCWD != nil {
 		s.mu.Lock()
 		if req.MaxConcurrent != nil {
 			s.cfg.MaxConcurrent = *req.MaxConcurrent
@@ -352,6 +828,11 @@ func (s *Server) handleQueueSettings(w http.ResponseWriter, r *http.Request) {
 				s.cfg.Queue = config.DefaultQueue()
 			}
 			s.cfg.Queue.MaxQueueSize = *req.MaxQueueSize
+		}
+		if req.SerializeSameCWD != nil {
+			n := s.cfg.EffectiveNotifications()
+			n.SerializeSameCWD = *req.SerializeSameCWD
+			s.cfg.Notifications = &n
 		}
 		studioHome := s.cfg.StudioHome
 		s.mu.Unlock()
@@ -366,6 +847,11 @@ func (s *Server) handleQueueSettings(w http.ResponseWriter, r *http.Request) {
 							disk.Queue = config.DefaultQueue()
 						}
 						disk.Queue.MaxQueueSize = *req.MaxQueueSize
+					}
+					if req.SerializeSameCWD != nil {
+						n := disk.EffectiveNotifications()
+						n.SerializeSameCWD = *req.SerializeSameCWD
+						disk.Notifications = &n
 					}
 					return nil
 				})
@@ -389,6 +875,13 @@ func (s *Server) handleQueueSettings(w http.ResponseWriter, r *http.Request) {
 			parts = append(parts, "队列派发=已暂停")
 		} else {
 			parts = append(parts, "队列派发=运行中")
+		}
+	}
+	if req.SerializeSameCWD != nil {
+		if *req.SerializeSameCWD {
+			parts = append(parts, "同目录写锁=已开启")
+		} else {
+			parts = append(parts, "同目录写锁=已关闭（允许并行）")
 		}
 	}
 	msg := "已更新队列配置：" + strings.Join(parts, " · ")
@@ -524,10 +1017,15 @@ func (s *Server) handleQueueTaskAction(w http.ResponseWriter, r *http.Request) {
 
 	updated, err := s.store.MutateQueueTask(req.TaskID, req.Action, mut)
 	if err != nil {
-		if strings.HasPrefix(strings.TrimSpace(req.TaskID), "todo_") && strings.Contains(err.Error(), "未找到") {
+		tidTrim := strings.TrimSpace(req.TaskID)
+		isPersonaID := strings.HasPrefix(tidTrim, "todo_") ||
+			strings.HasPrefix(tidTrim, "ix:") ||
+			strings.HasPrefix(tidTrim, "plan:") ||
+			strings.HasPrefix(tidTrim, "sess:")
+		if isPersonaID && strings.Contains(err.Error(), "未找到") {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"ok":    false,
-				"error": "该任务由 Persona 后台托管执行，请在 Persona 左侧「任务」页查看详情或进行干预",
+				"error": "该任务由 Persona 后台托管执行，请在 Persona 左侧「任务」或对应会话页查看详情与确认",
 			})
 			return
 		}

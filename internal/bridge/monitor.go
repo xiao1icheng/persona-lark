@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/xiao1icheng/persona-lark/internal/cards"
+	"github.com/xiao1icheng/persona-lark/internal/config"
 	"github.com/xiao1icheng/persona-lark/internal/persona"
 	"github.com/xiao1icheng/persona-lark/internal/store"
 )
@@ -66,13 +67,19 @@ func (e *Engine) now() time.Time {
 	return time.Now()
 }
 
+func (e *Engine) effectiveNotifications() config.NotificationsConfig {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cfg.EffectiveNotifications()
+}
+
 // sendReactionReceipt attaches an async best-effort emoji reaction on the owner's message.
 // Missing reaction scopes automatically back off for 30 minutes so normal message flow never stalls.
 func (e *Engine) sendReactionReceipt(messageID string) {
 	if strings.TrimSpace(messageID) == "" || e.commandBot == nil {
 		return
 	}
-	ncfg := e.cfg.EffectiveNotifications()
+	ncfg := e.effectiveNotifications()
 	if !ncfg.ReactionReceipt {
 		return
 	}
@@ -115,8 +122,7 @@ func (e *Engine) sendReactionReceipt(messageID string) {
 // acquireCWDLock serializes concurrent write tasks targeting the exact same workspace directory
 // while remaining fully cancelable via ctx (so Stop button cancels waiting tasks immediately).
 func (e *Engine) acquireCWDLock(ctx context.Context, rec *store.TaskRecord) (func(), bool) {
-	ncfg := e.cfg.EffectiveNotifications()
-	if !ncfg.SerializeSameCWD || rec.ReadOnly {
+	if !e.effectiveNotifications().SerializeSameCWD || rec.ReadOnly {
 		return func() {}, true
 	}
 	key := normalizeCWDKey(rec.CWD)
@@ -283,7 +289,7 @@ func (e *Engine) recordTaskPlanCounts(rec *store.TaskRecord, plans []persona.Tas
 // buildMultiTaskView builds a read-only snapshot of all currently active/queued/waiting tasks and engine telemetry.
 func (e *Engine) buildMultiTaskView(now time.Time) (cards.MultiTaskSummary, []cards.MultiTaskItem) {
 	st := e.Status()
-	ncfg := e.cfg.EffectiveNotifications()
+	ncfg := e.effectiveNotifications()
 	stallDur := time.Duration(ncfg.StallWarnMin) * time.Minute
 
 	active := e.store.ListActiveTasks()
@@ -441,7 +447,7 @@ func (e *Engine) RunMonitorTick(ctx context.Context, now time.Time) int {
 	if e.commandBot == nil {
 		return 0
 	}
-	ncfg := e.cfg.EffectiveNotifications()
+	ncfg := e.effectiveNotifications()
 	active := e.store.ListActiveTasks()
 	sent := 0
 
