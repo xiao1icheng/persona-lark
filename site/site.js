@@ -2,7 +2,7 @@
 const $ = selector => document.querySelector(selector)
 const root = document.documentElement
 const repo = 'https://github.com/xiao1icheng/persona-lark'
-const version = 'v2.6.1'
+const version = 'v2.6.2'
 let english = false
 try { english = localStorage.getItem('pl_language') === 'en' } catch {}
 const t = (zh, en) => english ? en : zh
@@ -99,7 +99,7 @@ function renderStory() {
       t('总管把排查拆给不同角色。测试复现了问题，开发发现导出只取了第一页，审核再检查修复方案。每个角色都能用你为它选的模型。','Persona splits up the work. QA reproduces the bug. The developer finds that the export stops after one page. A reviewer checks the fix. Each role can use a different model.'),
       t('看看修复计划','See the plan')],
     ['09:42', t('飞书审批','Plan approval'), t('人刚离开，计划来了。','Away from your desk?'),
-      t('Persona 后台的待启动计划会同步到飞书。手机上就能确认启动。多题、多选或受限的桌面弹窗会引导你回原客户端处理，处理完卡片会更新。','Pending plans from background sessions appear in Lark. Approve from your phone. For multi-part questions, multiple selections and certain desktop prompts, use the original client. The card updates afterward.'),
+      t('在飞书里确认 Persona 的执行计划。遇到多个问题，可以在同一张卡片上作答、勾选多个选项，再一次提交。需要桌面操作时，卡片会引导你回到原客户端。','Approve Persona plans in Lark. Answer several questions, select multiple options and submit them together on one card. For actions that require the desktop app, follow the prompt on the card.'),
       t('确认启动','Approve plan')],
     ['09:52', t('中途纠偏','Mid-task changes'), t('“等等，只要华东的！”','“Wait, just the East region!”'),
       t('回复导出任务的消息，或用 /steer 指定任务。排队中的任务直接更新要求，执行中的任务会中断当前回合，在原会话里按新要求继续。文档任务照常跑。','Reply in the export thread or target a task with /steer. Queued work gets updated in place. Active work stops its current turn and continues in the same session. The docs task keeps going.'),
@@ -196,13 +196,13 @@ $('#try').onclick = () => {
 }
 
 const packages = {
-  macos: [`PersonaLark-${version}-macos-arm64.dmg`, '5bd8c3a5585f6245028288fa9635f8990bb738ba20611931aa3d761e6ee43c0e'],
-  'macos-amd64': [`PersonaLark-${version}-macos-amd64.dmg`, '1c46d2cdff28f9540f750676552dbf594c4c25ccee65c34b88f23f64c88bc5fd'],
-  'win-setup': [`PersonaLark-Setup-${version}-windows-amd64.exe`, 'f5d0664f0d531376477fc9f6b6732807144919ae284d4cff4db1a6d925d7ea15'],
-  'win-amd64': [`PersonaLark-${version}-windows-amd64.zip`, '0eff7aacb3875957b8ef08497336e28f4d2097609eba95bb6d88377d684433af'],
-  'win-arm64': [`PersonaLark-${version}-windows-arm64.zip`, 'a0d457b6577e06fae8f09b59c03e2dd505ed9f5ea2498cde7ba2ccb9d914d292'],
-  'linux-amd64': [`PersonaLark-${version}-linux-amd64.tar.gz`, '9541907454f035479162d9d03888d8ba6d08e14e04eb5bec9f6a1ce7d566449e'],
-  'linux-arm64': [`PersonaLark-${version}-linux-arm64.tar.gz`, 'c78180125c09642b4b93e6dc9ca9d77c806b6aaf613c22eab615e75bced25e69']
+  macos: [`PersonaLark-${version}-macos-arm64.dmg`, 'c9f6cf5d0a41dc961a1656df651fd4bda12394b8b8f96acbbb3c64316869a82b'],
+  'macos-amd64': [`PersonaLark-${version}-macos-amd64.dmg`, '9e643473f957471b867b6c16ff053bb58e5bd58739d6c9cbf22d447009de91fe'],
+  'win-setup': [`PersonaLark-Setup-${version}-windows-amd64.exe`, '91b71d69f32da41c5f349e8c6595b6dc5f60006ecde33ccfc5a33dcbb04160a7'],
+  'win-amd64': [`PersonaLark-${version}-windows-amd64.zip`, 'f5e63c155a00b912ca2286d133566c38af9738876de9357c9d742671c4f74230'],
+  'win-arm64': [`PersonaLark-${version}-windows-arm64.zip`, 'd930edecc182fcb81771d1260dee252e17df730eace1b3ce0d67986e35b82189'],
+  'linux-amd64': [`PersonaLark-${version}-linux-amd64.tar.gz`, '0026ebe4cc86a5faee98073de00f211aa57b9b9a5d60143773dca7d4780c02ec'],
+  'linux-arm64': [`PersonaLark-${version}-linux-arm64.tar.gz`, 'c9784e3d75d1fa136a5cdb7202eab18351acd22402e123413ab43c72f0d490d6']
 }
 const platform = $('#platform')
 const copy = $('#copy')
