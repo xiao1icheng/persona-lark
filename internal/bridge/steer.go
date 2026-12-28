@@ -573,7 +573,7 @@ func (e *Engine) steerSingleTask(
 		}
 	}
 
-	e.launchReservedSteerTask(rec)
+	e.launchReservedSteerTask(rec, nil)
 	return newTaskID, nil
 }
 
@@ -705,7 +705,7 @@ func (e *Engine) launchMultiTaskSteerCoordinator(
 		}
 	}
 
-	e.launchReservedSteerTask(rec)
+	e.launchReservedSteerTask(rec, func() { e.activeSteerCoordinators.Add(-1) })
 	return taskID, nil
 }
 
@@ -799,11 +799,14 @@ func (e *Engine) reserveSteerFastLane(taskID string) {
 
 // launchReservedSteerTask starts a P0 fast-lane steer goroutine immediately without waiting on
 // regular slotPool concurrency slots, while still registering with e.wg for graceful --drain.
-func (e *Engine) launchReservedSteerTask(rec store.TaskRecord) {
+func (e *Engine) launchReservedSteerTask(rec store.TaskRecord, releaseCoordinator func()) {
 	e.mu.Lock()
 	if e.draining.Load() {
 		delete(e.inFlight, rec.TaskID)
 		e.mu.Unlock()
+		if releaseCoordinator != nil {
+			releaseCoordinator()
+		}
 		return
 	}
 	e.inFlight[rec.TaskID] = true
@@ -815,7 +818,7 @@ func (e *Engine) launchReservedSteerTask(rec store.TaskRecord) {
 	e.mu.Unlock()
 
 	e.registerTaskMeta(rec)
-	go e.runDispatchedTask(rec)
+	go e.runTrackedTask(rec, releaseCoordinator)
 }
 
 // waitSessionInterruptSettle briefly waits for Persona Hub to finish transitioning an

@@ -15,21 +15,28 @@ import (
 )
 
 func (e *Engine) runDispatchedTask(rec store.TaskRecord) {
+	e.runTrackedTask(rec, nil)
+}
+
+// Only the invocation that reserved a coordinator can release it. A queued
+// retry or a targeted follow-up can inherit the same role and fast-lane flag.
+func (e *Engine) runTrackedTask(rec store.TaskRecord, releaseCoordinator func()) {
 	// Strict LIFO defer order:
 	//   1. sessionLock.Unlock()
 	//   2. releaseCWD()
 	//   3. finishTaskTracking() (releases slot, clears inFlight/cancels/taskMeta)
-	//   4. dispatchReadyTasks() (immediately promotes next queued task before wg hits 0)
-	//   5. wg.Done()
+	//   4. releaseCoordinator() when reserved
+	//   5. dispatchReadyTasks() (immediately promotes next queued task before wg hits 0)
+	//   6. wg.Done()
 	defer e.wg.Done()
-	if rec.Role == "steer" && rec.SteerFastLane {
-		defer e.activeSteerCoordinators.Add(-1)
-	}
 	defer func() {
 		if !e.draining.Load() {
 			e.dispatchReadyTasks()
 		}
 	}()
+	if releaseCoordinator != nil {
+		defer releaseCoordinator()
+	}
 	defer e.finishTaskTracking(rec.TaskID)
 
 	// Re-fetch latest persisted state in case task was edited, deferred, or cancelled right before goroutine start.

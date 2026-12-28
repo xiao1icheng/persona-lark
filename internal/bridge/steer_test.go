@@ -19,6 +19,7 @@ import (
 type steerTestPersona struct {
 	mu              sync.Mutex
 	gates           map[string]chan struct{} // prompt substring -> block gate
+	coordinatorGate chan struct{}
 	sessionSt       map[string]string
 	sessionTitles   map[string]string
 	startedPrompts  []string
@@ -42,7 +43,9 @@ func (p *steerTestPersona) StartConversation(ctx context.Context, prompt, client
 	p.mu.Lock()
 	p.startedPrompts = append(p.startedPrompts, prompt)
 	var gate chan struct{}
-	if !strings.Contains(prompt, "【多任务中途纠偏调度指令") {
+	if strings.Contains(prompt, "【多任务中途纠偏调度指令") {
+		gate = p.coordinatorGate
+	} else {
 		for k, ch := range p.gates {
 			if strings.Contains(prompt, k) {
 				gate = ch
@@ -281,6 +284,13 @@ func TestMultiTaskSteerBypassesFullSlotPoolWithInFlightSnapshot(t *testing.T) {
 
 	bot := &recordingSteerBot{}
 	eng, st := newSteerTestEngine(t, 2, p, bot) // 2/2 slots will be saturated by A and B
+	defer func() {
+		close(gateA)
+		close(gateB)
+		if err := eng.Drain(5 * time.Second); err != nil {
+			t.Error(err)
+		}
+	}()
 	ctx := context.Background()
 
 	idA, err := eng.HandleMessage(ctx, InboundMessage{
@@ -299,18 +309,11 @@ func TestMultiTaskSteerBypassesFullSlotPoolWithInFlightSnapshot(t *testing.T) {
 	}
 
 	// Wait until both A and B occupy 2/2 slots and are running
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	waitUntil(t, 3*time.Second, func() bool {
 		ra, _ := st.GetTask(idA)
 		rb, _ := st.GetTask(idB)
-		if ra.Status == "running" && rb.Status == "running" && eng.slotPool.InUse() == 2 {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if eng.slotPool.InUse() != 2 {
-		t.Fatalf("expected 2/2 slots occupied, got %d", eng.slotPool.InUse())
-	}
+		return ra.Status == "running" && rb.Status == "running" && eng.slotPool.InUse() == 2
+	}, "expected A and B to be running with both slots occupied")
 
 	// C is an ordinary unrelated task -> MUST remain queued while 2/2 slots are full!
 	idC, err := eng.HandleMessage(ctx, InboundMessage{
@@ -333,15 +336,12 @@ func TestMultiTaskSteerBypassesFullSlotPoolWithInFlightSnapshot(t *testing.T) {
 		t.Fatalf("multi-task steer failed: %v", err)
 	}
 
-	// Coordinator MUST bypass full slotPool and complete immediately while A & B are still blocked!
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	// The terminal record is visible before the worker's deferred cleanup.
+	// Wait for both milestones while A and B still hold the regular slots.
+	waitUntil(t, 3*time.Second, func() bool {
 		rs, _ := st.GetTask(steerID)
-		if rs.Status == "done" {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+		return rs.Status == "done" && eng.activeSteerCoordinators.Load() == 0
+	}, "coordinator did not finish and release its reservation while both slots were occupied")
 	rs, _ := st.GetTask(steerID)
 	if rs.Status != "done" || rs.Role != "steer" || !rs.SteerFastLane {
 		t.Fatalf("expected steer coordinator done via fast-lane while slots full, got: %+v", rs)
@@ -363,19 +363,12 @@ func TestMultiTaskSteerBypassesFullSlotPoolWithInFlightSnapshot(t *testing.T) {
 		}
 	}
 
-	// Verify regular task C is STILL queued (was never accidentally unblocked) and coordinator counter returned to 0.
+	// The coordinator must not unblock C or consume a regular slot.
 	if rc, _ := st.GetTask(idC); rc.Status != "queued" {
 		t.Fatalf("ordinary task C should still be queued while A & B hold slots, got %s", rc.Status)
 	}
-	if got := eng.activeSteerCoordinators.Load(); got != 0 {
-		t.Fatalf("expected activeSteerCoordinators=0 after completion, got %d", got)
-	}
-
-	// Release A and B and drain cleanly
-	close(gateA)
-	close(gateB)
-	if err := eng.Drain(5 * time.Second); err != nil {
-		t.Fatalf("drain failed: %v", err)
+	if eng.slotPool.InUse() != 2 || eng.isTaskInFlight(steerID) {
+		t.Fatal("expected only A and B to remain in flight")
 	}
 }
 
@@ -483,24 +476,30 @@ func TestSteerQueuedTaskMutatesInPlaceZeroExtraTokens(t *testing.T) {
 
 	bot := &recordingSteerBot{}
 	eng, st := newSteerTestEngine(t, 1, p, bot)
+	defer close(gateA)
 	ctx := context.Background()
 
-	idA, _ := eng.HandleMessage(ctx, InboundMessage{
+	idA, err := eng.HandleMessage(ctx, InboundMessage{
 		MessageID: "om_qa", ChatID: "oc_1", ChatType: "p2p", SenderOpenID: "ou_owner",
 		Text: "BLOCK_SLOT_A 占住唯一槽位",
 	})
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if ra, _ := st.GetTask(idA); ra.Status == "running" {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
+	if err != nil || idA == "" {
+		t.Fatalf("task A failed: %v", err)
 	}
+	// "running" is persisted before StartConversation. Count A's initial
+	// call in the baseline, even if Persona takes a while to start.
+	waitUntil(t, 3*time.Second, func() bool {
+		ra, _ := st.GetTask(idA)
+		return ra.Status == "running" && ra.PersonaSessionID != "" && eng.slotPool.InUse() == 1
+	}, "expected A to start its Persona session and hold the only slot")
 
-	idC, _ := eng.HandleMessage(ctx, InboundMessage{
+	idC, err := eng.HandleMessage(ctx, InboundMessage{
 		MessageID: "om_qc", ChatID: "oc_1", ChatType: "p2p", SenderOpenID: "ou_owner",
 		Text: "C 重构订单导出",
 	})
+	if err != nil || idC == "" {
+		t.Fatalf("task C failed: %v", err)
+	}
 	if rc, _ := st.GetTask(idC); rc.Status != "queued" {
 		t.Fatalf("expected C queued, got %s", rc.Status)
 	}
@@ -518,19 +517,17 @@ func TestSteerQueuedTaskMutatesInPlaceZeroExtraTokens(t *testing.T) {
 		t.Fatalf("expected in-place steer returning %s, got %q err=%v", idC, retID, err)
 	}
 	rcAfter, _ := st.GetTask(idC)
-	if rcAfter.Priority != "P0" || !strings.Contains(rcAfter.Prompt, "顺便加上导出时间戳字段") {
+	if rcAfter.Status != "queued" || rcAfter.Priority != "P0" || !strings.Contains(rcAfter.Prompt, "顺便加上导出时间戳字段") {
 		t.Fatalf("expected queued task promoted to P0 with appended prompt, got %+v", rcAfter)
 	}
 
 	p.mu.Lock()
 	startsAfter := len(p.startedPrompts)
+	sent := len(p.sentMessages)
 	p.mu.Unlock()
-	if startsAfter != startsBefore {
-		t.Fatalf("steering queued task must consume zero extra LLM calls (before=%d after=%d)", startsBefore, startsAfter)
+	if startsBefore != 1 || startsAfter != startsBefore || sent != 0 {
+		t.Fatalf("expected only A's initial call (before=%d after=%d follow-up sessions=%d)", startsBefore, startsAfter, sent)
 	}
-
-	close(gateA)
-	_ = eng.Drain(5 * time.Second)
 }
 
 func TestBuildInitialPromptInjectsConciseSteerPolicyOnlyForMainRole(t *testing.T) {
@@ -648,5 +645,119 @@ func TestSteerAdversarialAmbiguousPrefixCompletedTaskAndStandaloneFallback(t *te
 	botSA.mu.Unlock()
 	if !strings.Contains(saMsg, "tsk_sa01") || !strings.Contains(saMsg, "tsk_sa02") {
 		t.Fatalf("expected standalone guidance listing active task IDs, got: %s", saMsg)
+	}
+}
+
+func submitTestSteer(t *testing.T, eng *Engine, messageID, instruction string) string {
+	t.Helper()
+	id, err := eng.HandleMessage(context.Background(), InboundMessage{
+		MessageID: messageID, ChatID: "oc_1", ChatType: "p2p", SenderOpenID: "ou_owner",
+		Text: "/steer " + instruction,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestSteerCoordinatorLimitAndRelease(t *testing.T) {
+	p := newSteerTestPersona()
+	p.extraSessions = []persona.SessionSummary{{SessionID: "sess_app", Status: "working"}}
+	p.coordinatorGate = make(chan struct{})
+	release := sync.OnceFunc(func() { close(p.coordinatorGate) })
+	defer release()
+	eng, st := newSteerTestEngine(t, 1, p, &recordingSteerBot{})
+
+	first := submitTestSteer(t, eng, "om_a", "A 改用方案 2")
+	second := submitTestSteer(t, eng, "om_b", "B 只做分析")
+	if first == "" || second == "" || first == second || eng.activeSteerCoordinators.Load() != 2 {
+		t.Fatal("expected two distinct coordinator reservations")
+	}
+	if id := submitTestSteer(t, eng, "om_c", "C 先暂停"); id != "" || len(st.ListTasks(0)) != 2 || eng.activeSteerCoordinators.Load() != 2 {
+		t.Fatal("excess request should neither create a task nor change the reservation count")
+	}
+	release()
+	waitUntil(t, 3*time.Second, func() bool {
+		a, _ := st.GetTask(first)
+		b, _ := st.GetTask(second)
+		return a.Status == "done" && b.Status == "done" && eng.activeSteerCoordinators.Load() == 0
+	}, "expected both coordinators to finish and release their reservations")
+	next := submitTestSteer(t, eng, "om_d", "D 先做测试")
+	if err := eng.Drain(3 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := st.GetTask(next); rec.Status != "done" || eng.activeSteerCoordinators.Load() != 0 {
+		t.Fatal("expected a new coordinator to be admitted and finish after release")
+	}
+}
+
+// A queue retry and a targeted follow-up inherit the coordinator's role, but
+// neither invocation reserved a coordinator slot.
+func TestSteerCoordinatorRetryAccounting(t *testing.T) {
+	p := newSteerTestPersona()
+	p.extraSessions = []persona.SessionSummary{{SessionID: "sess_app", Status: "working"}}
+	eng, st := newSteerTestEngine(t, 1, p, &recordingSteerBot{})
+	id := submitTestSteer(t, eng, "om_steer", "B 改用方案 2，A 继续")
+	// Wait past the worker's dispatch pass so it cannot pick up the retry.
+	eng.wg.Wait()
+	if rec, _ := st.GetTask(id); rec.Status != "done" || eng.activeSteerCoordinators.Load() != 0 {
+		t.Fatal("expected completed coordinator before retry")
+	}
+	if _, err := st.MutateQueueTask(id, "retry", store.TaskMutation{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := eng.RunDispatchPass(); got != 1 {
+		t.Fatalf("expected one queued retry, got %d", got)
+	}
+	eng.wg.Wait()
+	if rec, _ := st.GetTask(id); rec.Status != "done" || eng.slotPool.InUse() != 0 {
+		t.Fatalf("retry did not finish cleanly: status=%q slots=%d", rec.Status, eng.slotPool.InUse())
+	}
+	if got := eng.activeSteerCoordinators.Load(); got != 0 {
+		t.Errorf("retry left coordinator count at %d", got)
+	}
+
+	follow := submitTestSteer(t, eng, "om_follow", id+" 仅补充验证结果")
+	if err := eng.Drain(3 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := st.GetTask(follow); follow == id || rec.Status != "done" || rec.Role != "steer" {
+		t.Fatalf("expected a completed targeted follow-up, got id=%q status=%q", follow, rec.Status)
+	}
+	if got := eng.activeSteerCoordinators.Load(); got != 0 {
+		t.Fatalf("targeted follow-up left coordinator count at %d", got)
+	}
+}
+
+type drainingSteerBot struct {
+	recordingSteerBot
+	drain func()
+}
+
+func (b *drainingSteerBot) ReplyCard(ctx context.Context, id string, card map[string]any, thread bool) (string, error) {
+	b.drain()
+	return b.recordingSteerBot.ReplyCard(ctx, id, card, thread)
+}
+
+func TestSteerCoordinatorDrainBeforeLaunch(t *testing.T) {
+	p := newSteerTestPersona()
+	p.extraSessions = []persona.SessionSummary{{SessionID: "sess_app", Status: "working"}}
+	bot := &drainingSteerBot{}
+	eng, st := newSteerTestEngine(t, 1, p, bot)
+	// Drain while delivering the progress card, after reservation but before launch.
+	bot.drain = func() {
+		if err := eng.Drain(time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := submitTestSteer(t, eng, "om_drain", "B 改用方案 2，A 继续")
+	if !eng.draining.Load() {
+		t.Fatal("expected drain before launch")
+	}
+	if rec, ok := st.GetTask(id); !ok || rec.Status != "queued" || eng.isTaskInFlight(id) {
+		t.Fatalf("expected a queued task for restart, got status=%q", rec.Status)
+	}
+	if got := eng.activeSteerCoordinators.Load(); got != 0 {
+		t.Fatalf("drain left coordinator count at %d", got)
 	}
 }
