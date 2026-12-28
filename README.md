@@ -156,6 +156,8 @@ STUDIO_INBOX_DEBOUNCE_SEC=12 \
 
 手动运行此工作流可演练打包和校验。下载 `release-bundle` 即可验收，演练不会创建或覆盖 Release。
 
+正式发版成功后，[Pages 工作流](.github/workflows/pages.yml) 会从 GitHub 最新正式版读取附件，核对 `SHA256SUMS.txt`，自动更新官网的版本、下载链接和校验值。校验失败时保留线上页面。修复后可在 `main` 手动重跑 Pages，无需重新发版。已登录 GitHub CLI 的开发者可用 `python3 packaging/build_site.py` 在 `dist/site/` 生成同一份静态页面。
+
 项目将[聊天渠道](internal/channel/)、[任务执行器](internal/executor/)与[状态存储](internal/store/)分开实现。目前接入的聊天平台为飞书和 Lark。更多细节见[工程架构](docs/ARCHITECTURE.md)。
 
 </details>

@@ -2,7 +2,7 @@
 const $ = selector => document.querySelector(selector)
 const root = document.documentElement
 const repo = 'https://github.com/xiao1icheng/persona-lark'
-const version = 'v2.6.2'
+const { version, packages } = JSON.parse($('#release-data').textContent)
 let english = false
 try { english = localStorage.getItem('pl_language') === 'en' } catch {}
 const t = (zh, en) => english ? en : zh
@@ -195,19 +195,16 @@ $('#try').onclick = () => {
   renderExample()
 }
 
-const packages = {
-  macos: [`PersonaLark-${version}-macos-arm64.dmg`, 'c9f6cf5d0a41dc961a1656df651fd4bda12394b8b8f96acbbb3c64316869a82b'],
-  'macos-amd64': [`PersonaLark-${version}-macos-amd64.dmg`, '9e643473f957471b867b6c16ff053bb58e5bd58739d6c9cbf22d447009de91fe'],
-  'win-setup': [`PersonaLark-Setup-${version}-windows-amd64.exe`, '91b71d69f32da41c5f349e8c6595b6dc5f60006ecde33ccfc5a33dcbb04160a7'],
-  'win-amd64': [`PersonaLark-${version}-windows-amd64.zip`, 'f5e63c155a00b912ca2286d133566c38af9738876de9357c9d742671c4f74230'],
-  'win-arm64': [`PersonaLark-${version}-windows-arm64.zip`, 'd930edecc182fcb81771d1260dee252e17df730eace1b3ce0d67986e35b82189'],
-  'linux-amd64': [`PersonaLark-${version}-linux-amd64.tar.gz`, '0026ebe4cc86a5faee98073de00f211aa57b9b9a5d60143773dca7d4780c02ec'],
-  'linux-arm64': [`PersonaLark-${version}-linux-arm64.tar.gz`, 'c9784e3d75d1fa136a5cdb7202eab18351acd22402e123413ab43c72f0d490d6']
-}
 const platform = $('#platform')
 const copy = $('#copy')
 let copyTimer
 function renderPackage() {
+  // An unbuilt checkout still links to GitHub Releases.
+  if (!version) {
+    platform.disabled = true
+    $('.command').hidden = true
+    return
+  }
   const key = platform.value
   const [file, digest] = packages[key] || []
   const isMac = key.startsWith('macos')
