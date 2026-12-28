@@ -62,6 +62,7 @@ type ShortcutDeps struct {
 	SetInboxGroupAck func(ctx context.Context, mode string) error
 	SetInboxVip      func(ctx context.Context, enabled bool) error
 	TriggerTriage    func(ctx context.Context) error
+	SendTriageReply  func(ctx context.Context, item store.TriageItem) error
 	// OnTaskStart runs once when a non-readonly task begins execution (e.g. moving a pending Yunxiao Req to 「处理中」).
 	OnTaskStart func(ctx context.Context, title, prompt, role string, readOnly bool) string
 }
@@ -387,7 +388,7 @@ func (e *Engine) handleInlineCommand(ctx context.Context, msg InboundMessage, te
 			return true
 		}
 		if e.commandBot != nil {
-			_, _ = e.commandBot.SendText(ctx, msg.ChatID, "已触发未读实证分拣，核验完成后将由只读日报 Bot 推送拍板卡。")
+			_, _ = e.commandBot.SendText(ctx, msg.ChatID, "已触发未读实证分拣，核验完成后将由指挥 Bot 推送拍板卡。")
 		}
 		go func() {
 			_ = deps.TriggerTriage(context.Background())

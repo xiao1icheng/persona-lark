@@ -3,13 +3,19 @@ package bridge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/xiao1icheng/persona-lark/internal/cards"
 	"github.com/xiao1icheng/persona-lark/internal/redact"
+	"github.com/xiao1icheng/persona-lark/internal/store"
 	"strings"
 	"time"
 )
+
+// ErrTriageSendPrecondition indicates a local pre-flight refusal before any outbound Lark API call
+// was attempted (e.g. missing user-identity profile or target ID), so retrying after fixing config is safe.
+var ErrTriageSendPrecondition = errors.New("triage send precondition failed")
 
 func (e *Engine) effectiveCardActionTimeout() time.Duration {
 	if e.cardActionTimeout > 0 {
@@ -417,32 +423,10 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 		return nil
 
 	case "triage_approve":
-		item, ok := e.store.GetTriageItem(act.TriageID)
-		if !ok {
-			return errors.New("triage item not found")
-		}
-		if item.Executed {
-			return nil
-		}
-		item.Approved = true
-		if item.TargetChatID != "" && item.ProposedReply != "" && e.commandBot != nil {
-			if _, err := e.commandBot.SendText(ctx, item.TargetChatID, item.ProposedReply); err != nil {
-				return err
-			}
-		}
-		item.Executed = true
-		_ = e.store.UpsertTriageItem(item)
-		_ = e.store.AddAudit("triage_send", "负责人确认后已代发对接消息："+redact.Text(item.Title))
-		return nil
+		return e.handleTriageApprove(ctx, act)
 
 	case "triage_dismiss":
-		item, ok := e.store.GetTriageItem(act.TriageID)
-		if !ok {
-			return nil
-		}
-		item.Category = "resolved"
-		_ = e.store.UpsertTriageItem(item)
-		return nil
+		return e.handleTriageDismiss(ctx, act)
 
 	case "complete_todo":
 		deps := e.getShortcuts()
@@ -513,6 +497,157 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 		}
 		return nil
 	}
+	return nil
+}
+
+func (e *Engine) claimTriageInFlight(triageID string) (func(), bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.resolvingTriageIDs == nil {
+		e.resolvingTriageIDs = map[string]bool{}
+	}
+	if e.resolvingTriageIDs[triageID] {
+		return nil, false
+	}
+	e.resolvingTriageIDs[triageID] = true
+	return func() {
+		e.mu.Lock()
+		delete(e.resolvingTriageIDs, triageID)
+		e.mu.Unlock()
+	}, true
+}
+
+func (e *Engine) patchTriageCard(ctx context.Context, messageID string, fallback store.TriageItem) {
+	mid := strings.TrimSpace(messageID)
+	if e.commandBot == nil || mid == "" {
+		return
+	}
+	if e.store != nil {
+		if raw := strings.TrimSpace(e.store.GetKV(store.TriageCardMetaKey(mid))); raw != "" {
+			var meta store.TriageCardMeta
+			if json.Unmarshal([]byte(raw), &meta) == nil && len(meta.ItemIDs) > 0 {
+				items := make([]store.TriageItem, 0, len(meta.ItemIDs))
+				for _, id := range meta.ItemIDs {
+					if it, ok := e.store.GetTriageItem(id); ok {
+						items = append(items, it)
+					}
+				}
+				if len(items) > 0 {
+					_ = e.commandBot.PatchCard(ctx, mid, cards.TriageCard(meta.TotalScanned, meta.ResolvedCount, meta.ActiveCount, items))
+					return
+				}
+			}
+		}
+	}
+	_ = e.commandBot.PatchCard(ctx, mid, cards.TriageCard(1, 0, 0, []store.TriageItem{fallback}))
+}
+
+func (e *Engine) handleTriageApprove(ctx context.Context, act CardAction) error {
+	if e.LeaderEpoch() == store.StandbyEpoch {
+		return store.ErrStaleLeaderEpoch
+	}
+	if !e.store.WriteGateStatus().Open {
+		return store.ErrWriteGateClosed
+	}
+
+	tid := strings.TrimSpace(act.TriageID)
+	if tid == "" {
+		return errors.New("triage_id is required")
+	}
+	release, claimed := e.claimTriageInFlight(tid)
+	if !claimed {
+		return nil
+	}
+	defer release()
+
+	item, ok := e.store.GetTriageItem(tid)
+	if !ok {
+		return errors.New("triage item not found")
+	}
+	if item.Executed || item.Dismissed || item.Category == "resolved" {
+		e.patchTriageCard(ctx, act.MessageID, item)
+		return nil
+	}
+	if strings.EqualFold(item.SendState, "unknown") || strings.EqualFold(item.SendState, "sending") {
+		e.patchTriageCard(ctx, act.MessageID, item)
+		return errors.New("triage send outcome unknown; refusing duplicate send")
+	}
+	if !item.CanApproveSend() {
+		item.LastError = "未生成可确认的代发草稿（本地兜底核验禁止盲发），请回原会话处理或点「暂不处理」"
+		_ = e.store.UpsertTriageItem(item)
+		_ = e.store.AddAudit("triage_send_blocked", "拦截无草稿或兜底模板盲发请求："+redact.Text(item.Title))
+		e.patchTriageCard(ctx, act.MessageID, item)
+		return errors.New("refusing blind send for unverified or empty triage reply")
+	}
+
+	deps := e.getShortcuts()
+	if deps.SendTriageReply == nil {
+		item.SendState = "failed"
+		item.LastError = "未配置本人身份发信通道，已拒绝以机器人身份代发"
+		_ = e.store.UpsertTriageItem(item)
+		_ = e.store.AddAudit("triage_send_error", "未配置本人身份发信通道，拒绝代发："+redact.Text(item.Title))
+		e.patchTriageCard(ctx, act.MessageID, item)
+		return errors.New("user-identity triage sender not configured")
+	}
+
+	// Crash-safe fence: persist "unknown" BEFORE external send I/O so an in-flight crash never causes a blind duplicate send.
+	item.SendState = "unknown"
+	item.LastError = ""
+	if err := e.store.UpsertTriageItem(item); err != nil {
+		return err
+	}
+
+	if err := deps.SendTriageReply(ctx, item); err != nil {
+		if errors.Is(err, ErrTriageSendPrecondition) {
+			item.SendState = "failed"
+		} else {
+			item.SendState = "unknown"
+		}
+		item.LastError = redact.Text(err.Error())
+		_ = e.store.UpsertTriageItem(item)
+		_ = e.store.AddAudit("triage_send_error", fmt.Sprintf("本人身份代发失败（%s）：%s", redact.Text(item.Title), item.LastError))
+		e.patchTriageCard(ctx, act.MessageID, item)
+		return err
+	}
+
+	item.Approved = true
+	item.Executed = true
+	item.SendState = "sent"
+	item.LastError = ""
+	_ = e.store.UpsertTriageItem(item)
+	_ = e.store.AddAudit("triage_send", "负责人确认后已以本人身份代发回复："+redact.Text(item.Title))
+	e.patchTriageCard(ctx, act.MessageID, item)
+	return nil
+}
+
+func (e *Engine) handleTriageDismiss(ctx context.Context, act CardAction) error {
+	if e.LeaderEpoch() == store.StandbyEpoch {
+		return store.ErrStaleLeaderEpoch
+	}
+	tid := strings.TrimSpace(act.TriageID)
+	if tid == "" {
+		return nil
+	}
+	release, claimed := e.claimTriageInFlight(tid)
+	if !claimed {
+		return nil
+	}
+	defer release()
+
+	item, ok := e.store.GetTriageItem(tid)
+	if !ok {
+		return nil
+	}
+	if item.Executed {
+		e.patchTriageCard(ctx, act.MessageID, item)
+		return nil
+	}
+	item.Dismissed = true
+	item.Category = "resolved"
+	item.LastError = ""
+	_ = e.store.UpsertTriageItem(item)
+	_ = e.store.AddAudit("triage_dismiss", "负责人已标记暂不处理："+redact.Text(item.Title))
+	e.patchTriageCard(ctx, act.MessageID, item)
 	return nil
 }
 

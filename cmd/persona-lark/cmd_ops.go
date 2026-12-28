@@ -309,14 +309,14 @@ func runStandaloneCLI(args []string) {
 func runTriage(args []string) {
 	fs := flag.NewFlagSet("triage", flag.ExitOnError)
 	home := fs.String("home", "", "Studio 数据目录")
-	push := fs.Bool("push", false, "通过只读日报 Bot 推送拍板清单卡")
+	push := fs.Bool("push", false, "通过指挥 Bot 推送拍板清单卡")
 	heuristicOnly := fs.Bool("heuristic-only", false, "仅使用本地启发式分类（不调用 Persona 主脑）")
 	_ = fs.Parse(args)
 
 	cfg, _, st := loadCore(*home)
-	var digBot bridge.Messenger
-	if cfg.DigestBot.Enabled {
-		digBot = lark.NewCLIClient(cfg.LarkBin, cfg.DigestBot.Profile)
+	var cmdBot bridge.Messenger
+	if cfg.CommandBot.Enabled {
+		cmdBot = lark.NewCLIClient(cfg.LarkBin, cfg.CommandBot.Profile)
 	}
 	items := collectUnreadItems(context.Background(), cfg)
 	var verifier triage.BatchVerifier
@@ -325,7 +325,7 @@ func runTriage(args []string) {
 			verifier = triage.NewPersonaBatchVerifier(pc, cfg, time.Second)
 		}
 	}
-	runner := triage.NewRunner(cfg, st, digBot, verifier)
+	runner := triage.NewRunner(cfg, st, cmdBot, verifier)
 	rep, err := runner.Run(context.Background(), items, *push)
 	printJSON(rep)
 	if err != nil {

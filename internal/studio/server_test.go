@@ -198,3 +198,36 @@ func TestClaudeProjectKeyEscapesDots(t *testing.T) {
 		t.Fatalf("claudeProjectKey mismatch: got %q want %q", got, want)
 	}
 }
+
+func TestStudioTriageRunPushesViaCommandBot(t *testing.T) {
+	srv, h, tmp := newTestServer(t)
+	argsLog := filepath.Join(tmp, "lark-args.log")
+	fakeLark := filepath.Join(tmp, "fake-lark-cli")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"" + argsLog + "\"\necho '{\"ok\":true,\"data\":{\"message_id\":\"om_studio_triage_1\"}}'\n"
+	if err := os.WriteFile(fakeLark, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv.mu.Lock()
+	srv.cfg.LarkBin = fakeLark
+	srv.cfg.OwnerChatID = "oc_owner_cmd"
+	srv.cfg.CommandBot.Enabled = true
+	srv.cfg.CommandBot.Profile = "persona-cmd"
+	srv.cfg.DigestBot.Enabled = true
+	srv.cfg.DigestBot.Profile = "persona-dig"
+	srv.mu.Unlock()
+
+	rec := doReq(h, "POST", "/api/triage/run", "127.0.0.1:18770", "http://127.0.0.1:18770", srv.SessionToken(), map[string]any{
+		"push_to_chat": true,
+		"use_persona":  false,
+	})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"card_message_id":"om_studio_triage_1"`) {
+		t.Fatalf("studio triage push failed: %d %s", rec.Code, rec.Body.String())
+	}
+	logged, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logged), "--profile persona-cmd") || strings.Contains(string(logged), "--profile persona-dig") {
+		t.Fatalf("expected studio triage push strictly via command_bot (persona-cmd), got args: %s", string(logged))
+	}
+}

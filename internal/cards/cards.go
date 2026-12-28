@@ -176,15 +176,46 @@ func AnsweredCard(cardTitle, choice string) map[string]any {
 	})
 }
 
-// TriageCard renders the signature "37 -> 2" morning/scheduled decision digest via Digest Bot.
+// TriageCard renders the signature "37 -> 2" morning/scheduled decision card via Command Bot
+// so interactive callbacks (triage_approve / triage_dismiss) are handled and patched in place.
 func TriageCard(totalScanned, resolvedCount, activeCount int, decisions []store.TriageItem) map[string]any {
-	header := fmt.Sprintf("早间实证分拣 · %d → %d 项待拍板", totalScanned, len(decisions))
-	summary := fmt.Sprintf("**已结案剔除**：%d　｜　**推进中**：%d　｜　**需拍板**：%d", resolvedCount, activeCount, len(decisions))
+	pendingCount := 0
+	for _, it := range decisions {
+		if !it.Executed && !it.Dismissed && it.Category != "resolved" {
+			pendingCount++
+		}
+	}
+	handledCount := len(decisions) - pendingCount
+
+	header := fmt.Sprintf("早间实证分拣 · %d → %d 项待拍板", totalScanned, pendingCount)
+	color := "turquoise"
+	if len(decisions) == 0 {
+		header = fmt.Sprintf("早间实证分拣 · %d → 0 项待拍板", totalScanned)
+		color = "green"
+	} else if pendingCount == 0 {
+		header = fmt.Sprintf("早间实证分拣 · %d → 全部 %d 项已处理", totalScanned, len(decisions))
+		color = "green"
+	}
+
+	summary := fmt.Sprintf("**已结案剔除**：%d　｜　**推进中**：%d　｜　**待拍板**：%d", resolvedCount, activeCount, pendingCount)
+	if handledCount > 0 {
+		summary += fmt.Sprintf("　｜　**已处理**：%d", handledCount)
+	}
 	elems := []map[string]any{md(summary)}
 
 	if len(decisions) == 0 {
 		elems = append(elems, md("当前没有需要人工拍板的阻塞项，所有在途事项均在正常推进。"))
-		return baseCard(header, "green", elems)
+		return baseCard(header, color, elems)
+	}
+
+	formatQuote := func(raw string) string {
+		cleaned := clip(redact.Text(strings.TrimSpace(raw)), 1200)
+		cleaned = strings.ReplaceAll(cleaned, "\r\n", "\n")
+		lines := strings.Split(cleaned, "\n")
+		for i, ln := range lines {
+			lines[i] = "> " + ln
+		}
+		return strings.Join(lines, "\n")
 	}
 
 	for i, it := range decisions {
@@ -196,17 +227,73 @@ func TriageCard(totalScanned, resolvedCount, activeCount int, decisions []store.
 		if it.Evidence != "" {
 			block += "\n<font color='grey'>核验依据：" + clip(redact.Text(it.Evidence), 160) + "</font>"
 		}
-		elems = append(elems, md(block))
-		elems = append(elems, button("确认授权代发", map[string]any{
-			"kind":      "triage_approve",
-			"triage_id": it.ID,
-		}, "primary"))
-		elems = append(elems, button("暂不处理", map[string]any{
-			"kind":      "triage_dismiss",
-			"triage_id": it.ID,
-		}, "default"))
+
+		sendState := strings.ToLower(strings.TrimSpace(it.SendState))
+		switch {
+		case it.Executed:
+			if strings.TrimSpace(it.ProposedReply) != "" {
+				block += "\n**已以本人身份代发**：\n" + formatQuote(it.ProposedReply)
+			}
+			block += "\n<font color='green'>✅ 已授权并以本人身份代发</font>"
+			elems = append(elems, md(block))
+
+		case it.Dismissed || it.Category == "resolved":
+			block += "\n<font color='grey'>已标记暂不处理</font>"
+			elems = append(elems, md(block))
+
+		case sendState == "unknown":
+			if strings.TrimSpace(it.ProposedReply) != "" {
+				block += "\n**拟代发内容**：\n" + formatQuote(it.ProposedReply)
+			}
+			errHint := clip(redact.Text(strings.TrimSpace(it.LastError)), 140)
+			if errHint == "" {
+				errHint = "请核对原聊天，系统已禁止自动重发"
+			}
+			block += "\n<font color='red'>⚠️ 代发结果未知：" + errHint + "</font>"
+			elems = append(elems, md(block))
+			elems = append(elems, button("暂不处理", map[string]any{
+				"kind":      "triage_dismiss",
+				"triage_id": it.ID,
+			}, "default"))
+
+		case sendState == "sending":
+			block += "\n<font color='grey'>⏳ 正在以本人身份代发中…</font>"
+			elems = append(elems, md(block))
+
+		case it.CanApproveSend():
+			block += "\n**拟代发内容（将以本人身份发送）**：\n" + formatQuote(it.ProposedReply)
+			if strings.TrimSpace(it.LastError) != "" {
+				block += "\n<font color='red'>⚠️ 上次未发出：" + clip(redact.Text(strings.TrimSpace(it.LastError)), 140) + "</font>"
+			}
+			elems = append(elems, md(block))
+			elems = append(elems, button("确认授权代发", map[string]any{
+				"kind":      "triage_approve",
+				"triage_id": it.ID,
+			}, "primary"))
+			elems = append(elems, button("暂不处理", map[string]any{
+				"kind":      "triage_dismiss",
+				"triage_id": it.ID,
+			}, "default"))
+
+		default:
+			reason := "未生成可确认的代发草稿，请回原会话回复或点「暂不处理」。"
+			if strings.EqualFold(strings.TrimSpace(it.VerifierMode), "heuristic_fallback") {
+				reason = "未生成可确认的代发草稿（本地兜底核验不提供盲发），请回原会话回复或点「暂不处理」。"
+			} else if strings.TrimSpace(it.TargetMessageID) == "" && strings.TrimSpace(it.TargetChatID) == "" {
+				reason = "缺少目标会话信息，无法一键代发，请直接回原会话处理或点「暂不处理」。"
+			}
+			block += "\n<font color='grey'>" + reason + "</font>"
+			if strings.TrimSpace(it.LastError) != "" {
+				block += "\n<font color='red'>⚠️ " + clip(redact.Text(strings.TrimSpace(it.LastError)), 140) + "</font>"
+			}
+			elems = append(elems, md(block))
+			elems = append(elems, button("暂不处理", map[string]any{
+				"kind":      "triage_dismiss",
+				"triage_id": it.ID,
+			}, "default"))
+		}
 	}
-	return baseCard(header, "turquoise", elems)
+	return baseCard(header, color, elems)
 }
 
 // DailyDigestCard renders a clean read-only daily/weekly digest pushed by Digest Bot.

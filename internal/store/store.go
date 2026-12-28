@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -59,17 +60,60 @@ type TaskRecord struct {
 
 // TriageItem represents one triaged morning/scheduled inbox decision item.
 type TriageItem struct {
-	ID            string    `json:"id"`
-	Category      string    `json:"category"` // resolved | active | decision
-	Source        string    `json:"source"`   // group | dm | docx | tracker | alert
-	Title         string    `json:"title"`
-	Summary       string    `json:"summary"`
-	Evidence      string    `json:"evidence,omitempty"`
-	ProposedReply string    `json:"proposed_reply,omitempty"`
-	TargetChatID  string    `json:"target_chat_id,omitempty"`
-	Approved      bool      `json:"approved"`
-	Executed      bool      `json:"executed"`
-	CreatedAt     time.Time `json:"created_at"`
+	ID              string    `json:"id"`
+	Category        string    `json:"category"` // resolved | active | decision
+	Source          string    `json:"source"`   // group | dm | docx | tracker | alert
+	Title           string    `json:"title"`
+	Summary         string    `json:"summary"`
+	Evidence        string    `json:"evidence,omitempty"`
+	ProposedReply   string    `json:"proposed_reply,omitempty"`
+	TargetChatID    string    `json:"target_chat_id,omitempty"`
+	TargetMessageID string    `json:"target_message_id,omitempty"`
+	VerifierMode    string    `json:"verifier_mode,omitempty"` // persona_verified | heuristic_fallback | custom
+	Approved        bool      `json:"approved"`
+	Executed        bool      `json:"executed"`
+	Dismissed       bool      `json:"dismissed,omitempty"`
+	SendState       string    `json:"send_state,omitempty"` // "" | sending | sent | unknown | failed
+	LastError       string    `json:"last_error,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+// CanApproveSend reports whether this triage item carries an explicit, non-fallback
+// proposed reply and concrete delivery target that can safely be authorized for sending.
+func (it TriageItem) CanApproveSend() bool {
+	if it.Executed || it.Dismissed || it.Category == "resolved" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(it.SendState)) {
+	case "sending", "unknown", "sent":
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(it.VerifierMode), "heuristic_fallback") {
+		return false
+	}
+	reply := strings.TrimSpace(it.ProposedReply)
+	if reply == "" {
+		return false
+	}
+	// Block legacy hardcoded fallback templates persisted prior to this fix.
+	if strings.HasPrefix(reply, "已确认【") && strings.HasSuffix(reply, "】，请按约定方案继续推进。") {
+		return false
+	}
+	return strings.TrimSpace(it.TargetMessageID) != "" || strings.TrimSpace(it.TargetChatID) != ""
+}
+
+// TriageCardMeta records the batch counters and item IDs belonging to a sent TriageCard
+// so card callbacks can re-render and PatchCard in place with live item states.
+type TriageCardMeta struct {
+	TotalScanned  int      `json:"total_scanned"`
+	ResolvedCount int      `json:"resolved_count"`
+	ActiveCount   int      `json:"active_count"`
+	ItemIDs       []string `json:"item_ids"`
+}
+
+// TriageCardMetaKey returns the store KV key used to persist metadata for a triage card message.
+func TriageCardMetaKey(messageID string) string {
+	return "triage_card:" + strings.TrimSpace(messageID)
 }
 
 // AuditEntry logs key operational events (redacted, never secrets).

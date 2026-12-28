@@ -350,9 +350,9 @@ func (s *Server) handleTriageRun(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	cfg := *s.cfg.Clone()
 	s.mu.Unlock()
-	var digestClient *lark.CLIClient
-	if req.PushToChat && cfg.DigestBot.Enabled {
-		digestClient = lark.NewCLIClient(cfg.LarkBin, cfg.DigestBot.Profile)
+	var commandClient *lark.CLIClient
+	if req.PushToChat && cfg.CommandBot.Enabled {
+		commandClient = lark.NewCLIClient(cfg.LarkBin, cfg.CommandBot.Profile)
 	}
 	var verifier triage.BatchVerifier
 	if req.UsePersona {
@@ -360,7 +360,7 @@ func (s *Server) handleTriageRun(w http.ResponseWriter, r *http.Request) {
 			verifier = triage.NewPersonaBatchVerifier(pc, &cfg, time.Second)
 		}
 	}
-	runner := triage.NewRunner(&cfg, s.store, digestClient, verifier)
+	runner := triage.NewRunner(&cfg, s.store, commandClient, verifier)
 	rep, err := runner.Run(r.Context(), req.Items, req.PushToChat)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": redact.Text(err.Error()), "report": rep})

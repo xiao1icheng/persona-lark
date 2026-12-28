@@ -126,7 +126,7 @@ func BuildUnifiedCard(in Inputs) Result {
 
 	pendingDec := 0
 	for _, it := range in.TriageItems {
-		if it.Category == "decision" && !it.Executed {
+		if it.Category == "decision" && !it.Executed && !it.Dismissed {
 			pendingDec++
 		}
 	}

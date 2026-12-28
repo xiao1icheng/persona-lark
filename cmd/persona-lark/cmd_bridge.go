@@ -74,7 +74,8 @@ func runBridge(args []string) {
 	}
 	eng := bridge.NewEngine(cfg, st, personaAPI, cmdBot, digBot)
 	eng.SetStandaloneRunner(standalone.NewWithPools(cfg.StudioHome, cfg.EffectiveAccountPools(), vault))
-	// Wrap digBot with WriteGate + LeaderEpoch fencing for scheduler, triage, and quota alerts too.
+	// Wrap both bots with WriteGate + LeaderEpoch fencing for scheduler, triage, and quota alerts.
+	guardedCmdBot := bridge.NewGuardedMessenger(cmdBot, st, eng.LeaderEpoch)
 	digBot = bridge.NewGuardedMessenger(digBot, st, eng.LeaderEpoch)
 
 	streamCtx, cancelStreams := context.WithCancel(context.Background())
@@ -83,7 +84,8 @@ func runBridge(args []string) {
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 
-	// Built-in background scheduler: daily morning triage, evening/weekly digests, PG backup, 6-CLI busy-aware updates.
+	// Built-in background scheduler: daily morning triage (interactive Card 2.0 via CommandBot),
+	// evening/weekly digests (read-only DigestBot), PG backup, 6-CLI busy-aware updates.
 	morningJob := func(ctx context.Context) error {
 		items := collectUnreadItems(ctx, cfg)
 		if len(items) == 0 {
@@ -93,7 +95,7 @@ func runBridge(args []string) {
 		if pc != nil {
 			verifier = triage.NewPersonaBatchVerifier(pc, cfg, time.Second)
 		}
-		_, err := triage.NewRunner(cfg, st, digBot, verifier).Run(ctx, items, true)
+		_, err := triage.NewRunner(cfg, st, guardedCmdBot, verifier).Run(ctx, items, true)
 		return err
 	}
 
@@ -233,8 +235,8 @@ func runBridge(args []string) {
 		TriggerTriage: func(ctx context.Context) error {
 			items := collectUnreadItems(ctx, cfg)
 			if len(items) == 0 {
-				if digBot != nil && strings.TrimSpace(cfg.OwnerChatID) != "" {
-					_, _ = digBot.SendText(ctx, cfg.OwnerChatID, "近 16 小时内暂无未回复的私聊或群聊 @我 消息，无需处理。")
+				if guardedCmdBot != nil && strings.TrimSpace(cfg.OwnerChatID) != "" {
+					_, _ = guardedCmdBot.SendText(ctx, cfg.OwnerChatID, "近 16 小时内暂无未回复的私聊或群聊 @我 消息，无需处理。")
 				}
 				return nil
 			}
@@ -242,8 +244,26 @@ func runBridge(args []string) {
 			if pc != nil {
 				verifier = triage.NewPersonaBatchVerifier(pc, cfg, time.Second)
 			}
-			_, err := triage.NewRunner(cfg, st, digBot, verifier).Run(ctx, items, true)
+			_, err := triage.NewRunner(cfg, st, guardedCmdBot, verifier).Run(ctx, items, true)
 			return err
+		},
+		SendTriageReply: func(ctx context.Context, item store.TriageItem) error {
+			profile := resolvePersonalLarkProfile(cfg)
+			if profile == "" {
+				return fmt.Errorf("%w: 未找到已登录用户态的 lark-cli profile", bridge.ErrTriageSendPrecondition)
+			}
+			userCLI := lark.NewCLIClient(cfg.LarkBin, profile)
+			idemKey := "triage-" + strings.TrimSpace(item.ID)
+			if len(idemKey) > 50 {
+				idemKey = idemKey[:50]
+			}
+			if mid := strings.TrimSpace(item.TargetMessageID); mid != "" {
+				return userCLI.ReplyAsUser(ctx, mid, item.ProposedReply, idemKey)
+			}
+			if cid := strings.TrimSpace(item.TargetChatID); cid != "" {
+				return userCLI.SendTextAsUser(ctx, cid, item.ProposedReply, idemKey)
+			}
+			return fmt.Errorf("%w: 缺少目标会话或原消息 ID", bridge.ErrTriageSendPrecondition)
 		},
 		OnTaskStart: func(ctx context.Context, title, prompt, role string, readOnly bool) string {
 			if readOnly {
@@ -415,8 +435,8 @@ func runBridge(args []string) {
 			go func() {
 				_ = cardStream.Run(lCtx, func(ev map[string]any) {
 					if act, ok := parseCardAction(ev); ok {
-						if act.Kind == "answer_form" || act.Kind == "focus_client" {
-							fmt.Fprintf(os.Stderr, "[bridge] received card action kind=%s has_qid=%v form_fields=%d msg=%s\n", act.Kind, act.QuestionID != "", len(act.FormValues), act.MessageID)
+						if act.Kind == "answer_form" || act.Kind == "focus_client" || act.Kind == "triage_approve" || act.Kind == "triage_dismiss" {
+							fmt.Fprintf(os.Stderr, "[bridge] received card action kind=%s has_qid=%v triage_id=%s form_fields=%d msg=%s\n", act.Kind, act.QuestionID != "", act.TriageID, len(act.FormValues), act.MessageID)
 						}
 						eng.DispatchCardActionAsync(lCtx, act, func(err error) {
 							fmt.Fprintf(os.Stderr, "[bridge] card action %s rejected: %v\n", act.Kind, err)
@@ -663,10 +683,11 @@ func collectUnreadItems(ctx context.Context, cfg *config.Config) []triage.RawInb
 						title = "群聊已修订消息"
 					}
 					appendUnique(triage.RawInboxItem{
-						Source: "group",
-						ChatID: m.ChatID,
-						Title:  title,
-						Body:   m.Body,
+						Source:    "group",
+						ChatID:    m.ChatID,
+						MessageID: m.MessageID,
+						Title:     title,
+						Body:      m.Body,
 					}, "arch:"+m.ChatID+":"+m.MessageID)
 					added++
 				}
@@ -674,10 +695,11 @@ func collectUnreadItems(ctx context.Context, cfg *config.Config) []triage.RawInb
 			if added == 0 {
 				for _, m := range arch.RecentMessages(cfg.Triage.WatchChatIDs, time.Now().Add(-16*time.Hour), 40) {
 					appendUnique(triage.RawInboxItem{
-						Source: "group",
-						ChatID: m.ChatID,
-						Title:  "群聊归档消息",
-						Body:   m.Body,
+						Source:    "group",
+						ChatID:    m.ChatID,
+						MessageID: m.MessageID,
+						Title:     "群聊归档消息",
+						Body:      m.Body,
 					}, "arch:"+m.ChatID+":"+m.MessageID)
 				}
 			}
@@ -694,16 +716,46 @@ func collectUnreadItems(ctx context.Context, cfg *config.Config) []triage.RawInb
 				if body == "" {
 					body, _ = m["text"].(string)
 				}
+				mid, _ := m["message_id"].(string)
 				appendUnique(triage.RawInboxItem{
-					Source: "group",
-					ChatID: cid,
-					Title:  "会话未读消息",
-					Body:   body,
+					Source:    "group",
+					ChatID:    cid,
+					MessageID: mid,
+					Title:     "会话未读消息",
+					Body:      body,
 				}, "")
 			}
 		}
 	}
 	return items
+}
+
+// resolvePersonalLarkProfile returns the user-authenticated lark-cli profile used for personal
+// unread scanning and owner-authorized replies (--as user), never falling back to a bot-only profile.
+func resolvePersonalLarkProfile(cfg *config.Config) string {
+	if p := strings.TrimSpace(os.Getenv("STUDIO_INBOX_PROFILE")); p != "" {
+		return p
+	}
+	if cfg != nil && strings.TrimSpace(cfg.StudioHome) != "" {
+		var prefs struct {
+			Profile string `json:"Profile"`
+		}
+		if raw, err := os.ReadFile(filepath.Join(cfg.StudioHome, "inbox.json")); err == nil {
+			_ = json.Unmarshal(raw, &prefs)
+			if p := strings.TrimSpace(prefs.Profile); p != "" {
+				return p
+			}
+		}
+	}
+	if cfg != nil {
+		if p := strings.TrimSpace(cfg.EffectiveKnowledgeSync().Profile); p != "" {
+			return p
+		}
+		if p := strings.TrimSpace(cfg.EffectiveTeamCollab().Profile); p != "" {
+			return p
+		}
+	}
+	return ""
 }
 
 // collectPersonalUnreadAtMe scans the owner's last 16h of group @me and P2P messages,
@@ -723,16 +775,7 @@ func collectPersonalUnreadAtMe(ctx context.Context, cfg *config.Config) []triage
 			_ = json.Unmarshal(raw, &prefs)
 		}
 	}
-	profile := strings.TrimSpace(os.Getenv("STUDIO_INBOX_PROFILE"))
-	if profile == "" {
-		profile = strings.TrimSpace(prefs.Profile)
-	}
-	if profile == "" && cfg != nil {
-		profile = strings.TrimSpace(cfg.EffectiveKnowledgeSync().Profile)
-	}
-	if profile == "" && cfg != nil {
-		profile = strings.TrimSpace(cfg.EffectiveTeamCollab().Profile)
-	}
+	profile := resolvePersonalLarkProfile(cfg)
 	if profile == "" {
 		return nil
 	}
@@ -865,6 +908,7 @@ func collectPersonalUnreadAtMe(ctx context.Context, cfg *config.Config) []triage
 			out = append(out, triage.RawInboxItem{
 				Source:       src,
 				ChatID:       cid,
+				MessageID:    c.msg.ID,
 				Title:        title,
 				Body:         redact.Text(c.msg.Content),
 				EvidenceHint: hint,

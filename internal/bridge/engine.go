@@ -176,6 +176,7 @@ type Engine struct {
 	claimingQIDs            map[string]bool
 	permFirstSeen           map[string]time.Time
 	resolvingQIDs           map[string]bool
+	resolvingTriageIDs      map[string]bool
 	recentlyResolved        map[string]time.Time
 	recentResolvedFPs       map[string]resolvedFingerprintEntry
 	pollErrLastLogged       map[string]time.Time
@@ -221,6 +222,7 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 		claimingQIDs:        map[string]bool{},
 		permFirstSeen:       map[string]time.Time{},
 		resolvingQIDs:       map[string]bool{},
+		resolvingTriageIDs:  map[string]bool{},
 		recentlyResolved:    map[string]time.Time{},
 		recentResolvedFPs:   map[string]resolvedFingerprintEntry{},
 		pollErrLastLogged:   map[string]time.Time{},

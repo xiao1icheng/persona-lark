@@ -23,6 +23,7 @@ import (
 type RawInboxItem struct {
 	Source       string `json:"source"` // group | dm | docx | tracker | alert
 	ChatID       string `json:"chat_id,omitempty"`
+	MessageID    string `json:"message_id,omitempty"`
 	Title        string `json:"title"`
 	Body         string `json:"body"`
 	AlreadyDone  bool   `json:"already_done,omitempty"`
@@ -50,24 +51,25 @@ type Verdict struct {
 // BatchVerifier classifies a batch of raw inbox items and reports which verifier mode was used.
 type BatchVerifier func(ctx context.Context, items []RawInboxItem) (verdicts []Verdict, mode string)
 
-// Runner executes morning/scheduled unread triage and pushes the decision Card 2.0 strictly through DigestBot.
+// Runner executes morning/scheduled unread triage and pushes the interactive decision Card 2.0
+// through CommandBot so card.action.trigger callbacks are handled by the active bridge stream.
 type Runner struct {
-	cfg       *config.Config
-	store     *store.Store
-	digestBot bridge.Messenger
-	verifier  BatchVerifier
+	cfg        *config.Config
+	store      *store.Store
+	commandBot bridge.Messenger
+	verifier   BatchVerifier
 }
 
 // NewRunner creates a triage runner. When verifier is nil, it uses HeuristicBatchVerifier.
-func NewRunner(cfg *config.Config, st *store.Store, digestBot bridge.Messenger, verifier BatchVerifier) *Runner {
+func NewRunner(cfg *config.Config, st *store.Store, commandBot bridge.Messenger, verifier BatchVerifier) *Runner {
 	if verifier == nil {
 		verifier = HeuristicBatchVerifier
 	}
 	return &Runner{
-		cfg:       cfg,
-		store:     st,
-		digestBot: digestBot,
-		verifier:  verifier,
+		cfg:        cfg,
+		store:      st,
+		commandBot: commandBot,
+		verifier:   verifier,
 	}
 }
 
@@ -167,10 +169,11 @@ func HeuristicBatchVerifier(_ context.Context, items []RawInboxItem) ([]Verdict,
 		case strings.Contains(low, "确认") || strings.Contains(low, "拍板") || strings.Contains(low, "审批") ||
 			strings.Contains(low, "批准") || strings.Contains(low, "是否") || strings.Contains(low, "approve") ||
 			item.Source == "alert":
+			// Local heuristic fallback never fabricates a blind-send reply draft.
 			out = append(out, Verdict{
 				Category:      "decision",
 				Evidence:      item.EvidenceHint,
-				ProposedReply: fmt.Sprintf("已确认【%s】，请按约定方案继续推进。", item.Title),
+				ProposedReply: "",
 			})
 		default:
 			out = append(out, Verdict{Category: "active", Evidence: item.EvidenceHint})
@@ -180,7 +183,7 @@ func HeuristicBatchVerifier(_ context.Context, items []RawInboxItem) ([]Verdict,
 }
 
 // Run filters raw inbox items into resolved/active/decision buckets, stores pending decisions,
-// and optionally pushes the Card 2.0 digest via the read-only DigestBot.
+// and optionally pushes the interactive Card 2.0 via CommandBot.
 func (r *Runner) Run(ctx context.Context, items []RawInboxItem, pushToChat bool) (*Report, error) {
 	verdicts, mode := r.verifier(ctx, items)
 	rep := &Report{
@@ -201,16 +204,22 @@ func (r *Runner) Run(ctx context.Context, items []RawInboxItem, pushToChat bool)
 			rep.ResolvedCount++
 		case "decision":
 			tid := "trg_" + randHex(5)
+			proposed := redact.Text(strings.TrimSpace(v.ProposedReply))
+			if strings.EqualFold(strings.TrimSpace(mode), "heuristic_fallback") {
+				proposed = ""
+			}
 			ti := store.TriageItem{
-				ID:            tid,
-				Category:      "decision",
-				Source:        raw.Source,
-				Title:         redact.Text(raw.Title),
-				Summary:       redact.Text(raw.Body),
-				Evidence:      redact.Text(v.Evidence),
-				ProposedReply: redact.Text(v.ProposedReply),
-				TargetChatID:  raw.ChatID,
-				CreatedAt:     time.Now(),
+				ID:              tid,
+				Category:        "decision",
+				Source:          raw.Source,
+				Title:           redact.Text(raw.Title),
+				Summary:         redact.Text(raw.Body),
+				Evidence:        redact.Text(v.Evidence),
+				ProposedReply:   proposed,
+				TargetChatID:    strings.TrimSpace(raw.ChatID),
+				TargetMessageID: strings.TrimSpace(raw.MessageID),
+				VerifierMode:    mode,
+				CreatedAt:       time.Now(),
 			}
 			_ = r.store.UpsertTriageItem(ti)
 			rep.Decisions = append(rep.Decisions, ti)
@@ -219,13 +228,27 @@ func (r *Runner) Run(ctx context.Context, items []RawInboxItem, pushToChat bool)
 		}
 	}
 
-	if pushToChat && r.digestBot != nil && strings.TrimSpace(r.cfg.OwnerChatID) != "" {
+	if pushToChat && r.commandBot != nil && strings.TrimSpace(r.cfg.OwnerChatID) != "" {
 		card := cards.TriageCard(rep.TotalScanned, rep.ResolvedCount, rep.ActiveCount, rep.Decisions)
-		mid, err := r.digestBot.SendCard(ctx, r.cfg.OwnerChatID, card)
+		mid, err := r.commandBot.SendCard(ctx, r.cfg.OwnerChatID, card)
 		if err != nil {
 			return rep, err
 		}
 		rep.CardMessageID = mid
+		if strings.TrimSpace(mid) != "" {
+			itemIDs := make([]string, 0, len(rep.Decisions))
+			for _, d := range rep.Decisions {
+				itemIDs = append(itemIDs, d.ID)
+			}
+			if metaRaw, mErr := json.Marshal(store.TriageCardMeta{
+				TotalScanned:  rep.TotalScanned,
+				ResolvedCount: rep.ResolvedCount,
+				ActiveCount:   rep.ActiveCount,
+				ItemIDs:       itemIDs,
+			}); mErr == nil {
+				_ = r.store.SetKV(store.TriageCardMetaKey(mid), string(metaRaw))
+			}
+		}
 	}
 	_ = r.store.AddAudit("triage", fmt.Sprintf("实证分拣完成（%s）：扫描 %d 条 → 剔除已结案 %d，推进中 %d，待拍板 %d",
 		mode, rep.TotalScanned, rep.ResolvedCount, rep.ActiveCount, len(rep.Decisions)))

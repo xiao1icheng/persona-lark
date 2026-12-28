@@ -316,3 +316,20 @@ func (c *CLIClient) ReplyAsUser(ctx context.Context, id, text, key string) error
 	}
 	return nil
 }
+
+// SendTextAsUser sends a plain text message to chatID (oc_...) or user open_id (ou_...) as the authenticated owner user.
+func (c *CLIClient) SendTextAsUser(ctx context.Context, chatID, text, key string) error {
+	target := strings.TrimSpace(chatID)
+	if target == "" || strings.HasPrefix(target, "on_") {
+		return errors.New("目标会话 ID 无效，无法以本人身份发送")
+	}
+	args := []string{"im", "+messages-send", "--as", "user", targetFlag(target), target, "--text", "-"}
+	if strings.TrimSpace(key) != "" {
+		args = append(args, "--idempotency-key", strings.TrimSpace(key))
+	}
+	r, err := c.runJSON(ctx, text, args...)
+	if err != nil || r["identity"] != "user" || extractMessageID(r) == "" {
+		return errors.New("发送结果未知，请核对原聊天，系统不会重发")
+	}
+	return nil
+}
