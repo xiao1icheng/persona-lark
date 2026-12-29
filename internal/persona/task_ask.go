@@ -65,12 +65,12 @@ func (a TaskAsk) outcome(now time.Time) string {
 		case "answered", "resolved":
 			v = "answered"
 		case "expired", "void", "voided", "withdrawn", "cancelled", "canceled", "dismissed", "rejected", "closed":
-			v = "void"
+			return "void"
 		default:
-			return "invalid"
+			v = "invalid"
 		}
 		if result != "" && result != v {
-			return "invalid"
+			v = "invalid"
 		}
 		result = v
 	}
@@ -86,6 +86,9 @@ func (a TaskAsk) outcome(now time.Time) string {
 			return "void"
 		}
 	}
+	if result == "invalid" {
+		return result
+	}
 	if a.AnsweredAt != "" {
 		at, err := time.Parse(time.RFC3339Nano, a.AnsweredAt)
 		if err != nil || at.After(now) || at.IsZero() {
@@ -93,7 +96,7 @@ func (a TaskAsk) outcome(now time.Time) string {
 		}
 	}
 	if a.Accepted || a.AnsweredAt != "" {
-		if result == "void" || result == "open" {
+		if result == "open" {
 			return "invalid"
 		}
 		if a.Accepted || result == "accepted" {
@@ -104,46 +107,45 @@ func (a TaskAsk) outcome(now time.Time) string {
 	return result
 }
 
-func hasReviewAt(sv *TaskSupervision, since string) bool {
-	if sv != nil {
-		for _, rv := range sv.Reviews {
-			if rv.At == since {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// ResolveLiveTaskAsk correlates explicit current asks before considering history.
-// A review is evidence only for its exact needs.since and only without structured asks.
+// ResolveLiveTaskAsk checks same-round review restrictions even for structured asks.
+// Reviews can supply the options only when neither endpoint reports a structured ask.
 func ResolveLiveTaskAsk(t TaskSummary, d *TaskDetail, now time.Time) LiveTaskAsk {
 	x := LiveTaskAsk{Reason: "unconfirmed_round"}
 	if t.Needs != nil {
 		x.Since = t.Needs.Since
 	}
 	if d == nil || t.Duplicate || strings.Contains(t.ID, "@") || t.ID == "" || t.ID != d.Task.ID ||
-		t.IsTerminal() || t.Phase != "needs_you" || d.Task.Phase != "needs_you" ||
+		t.IsTerminal() || !IsDecisionPhase(t.Phase) || !IsDecisionPhase(d.Task.Phase) ||
 		isNonZeroTimestamp(d.Task.DoneAt) || isNonZeroTimestamp(d.Task.CancelledAt) {
 		return x
 	}
-	if d.Task.Needs != nil && d.Task.Needs.Since != x.Since {
+	var detailSince string
+	if d.Task.Needs != nil {
+		detailSince = d.Task.Needs.Since
+	}
+	if detailSince != x.Since {
 		return x
 	}
-	if x.Since != "" {
-		at, err := time.Parse(time.RFC3339Nano, x.Since)
-		if err != nil || at.IsZero() {
-			return x
-		}
+	since, err := time.Parse(time.RFC3339Nano, x.Since)
+	if x.Since != "" && (err != nil || since.IsZero()) {
+		return x
 	}
 	var current, history []TaskAsk
 	var reviews []TaskReview
+	var detailReview, anyReview bool
 	sources := [2][]TaskAskSources{{t.TaskAskSources}, {d.Task.TaskAskSources, d.TaskAskSources}}
 	for i, group := range [2][]*TaskSupervision{{t.Supervision}, {d.Task.Supervision, d.Supervision}} {
 		for _, sv := range group {
 			if sv != nil {
 				sources[i] = append(sources[i], sv.TaskAskSources)
-				reviews = append(reviews, sv.Reviews...)
+				anyReview = anyReview || len(sv.Reviews) > 0
+				for _, rv := range sv.Reviews {
+					at, err := time.Parse(time.RFC3339Nano, rv.At)
+					if err == nil && !since.IsZero() && at.Equal(since) {
+						reviews = append(reviews, rv)
+						detailReview = detailReview || i == 1
+					}
+				}
 			}
 		}
 	}
@@ -189,7 +191,7 @@ func ResolveLiveTaskAsk(t TaskSummary, d *TaskDetail, now time.Time) LiveTaskAsk
 			latest[i] = max(latest[i], a.Round)
 		}
 	}
-	if latest[0] != latest[1] && (x.Since == "" || min(latest[0], latest[1]) > 0) {
+	if latest[0] != latest[1] {
 		return x
 	}
 	legacy := len(current)+len(history) == 0
@@ -198,26 +200,14 @@ func ResolveLiveTaskAsk(t TaskSummary, d *TaskDetail, now time.Time) LiveTaskAsk
 			return x
 		}
 		x.Token = x.Since
-		for _, rv := range reviews {
-			if rv.At != x.Since {
-				continue
+		if !detailReview {
+			if !anyReview {
+				x.Reason = "missing_options"
 			}
-			if rv.Verdict != "needs_user" {
-				return x
-			}
-			x.Review = rv
-			current = append(current, TaskAsk{Options: rv.Options, GrantsExecute: rv.GrantsExecute})
-		}
-		if len(reviews) == 0 && d.Task.Needs != nil {
-			x.Reason = "missing_options"
-		}
-		if len(current) == 0 || (!hasReviewAt(d.Task.Supervision, x.Since) && !hasReviewAt(d.Supervision, x.Since)) {
 			return x
 		}
+		x.Review = reviews[len(reviews)-1]
 	} else {
-		if x.Since != "" && d.Task.Needs == nil {
-			return x
-		}
 		var round int
 		for _, a := range current {
 			if a.token() == "" || x.Token != "" && a.token() != x.Token {
@@ -247,17 +237,25 @@ func ResolveLiveTaskAsk(t TaskSummary, d *TaskDetail, now time.Time) LiveTaskAsk
 			}
 		}
 	}
+	structured := len(current)
+	conflict, grant, void := false, false, false
+	for _, rv := range reviews {
+		conflict = conflict || rv.Verdict != "needs_user"
+		current = append(current, TaskAsk{Options: rv.Options, GrantsExecute: rv.GrantsExecute})
+	}
 	var values map[string]string
 	var status string
-	conflict, grant := false, false
-	for _, a := range current {
+	for index, a := range current {
 		if !link(a.InteractionID) || strings.HasPrefix(a.AskID, "ix:") && !link(a.AskID) || strings.HasPrefix(a.ID, "ix:") && !link(a.ID) {
 			return x
 		}
 		grant = grant || a.GrantsExecute
 		if st := a.outcome(now); st != "" {
+			void = void || st == "void"
 			conflict = conflict || st == "invalid" || status != "" && st != status
-			status = st
+			if status == "" {
+				status = st
+			}
 		}
 		if x.Review.Headline == "" {
 			x.Review.Headline = a.Question
@@ -284,10 +282,13 @@ func ResolveLiveTaskAsk(t TaskSummary, d *TaskDetail, now time.Time) LiveTaskAsk
 		if values != nil && !maps.Equal(values, set) {
 			conflict = true
 		}
-		values, x.Review.Options = set, options
+		if legacy || index < structured {
+			values, x.Review.Options = set, options
+		}
 	}
-	x.Closed = status == "accepted" || status == "void" || status == "answered"
-	x.Accepted = status == "accepted" && !conflict
+	// Explicit revocation wins. Contradictory positive evidence cannot retire a card.
+	x.Closed = void || !conflict && !grant && (status == "accepted" || status == "answered")
+	x.Accepted = x.Closed && !void && status == "accepted"
 	switch {
 	case grant:
 		x.Reason = "grants_execute"

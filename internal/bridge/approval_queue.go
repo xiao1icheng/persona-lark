@@ -14,7 +14,8 @@ import (
 )
 
 func isQueued(ix persona.Interaction) bool {
-	return ix.AnswerDelivery == "queued" || ix.Status == "queued"
+	return ix.Queued || ix.QueuedDurable || ix.Code == "answer_queued" ||
+		ix.AnswerDelivery == "queued" || ix.Status == "queued" || ix.Status == "answer_queued"
 }
 
 func expiredApproval(r globalApprovalRecord, now time.Time) bool {
@@ -42,7 +43,8 @@ func (e *Engine) sendInteraction(ctx context.Context, ix persona.Interaction, pa
 		return err
 	}
 	q := queuedAnswer{error: err, expires: ix.ExpiresAt}
-	if _, status := persona.ClassifyError(err); status == http.StatusConflict || payload["message"] != nil {
+	var receipt *persona.APIError
+	if payload["message"] != nil || errors.As(err, &receipt) && (receipt.QueuePreexisting || receipt.StatusCode == http.StatusConflict) {
 		return q
 	}
 	fa := formatInteractionCardSpec(ix, false)
@@ -90,7 +92,7 @@ func (e *Engine) rememberQueue(qid, mid, title string, result error) (globalAppr
 		}
 		r.DegradeReason = ""
 	}
-	r.AlreadySubmitted, r.RequiresClientClick = true, true
+	r.AlreadySubmitted, r.RequiresClientClick, r.NeedsPatch = true, true, true
 	r.Options, r.OptionDetails, r.Questions, r.IsForm = nil, nil, nil, false
 	st.Items[key] = r
 	return r, e.saveGlobalApprovalsState(st)
@@ -111,11 +113,12 @@ func (e *Engine) checkInteraction(ix persona.Interaction) error {
 }
 
 func (e *Engine) watchQueue(ctx context.Context, r globalApprovalRecord, now time.Time) {
+	prev := r
 	if expiredApproval(r, now) {
 		r.DegradeReason = "queued_timeout"
 	}
 	if r.NeedsPatch || r.DegradeReason == "queued_timeout" {
-		e.refreshDecision(ctx, r)
+		e.refreshDecision(ctx, prev, r)
 	}
 }
 
@@ -124,17 +127,5 @@ func (e *Engine) queueResult(ctx context.Context, qid, mid, title string, result
 	if err != nil {
 		return err
 	}
-	if e.commandBot != nil && r.CardMsgID != "" {
-		if err = e.commandBot.PatchCard(ctx, r.CardMsgID, r.waitingCard()); err != nil {
-			e.globalApprovalsMu.Lock()
-			defer e.globalApprovalsMu.Unlock()
-			st := e.loadGlobalApprovalsState()
-			if cur, ok := st.Items[r.Key]; ok && cur.AlreadySubmitted {
-				cur.NeedsPatch = true
-				st.Items[r.Key] = cur
-				return errors.Join(persona.ErrInteractionQueued, e.saveGlobalApprovalsState(st))
-			}
-		}
-	}
-	return persona.ErrInteractionQueued
+	return errors.Join(persona.ErrInteractionQueued, e.patchDecision(ctx, r))
 }

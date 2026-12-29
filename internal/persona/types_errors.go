@@ -64,9 +64,10 @@ func normalizeErrorKind(k ErrorKind) ErrorKind {
 
 // APIError represents a structured, sanitized Persona Hub error without raw upstream free text.
 type APIError struct {
-	Kind       ErrorKind
-	StatusCode int
-	Cause      error // optional fixed sentinel (context.Canceled / context.DeadlineExceeded / ErrPlanAlreadyHandled / ErrPlanStateConflict)
+	Kind             ErrorKind
+	StatusCode       int
+	QueuePreexisting bool  // the Hub already held a queued answer
+	Cause            error // optional fixed sentinel (context.Canceled / context.DeadlineExceeded / ErrPlanAlreadyHandled / ErrPlanStateConflict)
 }
 
 func (e *APIError) Unwrap() error {
@@ -427,6 +428,9 @@ type InteractionDialog struct {
 
 // Interaction represents a pending question, permission, plan, or terminal screen approval.
 type Interaction struct {
+	Queued           bool               `json:"queued,omitempty"`
+	QueuedDurable    bool               `json:"queued_durable,omitempty"`
+	Code             string             `json:"code,omitempty"`
 	TaskID           string             `json:"task_id,omitempty"`
 	TodoID           string             `json:"todo_id,omitempty"`
 	Status           string             `json:"status,omitempty"`

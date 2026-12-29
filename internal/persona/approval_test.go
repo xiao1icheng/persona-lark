@@ -74,6 +74,14 @@ func TestDeliveryReceiptBoundaries(t *testing.T) {
 	}{
 		{`{"ok":true,"already":true}`, 200, ErrInteractionAlreadyHandled},
 		{`{"ok":true,"answer_delivery":"queued"}`, 200, ErrInteractionQueued},
+		{`{"ok":true,"queued":true}`, 200, ErrInteractionQueued},
+		{`{"ok":true,"queued_durable":true}`, 200, ErrInteractionQueued},
+		{`{"ok":true,"code":"answer_queued"}`, 200, ErrInteractionQueued},
+		{`{"ok":true,"status":"answer_queued"}`, 200, ErrInteractionQueued},
+		{`{"ok":true,"already":true,"answer_delivery":"queued"}`, 200, ErrInteractionQueued},
+		{`{"ok":true,"already":true}`, 202, ErrInteractionQueued},
+		{`{"ok":true,"code":"denied"}`, 200, ErrInteractionConflict},
+		{`{"ok":true,"already":true,"code":"not_answer_queued"}`, 200, ErrInteractionConflict},
 		{`{"status":"queued","ok":false}`, 200, ErrInteractionConflict},
 		{`{"error":"answer_queued"}`, 409, ErrInteractionQueued},
 		{`{"code":"answer_queued"}`, 409, ErrInteractionQueued},
@@ -177,6 +185,110 @@ func TestAnsweredAtWithoutAdoptionIsNotGreen(t *testing.T) {
 		x := ResolveLiveTaskAsk(s, &d, time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
 		if !x.Closed || x.Reason == "" || x.Accepted != adopted {
 			t.Fatal(x)
+		}
+	}
+}
+
+func TestLiveAskReviewAndRoundBoundaries(t *testing.T) {
+	const since = "2026-12-29T00:00:00Z"
+	ask := TaskAsk{ID: "a", Round: 2, Options: []TaskReviewOption{{Value: "yes", Label: "Yes"}}}
+	for _, tc := range []struct {
+		name, reason string
+		change       func(*TaskSummary, *TaskDetail, *TaskReview)
+	}{
+		{"matching", "", func(*TaskSummary, *TaskDetail, *TaskReview) {}},
+		{"grant", "grants_execute", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) { r.GrantsExecute = true }},
+		{"option grant", "grants_execute", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) { r.Options[0].GrantsExecute = true }},
+		{"equivalent timestamp", "grants_execute", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) {
+			r.At = "2026-12-29T08:00:00+08:00"
+			r.GrantsExecute = true
+		}},
+		{"historical", "", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) {
+			r.At = "2026-12-28T23:59:59Z"
+			r.GrantsExecute = true
+		}},
+		{"verdict", "unconfirmed_round", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) { r.Verdict = "done" }},
+		{"option conflict", "unconfirmed_round", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) { r.Options[0].Value = "no" }},
+		{"summary only", "unconfirmed_round", func(_ *TaskSummary, d *TaskDetail, _ *TaskReview) { d.Task.Ask = nil }},
+		{"detail only", "unconfirmed_round", func(s *TaskSummary, _ *TaskDetail, _ *TaskReview) { s.ActiveAsk = nil }},
+		{"legacy stale", "unconfirmed_round", func(s *TaskSummary, d *TaskDetail, _ *TaskReview) {
+			s.ActiveAsk = nil
+			d.Task.Ask = nil
+			d.Task.Needs = nil
+		}},
+		{"phase", "", func(s *TaskSummary, d *TaskDetail, _ *TaskReview) {
+			s.Phase = " NEEDS_YOU "
+			d.Task.Phase = "Needs_User"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := TaskSummary{ID: "t", Phase: "needs_you", Needs: &TaskNeeds{Since: since}}
+			s.ActiveAsk = &ask
+			var d TaskDetail
+			d.Task.ID, d.Task.Phase, d.Task.Needs, d.Task.Ask = s.ID, s.Phase, s.Needs, &ask
+			d.Supervision = &TaskSupervision{Reviews: []TaskReview{{At: since, Verdict: "needs_user", Options: append([]TaskReviewOption(nil), ask.Options...)}}}
+			tc.change(&s, &d, &d.Supervision.Reviews[0])
+			if x := ResolveLiveTaskAsk(s, &d, time.Now()); x.Reason != tc.reason || x.Closed {
+				t.Fatalf("got reason=%q closed=%t want %q", x.Reason, x.Closed, tc.reason)
+			}
+		})
+	}
+}
+
+func TestLiveAskOutcomeOrder(t *testing.T) {
+	for _, tc := range []struct {
+		a, b   string
+		closed bool
+	}{
+		{"open", "accepted", false}, {"answered", "active", false}, {"accepted", "invalid", false}, {"void", "open", true}, {"pending", "withdrawn", true}, {"accepted", "cancelled", true},
+	} {
+		for _, pair := range [][2]string{{tc.a, tc.b}, {tc.b, tc.a}} {
+			s := TaskSummary{ID: "t", Phase: "needs_you"}
+			s.Ask = &TaskAsk{ID: "a", Round: 1, State: pair[0]}
+			var d TaskDetail
+			d.Task.ID, d.Task.Phase = s.ID, s.Phase
+			d.Asks = []TaskAsk{{ID: "a", Round: 1, Status: pair[1]}}
+			if x := ResolveLiveTaskAsk(s, &d, time.Now()); x.Reason == "" || x.Accepted || x.Closed != tc.closed {
+				t.Errorf("%v: %+v", pair, x)
+			}
+		}
+	}
+}
+
+func TestNullCursorAcrossApprovalReads(t *testing.T) {
+	for _, tc := range []struct {
+		fields string
+		valid  bool
+	}{
+		{`"next_cursor":null`, true}, {`"next_cursor":null,"has_more":false`, true},
+		{`"next_cursor":null,"has_more":true`, false}, {`"next_cursor":false`, false},
+		{`"next_cursor":" ","has_more":true`, false},
+	} {
+		c := approvalClient(t, func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"tasks":[{"id":"t"}],"interactions":[{"id":"q"}],"sessions":[{"id":"s"}],%s}`, tc.fields)
+		})
+		_, a := c.ListTasks(t.Context())
+		_, b := c.ListInteractions(t.Context())
+		_, d := c.ListAllSessions(t.Context())
+		for _, err := range []error{a, b, d} {
+			if (err == nil) != tc.valid {
+				t.Errorf("%s: %v", tc.fields, err)
+			}
+		}
+	}
+}
+
+func TestAskExplicitVoidOverridesOtherEvidence(t *testing.T) {
+	now := time.Now()
+	for _, a := range []TaskAsk{
+		{Status: "open", State: "void"},
+		{Status: "canceled", State: "pending"},
+		{Status: "invalid", Voided: true},
+		{State: "withdrawn", Accepted: true},
+		{State: "accepted", Status: "open", ExpiresAt: now.Format(time.RFC3339Nano)},
+	} {
+		if got := a.outcome(now); got != "void" {
+			t.Errorf("%+v: %s", a, got)
 		}
 	}
 }

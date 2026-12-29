@@ -266,15 +266,12 @@ func (c *Client) ListSessions(ctx context.Context, limit int) ([]SessionSummary,
 }
 
 type pageCursor struct {
-	Next json.RawMessage `json:"next_cursor"`
-	More *bool           `json:"has_more"`
+	Next string `json:"next_cursor"`
+	More *bool  `json:"has_more"`
 }
 
 func (p pageCursor) cursor() (string, bool) {
-	var next string
-	if p.Next != nil && (string(p.Next) == "null" || json.Unmarshal(p.Next, &next) != nil) {
-		return "", false
-	}
+	next := p.Next // A missing or null cursor denotes the last page unless has_more says otherwise.
 	return next, strings.TrimSpace(next) == next && (p.More == nil || *p.More == (next != ""))
 }
 
@@ -613,20 +610,21 @@ func (c *Client) ResolveInteraction(ctx context.Context, ixID string, payload ma
 	var r deliveryReceipt
 	code, err := c.doJSON(ctx, http.MethodPost, path, payload, &r)
 	if code == http.StatusConflict && (r.Code == "answer_queued" || queuedConflict.MatchString(r.Error) || r.Status == "answer_queued") {
-		return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrInteractionQueued}
+		return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrInteractionQueued, QueuePreexisting: true}
 	}
 	if err == nil {
-		if r.failed() {
+		if r.failed() || r.Code != "" && r.Code != "answer_queued" {
 			return ErrInteractionConflict
 		}
-		if r.Already {
-			return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrInteractionAlreadyHandled}
-		}
-		if code == http.StatusAccepted || r.Status == "queued" || r.Delivery == "queued" {
-			return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrInteractionQueued}
+		if code == http.StatusAccepted || r.Queued || r.Durable || r.Code == "answer_queued" ||
+			r.Status == "queued" || r.Status == "answer_queued" || r.Delivery == "queued" {
+			return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrInteractionQueued, QueuePreexisting: r.Already}
 		}
 		if r.OK == nil || (r.Status != "" && r.Status != "ok" && r.Status != "resolved" && r.Status != "delivered") || (r.Delivery != "" && r.Delivery != "delivered") {
 			return &APIError{Kind: ErrKindDecodeSchema, StatusCode: code}
+		}
+		if r.Already {
+			return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrInteractionAlreadyHandled}
 		}
 		return nil
 	}

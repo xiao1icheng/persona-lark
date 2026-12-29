@@ -25,7 +25,8 @@ const sinceOne = "2026-12-29T00:00:00Z"
 
 type decisionHub struct {
 	mu                                                  sync.Mutex
-	round                                               int
+	round, replyCode                                    int
+	detailExtra                                         string
 	supervisor, page, extra, phase, reply, interactions string
 	messages                                            []string
 	block                                               atomic.Bool
@@ -63,15 +64,15 @@ func (h *decisionHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		json.NewEncoder(w).Encode(map[string]any{"sessions": first, "next_cursor": "old+2"})
 	case "/api/v1/tasks", "/api/v1/tasks/t":
-		task := fmt.Sprintf(`{"id":"t","phase":%q,"needs":{"since":%q},"active_ask":{"ask_id":"a","round":%d,"status":"pending","options":[{"label":"显示标题（推荐）","value":"real"},{"label":"保留","value":"keep"}]},"supervision":{"supervisor":%q,"reviews":[{"at":%q,"verdict":"needs_user","options":[{"label":"旧选项"}]}]}%s}`, h.phase, sinceOne, h.round, h.supervisor, sinceOne, h.extra)
+		task := fmt.Sprintf(`{"id":"t","phase":%q,"needs":{"since":%q},"active_ask":{"ask_id":"a","round":%d,"status":"pending","options":[{"label":"显示标题（推荐）","value":"real"},{"label":"保留","value":"keep"}]},"supervision":{"supervisor":%q,"reviews":[{"at":%q,"verdict":"needs_user","options":[{"label":"旧选项"}]}]}%s}`, h.phase, sinceOne, h.round, h.supervisor, "2026-12-28T00:00:00Z", h.extra)
 		if h.round == 0 {
 			task = fmt.Sprintf(`{"id":"t","phase":"needs_you","needs":{"since":%q},"supervision":{"supervisor":"sup","reviews":[{"at":%q,"verdict":"needs_user","options":[{"label":"显示标题（推荐）","value":"real"},{"label":"保留","value":"keep"}]}]}}`, sinceOne, sinceOne)
 		}
-		if h.phase != "needs_you" {
-			task = fmt.Sprintf(`{"id":"t","phase":%q}`, h.phase)
+		if !strings.EqualFold(strings.TrimSpace(h.phase), "needs_you") {
+			task = fmt.Sprintf(`{"id":"t","phase":%q%s}`, h.phase, h.extra)
 		}
 		if strings.HasSuffix(r.URL.Path, "/t") {
-			fmt.Fprintf(w, `{"task":%s}`, task)
+			fmt.Fprintf(w, `{"task":%s%s}`, task, h.detailExtra)
 		} else {
 			fmt.Fprintf(w, `{"tasks":[%s]}`, task)
 		}
@@ -91,6 +92,16 @@ func (h *decisionHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.messages = append(h.messages, body.ID)
+		switch h.reply {
+		case "disconnect":
+			panic(http.ErrAbortHandler)
+		case "stall":
+			<-r.Context().Done()
+			return
+		}
+		if h.replyCode != 0 {
+			w.WriteHeader(h.replyCode)
+		}
 		fmt.Fprint(w, h.reply)
 	default:
 		http.NotFound(w, r)
@@ -261,12 +272,16 @@ func TestTaskRoundRotationAndLinkedInteraction(t *testing.T) {
 	}
 	e.RunMonitorTick(t.Context(), now)
 	next := onlyTask(t, e)
-	if r.QuestionID == next.QuestionID || len(b.sentCards) != 2 || len(b.patchedCards) != 1 || strings.Contains(marshalBridgeCardUnescaped(t, b.patchedCards[0]), `"template":"green"`) {
+	if r.QuestionID == next.QuestionID || len(b.sentCards) != 2 || len(b.patchedCards) != 2 ||
+		b.patchedMsgIDs[0] != r.CardMsgID || b.patchedMsgIDs[1] != r.CardMsgID ||
+		len(extractAnswerButtonActions(t, b.patchedCards[0])) != 0 ||
+		!strings.Contains(marshalBridgeCardUnescaped(t, b.patchedCards[0]), reasonNotice("unconfirmed_round")) ||
+		!strings.Contains(marshalBridgeCardUnescaped(t, b.patchedCards[1]), `"template":"grey"`) {
 		t.Fatal("round not rotated safely")
 	}
 	h.change(func() { h.interactions = `{"interactions":[null]}` })
 	e.RunMonitorTick(t.Context(), now)
-	if len(b.sentCards) != 2 || len(b.patchedCards) != 1 || clickDecision(e, next, "real") == nil {
+	if len(b.sentCards) != 2 || len(b.patchedCards) != 2 || clickDecision(e, next, "real") == nil {
 		t.Fatal("invalid ix snapshot affected card")
 	}
 	h.change(func() {
@@ -285,28 +300,24 @@ func TestTaskRoundRotationAndLinkedInteraction(t *testing.T) {
 func TestTaskReceiptAliasRetryAndProgress(t *testing.T) {
 	h, e, b := decisionEngine(t)
 	h.round = 0
-	h.reply = `{"ok":false,"queued":true}`
+	h.replyCode = 422
 	now := time.Now()
 	e.RunMonitorTick(t.Context(), now)
 	r := onlyTask(t, e)
 	if clickDecision(e, r, "real") == nil {
-		t.Fatal("accepted ok=false")
+		t.Fatal("accepted HTTP 422")
 	}
-	h.change(func() { h.round = 1; h.reply = `{}` })
+	h.change(func() { h.round = 1; h.replyCode = 0 })
 	e.RunMonitorTick(t.Context(), now)
 	next := onlyTask(t, e)
 	if next.CardMsgID != r.CardMsgID || next.Round != "a#1" || len(b.sentCards) != 1 {
 		t.Fatal("lost alias", next)
 	}
-	if clickDecision(e, r, "real") == nil || clickDecision(e, r, "keep") == nil {
-		t.Fatal("accepted empty receipt")
-	}
-	h.change(func() { h.reply = `{"ok":true}` })
 	if err := clickDecision(e, r, "real"); err != nil {
 		t.Fatal(err)
 	}
 	ids := h.ids()
-	if len(ids) != 4 || ids[0] != ids[1] || ids[1] == ids[2] || ids[3] != ids[0] {
+	if len(ids) != 2 || ids[0] != ids[1] {
 		t.Fatal(ids)
 	}
 	if !onlyTask(t, e).AlreadySubmitted || !strings.Contains(marshalBridgeCardUnescaped(t, b.patchedCards[len(b.patchedCards)-1]), "已通知督办处理中") {
@@ -556,5 +567,252 @@ func TestInteractionDesktopTransitionAndQueue(t *testing.T) {
 	r = e.snapshotGlobalApprovalsState().Items["ix:q"]
 	if r.DegradeReason != "" || !r.AlreadySubmitted || len(b.sentCards) != 1 || len(b.patchedCards) != 2 || !strings.Contains(marshalBridgeCardUnescaped(t, b.patchedCards[1]), "等待原客户端接收") {
 		t.Fatalf("queue must supersede desktop: %+v", r)
+	}
+}
+
+type unlockedPatchBot struct {
+	Messenger
+	check func()
+}
+
+func (b unlockedPatchBot) PatchCard(ctx context.Context, mid string, card map[string]any) error {
+	b.check()
+	return b.Messenger.PatchCard(ctx, mid, card)
+}
+
+func TestDecisionCombinedFailureSequence(t *testing.T) {
+	h, e, b := decisionEngine(t)
+	now := time.Now()
+	e.nowFn = func() time.Time { return now }
+	e.commandBot = unlockedPatchBot{e.commandBot, func() {
+		if !e.globalApprovalsMu.TryLock() {
+			t.Error("global approval lock held across Lark patch")
+			return
+		}
+		e.globalApprovalsMu.Unlock()
+	}}
+	tick := func() { e.RunMonitorTick(t.Context(), now) }
+	tick()
+	r := onlyTask(t, e)
+	if !r.SupervisorTargetVerified {
+		t.Fatal("first round not active")
+	}
+	h.change(func() {
+		h.detailExtra = `,"supervision":{"reviews":[{"at":"` + sinceOne + `","verdict":"needs_user","options":[{"value":"real","grants_execute":true}]}]}`
+	})
+	if clickDecision(e, r, "real") == nil || len(h.ids()) != 0 {
+		t.Fatal("same-round privilege change allowed POST", h.ids())
+	}
+	if got := onlyTask(t, e); got.DegradeReason != "grants_execute" || len(b.patchedCards) != 1 ||
+		!strings.Contains(marshalBridgeCardUnescaped(t, b.patchedCards[0]), reasonNotice("grants_execute")) {
+		t.Errorf("click lost the verified reason: %q", got.DegradeReason)
+	}
+	tick()
+	if got := onlyTask(t, e); got.DegradeReason != "grants_execute" || got.SupervisorTargetVerified {
+		t.Fatal(got)
+	}
+	h.change(func() { h.detailExtra = `,"ask":{"id":"a","round":1,"state":"accepted"}` })
+	tick()
+	if got := onlyTask(t, e); got.DegradeReason != "unconfirmed_round" || got.CardMsgID != r.CardMsgID {
+		t.Fatal(got)
+	}
+	h.change(func() { h.detailExtra = ""; h.reply = `{"ok":true,"already":true}` })
+	tick()
+	if got := onlyTask(t, e); !got.SupervisorTargetVerified || got.CardMsgID != r.CardMsgID {
+		t.Fatal(got)
+	}
+	b.failPatchErr = errors.New("offline")
+	if clickDecision(e, r, "real") == nil || len(h.ids()) != 1 {
+		t.Fatal("uncertain receipt treated as success", h.ids())
+	}
+	if got := onlyTask(t, e); !got.AlreadySubmitted || !got.NeedsPatch || got.ChoiceHash != "" || got.SupervisorTargetVerified {
+		t.Fatal(got)
+	}
+	reopened, err := store.Open(e.store.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.failPatchErr = nil
+	e = NewEngine(e.cfg, reopened, e.persona, b, b)
+	e.nowFn = func() time.Time { return now }
+	h.change(func() { h.reply = `{"ok":true}` })
+	for _, value := range []string{"keep", "real"} {
+		if clickDecision(e, r, value) == nil || len(h.ids()) != 1 {
+			t.Fatal("duplicate write after restart", h.ids())
+		}
+	}
+	tick()
+	last := func() string { return marshalBridgeCardUnescaped(t, b.patchedCards[len(b.patchedCards)-1]) }
+	if got := onlyTask(t, e); got.NeedsPatch || !strings.Contains(last(), "回执尚未核实") || len(extractAnswerButtonActions(t, b.patchedCards[len(b.patchedCards)-1])) != 0 {
+		t.Fatal(got, last())
+	}
+	now = now.Add(approvalWait)
+	tick()
+	if got := onlyTask(t, e); got.DegradeReason != "queued_timeout" || clickDecision(e, r, "keep") == nil || len(h.ids()) != 1 {
+		t.Fatal(got, h.ids())
+	}
+	h.change(func() { h.phase = " DONE "; h.extra = `,"cancelled_at":"0001-01-01T00:00:00Z"` })
+	tick()
+	if len(e.snapshotGlobalApprovalsState().Items) != 0 || !strings.Contains(last(), `"template":"green"`) || len(b.sentCards) != 1 {
+		t.Fatal("confirmed progress not closed", last())
+	}
+}
+
+func TestDecisionUnknownReceiptAndAudit(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		body string
+	}{
+		{200, ""}, {200, "{}"}, {200, `{"already":true}`}, {200, `{"ok":false,"queued":true}`}, {503, "unavailable"}, {408, ""}, {409, "answer_queued"},
+	} {
+		t.Run(fmt.Sprint(tc.code, tc.body), func(t *testing.T) {
+			h, e, b := decisionEngine(t)
+			h.replyCode, h.reply = tc.code, tc.body
+			e.RunMonitorTick(t.Context(), time.Now())
+			r := onlyTask(t, e)
+			if clickDecision(e, r, "real") == nil || clickDecision(e, r, "keep") == nil || len(h.ids()) != 1 {
+				t.Errorf("expected one attempt, got %v", h.ids())
+			}
+			if len(b.patchedCards) == 0 || !strings.Contains(marshalBridgeCardUnescaped(t, b.patchedCards[0]), "回执尚未核实") {
+				t.Error("missing unknown-receipt card")
+			}
+			for _, a := range e.store.ListAudit(100) {
+				if a.Kind == "global_approval_error" && strings.Contains(a.Message, fmt.Sprintf("status=%d", tc.code)) {
+					return
+				}
+			}
+			t.Error("missing error audit")
+		})
+	}
+}
+
+func TestDecisionPatchLockAndPhase(t *testing.T) {
+	h, e, b := decisionEngine(t)
+	e.commandBot = unlockedPatchBot{e.commandBot, func() {
+		if !e.globalApprovalsMu.TryLock() {
+			t.Error("global lock during patch")
+			return
+		}
+		e.globalApprovalsMu.Unlock()
+	}}
+	now := time.Now()
+	e.RunMonitorTick(t.Context(), now)
+	r := onlyTask(t, e)
+	if err := clickDecision(e, r, "real"); err != nil {
+		t.Fatal(err)
+	}
+	h.change(func() { h.phase = "NEEDS_YOU" })
+	e.RunMonitorTick(t.Context(), now.Add(approvalWait))
+	if len(e.snapshotGlobalApprovalsState().Items) != 1 {
+		t.Error("mixed case retired card")
+	}
+	h.change(func() { h.phase = "done"; h.extra = `,"cancelled_at":"0001-01-01T00:00:00Z"` })
+	e.RunMonitorTick(t.Context(), now.Add(approvalWait))
+	if !strings.Contains(marshalBridgeCardUnescaped(t, b.patchedCards[len(b.patchedCards)-1]), `"template":"green"`) {
+		t.Error("zero timestamp voided completed task")
+	}
+}
+
+func TestDecisionLostTransportAfterPOST(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		kind persona.ErrorKind
+	}{
+		{"disconnect", persona.ErrKindNetwork}, {"stall", persona.ErrKindTimeout},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			h, e, b := decisionEngine(t)
+			h.reply = tc.mode
+			e.RunMonitorTick(t.Context(), time.Now())
+			r := onlyTask(t, e)
+			e.cardActionTimeout = 500 * time.Millisecond
+			err := clickDecision(e, r, "real")
+			if kind, _ := persona.ClassifyError(err); kind != tc.kind {
+				t.Fatalf("expected %v got %v", tc.kind, err)
+			}
+			h.change(func() { h.reply = `{"ok":true}` })
+			if clickDecision(e, r, "keep") == nil || len(h.ids()) != 1 || !onlyTask(t, e).AlreadySubmitted ||
+				len(b.patchedCards) != 1 || !strings.Contains(marshalBridgeCardUnescaped(t, b.patchedCards[0]), "回执尚未核实") {
+				t.Fatal("lost reservation or wrong patch", h.ids())
+			}
+		})
+	}
+}
+
+func TestDecisionSlowPatchCannotResurrectCancelledCard(t *testing.T) {
+	h, e, b := decisionEngine(t)
+	now := time.Now()
+	e.RunMonitorTick(t.Context(), now)
+	r := onlyTask(t, e)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	e.commandBot = unlockedPatchBot{e.commandBot, func() {
+		once.Do(func() { close(entered); <-release })
+	}}
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	done := make(chan error, 1)
+	go func() { done <- clickDecision(e, r, "real") }()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("patch never reached")
+	}
+	h.change(func() { h.phase = "canceled" })
+	tick := make(chan struct{})
+	go func() { e.RunMonitorTick(t.Context(), now); close(tick) }()
+	select {
+	case <-tick:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked Lark patch stalled monitor")
+	}
+	if cur := e.snapshotGlobalApprovalsState().Items[r.Key]; !cur.PendingExternalPatch || !cur.Void {
+		t.Fatal("retirement missing", cur)
+	}
+	unblock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	e.RunMonitorTick(t.Context(), now)
+	if len(h.ids()) != 1 || len(e.snapshotGlobalApprovalsState().Items) != 0 || len(b.patchedCards) != 2 ||
+		!strings.Contains(marshalBridgeCardUnescaped(t, b.patchedCards[1]), `"template":"grey"`) {
+		t.Fatal("terminal patch lost", h.ids())
+	}
+}
+
+func TestInteractionQueueReceiptVariantsAndRestart(t *testing.T) {
+	for _, fields := range []string{`"queued":true`, `"queued_durable":true`, `"code":"answer_queued"`, `"status":"answer_queued"`, `"already":true,"answer_delivery":"queued"`} {
+		t.Run(fields, func(t *testing.T) {
+			h, e, b := decisionEngine(t)
+			h.phase = "working"
+			h.interactions = `{"interactions":[{"id":"q","kind":"question","questions":[{"question":"choose","options":[{"label":"first"},{"label":"second"}]}]}],"next_cursor":null}`
+			h.reply = `{"ok":true,` + fields + `}`
+			e.RunMonitorTick(t.Context(), time.Now())
+			a := CardAction{SenderOpenID: "ou_owner", MessageID: b.sentMsgIDs[0], QuestionID: "q", Kind: "answer", Label: "first"}
+			if err := e.HandleCardAction(t.Context(), a); !errors.Is(err, persona.ErrInteractionQueued) {
+				t.Fatal(err)
+			}
+			cur := e.snapshotGlobalApprovalsState().Items["ix:q"]
+			if !cur.AlreadySubmitted || cur.NeedsPatch || len(b.patchedCards) != 1 || !strings.Contains(marshalBridgeCardUnescaped(t, b.patchedCards[0]), "等待原客户端接收") {
+				t.Fatal(cur)
+			}
+			if strings.Contains(fields, "already") && cur.ChoiceHash != "" {
+				t.Error("existing queue attributed to this click")
+			}
+			reopened, err := store.Open(e.store.Path())
+			if err != nil {
+				t.Fatal(err)
+			}
+			second := NewEngine(e.cfg, reopened, e.persona, b, b)
+			a.Label = "second"
+			if err = second.HandleCardAction(t.Context(), a); !errors.Is(err, persona.ErrInteractionQueued) || len(h.ids()) != 1 {
+				t.Fatal(err, h.ids())
+			}
+			h.change(func() { h.interactions = `{"interactions":[{"id":"next","kind":"question",` + fields + `}]}` })
+			second.RunMonitorTick(t.Context(), time.Now())
+			if next := second.snapshotGlobalApprovalsState().Items["ix:next"]; !next.AlreadySubmitted || next.ChoiceHash != "" {
+				t.Fatal("queue omitted from list path", next)
+			}
+		})
 	}
 }

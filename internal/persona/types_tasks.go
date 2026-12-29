@@ -105,13 +105,27 @@ func isNonZeroTimestamp(raw string) bool {
 	return true
 }
 
+// IsDecisionPhase accepts only explicit owner-decision phases.
+func IsDecisionPhase(phase string) bool {
+	switch strings.ToLower(strings.TrimSpace(phase)) {
+	case "needs_you", "needs_user":
+		return true
+	}
+	return false
+}
+
+func (t TaskSummary) IsCancelled() bool {
+	phase := strings.ToLower(strings.TrimSpace(t.Phase))
+	return isNonZeroTimestamp(t.CancelledAt) || phase == "cancelled" || phase == "canceled"
+}
+
 // IsTerminal reports whether the Persona task has finished or been closed.
 func (t TaskSummary) IsTerminal() bool {
-	if isNonZeroTimestamp(t.DoneAt) || isNonZeroTimestamp(t.CancelledAt) {
+	if isNonZeroTimestamp(t.DoneAt) || t.IsCancelled() {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(t.Phase)) {
-	case "done", "completed", "cancelled", "canceled", "archived", "dismissed", "closed":
+	case "done", "completed", "archived", "dismissed", "closed":
 		return true
 	default:
 		return false
@@ -124,8 +138,7 @@ func (t TaskSummary) NeedsOwnerApproval() bool {
 	if t.IsTerminal() {
 		return false
 	}
-	phaseLow := strings.ToLower(strings.TrimSpace(t.Phase))
-	if phaseLow == "needs_you" || phaseLow == "needs_user" {
+	if IsDecisionPhase(t.Phase) {
 		return true
 	}
 	if t.AskPending {

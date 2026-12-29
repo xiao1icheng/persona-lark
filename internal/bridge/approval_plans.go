@@ -17,6 +17,12 @@ func (e *Engine) retryExternalResolutionPatch(ctx context.Context, key string, r
 		e.deleteTrackedApprovalRecord(key)
 		return
 	}
+	if rec.Kind == "task_need" || rec.Kind == "interaction" {
+		if _, busy := e.decisionPatches.LoadOrStore(rec.CardMsgID, true); busy {
+			return
+		}
+		defer e.decisionPatches.Delete(rec.CardMsgID)
+	}
 	choice := "已在 Persona 客户端完成确认"
 	if rec.Kind == "task_need" {
 		choice = "本轮已采纳或任务已推进"
@@ -676,7 +682,9 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans str
 		if !matched.SupervisorTargetVerified || matched.RequiresClientClick {
 			return baseTitle, patchMsgID, nil, pctx, false, errLegacyTaskNeedClientClick
 		}
-		return baseTitle, patchMsgID, nil, pctx, true, e.submitDecision(ctx, *matched, ans)
+		pctx.decision = matched
+		writeErr = e.submitDecision(ctx, *matched, ans)
+		return baseTitle, patchMsgID, retryOpts, pctx, false, writeErr
 	} else {
 		writeErr = e.resolveDetachedAnswer(ctx, qid, ans)
 		if strings.HasPrefix(qid, "plan:") {

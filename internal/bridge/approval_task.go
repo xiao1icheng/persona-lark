@@ -234,13 +234,14 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 		t, seen := byID[r.TaskID]
 		if (!complete || t.Duplicate) && r.AlreadySubmitted && now.Sub(r.SubmittedAt) >= approvalWait {
 			r.DegradeReason = "queued_timeout"
-			e.refreshDecision(ctx, r)
+			e.refreshDecision(ctx, old[r.TaskID], r)
 		} else if seen && t.Duplicate {
 			r.DegradeReason, r.RequiresClientClick, r.SupervisorTargetVerified = "unconfirmed_round", true, false
-			e.refreshDecision(ctx, r)
-		} else if seen && (t.Phase != "needs_you" || t.IsTerminal()) {
-			progress := t.Phase == "working" || t.Phase == "running" || t.Phase == "done" || t.Phase == "completed"
-			uncertain := t.CancelledAt != "" || t.AskPending || t.ActiveAsk != nil || linkedInteraction(t.ID, persona.LiveTaskAsk{}, ixs)
+			e.refreshDecision(ctx, old[r.TaskID], r)
+		} else if seen && (!persona.IsDecisionPhase(t.Phase) || t.IsTerminal()) {
+			phase := strings.ToLower(strings.TrimSpace(t.Phase))
+			progress := phase == "working" || phase == "running" || phase == "done" || phase == "completed"
+			uncertain := t.IsCancelled() || t.AskPending || t.ActiveAsk != nil || t.Ask != nil || linkedInteraction(t.ID, persona.LiveTaskAsk{}, ixs)
 			e.retireDecision(r, !progress || uncertain, now)
 		} else if complete && !seen {
 			e.retireDecision(r, true, now)
@@ -251,7 +252,7 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 	}
 	sent := 0
 	for _, t := range tasks {
-		if t.ID == "" || t.Duplicate || t.Phase != "needs_you" || t.IsTerminal() {
+		if t.ID == "" || t.Duplicate || !persona.IsDecisionPhase(t.Phase) || t.IsTerminal() {
 			continue
 		}
 		prev, tracked := old[t.ID]
@@ -321,7 +322,7 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 			if r.QuestionID == "" {
 				r.QuestionID = "taskask:" + strings.TrimPrefix(r.Key, "taskneed:")
 			}
-			e.refreshDecision(ctx, r)
+			e.refreshDecision(ctx, prev, r)
 			continue
 		}
 		token := x.Token
@@ -348,31 +349,53 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 }
 
 // Persist revocation before patching. Failed patches are retried on the same message.
-func (e *Engine) refreshDecision(ctx context.Context, r globalApprovalRecord) {
+func (e *Engine) refreshDecision(ctx context.Context, prev, r globalApprovalRecord) error {
 	e.globalApprovalsMu.Lock()
-	defer e.globalApprovalsMu.Unlock()
 	st := e.loadGlobalApprovalsState()
-	old, ok := st.Items[r.Key]
-	if !ok || old.PendingExternalPatch || old.CardMsgID != r.CardMsgID || old.AlreadySubmitted && !r.AlreadySubmitted {
-		return
-	}
-	if reflect.DeepEqual(old, r) && !r.NeedsPatch {
-		return
+	if prev.PendingExternalPatch || !reflect.DeepEqual(st.Items[r.Key], prev) || !r.NeedsPatch && reflect.DeepEqual(prev, r) {
+		e.globalApprovalsMu.Unlock()
+		return nil
 	}
 	r.NeedsPatch = true
 	st.Items[r.Key] = r
-	if e.saveGlobalApprovalsState(st) != nil {
-		return
+	err := e.saveGlobalApprovalsState(st)
+	e.globalApprovalsMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return e.patchDecision(ctx, r)
+}
+
+// Never hold the state lock across Lark I/O. A concurrent retirement or refresh
+// keeps its own durable pending flag; only acknowledge the exact card rendered.
+func (e *Engine) patchDecision(ctx context.Context, ref globalApprovalRecord) error {
+	if e.commandBot == nil || ref.CardMsgID == "" {
+		return nil
+	}
+	if _, busy := e.decisionPatches.LoadOrStore(ref.CardMsgID, true); busy {
+		return nil
+	}
+	defer e.decisionPatches.Delete(ref.CardMsgID)
+	r := e.snapshotGlobalApprovalsState().Items[ref.Key]
+	if !r.NeedsPatch || r.PendingExternalPatch || r.CardMsgID != ref.CardMsgID {
+		return nil
 	}
 	card := r.waitingCard()
 	if r.Kind == "task_need" {
 		card = r.taskCard()
 	}
-	if e.commandBot.PatchCard(ctx, r.CardMsgID, card) == nil {
-		r.NeedsPatch = false
-		st.Items[r.Key] = r
-		e.saveGlobalApprovalsState(st)
+	if err := e.commandBot.PatchCard(ctx, r.CardMsgID, card); err != nil {
+		return err
 	}
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	st := e.loadGlobalApprovalsState()
+	if !reflect.DeepEqual(st.Items[r.Key], r) {
+		return nil
+	}
+	r.NeedsPatch = false
+	st.Items[r.Key] = r
+	return e.saveGlobalApprovalsState(st)
 }
 
 func sameOptions(a, b globalApprovalRecord) bool {
@@ -386,6 +409,11 @@ func sameOptions(a, b globalApprovalRecord) bool {
 	}
 	return len(a.OptionDetails) > 0
 }
+
+type decisionBlocked string
+
+func (d decisionBlocked) Error() string { return reasonNotice(string(d)) }
+func (d decisionBlocked) Unwrap() error { return errSupervisorUnavailable }
 
 func (e *Engine) submitDecision(ctx context.Context, r globalApprovalRecord, value string) error {
 	api, ok := e.persona.(decisionAPI)
@@ -410,6 +438,9 @@ func (e *Engine) submitDecision(ctx context.Context, r globalApprovalRecord, val
 			return err
 		}
 		live, x := taskDecision(t, d, ixs, func() ([]persona.SessionSummary, error) { return api.ListAllSessions(ctx) }, e.now())
+		if sameRound(r, x) && live.DegradeReason != "" {
+			return decisionBlocked(live.DegradeReason)
+		}
 		if !sameRound(r, x) || !sameOptions(r, live) || !live.SupervisorTargetVerified ||
 			r.SupervisorSessionID != live.SupervisorSessionID || r.SupervisorMachineID != live.SupervisorMachineID ||
 			!slices.Contains(live.Options, value) {
@@ -426,6 +457,7 @@ func (e *Engine) submitDecision(ctx context.Context, r globalApprovalRecord, val
 		text := fmt.Sprintf("我在飞书确认卡上对任务「%s」选择了：%s。请按此决定直接推进，无需再发确认卡。", r.TaskTitle, value)
 		// Reserve the action on disk before writing. A failed reservation must issue zero POSTs.
 		original := r
+		r.Round, r.Since = x.Token, x.Since
 		r.SupervisorTargetVerified = false
 		r.AlreadySubmitted, r.SubmittedAt = true, e.now()
 		r.NeedsPatch = true
@@ -434,20 +466,21 @@ func (e *Engine) submitDecision(ctx context.Context, r globalApprovalRecord, val
 			return err
 		}
 		if _, err = api.SendMessageDetailed(ctx, r.SupervisorMachineID, r.SupervisorSessionID, text, fmt.Sprintf("lark-taskask-%x", sum[:16])); err != nil {
-			st.Items[r.Key] = original
-			return errors.Join(err, e.saveGlobalApprovalsState(st))
+			// Release only on a definite rejection. Timeouts, conflicts, malformed
+			// receipts and transport errors may follow a successful upstream write.
+			var apiErr *persona.APIError
+			if errors.As(err, &apiErr) && (apiErr.Kind == persona.ErrKindHTTP4xx || apiErr.Kind == persona.ErrKindAuth) {
+				switch apiErr.StatusCode {
+				case 400, 401, 403, 404, 405, 410, 422:
+					st.Items[r.Key] = original
+					return errors.Join(err, e.saveGlobalApprovalsState(st))
+				}
+			}
+			return err
 		}
 		r.ChoiceHash = fmt.Sprintf("%x", sum[:16])
 		st.Items[r.Key] = r
-		if err = e.saveGlobalApprovalsState(st); err != nil {
-			return err
-		}
-		if e.commandBot != nil && e.commandBot.PatchCard(ctx, r.CardMsgID, r.waitingCard()) == nil {
-			r.NeedsPatch = false
-			st.Items[r.Key] = r
-			return e.saveGlobalApprovalsState(st)
-		}
-		return nil
+		return e.saveGlobalApprovalsState(st)
 	}
 	return errSupervisorUnavailable
 }

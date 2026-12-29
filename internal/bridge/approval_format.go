@@ -13,6 +13,8 @@ import (
 	"github.com/xiao1icheng/persona-lark/internal/redact"
 	"net/http"
 	"os"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -166,6 +168,7 @@ type formattedApproval struct {
 }
 
 type approvalPatchContext struct {
+	decision      *globalApprovalRecord
 	contextMeta   string
 	promptSummary string
 	deadline      string
@@ -552,6 +555,33 @@ func (e *Engine) retryAllPendingResolvedPatches(ctx context.Context, now time.Ti
 }
 
 func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patchMsgID, baseTitle, qid, label string, retryOpts []string, pctx approvalPatchContext, writeErr error) error {
+	if ref := pctx.decision; ref != nil {
+		e.auditGlobalApprovalError(qid, writeErr)
+		cur := e.snapshotGlobalApprovalsState().Items[ref.Key]
+		if cur.CardMsgID != ref.CardMsgID || cur.PendingExternalPatch {
+			return writeErr
+		}
+		if cur.AlreadySubmitted || cur.NeedsPatch {
+			return errors.Join(writeErr, e.patchDecision(ctx, cur))
+		}
+		if writeErr != nil && reflect.DeepEqual(cur, *ref) && slices.Contains(cur.Options, label) {
+			if errors.Is(writeErr, errSupervisorUnavailable) {
+				cur.SupervisorTargetVerified, cur.RequiresClientClick, cur.DegradeReason = false, true, "unconfirmed_round"
+				var blocked decisionBlocked
+				if errors.As(writeErr, &blocked) {
+					cur.DegradeReason = string(blocked)
+				}
+				return errors.Join(writeErr, e.refreshDecision(ctx, *ref, cur))
+			}
+			if _, busy := e.decisionPatches.LoadOrStore(cur.CardMsgID, true); !busy {
+				defer e.decisionPatches.Delete(cur.CardMsgID)
+				if reflect.DeepEqual(e.snapshotGlobalApprovalsState().Items[cur.Key], cur) {
+					e.patchApprovalWritebackFailure(ctx, cur.CardMsgID, qid, label, retryOpts, pctx, writeErr)
+				}
+			}
+		}
+		return writeErr
+	}
 	if baseTitle == "" {
 		baseTitle = "请你决定"
 	}

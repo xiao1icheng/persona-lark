@@ -142,7 +142,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				if r.AlreadySubmitted {
 					if ix.ExpiresAt != "" && r.ExpiresAt != ix.ExpiresAt {
 						r.ExpiresAt = ix.ExpiresAt
-						e.refreshDecision(syncCtx, r)
+						e.refreshDecision(syncCtx, initialState.Items[key], r)
 					}
 					continue
 				}

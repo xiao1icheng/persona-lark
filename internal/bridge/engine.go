@@ -187,6 +187,7 @@ type Engine struct {
 	taskDetailCursor        int
 	globalApprovalsSyncMu   sync.Mutex
 	globalApprovalsMu       sync.Mutex
+	decisionPatches         sync.Map // message IDs with a Lark patch in flight
 	shortcuts               ShortcutDeps
 	pendingInboundCheck     func(msgID string) bool
 	reactionBackoffUntil    time.Time
