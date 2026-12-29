@@ -69,3 +69,23 @@ func TestGrantWireAndInheritance(t *testing.T) {
 		})
 	}
 }
+
+func TestAskDeadlineAgreement(t *testing.T) {
+	const early = "2036-01-01T00:00:00Z"
+	for _, tc := range []struct{ other, want, block string }{
+		{"2037-01-01T00:00:00Z", early, "conflict"},
+		{"2035-12-31T23:59:59.999Z", "2035-12-31T23:59:59.999Z", "conflict"},
+		{"2036-01-01T08:00:00+08:00", early, ""},
+	} {
+		var s TaskSummary
+		var d TaskDetail
+		s.ID, s.Phase = "t", "needs_you"
+		s.ActiveAsk = &TaskAsk{ID: "a", Round: 1, ExpiresAt: early}
+		d.Task.ID, d.Task.Phase = s.ID, s.Phase
+		d.Task.ActiveAsk = &TaskAsk{ID: "a", Round: 1, ExpiresAt: tc.other}
+		x := ResolveLiveTaskAsk(s, &d, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
+		if x.Block != tc.block || x.ExpiresAt != tc.want {
+			t.Errorf("other=%s got block=%q deadline=%q", tc.other, x.Block, x.ExpiresAt)
+		}
+	}
+}

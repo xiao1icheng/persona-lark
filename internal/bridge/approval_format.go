@@ -343,6 +343,7 @@ func (e *Engine) recordPendingResolvedPatch(ctx context.Context, qid, patchMsgID
 		attempts++
 	}
 	e.pendingResolvedPatches[key] = pendingResolvedCardPatch{
+		chatID:   e.resolveGlobalApprovalTargetChat(),
 		msgID:    strings.TrimSpace(patchMsgID),
 		card:     card,
 		queuedAt: now,
@@ -354,7 +355,14 @@ func (e *Engine) recordPendingResolvedPatch(ctx context.Context, qid, patchMsgID
 func (e *Engine) warnUnpatched(mid string) {
 	fmt.Fprintf(os.Stderr, "[bridge] 卡片补丁待人工处理 ref=%s\n", safeAuditRef(mid))
 	if e.store != nil {
-		_ = e.store.AddAudit("card_patch_unresolved", "卡片待人工处理 ref="+safeAuditRef(mid))
+		ref := safeAuditRef(mid)
+		_, err := e.approvals(func(st *globalApprovalsState) error {
+			st.PatchReview = append(st.PatchReview[max(0, len(st.PatchReview)-127):], ref)
+			return nil
+		})
+		if errors.Join(err, e.store.AddAudit("card_patch_unresolved", "卡片待人工处理 ref="+ref)) != nil {
+			fmt.Fprintln(os.Stderr, "[bridge] 补丁待核查标记或审计保存失败 ref="+ref)
+		}
 	}
 }
 
@@ -366,36 +374,14 @@ func (e *Engine) patchAnsweredCardReliable(ctx context.Context, qid, patchMsgID 
 		return
 	}
 	err := e.commandBot.PatchCard(ctx, mid, card)
-	if err == nil {
-		e.mu.Lock()
-		e.clearPendingResolvedPatchLocked(qid)
-		e.mu.Unlock()
-		return
-	}
-	if isPermanentLarkMessageGoneError(err) {
-		e.mu.Lock()
-		e.clearPendingResolvedPatchLocked(qid)
-		e.mu.Unlock()
-		return
-	}
-	if ctx.Err() == nil {
-		delay := e.effectivePatchRetryDelay()
-		timer := time.NewTimer(delay)
+	if err != nil && !isPermanentLarkMessageGoneError(err) && ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-		case <-timer.C:
-			if retryErr := e.commandBot.PatchCard(ctx, mid, card); retryErr == nil {
-				e.mu.Lock()
-				e.clearPendingResolvedPatchLocked(qid)
-				e.mu.Unlock()
-				return
-			} else {
-				err = retryErr
-			}
+		case <-time.After(e.effectivePatchRetryDelay()):
+			err = e.commandBot.PatchCard(ctx, mid, card)
 		}
 	}
-	if isPermanentLarkMessageGoneError(err) {
+	if err == nil || isPermanentLarkMessageGoneError(err) {
 		e.mu.Lock()
 		e.clearPendingResolvedPatchLocked(qid)
 		e.mu.Unlock()
@@ -468,11 +454,14 @@ func (e *Engine) retryPendingResolvedPatchForQID(ctx context.Context, qid, fallb
 
 	patchCtx, patchCancel := context.WithTimeout(ctx, defaultCardPatchTimeout)
 	defer patchCancel()
+	dm := e.resolveGlobalApprovalTargetChat()
 	for _, r := range st.Items {
-		if r.CardMsgID == mid && (r.ChatID == "" || r.ChatID != e.resolveGlobalApprovalTargetChat()) {
-			rec.card = cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{Title: "卡片已失效", IsVoid: true})
-			break
+		if r.CardMsgID == mid && r.ChatID != dm {
+			dm = ""
 		}
+	}
+	if dm == "" || rec.chatID != dm {
+		rec.card = cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{Title: "卡片已失效", IsVoid: true})
 	}
 	err = e.commandBot.PatchCard(patchCtx, mid, rec.card)
 	if err == nil {
@@ -501,7 +490,7 @@ func (e *Engine) retryPendingResolvedPatchForQID(ctx context.Context, qid, fallb
 		if patchCtx.Err() == nil && !errors.Is(err, context.Canceled) {
 			cur.attempts++
 		}
-		if cur.attempts >= maxResolvedPatchRetries {
+		if cur.attempts >= maxResolvedPatchRetries && !isPermanentLarkMessageGoneError(err) {
 			e.warnUnpatched(mid)
 		}
 		if isPermanentLarkMessageGoneError(err) || cur.attempts >= maxResolvedPatchRetries {

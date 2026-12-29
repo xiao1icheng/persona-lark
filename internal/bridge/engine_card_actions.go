@@ -230,7 +230,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			// Restart-safe & global-approval fallback: resolve directly against Persona Hub with
 			// an independent timeout so a stalled Hub call cannot hang card callbacks indefinitely.
 			wbCtx, wbCancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())
-			gTitle, gMsgID, gOpts, gCtx, handledExternally, resolveErr := e.resolveGlobalOrDetachedAnswer(wbCtx, act.QuestionID, act.Label)
+			gTitle, gMsgID, gOpts, gCtx, handledExternally, resolveErr := e.resolveGlobalOrDetachedAnswer(wbCtx, act.QuestionID, act.MessageID, act.Label)
 			wbCancel()
 			if gTitle != "" {
 				baseTitle = gTitle
@@ -409,7 +409,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 				return nil
 			}
 			wbCtx, wbCancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())
-			gTitle, gMsgID, gCtx, handledExternally, resolveErr := e.resolveGlobalOrDetachedFormAnswer(wbCtx, act.QuestionID, act.FormValues)
+			gTitle, gMsgID, gCtx, handledExternally, resolveErr := e.resolveGlobalOrDetachedFormAnswer(wbCtx, act.QuestionID, act.MessageID, act.FormValues)
 			wbCancel()
 			if gTitle != "" {
 				baseTitle = gTitle

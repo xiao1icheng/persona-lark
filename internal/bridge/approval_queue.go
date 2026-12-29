@@ -104,7 +104,11 @@ func (e *Engine) rememberQueue(qid, mid, title string, result error) (globalAppr
 }
 
 func (e *Engine) checkInteraction(ix persona.Interaction) error {
-	r := e.snapshotGlobalApprovalsState().Items["ix:"+ix.ID]
+	st, err := e.approvals(nil)
+	if err != nil {
+		return err
+	}
+	r := st.Items["ix:"+ix.ID]
 	if r.AlreadySubmitted || isQueued(ix) {
 		return queuedAnswer{error: persona.ErrInteractionQueued, expires: ix.ExpiresAt}
 	}
@@ -119,10 +123,10 @@ func (e *Engine) checkInteraction(ix persona.Interaction) error {
 
 func (e *Engine) watchQueue(ctx context.Context, r globalApprovalRecord, now time.Time) {
 	prev := r
-	if expiredApproval(r, now) {
+	if expiredApproval(r, now) && (r.Kind != "task_need" || !r.RequiresClientClick) {
 		r.DegradeReason = "queued_timeout"
 	}
-	if r.NeedsPatch || r.DegradeReason == "queued_timeout" {
+	if r.NeedsPatch || r.DegradeReason != prev.DegradeReason {
 		e.refreshDecision(ctx, prev, r)
 	}
 }
@@ -145,6 +149,31 @@ type roundLock struct {
 	Task, Round, Since, Deadline, Block, Receipt, Hash string
 	Submitted, Closed                                  time.Time
 	Reassign                                           bool
+}
+
+func (g *roundLock) unresolved() bool {
+	return !g.Submitted.IsZero() && g.Receipt != "delivered" && g.Receipt != "queued"
+}
+
+// A closed card is not proof of a closed round. Reconcile even after the card
+// disappeared. Only a complete task list or a verified later ask can retire it.
+func (g *roundLock) finished(t persona.TaskSummary, x persona.LiveTaskAsk, prev globalApprovalRecord) bool {
+	if !g.Closed.IsZero() || t.Duplicate || g.unresolved() {
+		return false
+	}
+	if t.IsTerminal() {
+		return true
+	}
+	if x.Token == "" || x.Block == "conflict" {
+		return false
+	}
+	if g.Round != "" && g.Round == x.Token || g.Round == "" && g.Since == x.Since {
+		return x.Closed || x.Block == "already_answered"
+	}
+	before, _ := time.Parse(time.RFC3339Nano, g.Since)
+	after, _ := time.Parse(time.RFC3339Nano, x.Since)
+	return olderRound(x.Token, g.Round) || !before.IsZero() && after.After(before) ||
+		g.Round != "" && g.Round == prev.Round && strings.Contains(x.Token, "#") && !sameRound(prev, x)
 }
 
 func anchors(r globalApprovalRecord) (string, string) {
@@ -199,7 +228,9 @@ func (st *globalApprovalsState) guard(r *globalApprovalRecord, now time.Time) (*
 		g = v
 	}
 	if g == nil {
-		st.Rounds = slices.DeleteFunc(st.Rounds, func(v *roundLock) bool { return !v.Closed.IsZero() && now.Sub(v.Closed) > 7*24*time.Hour })
+		st.Rounds = slices.DeleteFunc(st.Rounds, func(v *roundLock) bool {
+			return !v.unresolved() && !v.Closed.IsZero() && now.Sub(v.Closed) > 7*24*time.Hour
+		})
 		if len(st.Rounds) >= maxRounds {
 			return nil, errRoundCapacity
 		}
@@ -217,6 +248,9 @@ func (st *globalApprovalsState) guard(r *globalApprovalRecord, now time.Time) (*
 	}
 	if g.Round != "" && id == "" || g.Since != since {
 		r.disable("unconfirmed_round")
+	}
+	if g.Block == "" && r.blocked() {
+		g.Block = r.DegradeReason
 	}
 	expiry, err := time.Parse(time.RFC3339Nano, r.ExpiresAt)
 	known, _ := time.Parse(time.RFC3339Nano, g.Deadline)
@@ -236,17 +270,14 @@ func (st *globalApprovalsState) guard(r *globalApprovalRecord, now time.Time) (*
 	if !g.Submitted.IsZero() {
 		r.AlreadySubmitted, r.SubmittedAt, r.ChoiceHash, r.Reassign, r.Receipt = true, g.Submitted, g.Hash, g.Reassign, g.Receipt
 		r.SupervisorTargetVerified = false
-		if now.Sub(g.Submitted) >= approvalWait && r.DegradeReason != "conflict" && r.DegradeReason != "already_answered" {
+		if now.Sub(g.Submitted) >= approvalWait && !r.RequiresClientClick {
 			r.DegradeReason = "queued_timeout"
 		}
-	}
-	if g.Block == "" && (r.DegradeReason == "already_answered" || r.DegradeReason == "conflict") {
-		g.Block = r.DegradeReason
 	}
 	if g.Block != "" {
 		r.disable(g.Block)
 	} else if !g.Closed.IsZero() {
-		r.disable("already_answered")
+		r.disable("inactive_round")
 	}
 	return g, nil
 }

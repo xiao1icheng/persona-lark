@@ -303,8 +303,11 @@ func ResolveLiveTaskAsk(t TaskSummary, d *TaskDetail, now time.Time) LiveTaskAsk
 		if !x.Review.GrantsExecute.merge(a.GrantsExecute) {
 			conflict = true
 		}
-		if at, err := time.Parse(time.RFC3339Nano, a.ExpiresAt); err == nil && (expiry.IsZero() || at.Before(expiry)) {
-			expiry, x.ExpiresAt = at, CanonicalTime(a.ExpiresAt)
+		if at, err := time.Parse(time.RFC3339Nano, a.ExpiresAt); err == nil {
+			conflict = conflict || !expiry.IsZero() && !at.Equal(expiry)
+			if expiry.IsZero() || at.Before(expiry) {
+				expiry, x.ExpiresAt = at, CanonicalTime(a.ExpiresAt)
+			}
 		}
 		if st := a.outcome(now); st != "" {
 			if st == "already_answered" || st == "conflict" {
@@ -357,13 +360,16 @@ func ResolveLiveTaskAsk(t TaskSummary, d *TaskDetail, now time.Time) LiveTaskAsk
 			restricted++
 		}
 	}
-	if conflict && x.Block == "" {
-		x.Block = "conflict"
-	}
 	x.Closed = void || !conflict && (status == "accepted" || status == "answered")
 	x.Accepted = x.Closed && !void && status == "accepted"
 	switch {
-	case conflict || x.Closed || x.Block != "":
+	case x.Block != "":
+	case conflict:
+		x.Block = "conflict"
+	case void:
+		x.Block = "inactive_round"
+	case x.Closed:
+		x.Block = "already_answered"
 	case x.Review.GrantsExecute == GrantYes || restricted > 0 && restricted == len(values):
 		x.Reason = "grants_execute"
 	case len(x.Review.Options) == 0:

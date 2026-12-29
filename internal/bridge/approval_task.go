@@ -29,6 +29,8 @@ type decisionAPI interface {
 
 func reasonNotice(reason string) string {
 	switch reason {
+	case "inactive_round":
+		return "本轮已失效，请在 Persona 查看最新状态。"
 	case "already_answered":
 		return "本轮已有答复，请在 Persona 查看最新状态。"
 	case "conflict":
@@ -128,9 +130,13 @@ func linkedInteraction(tid string, x persona.LiveTaskAsk, ixs []persona.Interact
 	return false
 }
 
+func (r globalApprovalRecord) blocked() bool {
+	return r.DegradeReason == "conflict" || r.DegradeReason == "already_answered" || r.DegradeReason == "inactive_round"
+}
+
 func (r *globalApprovalRecord) disable(reason string) {
 	r.DegradeReason, r.RequiresClientClick, r.SupervisorTargetVerified = reason, true, false
-	if reason == "conflict" || reason == "already_answered" {
+	if r.blocked() {
 		r.ClientHint = ""
 	}
 	r.Restricted, r.Options, r.OptionDetails = nil, nil, nil
@@ -195,11 +201,17 @@ func (e *Engine) decision(t persona.TaskSummary, d *persona.TaskDetail, x person
 			r.SupervisorTargetVerified = true
 		}
 	}
+	// Legacy reviews also carry expiry. The round lock guards it separately,
+	// so a shorter valid deadline alone does not change the question.
+	x.Review.ExpiresAt = ""
 	r.Version = digest([]any{t.ID, x.Token, x.Since, x.Review, r.SupervisorSessionID, r.SupervisorMachineID})
 	return r
 }
 
-func (r globalApprovalRecord) waitingCard() map[string]any {
+func (r globalApprovalRecord) receiptText() string {
+	if r.blocked() {
+		return reasonNotice(r.DegradeReason)
+	}
 	text := "回答已排队未送达，等待原客户端接收，请勿重复提交。"
 	if r.Kind == "task_need" {
 		text = "答复"
@@ -225,11 +237,15 @@ func (r globalApprovalRecord) waitingCard() map[string]any {
 	} else if r.DegradeReason != "" {
 		text = reasonNotice(r.DegradeReason)
 	}
-	return cards.TaskAlertCard(r.Title, "warn", []string{text}, "")
+	return text
+}
+
+func (r globalApprovalRecord) waitingCard() map[string]any {
+	return cards.TaskAlertCard(r.Title, "warn", []string{r.receiptText()}, "")
 }
 
 func (r globalApprovalRecord) taskCard() map[string]any {
-	if r.DegradeReason == "already_answered" || r.DegradeReason == "conflict" {
+	if r.blocked() {
 		return cards.TaskAlertCard("拍板状态已更新", "warn", []string{reasonNotice(r.DegradeReason)}, "")
 	}
 	if r.AlreadySubmitted {
@@ -269,18 +285,14 @@ func sameRound(r globalApprovalRecord, x persona.LiveTaskAsk) bool {
 	return since != "" && since == x.Since
 }
 
-func (e *Engine) retireDecision(prev globalApprovalRecord, void, terminal bool, now time.Time) bool {
+func (e *Engine) retireDecision(prev globalApprovalRecord, void bool, now time.Time) bool {
 	_, err := e.approvals(func(st *globalApprovalsState) error {
 		r := st.Items[prev.Key]
 		if prev.CardMsgID != r.CardMsgID || r.Round != prev.Round || r.PendingExternalPatch || r.Key == "" {
 			return errApprovalChanged
 		}
-		g, err := st.guard(&r, now)
-		if err != nil {
+		if _, err := st.guard(&r, now); err != nil {
 			return err
-		}
-		if terminal && g != nil {
-			g.Closed = now
 		}
 		r.PendingExternalPatch, r.SupervisorTargetVerified, r.Void = true, false, void
 		st.Items[r.Key] = r
@@ -315,7 +327,7 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 		}
 		old[r.TaskID] = r
 		t, seen := byID[r.TaskID]
-		if r.DegradeReason == "conflict" || r.DegradeReason == "already_answered" {
+		if r.blocked() {
 			if r.NeedsPatch {
 				_ = e.patchDecision(ctx, r)
 			}
@@ -332,15 +344,16 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 			phase := strings.ToLower(strings.TrimSpace(t.Phase))
 			progress := phase == "working" || phase == "running" || phase == "done" || phase == "completed"
 			uncertain := t.IsCancelled() || t.AskPending || t.ActiveAsk != nil || t.Ask != nil || linkedInteraction(t.ID, persona.LiveTaskAsk{}, ixs)
-			e.retireDecision(r, !progress || uncertain, t.IsTerminal(), now)
+			e.retireDecision(r, !progress || uncertain, now)
 		} else if complete && !seen {
-			e.retireDecision(r, true, false, now)
+			e.retireDecision(r, true, now)
 		}
 	}
 	if !taskOK {
 		return 0
 	}
 	sent := 0
+	rounds := map[string]persona.LiveTaskAsk{}
 	for _, t := range tasks {
 		if t.ID == "" || t.Duplicate || !persona.IsDecisionPhase(t.Phase) || t.IsTerminal() {
 			continue
@@ -352,6 +365,10 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 		}
 		if f.err != nil {
 			e.recordGlobalPollError("GetTask", f.err, now)
+			if prev.AlreadySubmitted {
+				e.watchQueue(ctx, prev, now)
+				continue
+			}
 			if !tracked && isTransientGetTaskError(f.err) {
 				continue
 			}
@@ -366,6 +383,9 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 		if tracked && (lostID || changedSince || olderRound(prev.Round, x.Token) || !nextAt.IsZero() && nextAt.Before(prevAt)) {
 			x.Token, x.Closed, x.Reason = "", false, "unconfirmed_round"
 		}
+		if x.Reason != "unconfirmed_round" || x.Block != "" {
+			rounds[t.ID] = x
+		}
 		if x.Token != "" && (x.ExpiresAt != "" || x.Block != "") {
 			if _, err := e.observeRound(prev, t.ID, x); err != nil {
 				e.recordGlobalPollError("syncGlobalPersonaApprovals", err, now)
@@ -373,13 +393,13 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 			}
 		}
 		if !ixOK && (!tracked || !sameRound(prev, x) || x.Block == "") {
-			if tracked && prev.AlreadySubmitted && prev.DegradeReason != "conflict" && prev.DegradeReason != "already_answered" {
+			if tracked && prev.AlreadySubmitted && !prev.blocked() {
 				e.watchQueue(ctx, prev, now)
 			}
 			continue
 		}
 		if tracked && x.Token != "" && !sameRound(prev, x) {
-			if !e.retireDecision(prev, true, false, now) {
+			if !e.retireDecision(prev, true, now) {
 				continue
 			}
 			tracked = false
@@ -387,13 +407,13 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 		}
 		if x.Closed {
 			if tracked {
-				e.retireDecision(prev, !x.Accepted || linkedInteraction(t.ID, x, ixs), x.Block == "", now)
+				e.retireDecision(prev, !x.Accepted || linkedInteraction(t.ID, x, ixs), now)
 			}
 			continue
 		}
 		r := e.decision(t, f.detail, x, ixs, load, prev)
 		if tracked {
-			if prev.AlreadySubmitted && now.Sub(prev.SubmittedAt) >= approvalWait && r.DegradeReason != "conflict" && r.DegradeReason != "already_answered" {
+			if prev.AlreadySubmitted && now.Sub(prev.SubmittedAt) >= approvalWait && !r.RequiresClientClick {
 				r.DegradeReason = "queued_timeout"
 			}
 			if r.QuestionID == "" {
@@ -421,6 +441,9 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 		if chat == "" || chat != e.resolveGlobalApprovalTargetChat() || !e.tryClaimApprovalSend(r.Key, r.QuestionID, r.Key) {
 			continue
 		}
+		if r.SupervisorTargetVerified && expiredApproval(r, e.now()) {
+			r.disable("unconfirmed_round")
+		}
 		mid, err := e.commandBot.SendCard(ctx, chat, r.taskCard())
 		if err != nil || mid == "" {
 			e.releaseApprovalClaim(r.Key)
@@ -430,6 +453,16 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 		if e.finishSend(ctx, r.Key, r) == nil {
 			sent++
 		}
+	}
+	if _, err := e.approvals(func(st *globalApprovalsState) error {
+		for _, g := range st.Rounds {
+			if g != nil && g.finished(byID[g.Task], rounds[g.Task], old[g.Task]) {
+				g.Closed = now
+			}
+		}
+		return nil
+	}); err != nil {
+		e.recordGlobalPollError("syncGlobalPersonaApprovals", err, now)
 	}
 	return sent
 }
@@ -564,31 +597,38 @@ func (e *Engine) submitDecision(ctx context.Context, a CardAction) error {
 		}
 		return errSupervisorUnavailable
 	}
-	if dm == "" || prev.Key == "" || prev.ChatID != a.ChatID || prev.CardMsgID == "" || prev.CardMsgID != a.MessageID || prev.AlreadySubmitted || prev.PendingExternalPatch || (prev.Version != "" && !prev.SupervisorTargetVerified && a.Version != "") {
+	if dm == "" || prev.Key == "" || prev.ChatID != a.ChatID || prev.CardMsgID == "" || prev.CardMsgID != a.MessageID || prev.PendingExternalPatch {
 		return errLegacyTaskNeedClientClick
+	}
+	if prev.AlreadySubmitted {
+		return errors.Join(errors.New(prev.receiptText()), e.patchDecision(ctx, prev))
+	}
+	if prev.Version != "" && !prev.SupervisorTargetVerified && a.Version != "" {
+		return errLegacyTaskNeedClientClick
+	}
+	revoke := func(reason string, cause error) error {
+		r := prev
+		r.disable(reason)
+		return errors.Join(cause, e.refreshDecision(ctx, prev, r))
 	}
 	tasks, err := api.ListTasks(ctx)
 	if err != nil {
-		return err
+		return revoke("upstream_error", err)
 	}
 	for _, t := range tasks {
 		if t.ID != tid {
 			continue
 		}
 		if t.Duplicate {
-			r := prev
-			r.disable("conflict")
-			return errors.Join(errSupervisorUnavailable, e.refreshDecision(ctx, prev, r))
+			return revoke("conflict", errSupervisorUnavailable)
 		}
 		d, err := api.GetTask(ctx, tid)
 		if err != nil {
-			return err
+			return revoke("upstream_error", err)
 		}
 		x := persona.ResolveLiveTaskAsk(t, d, e.now())
 		if !sameRound(prev, x) {
-			r := prev
-			r.disable("unconfirmed_round")
-			return errors.Join(errSupervisorUnavailable, e.refreshDecision(ctx, prev, r))
+			return revoke("unconfirmed_round", errSupervisorUnavailable)
 		}
 		observed, err := e.observeRound(prev, tid, x)
 		if err != nil {
@@ -596,14 +636,11 @@ func (e *Engine) submitDecision(ctx context.Context, a CardAction) error {
 		}
 		if x.Block != "" || x.Closed {
 			live := e.decision(t, d, x, nil, nil, prev)
-			if x.Closed && x.Block == "" {
-				live.disable("already_answered")
-			}
 			return errors.Join(errSupervisorUnavailable, e.refreshDecision(ctx, prev, live))
 		}
 		ixs, err := e.persona.ListInteractions(ctx)
 		if err != nil {
-			return err
+			return revoke("upstream_error", err)
 		}
 		live := e.decision(t, d, x, ixs, func() ([]persona.SessionSummary, error) { return api.ListAllSessions(ctx) }, prev)
 		reassign := a.Kind == "taskask_reassign"
@@ -683,6 +720,7 @@ func (e *Engine) submitDecision(ctx context.Context, a CardAction) error {
 		_, err = e.approvals(func(st *globalApprovalsState) error {
 			cur := st.Items[live.Key]
 			ref := live
+			ref.AlreadySubmitted = false
 			g, err := st.guard(&ref, e.now())
 			if err != nil {
 				return err
@@ -710,17 +748,16 @@ func (e *Engine) submitDecision(ctx context.Context, a CardAction) error {
 				return nil
 			}
 			cur.AlreadySubmitted, cur.SubmittedAt, cur.Reassign, cur.ChoiceHash, cur.Receipt = !g.Submitted.IsZero(), g.Submitted, g.Reassign, g.Hash, g.Receipt
-			if !cur.AlreadySubmitted && !cur.RequiresClientClick && !cur.PendingExternalPatch && cur.Version == live.Version && (cur.DegradeReason == "" || cur.DegradeReason == "grants_execute") {
-				if !attempt || ref.RequiresClientClick {
+			if !cur.AlreadySubmitted && !cur.RequiresClientClick && !cur.PendingExternalPatch {
+				if !attempt || cur.Version != live.Version {
 					cur.disable("unconfirmed_round")
 				} else {
-					cur.SupervisorTargetVerified = true
+					cur.SupervisorTargetVerified, cur.DegradeReason = true, live.DegradeReason
 				}
 			}
-			if g.Block != "" {
-				cur.disable(g.Block)
+			if _, err := st.guard(&cur, e.now()); err != nil {
+				return err
 			}
-			cur.ExpiresAt = g.Deadline
 			cur.NeedsPatch = true
 			st.Items[cur.Key] = cur
 			return nil

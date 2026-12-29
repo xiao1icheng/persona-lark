@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xiao1icheng/persona-lark/internal/cards"
 	"github.com/xiao1icheng/persona-lark/internal/config"
 	"github.com/xiao1icheng/persona-lark/internal/redact"
 )
@@ -143,9 +144,17 @@ func targetFlag(targetID string) string {
 	return "--chat-id"
 }
 
+func marshalCard(card map[string]any) ([]byte, error) {
+	b, err := json.Marshal(card)
+	if len(b) > cards.MaxCardBytes {
+		return nil, fmt.Errorf("卡片超过 %d 字节，已阻止发送", cards.MaxCardBytes)
+	}
+	return b, err
+}
+
 // SendCard sends a Card 2.0 interactive message to chatID (oc_...), user open_id (ou_...), or tenant-wide union_id (on_...) and returns message_id.
 func (c *CLIClient) SendCard(ctx context.Context, chatID string, card map[string]any) (string, error) {
-	b, err := json.Marshal(card)
+	b, err := marshalCard(card)
 	if err != nil {
 		return "", err
 	}
@@ -174,7 +183,7 @@ func (c *CLIClient) SendCard(ctx context.Context, chatID string, card map[string
 
 // ReplyCard replies to messageID with a Card 2.0 interactive card.
 func (c *CLIClient) ReplyCard(ctx context.Context, messageID string, card map[string]any, inThread bool) (string, error) {
-	b, err := json.Marshal(card)
+	b, err := marshalCard(card)
 	if err != nil {
 		return "", err
 	}
@@ -225,7 +234,7 @@ func (c *CLIClient) PatchCard(ctx context.Context, messageID string, card map[st
 	if mid == "" || strings.ContainsAny(mid, "/\\?# \t\r\n") {
 		return errors.New("invalid message_id for PatchCard")
 	}
-	cardBytes, err := json.Marshal(card)
+	cardBytes, err := marshalCard(card)
 	if err != nil {
 		return err
 	}

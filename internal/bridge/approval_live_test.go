@@ -27,6 +27,7 @@ type decisionHub struct {
 	t                       *testing.T
 	requests, posts         atomic.Int64
 	taskJSON                string
+	detailUnavailable       bool
 	texts                   []string
 	blockPost, blockSession atomic.Bool
 
@@ -91,6 +92,10 @@ func (h *decisionHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			task = fmt.Sprintf(`{"id":"t","phase":%q%s}`, h.phase, h.extra)
 		}
 		if strings.HasSuffix(r.URL.Path, "/t") {
+			if h.detailUnavailable {
+				w.WriteHeader(503)
+				return
+			}
 			fmt.Fprintf(w, `{"task":%s%s}`, task, h.detailExtra)
 		} else {
 			fmt.Fprintf(w, `{"tasks":[%s]}`, task)

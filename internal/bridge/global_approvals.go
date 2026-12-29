@@ -605,7 +605,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			continue
 		}
 
-		if rec.AlreadySubmitted || rec.DegradeReason == "already_answered" || rec.DegradeReason == "conflict" || rec.DegradeReason == "live_interaction" || rec.Kind == "interaction" && !ixOK {
+		if rec.AlreadySubmitted || rec.blocked() || rec.DegradeReason == "live_interaction" || rec.Kind == "interaction" && !ixOK {
 			continue
 		}
 		if remindDur > 0 && !rec.SentAt.IsZero() {

@@ -454,7 +454,8 @@ func TestP2Capacity(t *testing.T) {
 	h.taskJSON = mixed
 	now := time.Now()
 	_, err := e.approvals(func(st *globalApprovalsState) error {
-		for i := range maxRounds {
+		st.Rounds = append(st.Rounds, &roundLock{Task: "past", Round: "a#1", Since: sinceOne})
+		for i := 1; i < maxRounds; i++ {
 			st.Rounds = append(st.Rounds, &roundLock{Task: fmt.Sprint(i), Round: "a#1", Submitted: now.Add(-30 * 24 * time.Hour), Receipt: "unknown"})
 		}
 		return nil
@@ -469,11 +470,17 @@ func TestP2Capacity(t *testing.T) {
 	if err := e.commitGlobalApprovalSent("new", globalApprovalRecord{Key: "new", TaskID: "new", Kind: "task_need", Round: "a#2"}); !errors.Is(err, errRoundCapacity) {
 		t.Fatal(err)
 	}
-	_, err = e.approvals(func(st *globalApprovalsState) error { st.Rounds[0].Closed = now.Add(-8 * 24 * time.Hour); return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
+	h.change(func() { h.taskJSON = `{"id":"past","phase":"completed"}` })
 	e.RunMonitorTick(t.Context(), now)
+	if !e.snapshotGlobalApprovalsState().Rounds[0].Closed.Equal(now) {
+		t.Fatal("terminal not observed at capacity")
+	}
+	h.change(func() { h.taskJSON = mixed })
+	e.RunMonitorTick(t.Context(), now.Add(7*24*time.Hour))
+	if len(b.sentCards) != 0 {
+		t.Fatal("evicted at retention boundary")
+	}
+	e.RunMonitorTick(t.Context(), now.Add(8*24*time.Hour))
 	if len(b.sentCards) != 1 || len(e.snapshotGlobalApprovalsState().Rounds) != maxRounds {
 		t.Fatal("closed lock not reclaimed")
 	}

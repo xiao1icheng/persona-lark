@@ -35,6 +35,7 @@ const (
 )
 
 type pendingResolvedCardPatch struct {
+	chatID   string
 	msgID    string
 	card     map[string]any
 	queuedAt time.Time
@@ -125,8 +126,9 @@ type globalApprovalRecord struct {
 }
 
 type globalApprovalsState struct {
-	Rounds []*roundLock                    `json:"rounds,omitempty"`
-	Items  map[string]globalApprovalRecord `json:"items"`
+	PatchReview []string                        `json:"patch_review,omitempty"`
+	Rounds      []*roundLock                    `json:"rounds,omitempty"`
+	Items       map[string]globalApprovalRecord `json:"items"`
 }
 
 func (e *Engine) approvals(edit func(*globalApprovalsState) error) (st globalApprovalsState, err error) {
@@ -274,16 +276,8 @@ func (e *Engine) isGlobalApprovalTracked(key string) bool {
 	}
 	e.globalApprovalsMu.Lock()
 	defer e.globalApprovalsMu.Unlock()
-	st := e.loadGlobalApprovalsState()
-	if _, exists := st.Items[key]; exists {
-		return true
-	}
-	for _, rec := range st.Items {
-		if rec.QuestionID == key {
-			return true
-		}
-	}
-	return false
+	r, err := e.trackedApproval(key)
+	return err != nil || r != nil
 }
 
 func (e *Engine) pruneRecentlyResolvedLocked(now time.Time) {
@@ -440,6 +434,11 @@ func (e *Engine) finishSend(ctx context.Context, claim string, r globalApprovalR
 
 func (e *Engine) commitGlobalApprovalSent(claimKey string, rec globalApprovalRecord) error {
 	defer e.releaseApprovalClaim(claimKey)
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	if e.isRecentlyResolved(rec.QuestionID, e.now()) || e.isRecentlyResolved(rec.Key, e.now()) {
+		return nil
+	}
 	_, err := e.approvals(func(st *globalApprovalsState) error {
 		if cur, ok := st.Items[rec.Key]; ok {
 			if cur.CardMsgID != rec.CardMsgID {
@@ -464,7 +463,10 @@ func (e *Engine) backfillTrackedPlanConversation(key, convID string) {
 	defer e.globalApprovalsMu.Unlock()
 	st := e.loadGlobalApprovalsState()
 	existing, ok := st.Items[key]
-	if !ok || existing.PendingExternalPatch || strings.TrimSpace(existing.ConversationID) != "" {
+	e.mu.Lock()
+	resolving := e.resolvingQIDs[key] || e.resolvingQIDs[existing.QuestionID]
+	e.mu.Unlock()
+	if resolving || !ok || existing.PendingExternalPatch || strings.TrimSpace(existing.ConversationID) != "" {
 		return
 	}
 	existing.ConversationID = strings.TrimSpace(convID)
