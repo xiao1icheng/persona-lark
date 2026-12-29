@@ -160,6 +160,7 @@ type roundLock struct {
 	Task, Round, Since, Deadline, Block, Receipt, Hash string
 	Submitted, Closed                                  time.Time
 	Reassign                                           bool
+	FirstOnly                                          bool `json:"first_only,omitempty"` // Retired phase-one timestamps cannot claim later rounds.
 }
 
 func confirmedReceipt(s string) bool { return s == "delivered" || s == "queued" }
@@ -188,10 +189,8 @@ func (g *roundLock) finished(t persona.TaskSummary, x persona.LiveTaskAsk, prev 
 }
 
 func anchors(r globalApprovalRecord) (string, string) {
-	token := r.Round
-	if token == "" {
-		_, token, _ = strings.Cut(r.Key, "@")
-	}
+	_, token, _ := strings.Cut(r.Key, "@")
+	token = cmp.Or(r.Round, token)
 	since := persona.CanonicalTime(r.Since)
 	if !strings.Contains(token, "#") {
 		return "", cmp.Or(since, persona.CanonicalTime(token))
@@ -203,13 +202,13 @@ func (g *roundLock) matches(id, since string) bool {
 	if g.Round != "" && id != "" {
 		return g.Round == id
 	}
-	return g.Since != "" && g.Since == since
+	return g.Since != "" && g.Since == since && (!g.FirstOnly || id == "" || strings.HasSuffix(id, "#1"))
 }
 
 // Match the submission time and action when several rounds share a legacy timestamp.
 func (g *roundLock) covers(r globalApprovalRecord) bool {
 	return g != nil && g.Task == r.TaskID && g.matches(anchors(r)) &&
-		(!r.AlreadySubmitted || g.Submitted.Equal(r.SubmittedAt) && g.Reassign == r.Reassign)
+		g.Submitted.Equal(r.SubmittedAt) && g.Reassign == r.Reassign
 }
 
 func (st *globalApprovalsState) guard(r *globalApprovalRecord, now time.Time) (*roundLock, error) {
@@ -227,12 +226,13 @@ func (st *globalApprovalsState) guard(r *globalApprovalRecord, now time.Time) (*
 		r.disable("unconfirmed_round")
 		return nil, nil
 	}
+	key := roundLock{Task: r.TaskID, Since: since, Round: id, FirstOnly: r.PendingExternalPatch && id == ""}
 	var g *roundLock
 	for _, v := range st.Rounds {
 		if v == nil {
 			return nil, errApprovalChanged
 		}
-		if v.Task != r.TaskID || !v.matches(id, since) {
+		if v.Task != key.Task || !v.matches(id, since) || !key.matches(v.Round, v.Since) {
 			continue
 		}
 		if g != nil {
@@ -243,15 +243,32 @@ func (st *globalApprovalsState) guard(r *globalApprovalRecord, now time.Time) (*
 	}
 	if g == nil {
 		st.Rounds = slices.DeleteFunc(st.Rounds, func(v *roundLock) bool {
-			return !v.unresolved() && !v.Closed.IsZero() && now.Sub(v.Closed) > 7*24*time.Hour
+			if v.unresolved() || v.Closed.IsZero() || now.Sub(v.Closed) <= 7*24*time.Hour {
+				return false
+			}
+			for _, c := range st.Items {
+				if c.TaskID == v.Task && v.matches(anchors(c)) {
+					return false
+				}
+			}
+			return true
 		})
 		if len(st.Rounds) >= maxRounds {
 			return nil, errRoundCapacity
 		}
-		g = &roundLock{Task: r.TaskID, Since: since, Round: id}
+		g = &key
 		st.Rounds = append(st.Rounds, g)
 	}
-	g.Round, g.Since = cmp.Or(g.Round, id), cmp.Or(g.Since, since)
+	if g.Round == "" && id != "" {
+		g.Round, g.FirstOnly = id, false
+		for k, c := range st.Items {
+			if cid, at := anchors(c); c.Kind == "task_need" && c.TaskID == g.Task && cid == "" && at == since {
+				c.Round = id
+				st.Items[k] = c
+			}
+		}
+	}
+	g.Since = cmp.Or(g.Since, since)
 	if g.Round != id || g.Since != since {
 		// A weaker identity can inherit the lock but cannot change its evidence.
 		r.Round, r.Since, r.ExpiresAt = g.Round, g.Since, g.Deadline

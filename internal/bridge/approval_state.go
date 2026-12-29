@@ -12,7 +12,6 @@ import (
 	"github.com/xiao1icheng/persona-lark/internal/persona"
 	"reflect"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 )
@@ -138,25 +137,31 @@ func (e *Engine) approvals(edit func(*globalApprovalsState) error) (st globalApp
 		return st, errors.New("missing approval store")
 	}
 	err = e.store.MutateApprovalsFenced(globalApprovalsKVKey, e.LeaderEpoch(), e.LeaderOwner, func(raw string) (any, map[string]string, error) {
-		if raw != "" {
-			if err := json.Unmarshal([]byte(raw), &st); err != nil || st.Items == nil {
-				return nil, nil, errors.New("invalid approval state")
+		if raw == "" {
+			st.Items = map[string]globalApprovalRecord{}
+		} else if err := json.Unmarshal([]byte(raw), &st); err != nil || st.Items == nil {
+			return nil, nil, errors.New("invalid approval state")
+		}
+		// Migrate phase-one cards before even the first poll or callback can see them.
+		legacy := len(st.Rounds) == 0
+		if legacy {
+			for k, r := range st.Items {
+				if _, err := st.guard(&r, e.now()); err != nil {
+					return nil, nil, err
+				}
+				st.Items[k] = r
 			}
 		}
-		if st.Items == nil {
-			st.Items = map[string]globalApprovalRecord{}
-		}
-		if edit == nil {
+		if edit != nil {
+			if err := edit(&st); err != nil {
+				return nil, nil, err
+			}
+		} else if !legacy || len(st.Rounds) == 0 {
 			return nil, nil, nil
-		}
-		if err := edit(&st); err != nil {
-			return nil, nil, err
 		}
 		reasons := map[string]string{}
 		for key, r := range st.Items {
-			if r.DegradeReason != "" {
-				reasons[key] = r.DegradeReason
-			}
+			reasons[key] = r.DegradeReason
 		}
 		return st, reasons, nil
 	})
@@ -195,12 +200,6 @@ func (e *Engine) swapApproval(prev globalApprovalRecord, next *globalApprovalRec
 			return errApprovalChanged
 		}
 		if next == nil || prev.Key != next.Key {
-			// Retired cards already have a durable lock, except pre-upgrade records.
-			if next != nil || !prev.PendingExternalPatch || !slices.ContainsFunc(st.Rounds, func(g *roundLock) bool { return g.covers(prev) }) {
-				if _, err := st.guard(&prev, e.now()); err != nil {
-					return err
-				}
-			}
 			delete(st.Items, prev.Key)
 			if next == nil {
 				return nil

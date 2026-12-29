@@ -872,7 +872,7 @@ func advanceLegacyRounds(t *testing.T, h *decisionHub, e *Engine, b *monitorFake
 		t.Fatal("two structured anchors not established")
 	}
 	if pending {
-		if r := st.Items[first.Key]; !r.PendingExternalPatch || r.ExternalPatchAttempts != 3 || r.Round != sinceOne {
+		if r := st.Items[first.Key]; !r.PendingExternalPatch || r.ExternalPatchAttempts != 3 || r.Round != "a#1" {
 			t.Fatal("legacy retirement did not survive transient failures", r)
 		}
 	}
@@ -1097,39 +1097,271 @@ func TestReworkLegacyReservationIdentity(t *testing.T) {
 	}
 }
 
-func TestReworkLegacyRetiredMigration(t *testing.T) {
-	h, e, b := decisionEngine(t)
-	h.round = 0
-	e.syncGlobalPersonaApprovals(t.Context(), time.Now())
-	r := onlyTask(t, e)
-	if err := clickDecision(e, r, "real"); err != nil {
+func readRoundState(t *testing.T, e *Engine) globalApprovalsState {
+	t.Helper()
+	var st globalApprovalsState
+	if ok, err := e.store.GetJSON(globalApprovalsKVKey, &st); err != nil || !ok {
+		t.Fatal("missing persisted approvals", err)
+	}
+	return st
+}
+
+func checkRoundTwoRebind(t *testing.T, h *decisionHub, e *Engine, b *monitorFakeBot) {
+	t.Helper()
+	active := onlyTask(t, e)
+	if active.Round != "a#2" || !active.SupervisorTargetVerified || active.AlreadySubmitted || len(extractAnswerButtonActions(t, b.sentCards[len(b.sentCards)-1])) == 0 {
+		t.Fatalf("expected writable second card, round=%q submitted=%t", active.Round, active.AlreadySubmitted)
+	}
+	if err := e.store.SetKV(commandP2PChatIDKey, "oc_rebound"); err != nil {
 		t.Fatal(err)
 	}
-	// Phase one persisted the submission in the card, with no separate lock.
-	old := onlyTask(t, e)
-	old.Version, old.Receipt, old.PendingExternalPatch = "", "", true
+	before := h.requests.Load()
+	if e.syncGlobalPersonaApprovals(t.Context(), e.now()) != 1 || h.requests.Load() == before {
+		t.Fatal("DM rebind stalled global sync")
+	}
+	next := onlyTask(t, e)
+	if next.ChatID != "oc_rebound" || next.Round != "a#2" || next.CardMsgID == active.CardMsgID || !next.SupervisorTargetVerified || next.AlreadySubmitted || len(readRoundState(t, e).Items) != 1 {
+		t.Fatal("second round lost during rebind", next)
+	}
+}
+
+func TestReworkPromotionBeforeEarlyReturn(t *testing.T) {
+	for _, mode := range []string{"delivered", "queued", "ix_failure"} {
+		for _, expiry := range []string{"", "2037-02-01T01:00:00Z"} {
+			t.Run(mode+"/expiry="+expiry, func(t *testing.T) {
+				h, e, b := decisionEngine(t)
+				h.round = 0
+				tick := func() { e.syncGlobalPersonaApprovals(t.Context(), time.Now()) }
+				tick()
+				first := onlyTask(t, e)
+				wantPosts := int64(0)
+				if mode != "ix_failure" {
+					if mode == "queued" {
+						h.change(func() { h.reply = `{"queued":true}` })
+					}
+					if err := e.HandleCardAction(t.Context(), actionFrom(t, b.sentCards[0], first, "answer")); err != nil {
+						t.Fatal(err)
+					}
+					wantPosts = 1
+				}
+				h.change(func() {
+					h.round = 1
+					if expiry != "" {
+						h.extra = `,"asks":[{"id":"a","round":1,"expires_at":"` + expiry + `"}]`
+					}
+					if mode == "ix_failure" {
+						h.interactions = `{}`
+					}
+				})
+				tick()
+				st := readRoundState(t, e)
+				cur := st.Items[first.Key]
+				if len(st.Rounds) != 1 || st.Rounds[0].Round != "a#1" || cur.Round != "a#1" || cur.CardMsgID != first.CardMsgID || cur.PendingExternalPatch || st.Rounds[0].Deadline != expiry || wantPosts == 1 && cur.Receipt != mode {
+					t.Errorf("promotion not atomic: card=%q locks=%+v", cur.Round, st.Rounds[0])
+				}
+				h.change(func() { h.round, h.extra, h.interactions = 2, "", `{"interactions":[]}` })
+				tick()
+				st = readRoundState(t, e)
+				if len(st.Items) != 1 || len(st.Rounds) != 2 || len(b.sentCards) != 2 || st.Items[first.Key].Key != "" || st.Rounds[0].Closed.IsZero() || !st.Rounds[1].Submitted.IsZero() {
+					t.Fatalf("successor swallowed: sent=%d cards=%d locks=%d", len(b.sentCards), len(st.Items), len(st.Rounds))
+				}
+				checkRoundTwoRebind(t, h, e, b)
+				h.change(func() { h.phase = "done" })
+				tick()
+				st = readRoundState(t, e)
+				if len(st.Items) != 0 || st.Rounds[1].Closed.IsZero() || h.posts.Load() != wantPosts {
+					t.Fatal("terminal step failed or extra POST")
+				}
+			})
+		}
+	}
+}
+
+func TestReworkLegacyRetiredMigration(t *testing.T) {
+	for _, firstRound := range []int{1, 2} {
+		for _, fail := range []bool{false, true} {
+			t.Run(fmt.Sprintf("restart=%d/patchFailure=%t", firstRound, fail), func(t *testing.T) {
+				h, e, b := decisionEngine(t)
+				h.round = 0
+				tick := func() { e.syncGlobalPersonaApprovals(t.Context(), time.Now()) }
+				tick()
+				if err := clickDecision(e, onlyTask(t, e), "real"); err != nil {
+					t.Fatal(err)
+				}
+				old := onlyTask(t, e)
+				// Phase one persisted only the timestamp and submission on the retired card.
+				old.Version, old.Receipt, old.PendingExternalPatch = "", "", true
+				old.Since = "2026-12-29T08:00:00+08:00"
+				if err := e.store.SetJSON(globalApprovalsKVKey, globalApprovalsState{Items: map[string]globalApprovalRecord{old.Key: old}}); err != nil {
+					t.Fatal(err)
+				}
+				reopened, err := store.Open(e.store.Path())
+				if err != nil {
+					t.Fatal(err)
+				}
+				e = NewEngine(e.cfg, reopened, e.persona, b, b)
+				h.change(func() { h.round = firstRound })
+				if fail {
+					b.failPatchErr = errors.New("temporary external patch failure")
+				}
+				tick()
+				st := readRoundState(t, e)
+				if len(st.Rounds) == 0 || !st.Rounds[0].Submitted.Equal(old.SubmittedAt) || !st.Rounds[0].unresolved() || st.Items[old.Key].PendingExternalPatch != fail {
+					t.Errorf("missing pre-send lock: rounds=%d pending=%t", len(st.Rounds), st.Items[old.Key].PendingExternalPatch)
+				}
+				if firstRound == 1 {
+					first := onlyTask(t, e)
+					buttons := extractAnswerButtonActions(t, b.sentCards[len(b.sentCards)-1])
+					err = clickDecision(e, first, "real")
+					if first.Round != "a#1" || !first.AlreadySubmitted || first.SupervisorTargetVerified || len(buttons) != 0 || err == nil || h.posts.Load() != 1 {
+						t.Errorf("replayed old submission: buttons=%d posts=%d", len(buttons), h.posts.Load())
+					}
+					h.change(func() { h.round = 2 })
+					tick()
+				}
+				b.failPatchErr = nil
+				tick()
+				st = readRoundState(t, e)
+				if len(st.Items) != 1 || len(st.Rounds) != 2 || st.Rounds[1].Round != "a#2" || !st.Rounds[1].Submitted.IsZero() || st.Items[old.Key].Key != "" {
+					t.Fatalf("retirement poisoned successor: cards=%d locks=%d", len(st.Items), len(st.Rounds))
+				}
+				checkRoundTwoRebind(t, h, e, b)
+				a := actionFrom(t, b.sentCards[len(b.sentCards)-1], onlyTask(t, e), "answer")
+				if err := e.HandleCardAction(t.Context(), a); err != nil || h.posts.Load() != 2 {
+					t.Fatal("genuine next round blocked", err)
+				}
+			})
+		}
+	}
+}
+
+func TestReworkRetentionWhileRetiredCardExists(t *testing.T) {
+	h, e, b := decisionEngine(t)
+	now := time.Now()
+	e.nowFn = func() time.Time { return now }
+	tick := func() { e.syncGlobalPersonaApprovals(t.Context(), now) }
+	h.round = 0
+	tick()
+	first := onlyTask(t, e)
+	if err := clickDecision(e, first, "real"); err != nil {
+		t.Fatal(err)
+	}
+	b.failPatchErr = errors.New("pending until day eight")
+	h.change(func() { h.phase = "working" })
+	tick()
+	h.change(func() { h.phase, h.round = "needs_you", 1 })
+	tick()
+	h.change(func() { h.phase = "done" })
+	tick()
+	st := readRoundState(t, e)
+	if len(st.Rounds) != 1 || !st.Rounds[0].Closed.Equal(now) || !st.Items[first.Key].PendingExternalPatch {
+		t.Fatal("missing closed lock or pending card")
+	}
+	now = now.Add(8 * 24 * time.Hour)
+	h.change(func() { h.phase, h.round = "needs_you", 2 })
+	tick()
+	st = readRoundState(t, e)
+	if len(st.Rounds) != 2 || st.Rounds[0].Round != "a#1" || !st.Items[first.Key].PendingExternalPatch || !st.Rounds[1].Submitted.IsZero() {
+		t.Errorf("evicted referenced lock: locks=%d", len(st.Rounds))
+	}
+	b.failPatchErr = nil
+	tick()
+	if st = readRoundState(t, e); len(st.Items) != 1 || st.Items[first.Key].Key != "" || len(st.Rounds) != 2 || !st.Rounds[1].Submitted.IsZero() {
+		t.Fatal("deletion mutated second lock")
+	}
+	checkRoundTwoRebind(t, h, e, b)
+	h.change(func() { h.round = 3 })
+	tick()
+	if st = readRoundState(t, e); len(st.Rounds) != 2 || st.Rounds[0].Round != "a#2" || onlyTask(t, e).Round != "a#3" || h.posts.Load() != 1 {
+		t.Fatal("unreferenced day-eight lock not reclaimed")
+	}
+}
+
+func TestReworkMixedLegacyMigration(t *testing.T) {
+	h, e, _ := decisionEngine(t)
+	h.round = 2
+	e.syncGlobalPersonaApprovals(t.Context(), time.Now())
+	cur := onlyTask(t, e)
+	cur.Version = ""
+	old := globalApprovalRecord{Kind: "task_need", Key: "taskneed:t@" + sinceOne, TaskID: "t", Round: sinceOne, Since: sinceOne, PendingExternalPatch: true, AlreadySubmitted: true, SubmittedAt: time.Now().UTC()}
+	legacy := globalApprovalsState{Items: map[string]globalApprovalRecord{cur.Key: cur, old.Key: old}}
+	if err := e.store.SetJSON(globalApprovalsKVKey, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.approvals(nil); err != nil {
+		t.Fatal(err)
+	}
+	st := readRoundState(t, e)
+	if len(st.Rounds) != 2 || st.Items[cur.Key].AlreadySubmitted {
+		t.Fatal("coexisting second round contaminated")
+	}
+	for _, g := range st.Rounds {
+		if g.Round == "a#2" && !g.Submitted.IsZero() || g.Round == "" && !g.Submitted.Equal(old.SubmittedAt) {
+			t.Fatal(g)
+		}
+	}
+	// The same file is migrated in one transaction, independent of map order.
+	for _, pair := range [][2]globalApprovalRecord{{cur, old}, {old, cur}} {
+		s := globalApprovalsState{Items: legacy.Items}
+		for _, r := range pair {
+			if _, err := s.guard(&r, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(s.Rounds) != 2 {
+			t.Fatalf("order %s first merged unrelated locks", pair[0].Round)
+		}
+	}
+}
+
+func TestReworkMigrationFailureStopsPoll(t *testing.T) {
+	h, e, b := decisionEngine(t)
+	old := globalApprovalRecord{Key: "taskneed:t@" + sinceOne, TaskID: "t", Kind: "task_need", Round: sinceOne, Since: sinceOne, PendingExternalPatch: true, CardMsgID: "om_old", ChatID: "oc_owner", AlreadySubmitted: true, SubmittedAt: time.Now().UTC()}
 	if err := e.store.SetJSON(globalApprovalsKVKey, globalApprovalsState{Items: map[string]globalApprovalRecord{old.Key: old}}); err != nil {
 		t.Fatal(err)
 	}
-	e.retryExternalResolutionPatch(t.Context(), old.Key, old, time.Now())
-	st := e.snapshotGlobalApprovalsState()
-	if len(st.Items) != 0 || len(st.Rounds) != 1 || !st.Rounds[0].Submitted.Equal(old.SubmittedAt) || !st.Rounds[0].unresolved() {
-		t.Fatal("phase-one submission lost")
-	}
-	reopened, err := store.Open(e.store.Path())
-	if err != nil {
+	// The counters and locks must commit together. Fail after constructing the migration.
+	if err := e.store.SetKV(store.ApprovalDegradeCounts, "{"); err != nil {
 		t.Fatal(err)
 	}
-	e = NewEngine(e.cfg, reopened, e.persona, b, b)
-	h.change(func() { h.round = 1 })
+	if _, err := e.approvals(nil); err == nil || !strings.Contains(err.Error(), "invalid approval counters") {
+		t.Fatal("migration failure hidden", err)
+	}
+	e.syncGlobalPersonaApprovals(t.Context(), time.Now())
+	st := readRoundState(t, e)
+	if len(st.Rounds) != 0 || len(st.Items) != 1 || h.requests.Load() != 0 || len(b.sentCards)+len(b.patchedCards) != 0 {
+		t.Fatal("partial migration leaked")
+	}
+	if err := e.store.SetKV(store.ApprovalDegradeCounts, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	e.syncGlobalPersonaApprovals(t.Context(), time.Now())
+	if cur := onlyTask(t, e); !cur.AlreadySubmitted || clickDecision(e, cur, "real") == nil || h.posts.Load() != 0 {
+		t.Fatal("retry lost old reservation")
+	}
+}
+
+func TestReworkPromotionFromCallback(t *testing.T) {
+	h, e, b := decisionEngine(t)
+	h.round = 0
 	e.syncGlobalPersonaApprovals(t.Context(), time.Now())
 	first := onlyTask(t, e)
-	if !first.AlreadySubmitted || clickDecision(e, first, "real") == nil || h.posts.Load() != 1 {
-		t.Fatal("replay after upgrade")
+	a := actionFrom(t, b.sentCards[0], first, "answer")
+	h.change(func() { h.round = 1 })
+	if e.HandleCardAction(t.Context(), a) == nil || h.posts.Load() != 0 {
+		t.Fatal("old version posted")
 	}
-	h.change(func() { h.round = 2 })
-	e.syncGlobalPersonaApprovals(t.Context(), time.Now())
-	if next := onlyTask(t, e); next.Round != "a#2" || clickDecision(e, next, "real") != nil || h.posts.Load() != 2 {
-		t.Fatal("genuine next round blocked")
+	st := readRoundState(t, e)
+	cur := st.Items[first.Key]
+	if cur.Round != "a#1" || cur.Version == first.Version || len(b.patchedCards) != 1 || st.Rounds[0].Round != cur.Round {
+		t.Fatal("callback did not promote and refresh the same card")
+	}
+	stale := persona.LiveTaskAsk{Token: "a#2", Since: sinceOne, ExpiresAt: "2036-01-01T00:00:00Z"}
+	if _, err := e.observeRound(&first, first.TaskID, stale, time.Now()); !errors.Is(err, errApprovalChanged) || len(readRoundState(t, e).Rounds) != 1 {
+		t.Fatal("stale snapshot mutated promoted card", err)
+	}
+	retry := actionFrom(t, b.patchedCards[0], cur, "answer")
+	if err := e.HandleCardAction(t.Context(), retry); err != nil || h.posts.Load() != 1 {
+		t.Fatal("new version failed", err)
 	}
 }

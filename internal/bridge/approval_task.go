@@ -289,9 +289,6 @@ func (e *Engine) retireDecision(prev globalApprovalRecord, void bool, now time.T
 		if prev.CardMsgID != r.CardMsgID || r.Round != prev.Round || r.PendingExternalPatch || r.Key == "" {
 			return errApprovalChanged
 		}
-		if _, err := st.guard(&r, now); err != nil {
-			return err
-		}
 		r.PendingExternalPatch, r.SupervisorTargetVerified, r.Void = true, false, void
 		st.Items[r.Key] = r
 		return nil
@@ -338,13 +335,11 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 			e.refreshDecision(ctx, old[r.TaskID], r)
 		} else if !complete && r.AlreadySubmitted && (!seen || !persona.IsDecisionPhase(t.Phase) || t.IsTerminal()) {
 			e.watchQueue(ctx, r, now)
-		} else if complete && seen && (!persona.IsDecisionPhase(t.Phase) || t.IsTerminal()) {
+		} else if complete && (!seen || !persona.IsDecisionPhase(t.Phase) || t.IsTerminal()) {
 			phase := strings.ToLower(strings.TrimSpace(t.Phase))
 			progress := phase == "working" || phase == "running" || phase == "done" || phase == "completed"
 			uncertain := t.IsCancelled() || t.AskPending || t.ActiveAsk != nil || t.Ask != nil || linkedInteraction(t.ID, persona.LiveTaskAsk{}, ixs)
 			e.retireDecision(r, !progress || uncertain, now)
-		} else if complete && !seen {
-			e.retireDecision(r, true, now)
 		}
 	}
 	if !taskOK {
@@ -392,8 +387,8 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 		if x.Reason != "unconfirmed_round" || x.Block != "" {
 			rounds[t.ID] = x
 		}
-		if x.Token != "" && (x.ExpiresAt != "" || x.Block != "") {
-			if _, err := e.observeRound(prev, t.ID, x); err != nil {
+		if x.Token != "" && (x.ExpiresAt != "" || x.Block != "" || strings.Contains(x.Token, "#") && !strings.Contains(prev.Round, "#")) {
+			if _, err := e.observeRound(&prev, t.ID, x, now); err != nil {
 				e.recordGlobalPollError("syncGlobalPersonaApprovals", err, now)
 				continue
 			}
@@ -408,8 +403,7 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 			if !e.retireDecision(prev, true, now) {
 				continue
 			}
-			tracked = false
-			prev = globalApprovalRecord{}
+			prev, tracked = globalApprovalRecord{}, false
 		}
 		if x.Closed {
 			if tracked {
@@ -478,14 +472,8 @@ func (e *Engine) refreshDecision(ctx context.Context, prev, r globalApprovalReco
 		if prev.PendingExternalPatch || !reflect.DeepEqual(st.Items[r.Key], prev) {
 			return errApprovalChanged
 		}
-		if r.Kind == "task_need" {
-			old := prev
-			if _, err := st.guard(&old, e.now()); err != nil {
-				return err
-			}
-			if _, err := st.guard(&r, e.now()); err != nil {
-				return err
-			}
+		if _, err := st.guard(&r, e.now()); err != nil {
+			return err
 		}
 		r.NeedsPatch = r.NeedsPatch || prev.NeedsPatch || !reflect.DeepEqual(st.Items[r.Key], r)
 		st.Items[r.Key] = r
@@ -550,16 +538,16 @@ func (e *Engine) patchDecision(ctx context.Context, ref globalApprovalRecord) er
 }
 
 // Record the earliest deadline before interaction and session reads can fail.
-func (e *Engine) observeRound(prev globalApprovalRecord, tid string, x persona.LiveTaskAsk) (globalApprovalRecord, error) {
+func (e *Engine) observeRound(prev *globalApprovalRecord, tid string, x persona.LiveTaskAsk, now time.Time) (globalApprovalRecord, error) {
 	observed := globalApprovalRecord{TaskID: tid, Kind: "task_need", Round: x.Token, Since: x.Since, ExpiresAt: x.ExpiresAt, DegradeReason: x.Block}
-	_, err := e.approvals(func(st *globalApprovalsState) error {
-		current := st.Items[prev.Key]
-		if _, err := st.guard(&current, e.now()); err != nil {
-			return err
+	st, err := e.approvals(func(st *globalApprovalsState) error {
+		if current := st.Items[prev.Key]; current.Round != prev.Round || current.CardMsgID != prev.CardMsgID {
+			return errApprovalChanged
 		}
-		_, err := st.guard(&observed, e.now())
+		_, err := st.guard(&observed, now)
 		return err
 	})
+	prev.Round = st.Items[prev.Key].Round
 	return observed, err
 }
 
@@ -635,7 +623,7 @@ func (e *Engine) submitDecision(ctx context.Context, a CardAction) error {
 		if !sameRound(prev, x) {
 			return revoke("unconfirmed_round", errSupervisorUnavailable)
 		}
-		observed, err := e.observeRound(prev, tid, x)
+		observed, err := e.observeRound(&prev, tid, x, e.now())
 		if err != nil {
 			return err
 		}
@@ -768,10 +756,6 @@ func (e *Engine) submitDecision(ctx context.Context, a CardAction) error {
 						cur.SupervisorTargetVerified, cur.DegradeReason = true, live.DegradeReason
 					}
 				}
-				if g.Round != "" && cur.Round != g.Round && !cur.PendingExternalPatch {
-					cur.disable("unconfirmed_round")
-				}
-				cur.Round = cmp.Or(g.Round, cur.Round)
 				if _, err := st.guard(&cur, e.now()); err != nil {
 					return err
 				}
