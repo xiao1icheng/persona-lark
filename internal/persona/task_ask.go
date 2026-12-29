@@ -119,28 +119,23 @@ func (a TaskAsk) outcome(now time.Time) string {
 		case "expired", "void", "voided", "withdrawn", "cancelled", "canceled", "dismissed", "rejected", "closed":
 			void = true
 			continue
-		case "conflict":
-			return "invalid"
 		default:
-			v = "invalid"
+			return "invalid"
 		}
 		if result != "" && result != v {
-			if v == "already_answered" || result == "already_answered" {
-				return "invalid"
-			}
-			v = "invalid"
+			return "invalid"
 		}
 		result = v
 	}
 	if void {
-		if result == "already_answered" {
+		if result != "" && result != "open" || a.Accepted || a.AnsweredAt != "" {
 			return "invalid"
 		}
 		return "void"
 	}
 	if a.Accepted || a.AnsweredAt != "" {
 		switch result {
-		case "open", "invalid":
+		case "open":
 			return "invalid"
 		case "":
 			result = "answered"
@@ -357,7 +352,7 @@ func ResolveLiveTaskAsk(t TaskSummary, d *TaskDetail, now time.Time) LiveTaskAsk
 		}
 	}
 	switch {
-	case conflict || void && status == "already_answered":
+	case conflict || void && status != "" && status != "open":
 		x.Block = "conflict"
 	case void:
 		x.Block, x.Closed = "inactive_round", true

@@ -194,12 +194,16 @@ func anchors(r globalApprovalRecord) (string, string) {
 	}
 	since := persona.CanonicalTime(r.Since)
 	if !strings.Contains(token, "#") {
-		if since == "" {
-			since = persona.CanonicalTime(token)
-		}
-		token = ""
+		return "", cmp.Or(since, persona.CanonicalTime(token))
 	}
 	return token, since
+}
+
+func (g *roundLock) matches(id, since string) bool {
+	if g.Round != "" && id != "" {
+		return g.Round == id
+	}
+	return g.Since != "" && g.Since == since
 }
 
 func (st *globalApprovalsState) guard(r *globalApprovalRecord, now time.Time) (*roundLock, error) {
@@ -222,14 +226,7 @@ func (st *globalApprovalsState) guard(r *globalApprovalRecord, now time.Time) (*
 		if v == nil {
 			return nil, errApprovalChanged
 		}
-		if v.Task != r.TaskID {
-			continue
-		}
-		match := since != "" && since == v.Since
-		if id != "" && v.Round != "" {
-			match = id == v.Round
-		}
-		if !match {
+		if v.Task != r.TaskID || !v.matches(id, since) {
 			continue
 		}
 		if g != nil {

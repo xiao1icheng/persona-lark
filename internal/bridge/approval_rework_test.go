@@ -709,3 +709,139 @@ func TestReworkLowerRoundWithLaterTimestampCannotRetireOrphan(t *testing.T) {
 		t.Fatalf("older ask closed the later round: %+v", g)
 	}
 }
+
+// Hold the POST while a real monitor tick promotes the legacy timestamp to a#1.
+// The receipt must reach the current message before any repair tick can run.
+func TestReworkInFlightLegacyPromotion(t *testing.T) {
+	for _, tc := range []struct {
+		code                          int
+		reply, notice, block, receipt string
+	}{
+		{409, `{"code":"conflict"}`, "冲突", "conflict", ""},
+		{409, `{"status":"already_answered"}`, "本轮已有答复", "already_answered", ""},
+		{422, `{}`, "尚未核实", "", ""},
+		{200, `{"queued":true}`, "已排队", "", "queued"},
+		{200, `{"ok":true}`, "已送达", "", "delivered"},
+	} {
+		for _, rebind := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d%s%s/rebind=%t", tc.code, tc.block, tc.receipt, rebind), func(t *testing.T) {
+				h, e, b := decisionEngine(t)
+				h.round, h.replyCode, h.reply = 0, tc.code, tc.reply
+				tick := func() { e.RunMonitorTick(t.Context(), time.Now()) }
+				tick()
+				old := onlyTask(t, e)
+				a := actionFrom(t, b.sentCards[0], old, "answer")
+				h.blockPost.Store(true)
+				release := sync.OnceFunc(func() { close(h.resume) })
+				defer release()
+				done := make(chan error, 1)
+				go func() { done <- e.HandleCardAction(t.Context(), a) }()
+				barrier(t, h.entered)
+				if r := onlyTask(t, e); r.Round != sinceOne || !r.AlreadySubmitted || r.Receipt != "unknown" || h.posts.Load() != 1 {
+					t.Fatal("no legacy reservation", r)
+				}
+				h.change(func() { h.round = 1 })
+				if rebind {
+					if err := e.store.SetKV(commandP2PChatIDKey, "oc_new"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				tick()
+				promoted := onlyTask(t, e)
+				if promoted.Round != "a#1" || promoted.Since != sinceOne || promoted.Receipt != "unknown" || (promoted.CardMsgID != old.CardMsgID) != rebind || (promoted.Key != old.Key) != rebind {
+					t.Fatal("promotion missing", promoted)
+				}
+				before := len(b.patchedCards)
+				release()
+				if err := <-done; (err == nil) != (tc.code == 200) {
+					t.Fatal(err)
+				}
+				cur := onlyTask(t, e)
+				if len(b.patchedCards) != before+1 || b.patchedMsgIDs[before] != promoted.CardMsgID || cur.NeedsPatch {
+					t.Errorf("immediate patch missing for %s: %v", promoted.CardMsgID, b.patchedMsgIDs)
+				}
+				if raw := lastDecision(t, b); !strings.Contains(raw, tc.notice) || strings.Contains(raw, "回执尚未核实") {
+					t.Errorf("wrong immediate receipt for %d", tc.code)
+				}
+				check := func() {
+					t.Helper()
+					st := e.snapshotGlobalApprovalsState()
+					r := st.Items[promoted.Key]
+					if len(st.Rounds) != 1 || r.CardMsgID != promoted.CardMsgID || h.posts.Load() != 1 {
+						t.Fatal("lost card or extra submit")
+					}
+					g := st.Rounds[0]
+					if g.Round != "a#1" || g.Since != sinceOne || !g.Closed.IsZero() || g.Block != tc.block ||
+						g.Receipt != tc.receipt || r.Receipt != tc.receipt || !g.Submitted.Equal(r.SubmittedAt) ||
+						g.Submitted.IsZero() == r.AlreadySubmitted || r.AlreadySubmitted != (tc.code == 200) {
+						t.Errorf("inconsistent reservation: g=%+v receipt=%q submitted=%t", g, r.Receipt, r.AlreadySubmitted)
+					}
+				}
+				check()
+				tick()
+				check()
+				if e.HandleCardAction(t.Context(), a) == nil || h.posts.Load() != 1 {
+					t.Fatal("old callback posted")
+				}
+				if tc.code == 422 {
+					cur = onlyTask(t, e)
+					retry := actionFrom(t, b.patchedCards[len(b.patchedCards)-1], cur, "answer")
+					h.change(func() { h.replyCode = 200; h.reply = `{"queued":true}` })
+					if err := e.HandleCardAction(t.Context(), retry); err != nil || h.posts.Load() != 2 || onlyTask(t, e).Receipt != "queued" {
+						t.Fatal("retry failed", err)
+					}
+				}
+				if tc.code == 409 {
+					h.change(func() { h.phase = "done" })
+					tick()
+					if e.snapshotGlobalApprovalsState().Rounds[0].Closed.IsZero() {
+						t.Fatal("rejected lock leaked")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestReworkOrphanRejectsEarlierSince(t *testing.T) {
+	const earlier = "2026-12-29T07:59:59.999999999+08:00"
+	for name, stale := range map[string]string{
+		"legacy":       `{"id":"t","phase":"needs_you","needs":{"since":"` + earlier + `"},"supervision":{"supervisor":"sup","reviews":[{"at":"` + earlier + `","verdict":"needs_user","options":[{"value":"keep","label":"保留"}]}]}}`,
+		"different-id": strings.NewReplacer("2026-12-29T08:00:00+08:00", earlier, `"id":"a"`, `"id":"other"`).Replace(deadline("2036-01-01T00:00:00Z")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, e, b, active := fixture(t)
+			if err := e.swapApproval(active, nil); err != nil {
+				t.Fatal(err)
+			}
+			h.change(func() { h.taskJSON = stale })
+			tick := func() { e.RunMonitorTick(t.Context(), time.Now()) }
+			tick()
+			st := e.snapshotGlobalApprovalsState()
+			if len(st.Items) != 0 || len(b.sentCards) != 1 || len(st.Rounds) != 1 || st.Rounds[0].Round != active.Round || !st.Rounds[0].Closed.IsZero() || st.Rounds[0].Deadline != "" || h.posts.Load() != 0 {
+				t.Fatalf("stale poll: items=%d sent=%d locks=%d", len(st.Items), len(b.sentCards), len(st.Rounds))
+			}
+			h.change(func() { h.taskJSON = strings.NewReplacer("T08:", "T09:", `"id":"a"`, `"id":"next"`).Replace(mixed) })
+			tick()
+			if r := onlyTask(t, e); r.Round != "next#1" || !r.SupervisorTargetVerified || len(b.sentCards) != 2 {
+				t.Fatal("later round incorrectly filtered", r)
+			}
+		})
+	}
+}
+
+func TestReworkVoidConflictDoesNotRetireRound(t *testing.T) {
+	h, e, b, r := fixture(t)
+	h.change(func() {
+		h.taskJSON = strings.Replace(mixed, "pending", "accepted", 1)
+		h.detailExtra = `,"active_ask":{"id":"a","round":1,"state":"rejected"}`
+	})
+	if clickDecision(e, r, plainValue) == nil || h.posts.Load() != 0 {
+		t.Fatal("conflict posted")
+	}
+	e.RunMonitorTick(t.Context(), time.Now())
+	st := e.snapshotGlobalApprovalsState()
+	if len(st.Rounds) != 1 || !st.Rounds[0].Closed.IsZero() || st.Rounds[0].Block != "conflict" || st.Items[r.Key].DegradeReason != "conflict" || !strings.Contains(lastDecision(t, b), "冲突") {
+		t.Fatal("contradictory closure retired the round")
+	}
+}

@@ -373,17 +373,20 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 			f.detail = nil
 		}
 		x := persona.ResolveLiveTaskAsk(t, f.detail, now)
+		nextAt, _ := time.Parse(time.RFC3339Nano, x.Since)
+		stale := func(round, since string) bool {
+			at, _ := time.Parse(time.RFC3339Nano, since)
+			return olderRound(round, x.Token) || !nextAt.IsZero() && !at.IsZero() && nextAt.Before(at)
+		}
 		if !tracked && slices.ContainsFunc(initial.Rounds, func(g *roundLock) bool {
-			return g != nil && g.Task == t.ID && olderRound(g.Round, x.Token)
+			return g != nil && g.Task == t.ID && stale(g.Round, g.Since)
 		}) {
 			continue
 		}
 		// A legacy snapshot cannot supersede an already known structured identity.
 		lostID := x.Token != "" && strings.Contains(prev.Round, "#") && x.Token == persona.CanonicalTime(prev.Since) && x.Since == persona.CanonicalTime(prev.Since)
 		changedSince := prev.Round == x.Token && prev.Since != "" && persona.CanonicalTime(prev.Since) != x.Since
-		prevAt, _ := time.Parse(time.RFC3339Nano, prev.Since)
-		nextAt, _ := time.Parse(time.RFC3339Nano, x.Since)
-		if tracked && (lostID || changedSince || olderRound(prev.Round, x.Token) || !nextAt.IsZero() && nextAt.Before(prevAt)) {
+		if tracked && (lostID || changedSince || stale(prev.Round, prev.Since)) {
 			x = persona.LiveTaskAsk{Reason: "unconfirmed_round"}
 		}
 		if x.Reason != "unconfirmed_round" || x.Block != "" {
@@ -719,6 +722,7 @@ func (e *Engine) submitDecision(ctx context.Context, a CardAction) error {
 			queued, sendErr = api.SendMessageDetailed(ctx, live.SupervisorMachineID, live.SupervisorSessionID, text, prefix+hash)
 			e.auditGlobalApprovalError(a.QuestionID, sendErr)
 		}
+		var updated []globalApprovalRecord
 		_, err = e.approvals(func(st *globalApprovalsState) error {
 			ref := live
 			ref.AlreadySubmitted = false
@@ -749,7 +753,7 @@ func (e *Engine) submitDecision(ctx context.Context, a CardAction) error {
 			}
 			// A rebound DM card can inherit this reservation, even under a new key.
 			for _, cur := range st.Items {
-				if !cur.AlreadySubmitted || cur.TaskID != live.TaskID || cur.Round != live.Round || !cur.SubmittedAt.Equal(live.SubmittedAt) || cur.Reassign != reassign {
+				if !cur.AlreadySubmitted || cur.TaskID != live.TaskID || !g.matches(anchors(cur)) || !cur.SubmittedAt.Equal(live.SubmittedAt) || cur.Reassign != reassign {
 					continue
 				}
 				cur.AlreadySubmitted, cur.SubmittedAt, cur.Reassign, cur.ChoiceHash, cur.Receipt = !g.Submitted.IsZero(), g.Submitted, g.Reassign, g.Hash, g.Receipt
@@ -766,15 +770,19 @@ func (e *Engine) submitDecision(ctx context.Context, a CardAction) error {
 				}
 				cur.NeedsPatch = true
 				st.Items[cur.Key] = cur
+				updated = append(updated, cur)
 			}
 			return nil
 		})
-		patch, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCardPatchTimeout)
-		defer cancel()
 		if err != nil {
 			return errors.Join(sendErr, err)
 		}
-		return errors.Join(sendErr, e.patchDecision(patch, live))
+		patch, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCardPatchTimeout)
+		defer cancel()
+		for _, cur := range updated {
+			sendErr = errors.Join(sendErr, e.patchDecision(patch, cur))
+		}
+		return sendErr
 	}
 	r := prev
 	r.disable("unconfirmed_round")
