@@ -24,12 +24,12 @@ import (
 const sinceOne = "2026-12-29T00:00:00Z"
 
 type decisionHub struct {
-	t                       *testing.T
-	requests, posts         atomic.Int64
-	taskJSON                string
-	detailUnavailable       bool
-	texts                   []string
-	blockPost, blockSession atomic.Bool
+	t                           *testing.T
+	requests, posts, routeReads atomic.Int64
+	taskJSON                    string
+	detailUnavailable           bool
+	texts                       []string
+	blockPost, blockSession     atomic.Bool
 
 	mu                                                  sync.Mutex
 	round, replyCode                                    int
@@ -69,6 +69,7 @@ func (h *decisionHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, h.interactions)
 	case "/api/v1/sessions":
 		if r.URL.Query().Get("cursor") == "old+2" {
+			h.routeReads.Add(1)
 			fmt.Fprint(w, h.page)
 			return
 		}

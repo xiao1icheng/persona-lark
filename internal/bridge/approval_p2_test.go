@@ -721,7 +721,7 @@ func TestP2BlockedReceipt(t *testing.T) {
 			}
 			e.RunMonitorTick(t.Context(), time.Now().Add(time.Hour))
 			got := onlyTask(t, e)
-			if got.DegradeReason != reason || !got.AlreadySubmitted || len(got.Restricted) > 0 || h.posts.Load() != 1 {
+			if got.DegradeReason != reason || got.AlreadySubmitted || got.Receipt != "" || got.SupervisorTargetVerified || len(got.Restricted) > 0 || h.posts.Load() != 1 {
 				t.Fatal(got)
 			}
 		})

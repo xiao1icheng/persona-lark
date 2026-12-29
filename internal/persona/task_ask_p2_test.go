@@ -89,3 +89,64 @@ func TestAskDeadlineAgreement(t *testing.T) {
 		}
 	}
 }
+
+func TestReworkConflictHasPriority(t *testing.T) {
+	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, a := range []TaskAsk{
+		{Status: "pending", State: "already_answered"},
+		{Status: "already_answered", State: "conflict"},
+		{Status: "already_answered", State: "voided"},
+		{Status: "already_answered", Voided: true},
+		{Status: "already_answered", State: "open", Void: true},
+		{Status: "already_answered", Void: true},
+		{Status: "already_answered", AnsweredAt: "bad"},
+		{Status: "already_answered", AnsweredAt: "2031-01-01T00:00:00Z"},
+		{Status: "already_answered", ExpiresAt: "bad"},
+		{Status: "already_answered", ExpiresAt: "2029-01-01T00:00:00Z"},
+		{Status: "closed", AnsweredAt: "bad"},
+		{Status: "conflict", Accepted: true},
+		{Status: "conflict", State: "withdrawn"},
+		{Status: "already_answered", GrantsExecute: GrantInvalid},
+	} {
+		a.ID, a.Round = "a", 1
+		s := TaskSummary{ID: "t", Phase: "needs_you"}
+		s.Ask = &a
+		var d TaskDetail
+		d.Task.ID, d.Task.Phase, d.Task.Ask = s.ID, s.Phase, &a
+		for range 2 {
+			if x := ResolveLiveTaskAsk(s, &d, now); x.Block != "conflict" || x.Closed || x.Accepted {
+				t.Errorf("%+v => block=%q closed=%v accepted=%v", a, x.Block, x.Closed, x.Accepted)
+			}
+			a.Status, a.State = a.State, a.Status
+		}
+	}
+}
+
+func TestReworkOutcomeAcrossSources(t *testing.T) {
+	const since = "2026-12-29T00:00:00Z"
+	for _, other := range []string{"conflict", "pending", "already_answered", "void", "invalid"} {
+		for _, review := range []bool{true, false} {
+			a, b := "already_answered", other
+			for range 2 {
+				s := TaskSummary{ID: "t", Phase: "needs_you", Needs: &TaskNeeds{Since: since}}
+				var d TaskDetail
+				d.Task.ID, d.Task.Phase, d.Task.Needs = s.ID, s.Phase, s.Needs
+				if review {
+					s.Supervision = &TaskSupervision{Reviews: []TaskReview{{Verdict: a, At: since}}}
+					d.Supervision = &TaskSupervision{Reviews: []TaskReview{{Verdict: b, At: since}}}
+				} else {
+					s.Ask = &TaskAsk{ID: "a", Round: 1, Status: a}
+					d.Task.Ask = &TaskAsk{ID: "a", Round: 1, State: b}
+				}
+				want := "conflict"
+				if a == b {
+					want = "already_answered"
+				}
+				if x := ResolveLiveTaskAsk(s, &d, time.Now()); x.Block != want || x.Closed || x.Accepted {
+					t.Errorf("review=%v %s/%s => block=%q closed=%v", review, a, b, x.Block, x.Closed)
+				}
+				a, b = b, a
+			}
+		}
+	}
+}

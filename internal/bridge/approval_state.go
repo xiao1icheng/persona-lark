@@ -84,6 +84,7 @@ type globalApprovalRecord struct {
 	Restricted []string `json:"restricted,omitempty"`
 	Reassign   bool     `json:"reassign,omitempty"`
 	Receipt    string   `json:"receipt,omitempty"`
+	TimedOut   bool     `json:"timed_out,omitempty"`
 
 	ChoiceHash               string                   `json:"choice_hash,omitempty"`
 	Round                    string                   `json:"round,omitempty"`
@@ -281,23 +282,25 @@ func (e *Engine) isGlobalApprovalTracked(key string) bool {
 }
 
 func (e *Engine) pruneRecentlyResolvedLocked(now time.Time) {
-	if len(e.recentlyResolved) > 0 {
-		for k, ts := range e.recentlyResolved {
-			if now.Sub(ts) >= recentlyResolvedTTL {
-				delete(e.recentlyResolved, k)
-			}
+	for k, ts := range e.recentlyResolved {
+		if now.Sub(ts) >= recentlyResolvedTTL {
+			delete(e.recentlyResolved, k)
 		}
 	}
-	if len(e.pendingResolvedPatches) > 0 {
-		for k, rec := range e.pendingResolvedPatches {
-			if rec.inFlight {
-				continue
-			}
-			if now.Sub(rec.queuedAt) >= pendingResolvedPatchTTL || rec.attempts >= maxResolvedPatchRetries {
-				e.warnUnpatched(rec.msgID)
-				delete(e.pendingResolvedPatches, k)
-			}
+}
+
+func (e *Engine) prunePendingPatches(now time.Time) {
+	var expired []string
+	e.mu.Lock()
+	for k, rec := range e.pendingResolvedPatches {
+		if !rec.inFlight && (now.Sub(rec.queuedAt) >= pendingResolvedPatchTTL || rec.attempts >= maxResolvedPatchRetries) {
+			expired = append(expired, rec.msgID)
+			delete(e.pendingResolvedPatches, k)
 		}
+	}
+	e.mu.Unlock()
+	for _, mid := range expired {
+		e.warnUnpatched(mid)
 	}
 }
 

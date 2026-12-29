@@ -332,7 +332,11 @@ func TestReworkAmbiguousDeliveryAndBlockedRejection(t *testing.T) {
 				t.Fatal("ambiguous or blocked message sent twice")
 			}
 			got := onlyTask(t, e)
-			if got.DegradeReason != tc.block || got.Receipt != "unknown" || !got.AlreadySubmitted || strings.Contains(lastDecision(t, b), "已送达") {
+			receipt := "unknown"
+			if tc.block != "" {
+				receipt = ""
+			}
+			if got.DegradeReason != tc.block || got.Receipt != receipt || got.AlreadySubmitted != (tc.block == "") || strings.Contains(lastDecision(t, b), "已送达") {
 				t.Fatal(got)
 			}
 		})
@@ -403,5 +407,305 @@ func TestReworkLegacyReviewShorterDeadlineDuring422(t *testing.T) {
 	h.change(func() { h.replyCode = 0 })
 	if err := e.HandleCardAction(t.Context(), retry); err != nil || h.posts.Load() != 2 {
 		t.Fatal(err)
+	}
+}
+
+func TestReworkStaleEvidenceDoesNotPoisonCurrentRound(t *testing.T) {
+	const end = "2036-02-01T00:00:00Z"
+	current := strings.NewReplacer(`"round":1`, `"round":2`, "T08:", "T09:").Replace(deadline(end))
+	for name, stale := range map[string]string{
+		"old-answer":    strings.Replace(mixed, "pending", "already_answered", 1),
+		"old-deadline":  deadline("2030-01-01T00:00:00Z"),
+		"old-expired":   deadline("2000-01-01T00:00:00Z"),
+		"old-id-only":   strings.NewReplacer("pending", "conflict", "T08:", "T09:").Replace(mixed),
+		"changed-since": strings.NewReplacer("T09:", "T10:", "2036-", "2030-", "pending", "already_answered").Replace(current),
+		"legacy":        `{"id":"t","phase":"needs_you","needs":{"since":"2026-12-29T01:00:00Z"},"supervision":{"reviews":[{"at":"2026-12-29T01:00:00Z","verdict":"already_answered","expires_at":"2030-01-01T00:00:00Z"}]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, e, b := decisionEngine(t)
+			h.taskJSON = current
+			tick := func() { e.RunMonitorTick(t.Context(), time.Now()) }
+			tick()
+			first := onlyTask(t, e)
+			act := actionFrom(t, b.sentCards[0], first, "answer")
+			h.change(func() { h.taskJSON = stale })
+			tick()
+			r := onlyTask(t, e)
+			g := e.snapshotGlobalApprovalsState().Rounds[0]
+			if g.Block != "" || !g.Closed.IsZero() || g.Deadline != end || r.DegradeReason != "unconfirmed_round" || r.Round != "a#2" || r.Since != first.Since || r.ExpiresAt != end || r.SupervisorTargetVerified {
+				t.Fatalf("stale evidence leaked: %s %+v", r.DegradeReason, g)
+			}
+			if e.HandleCardAction(t.Context(), act) == nil || h.posts.Load() != 0 {
+				t.Fatal("stale submit")
+			}
+			h.change(func() { h.taskJSON = current })
+			tick()
+			r = onlyTask(t, e)
+			if !r.SupervisorTargetVerified || r.CardMsgID != first.CardMsgID || r.Version != first.Version {
+				t.Fatal(r)
+			}
+			if err := e.HandleCardAction(t.Context(), actionFrom(t, b.patchedCards[len(b.patchedCards)-1], r, "answer")); err != nil || h.posts.Load() != 1 {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestReworkTimeoutIndependentOfRoute(t *testing.T) {
+	for _, receipt := range []string{"queued", "delivered", "unknown"} {
+		for _, mode := range []string{"offline", "broken", "deadline", "detail"} {
+			t.Run(receipt+"/"+mode, func(t *testing.T) {
+				h, e, b := decisionEngine(t)
+				now := time.Now().UTC()
+				e.nowFn = func() time.Time { return now }
+				h.taskJSON = mixed
+				if mode == "deadline" || mode == "detail" {
+					h.taskJSON = deadline(now.Add(time.Minute).Format(time.RFC3339Nano))
+				}
+				h.reply = map[string]string{"queued": `{"queued_durable":true}`, "delivered": `{"status":"sent"}`, "unknown": `{}`}[receipt]
+				tick := func() { e.RunMonitorTick(t.Context(), now) }
+				tick()
+				a := actionFrom(t, b.sentCards[0], onlyTask(t, e), "answer")
+				if err := e.HandleCardAction(t.Context(), a); (err != nil) != (receipt == "unknown") {
+					t.Fatal(err)
+				}
+				reads := h.routeReads.Load()
+				h.change(func() {
+					switch mode {
+					case "offline":
+						h.page = `{"sessions":[{"id":"away"}]}`
+					case "broken":
+						h.page = `{}`
+					case "detail":
+						h.detailUnavailable = true
+					}
+					h.taskJSON = mixed
+				})
+				now = now.Add(approvalWait - time.Nanosecond)
+				tick()
+				if strings.Contains(lastDecision(t, b), "超时") {
+					t.Error("premature timeout")
+				}
+				now = now.Add(time.Nanosecond)
+				tick()
+				tick()
+				got := onlyTask(t, e)
+				raw := lastDecision(t, b)
+				if !got.AlreadySubmitted || got.Receipt != receipt || !strings.Contains(raw, "等待进展超时") || len(extractCardButtonActions(t, b.patchedCards[len(b.patchedCards)-1])) != 0 || h.posts.Load() != 1 {
+					t.Errorf("receipt=%s reason=%s body=%s", got.Receipt, got.DegradeReason, raw)
+				}
+				if receipt != "unknown" {
+					var counts map[string]int
+					if _, err := e.store.GetJSON(store.ApprovalDegradeCounts, &counts); err != nil || len(counts) != 1 || counts["queued_timeout"] != 1 || got.DegradeReason != "queued_timeout" || h.routeReads.Load() != reads {
+						t.Errorf("reads %d -> %d counts=%v reason=%s err=%v", reads, h.routeReads.Load(), counts, got.DegradeReason, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestReworkRejectedBlockReclaimsOnlyAfterTerminal(t *testing.T) {
+	for _, tc := range []struct{ body, block string }{
+		{`{"code":"already_answered"}`, "already_answered"}, {`{"status":"conflict"}`, "conflict"},
+		{`{"error":"already_answered"}`, "already_answered"}, {`{"code":"already_answered","error":"conflict"}`, "conflict"},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			h, e, b, r := fixture(t)
+			h.change(func() { h.replyCode = 409; h.reply = tc.body })
+			if e.HandleCardAction(t.Context(), actionFrom(t, b.sentCards[0], r, "taskask_reassign")) == nil {
+				t.Fatal("409 accepted")
+			}
+			now := time.Now()
+			tick := func() { e.RunMonitorTick(t.Context(), now) }
+			tick()
+			g := e.snapshotGlobalApprovalsState().Rounds[0]
+			if g.Block != tc.block || !g.Submitted.IsZero() || g.Receipt != "" || g.Reassign || g.Hash != "" || !g.Closed.IsZero() || onlyTask(t, e).AlreadySubmitted || clickDecision(e, r, plainValue) == nil || h.posts.Load() != 1 {
+				t.Fatalf("bad rejection: %+v", g)
+			}
+			h.change(func() { h.phase = "done" })
+			tick()
+			if !e.snapshotGlobalApprovalsState().Rounds[0].Closed.Equal(now) {
+				t.Fatal("terminal did not retire rejected round")
+			}
+			now = now.Add(8 * 24 * time.Hour)
+			h.change(func() { h.phase = "needs_you"; h.taskJSON = strings.Replace(mixed, `"round":1`, `"round":2`, 1) })
+			tick()
+			if st := e.snapshotGlobalApprovalsState(); len(st.Rounds) != 1 || st.Rounds[0].Round != "a#2" {
+				t.Fatal("not reclaimed")
+			}
+		})
+	}
+}
+
+// One store, three rounds: a stale poll, a timed-out reassign, contradictory
+// sources, restart, a definitive rejection and finally safe reclamation.
+func TestReworkCombinedRoundRecovery(t *testing.T) {
+	h, e, b := decisionEngine(t)
+	now := time.Now().UTC()
+	tick := func() { e.RunMonitorTick(t.Context(), now) }
+	restart := func() {
+		s, err := store.Open(e.store.Path())
+		if err != nil {
+			t.Fatal(err)
+		}
+		e = NewEngine(e.cfg, s, e.persona, b, b)
+		e.nowFn = func() time.Time { return now }
+	}
+	restart()
+	const end = "2036-02-01T00:00:00Z"
+	second := strings.NewReplacer(`"round":1`, `"round":2`, "T08:", "T09:").Replace(deadline(end))
+	h.taskJSON = second
+	tick()
+	first := onlyTask(t, e)
+	stale := actionFrom(t, b.sentCards[0], first, "answer")
+	h.change(func() {
+		h.taskJSON = strings.Replace(deadline("2030-01-01T00:00:00Z"), "pending", "already_answered", 1)
+	})
+	tick()
+	if e.HandleCardAction(t.Context(), stale) == nil || h.posts.Load() != 0 || onlyTask(t, e).ExpiresAt != end {
+		t.Fatal("stale evidence leaked")
+	}
+	restart()
+	h.change(func() { h.taskJSON = second; h.reply = `{"queued":true}` })
+	tick()
+	req := actionFrom(t, b.patchedCards[len(b.patchedCards)-1], onlyTask(t, e), "taskask_reassign")
+	if err := e.HandleCardAction(t.Context(), req); err != nil || h.posts.Load() != 1 {
+		t.Fatal(err)
+	}
+	h.change(func() { h.page = `{"sessions":[{"id":"else"}]}` })
+	now = now.Add(approvalWait)
+	tick()
+	if got := lastDecision(t, b); !strings.Contains(got, "已排队") || !strings.Contains(got, "等待进展超时") {
+		t.Fatal(got)
+	}
+	h.change(func() {
+		h.taskJSON = strings.Replace(second, "pending", "conflict", 1)
+		h.detailExtra = `,"active_ask":{"id":"a","round":2,"state":"already_answered"}`
+	})
+	tick()
+	restart()
+	h.change(func() { h.taskJSON = strings.Replace(second, "pending", "already_answered", 1); h.detailExtra = "" })
+	now = now.Add(8 * 24 * time.Hour)
+	tick()
+	g := e.snapshotGlobalApprovalsState().Rounds[0]
+	if g.Block != "conflict" || !g.Closed.IsZero() || g.Receipt != "queued" || !g.Reassign || e.HandleCardAction(t.Context(), stale) == nil || h.posts.Load() != 1 {
+		t.Fatalf("conflict retired or reopened: %+v", g)
+	}
+	if raw := lastDecision(t, b); !strings.Contains(raw, "冲突") || strings.Contains(raw, "超时") || strings.Contains(raw, "授权") || strings.Contains(raw, "green") {
+		t.Fatal(raw)
+	}
+	h.change(func() {
+		h.taskJSON = strings.Replace(second, `"round":2`, `"round":3`, 1)
+		h.page = `{"sessions":[{"id":"sup","machine_id":"m"}]}`
+		h.replyCode = 409
+		h.reply = `{"error":"conflict"}`
+	})
+	tick()
+	r := onlyTask(t, e)
+	if r.Round != "a#3" || r.CardMsgID == first.CardMsgID || len(b.sentCards) != 2 {
+		t.Fatal(r)
+	}
+	a := actionFrom(t, b.sentCards[1], r, "answer")
+	if e.HandleCardAction(t.Context(), a) == nil || h.posts.Load() != 2 {
+		t.Fatal("expected 409")
+	}
+	restart()
+	tick()
+	if e.HandleCardAction(t.Context(), a) == nil || h.posts.Load() != 2 {
+		t.Fatal("reposted")
+	}
+	h.change(func() { h.phase = "completed" })
+	tick()
+	st := e.snapshotGlobalApprovalsState()
+	if len(st.Items) != 0 || len(st.Rounds) != 2 || st.Rounds[0].Closed.IsZero() || st.Rounds[1].Closed.IsZero() || !st.Rounds[1].Submitted.IsZero() {
+		t.Fatal("locks not retired")
+	}
+	now = now.Add(8 * 24 * time.Hour)
+	h.change(func() { h.phase = "needs_you"; h.taskJSON = strings.Replace(second, `"round":2`, `"round":4`, 1) })
+	tick()
+	if st = e.snapshotGlobalApprovalsState(); len(st.Rounds) != 1 || st.Rounds[0].Round != "a#4" || h.posts.Load() != 2 || !onlyTask(t, e).SupervisorTargetVerified {
+		t.Fatal("new round blocked or prior lock leaked")
+	}
+}
+
+func TestReworkNoCardDegradedRoundCannotShortenLock(t *testing.T) {
+	h, e, b := decisionEngine(t)
+	const end = "2036-02-01T00:00:00Z"
+	h.taskJSON = deadline(end)
+	e.RunMonitorTick(t.Context(), time.Now())
+	r := onlyTask(t, e)
+	if err := e.swapApproval(r, nil); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(e.store.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e = NewEngine(e.cfg, st, e.persona, b, b)
+	h.change(func() {
+		h.taskJSON = `{"id":"t","phase":"needs_you","needs":{"since":"` + sinceOne + `"},"supervision":{"reviews":[{"at":"` + sinceOne + `","verdict":"already_answered","expires_at":"2030-01-01T00:00:00Z"}]}}`
+	})
+	e.RunMonitorTick(t.Context(), time.Now())
+	if g := e.snapshotGlobalApprovalsState().Rounds[0]; g.Deadline != end || g.Block != "" || !g.Closed.IsZero() {
+		t.Fatalf("legacy snapshot mutated structured lock: %+v", g)
+	}
+	h.change(func() { h.taskJSON = deadline(end) })
+	e.RunMonitorTick(t.Context(), time.Now())
+	if err := clickDecision(e, onlyTask(t, e), plainValue); err != nil || h.posts.Load() != 1 {
+		t.Fatal(err)
+	}
+}
+
+func TestReworkRejectionAfterDMRebind(t *testing.T) {
+	h, e, b, r := fixture(t)
+	h.change(func() { h.replyCode = 409; h.reply = `{"code":"conflict"}` })
+	h.blockPost.Store(true)
+	release := sync.OnceFunc(func() { close(h.resume) })
+	defer release()
+	done := make(chan error, 1)
+	go func() { done <- clickDecision(e, r, plainValue) }()
+	barrier(t, h.entered)
+	if err := e.store.SetKV(commandP2PChatIDKey, "oc_new"); err != nil {
+		t.Fatal(err)
+	}
+	tick := func() { e.RunMonitorTick(t.Context(), time.Now()) }
+	tick()
+	next := onlyTask(t, e)
+	if next.CardMsgID == r.CardMsgID || next.ChatID != "oc_new" || next.Receipt != "unknown" || !next.AlreadySubmitted {
+		t.Fatal("missing rebind barrier")
+	}
+	release()
+	if err := <-done; err == nil {
+		t.Fatal("409 accepted")
+	}
+	tick()
+	cur := onlyTask(t, e)
+	g := e.snapshotGlobalApprovalsState().Rounds[0]
+	if cur.AlreadySubmitted || !g.Submitted.IsZero() || cur.DegradeReason != "conflict" || cur.CardMsgID != next.CardMsgID || h.posts.Load() != 1 || !strings.Contains(lastDecision(t, b), "冲突") {
+		t.Fatalf("rebound card revived a rejected reservation: %+v", g)
+	}
+	h.change(func() { h.phase = "done" })
+	tick()
+	if e.snapshotGlobalApprovalsState().Rounds[0].Closed.IsZero() {
+		t.Fatal("rejected lock not reclaimable")
+	}
+}
+
+func TestReworkLowerRoundWithLaterTimestampCannotRetireOrphan(t *testing.T) {
+	h, e, b := decisionEngine(t)
+	h.taskJSON = strings.Replace(mixed, `"round":1`, `"round":2`, 1)
+	now := time.Now()
+	tick := func() { e.RunMonitorTick(t.Context(), now) }
+	tick()
+	active := onlyTask(t, e)
+	if err := e.swapApproval(active, nil); err != nil {
+		t.Fatal(err)
+	}
+	h.change(func() { h.taskJSON = strings.Replace(mixed, "T08:", "T09:", 1) })
+	tick()
+	g := e.snapshotGlobalApprovalsState().Rounds[0]
+	if g.Round != active.Round || !g.Closed.IsZero() || g.Block != "" || len(b.sentCards) != 1 {
+		t.Fatalf("older ask closed the later round: %+v", g)
 	}
 }

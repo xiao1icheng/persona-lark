@@ -327,11 +327,12 @@ func (e *Engine) recordPendingResolvedPatch(ctx context.Context, qid, patchMsgID
 	if now.IsZero() {
 		now = e.now()
 	}
+	e.prunePendingPatches(now)
+	chat := e.resolveGlobalApprovalTargetChat()
 	e.mu.Lock()
 	if e.pendingResolvedPatches == nil {
 		e.pendingResolvedPatches = map[string]pendingResolvedCardPatch{}
 	}
-	e.pruneRecentlyResolvedLocked(now)
 	if _, ok := e.pendingResolvedPatches[key]; !ok && len(e.pendingResolvedPatches) >= 128 {
 		e.mu.Unlock()
 		e.warnUnpatched(patchMsgID)
@@ -343,7 +344,7 @@ func (e *Engine) recordPendingResolvedPatch(ctx context.Context, qid, patchMsgID
 		attempts++
 	}
 	e.pendingResolvedPatches[key] = pendingResolvedCardPatch{
-		chatID:   e.resolveGlobalApprovalTargetChat(),
+		chatID:   chat,
 		msgID:    strings.TrimSpace(patchMsgID),
 		card:     card,
 		queuedAt: now,
@@ -417,8 +418,8 @@ func (e *Engine) retryPendingResolvedPatchForQID(ctx context.Context, qid, fallb
 		rec        pendingResolvedCardPatch
 		found      bool
 	)
+	e.prunePendingPatches(now)
 	e.mu.Lock()
-	e.pruneRecentlyResolvedLocked(now)
 	for _, cand := range []string{norm, raw, "ix:" + norm} {
 		if cand == "" {
 			continue
@@ -491,7 +492,7 @@ func (e *Engine) retryPendingResolvedPatchForQID(ctx context.Context, qid, fallb
 			cur.attempts++
 		}
 		if cur.attempts >= maxResolvedPatchRetries && !isPermanentLarkMessageGoneError(err) {
-			e.warnUnpatched(mid)
+			defer e.warnUnpatched(mid)
 		}
 		if isPermanentLarkMessageGoneError(err) || cur.attempts >= maxResolvedPatchRetries {
 			delete(e.pendingResolvedPatches, matchedKey)
@@ -518,8 +519,8 @@ func (e *Engine) retryAllPendingResolvedPatches(ctx context.Context, now time.Ti
 		rec pendingResolvedCardPatch
 	}
 	var batch []item
+	e.prunePendingPatches(now)
 	e.mu.Lock()
-	e.pruneRecentlyResolvedLocked(now)
 	for k, rec := range e.pendingResolvedPatches {
 		if rec.inFlight || e.resolvingQIDs[k] || e.resolvingQIDs["ix:"+k] {
 			continue

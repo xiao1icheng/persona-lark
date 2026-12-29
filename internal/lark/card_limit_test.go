@@ -34,7 +34,10 @@ echo '{"ok":true,"identity":"user","data":{"message_id":"om_card"}}'
 	if err = cli.PatchCard(ctx, "om_card", card); err != nil {
 		t.Fatal(err)
 	}
-	card["t"] = strings.Repeat("x", 27993)
+	card["t"] = strings.Repeat("界", 9331)
+	if raw, err = json.Marshal(card); err != nil || len(raw) != 28001 {
+		t.Fatal(len(raw), err)
+	}
 	_, send := cli.SendCard(ctx, "oc_dm", card)
 	_, union := cli.SendCard(ctx, "on_user", card)
 	_, reply := cli.ReplyCard(ctx, "om_card", card, false)

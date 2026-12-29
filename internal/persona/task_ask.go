@@ -92,44 +92,13 @@ func (a TaskAsk) token() string {
 }
 
 func (a TaskAsk) outcome(now time.Time) string {
-	result := ""
-	for _, status := range []string{a.Status, a.State} {
-		var v string
-		switch strings.ToLower(strings.TrimSpace(status)) {
-		case "":
-			continue
-		case "pending", "active", "open", "waiting", "asked", "needs_user", "needs_you":
-			v = "open"
-		case "accepted":
-			v = "accepted"
-		case "already_answered", "conflict":
-			return strings.ToLower(strings.TrimSpace(status))
-		case "answered", "resolved":
-			v = "answered"
-		case "expired", "void", "voided", "withdrawn", "cancelled", "canceled", "dismissed", "rejected", "closed":
-			return "void"
-		default:
-			v = "invalid"
-		}
-		if result != "" && result != v {
-			v = "invalid"
-		}
-		result = v
-	}
-	if a.Void || a.Voided {
-		return "void"
-	}
+	result, void := "", a.Void || a.Voided
 	if a.ExpiresAt != "" {
 		expiry, err := time.Parse(time.RFC3339Nano, a.ExpiresAt)
-		if err != nil {
+		if err != nil || expiry.IsZero() {
 			return "invalid"
 		}
-		if !expiry.After(now) {
-			return "void"
-		}
-	}
-	if result == "invalid" {
-		return result
+		void = void || !expiry.After(now)
 	}
 	if a.AnsweredAt != "" {
 		at, err := time.Parse(time.RFC3339Nano, a.AnsweredAt)
@@ -137,14 +106,48 @@ func (a TaskAsk) outcome(now time.Time) string {
 			return "invalid"
 		}
 	}
-	if a.Accepted || a.AnsweredAt != "" {
-		if result == "open" {
+	for _, raw := range []string{a.Status, a.State} {
+		v := strings.ToLower(strings.TrimSpace(raw))
+		switch v {
+		case "":
+			continue
+		case "pending", "active", "open", "waiting", "asked", "needs_user", "needs_you":
+			v = "open"
+		case "accepted", "already_answered":
+		case "answered", "resolved":
+			v = "answered"
+		case "expired", "void", "voided", "withdrawn", "cancelled", "canceled", "dismissed", "rejected", "closed":
+			void = true
+			continue
+		case "conflict":
+			return "invalid"
+		default:
+			v = "invalid"
+		}
+		if result != "" && result != v {
+			if v == "already_answered" || result == "already_answered" {
+				return "invalid"
+			}
+			v = "invalid"
+		}
+		result = v
+	}
+	if void {
+		if result == "already_answered" {
 			return "invalid"
 		}
-		if a.Accepted || result == "accepted" {
+		return "void"
+	}
+	if a.Accepted || a.AnsweredAt != "" {
+		switch result {
+		case "open", "invalid":
+			return "invalid"
+		case "":
+			result = "answered"
+		}
+		if a.Accepted && result == "answered" {
 			return "accepted"
 		}
-		return "answered"
 	}
 	return result
 }
@@ -283,15 +286,12 @@ func ResolveLiveTaskAsk(t TaskSummary, d *TaskDetail, now time.Time) LiveTaskAsk
 	structured := len(current)
 	conflict, void := false, false
 	for _, rv := range reviews {
-		conflict = conflict || rv.Verdict != "needs_user"
-		if rv.Verdict == "already_answered" || rv.Verdict == "conflict" {
-			x.Block = rv.Verdict
-		}
+		conflict = conflict || rv.Verdict != "needs_user" && rv.Verdict != "already_answered"
 		question := rv.Question
 		if question == "" {
 			question = rv.Headline
 		}
-		current = append(current, TaskAsk{Question: question, ExpiresAt: rv.ExpiresAt, Options: rv.Options, GrantsExecute: rv.GrantsExecute})
+		current = append(current, TaskAsk{Status: rv.Verdict, Question: question, ExpiresAt: rv.ExpiresAt, Options: rv.Options, GrantsExecute: rv.GrantsExecute})
 	}
 	var values map[string]TaskReviewOption
 	var status string
@@ -309,15 +309,11 @@ func ResolveLiveTaskAsk(t TaskSummary, d *TaskDetail, now time.Time) LiveTaskAsk
 				expiry, x.ExpiresAt = at, CanonicalTime(a.ExpiresAt)
 			}
 		}
-		if st := a.outcome(now); st != "" {
-			if st == "already_answered" || st == "conflict" {
-				x.Block = st
-			}
-			void = void || st == "void"
+		if st := a.outcome(now); st == "void" {
+			void = true
+		} else if st != "" {
 			conflict = conflict || st == "invalid" || status != "" && st != status
-			if status == "" {
-				status = st
-			}
+			status = st
 		}
 		if a.Question != "" {
 			conflict = conflict || x.Review.Headline != "" && x.Review.Headline != a.Question
@@ -360,16 +356,13 @@ func ResolveLiveTaskAsk(t TaskSummary, d *TaskDetail, now time.Time) LiveTaskAsk
 			restricted++
 		}
 	}
-	x.Closed = void || !conflict && (status == "accepted" || status == "answered")
-	x.Accepted = x.Closed && !void && status == "accepted"
 	switch {
-	case x.Block != "":
-	case conflict:
+	case conflict || void && status == "already_answered":
 		x.Block = "conflict"
 	case void:
-		x.Block = "inactive_round"
-	case x.Closed:
-		x.Block = "already_answered"
+		x.Block, x.Closed = "inactive_round", true
+	case status == "already_answered", status == "accepted", status == "answered":
+		x.Block, x.Closed, x.Accepted = "already_answered", status != "already_answered", status == "accepted"
 	case x.Review.GrantsExecute == GrantYes || restricted > 0 && restricted == len(values):
 		x.Reason = "grants_execute"
 	case len(x.Review.Options) == 0:

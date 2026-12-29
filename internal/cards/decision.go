@@ -1327,7 +1327,7 @@ func ClientHandoffCardWithSpec(spec ClientHandoffCardSpec) map[string]any {
 			if urlLabel == "" {
 				urlLabel = "打开 Persona 会话页"
 			}
-			if parsed, err := url.Parse(u); err == nil && (parsed.Hostname() == "localhost" || net.ParseIP(parsed.Hostname()).IsLoopback()) {
+			if parsed, err := url.Parse(u); err == nil && (strings.EqualFold(parsed.Hostname(), "localhost") || net.ParseIP(parsed.Hostname()).IsLoopback()) {
 				urlLabel = "电脑端 · " + urlLabel
 				elems = append(elems, mdNotation("手机端请打开 Persona 客户端查看。"))
 			}

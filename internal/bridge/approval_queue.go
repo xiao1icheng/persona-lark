@@ -2,6 +2,7 @@
 package bridge
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -121,12 +122,22 @@ func (e *Engine) checkInteraction(ix persona.Interaction) error {
 	return nil
 }
 
+func (r *globalApprovalRecord) timeout() {
+	if !r.blocked() {
+		r.TimedOut = true
+		// An in-flight rejection still needs the concurrent revocation reason.
+		if !r.RequiresClientClick || r.Receipt != "unknown" {
+			r.DegradeReason = "queued_timeout"
+		}
+	}
+}
+
 func (e *Engine) watchQueue(ctx context.Context, r globalApprovalRecord, now time.Time) {
 	prev := r
-	if expiredApproval(r, now) && (r.Kind != "task_need" || !r.RequiresClientClick) {
-		r.DegradeReason = "queued_timeout"
+	if now.Sub(r.SubmittedAt) >= approvalWait || r.Kind != "task_need" && expiredApproval(r, now) {
+		r.timeout()
 	}
-	if r.NeedsPatch || r.DegradeReason != prev.DegradeReason {
+	if r.NeedsPatch || r.TimedOut != prev.TimedOut || r.DegradeReason != prev.DegradeReason {
 		e.refreshDecision(ctx, prev, r)
 	}
 }
@@ -151,9 +162,9 @@ type roundLock struct {
 	Reassign                                           bool
 }
 
-func (g *roundLock) unresolved() bool {
-	return !g.Submitted.IsZero() && g.Receipt != "delivered" && g.Receipt != "queued"
-}
+func confirmedReceipt(s string) bool { return s == "delivered" || s == "queued" }
+
+func (g *roundLock) unresolved() bool { return !g.Submitted.IsZero() && !confirmedReceipt(g.Receipt) }
 
 // A closed card is not proof of a closed round. Reconcile even after the card
 // disappeared. Only a complete task list or a verified later ask can retire it.
@@ -164,11 +175,11 @@ func (g *roundLock) finished(t persona.TaskSummary, x persona.LiveTaskAsk, prev 
 	if t.IsTerminal() {
 		return true
 	}
-	if x.Token == "" || x.Block == "conflict" {
+	if x.Token == "" || x.Block == "conflict" || olderRound(g.Round, x.Token) {
 		return false
 	}
 	if g.Round != "" && g.Round == x.Token || g.Round == "" && g.Since == x.Since {
-		return x.Closed || x.Block == "already_answered"
+		return x.Closed && g.Since == x.Since && g.Block != "conflict"
 	}
 	before, _ := time.Parse(time.RFC3339Nano, g.Since)
 	after, _ := time.Parse(time.RFC3339Nano, x.Since)
@@ -237,19 +248,13 @@ func (st *globalApprovalsState) guard(r *globalApprovalRecord, now time.Time) (*
 		g = &roundLock{Task: r.TaskID, Since: since, Round: id}
 		st.Rounds = append(st.Rounds, g)
 	}
-	if g.Round == "" {
-		g.Round = id
-	}
-	if g.Since == "" {
-		g.Since = since
-	}
-	if g.Round != "" && id == "" {
-		r.Round = g.Round
-	}
-	if g.Round != "" && id == "" || g.Since != since {
+	g.Round, g.Since = cmp.Or(g.Round, id), cmp.Or(g.Since, since)
+	if g.Round != id || g.Since != since {
+		// A weaker identity can inherit the lock but cannot change its evidence.
+		r.Round, r.Since, r.ExpiresAt = g.Round, g.Since, g.Deadline
 		r.disable("unconfirmed_round")
 	}
-	if g.Block == "" && r.blocked() {
+	if g.Block == "" && r.blocked() || r.DegradeReason == "conflict" {
 		g.Block = r.DegradeReason
 	}
 	expiry, err := time.Parse(time.RFC3339Nano, r.ExpiresAt)
@@ -257,21 +262,18 @@ func (st *globalApprovalsState) guard(r *globalApprovalRecord, now time.Time) (*
 	if err == nil && (known.IsZero() || expiry.Before(known)) {
 		g.Deadline = persona.CanonicalTime(r.ExpiresAt)
 	}
-	if g.Deadline != "" && (err != nil || expiry.After(known) && !known.IsZero() || !expiry.After(now)) {
+	if !confirmedReceipt(g.Receipt) && g.Deadline != "" && (err != nil || expiry.After(known) && !known.IsZero() || !expiry.After(now)) {
 		r.disable("unconfirmed_round")
 	}
 	r.ExpiresAt = g.Deadline
 	if r.AlreadySubmitted && g.Submitted.IsZero() {
-		g.Submitted, g.Hash, g.Reassign, g.Receipt = r.SubmittedAt, r.ChoiceHash, r.Reassign, r.Receipt
-		if g.Submitted.IsZero() {
-			g.Submitted = now
-		}
+		g.Submitted, g.Hash, g.Reassign, g.Receipt = cmp.Or(r.SubmittedAt, now), r.ChoiceHash, r.Reassign, r.Receipt
 	}
 	if !g.Submitted.IsZero() {
 		r.AlreadySubmitted, r.SubmittedAt, r.ChoiceHash, r.Reassign, r.Receipt = true, g.Submitted, g.Hash, g.Reassign, g.Receipt
 		r.SupervisorTargetVerified = false
-		if now.Sub(g.Submitted) >= approvalWait && !r.RequiresClientClick {
-			r.DegradeReason = "queued_timeout"
+		if now.Sub(g.Submitted) >= approvalWait || r.TimedOut {
+			r.timeout()
 		}
 	}
 	if g.Block != "" {

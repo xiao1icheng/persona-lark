@@ -419,9 +419,9 @@ func (c *Client) SendMessageDetailed(ctx context.Context, machineID, sessionID, 
 	path := fmt.Sprintf("/api/v1/sessions/%s/%s/messages", url.PathEscape(machineID), url.PathEscape(sessionID))
 	var r deliveryReceipt
 	code, err := c.doJSON(ctx, http.MethodPost, path, map[string]string{"text": text, "client_msg_id": id}, &r)
-	for _, v := range []string{r.Code, r.Status, r.Error} {
-		if v == "conflict" || v == "already_answered" {
-			return false, &APIError{Kind: ErrKindConflict, StatusCode: code, DecisionBlock: v}
+	for _, block := range []string{"conflict", "already_answered"} {
+		if r.Code == block || r.Status == block || r.Error == block {
+			return false, &APIError{Kind: ErrKindConflict, StatusCode: code, DecisionBlock: block}
 		}
 	}
 	if err != nil {

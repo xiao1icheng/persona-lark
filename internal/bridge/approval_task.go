@@ -2,6 +2,7 @@
 package bridge
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -155,10 +156,7 @@ func (e *Engine) decision(t persona.TaskSummary, d *persona.TaskDetail, x person
 	if x.Token == "" && prev.Key != "" {
 		r.Round, r.Since = prev.Round, prev.Since
 	}
-	r.TaskTitle = redact.Text(strings.TrimSpace(t.Title))
-	if r.TaskTitle == "" {
-		r.TaskTitle = t.ID
-	}
+	r.TaskTitle = cmp.Or(redact.Text(strings.TrimSpace(t.Title)), t.ID)
 	r.Title = "请你决定 · " + clipTitle(r.TaskTitle)
 	r.ContextMeta = "后台任务：" + clipRunes(r.TaskTitle, 64)
 	r.PromptSummary = persistPromptSummary(strings.TrimSpace(strings.Join([]string{x.Review.Headline, x.Review.Reason, x.Review.CostOfWaiting}, "\n")))
@@ -226,7 +224,7 @@ func (r globalApprovalRecord) receiptText() string {
 		default:
 			text += "的督办回执尚未核实，请勿重复提交。"
 		}
-		if r.DegradeReason == "queued_timeout" {
+		if r.TimedOut || r.DegradeReason == "queued_timeout" {
 			text += "等待进展超时，请在客户端核实。"
 		}
 		if r.Reassign {
@@ -375,13 +373,18 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 			f.detail = nil
 		}
 		x := persona.ResolveLiveTaskAsk(t, f.detail, now)
+		if !tracked && slices.ContainsFunc(initial.Rounds, func(g *roundLock) bool {
+			return g != nil && g.Task == t.ID && olderRound(g.Round, x.Token)
+		}) {
+			continue
+		}
 		// A legacy snapshot cannot supersede an already known structured identity.
 		lostID := x.Token != "" && strings.Contains(prev.Round, "#") && x.Token == persona.CanonicalTime(prev.Since) && x.Since == persona.CanonicalTime(prev.Since)
 		changedSince := prev.Round == x.Token && prev.Since != "" && persona.CanonicalTime(prev.Since) != x.Since
 		prevAt, _ := time.Parse(time.RFC3339Nano, prev.Since)
 		nextAt, _ := time.Parse(time.RFC3339Nano, x.Since)
 		if tracked && (lostID || changedSince || olderRound(prev.Round, x.Token) || !nextAt.IsZero() && nextAt.Before(prevAt)) {
-			x.Token, x.Closed, x.Reason = "", false, "unconfirmed_round"
+			x = persona.LiveTaskAsk{Reason: "unconfirmed_round"}
 		}
 		if x.Reason != "unconfirmed_round" || x.Block != "" {
 			rounds[t.ID] = x
@@ -411,11 +414,13 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 			}
 			continue
 		}
+		if prev.AlreadySubmitted && confirmedReceipt(prev.Receipt) && x.Block == "" {
+			e.watchQueue(ctx, prev, now)
+			continue
+		}
 		r := e.decision(t, f.detail, x, ixs, load, prev)
 		if tracked {
-			if prev.AlreadySubmitted && now.Sub(prev.SubmittedAt) >= approvalWait && !r.RequiresClientClick {
-				r.DegradeReason = "queued_timeout"
-			}
+			r.TimedOut = prev.AlreadySubmitted && !r.blocked() && now.Sub(prev.SubmittedAt) >= approvalWait
 			if r.QuestionID == "" {
 				r.QuestionID = "taskask:" + strings.TrimPrefix(r.Key, "taskneed:")
 			}
@@ -427,10 +432,7 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 		if r.DegradeReason == "live_interaction" {
 			continue
 		}
-		token := x.Token
-		if token == "" {
-			token = x.Since
-		}
+		token := cmp.Or(x.Token, x.Since)
 		r.Key = "taskneed:" + t.ID + "@" + token
 		r.QuestionID = "taskask:" + t.ID + "@" + token
 		r.SentAt, r.ChatID = now, chat
@@ -718,7 +720,6 @@ func (e *Engine) submitDecision(ctx context.Context, a CardAction) error {
 			e.auditGlobalApprovalError(a.QuestionID, sendErr)
 		}
 		_, err = e.approvals(func(st *globalApprovalsState) error {
-			cur := st.Items[live.Key]
 			ref := live
 			ref.AlreadySubmitted = false
 			g, err := st.guard(&ref, e.now())
@@ -729,37 +730,43 @@ func (e *Engine) submitDecision(ctx context.Context, a CardAction) error {
 				return errApprovalChanged
 			}
 			var reject *persona.APIError
-			if !attempt {
-				g.Submitted, g.Receipt, g.Reassign = time.Time{}, "", false
+			rejected := !attempt
+			if errors.As(sendErr, &reject) {
+				if reject.DecisionBlock != "" && g.Block != "conflict" {
+					g.Block = reject.DecisionBlock
+				}
+				rejected = reject.DecisionBlock != "" && reject.StatusCode == 409 ||
+					(reject.Kind == persona.ErrKindHTTP4xx || reject.Kind == persona.ErrKindAuth || reject.DecisionBlock != "") &&
+						slices.Contains([]int{400, 401, 403, 404, 405, 410, 422}, reject.StatusCode)
+			}
+			if rejected {
+				g.Submitted, g.Receipt, g.Reassign, g.Hash = time.Time{}, "", false, ""
 			} else if sendErr == nil {
 				g.Hash, g.Receipt = hash, "delivered"
 				if queued {
 					g.Receipt = "queued"
 				}
-			} else if errors.As(sendErr, &reject) && reject.DecisionBlock != "" {
-				g.Block = reject.DecisionBlock
-			} else if errors.As(sendErr, &reject) && (reject.Kind == persona.ErrKindHTTP4xx || reject.Kind == persona.ErrKindAuth) {
-				switch reject.StatusCode {
-				case 400, 401, 403, 404, 405, 410, 422:
-					g.Submitted, g.Receipt, g.Reassign = time.Time{}, "", false
+			}
+			// A rebound DM card can inherit this reservation, even under a new key.
+			for _, cur := range st.Items {
+				if !cur.AlreadySubmitted || cur.TaskID != live.TaskID || cur.Round != live.Round || !cur.SubmittedAt.Equal(live.SubmittedAt) || cur.Reassign != reassign {
+					continue
 				}
-			}
-			if cur.TaskID != live.TaskID || cur.CardMsgID != live.CardMsgID || !cur.SubmittedAt.Equal(live.SubmittedAt) || cur.Reassign != reassign {
-				return nil
-			}
-			cur.AlreadySubmitted, cur.SubmittedAt, cur.Reassign, cur.ChoiceHash, cur.Receipt = !g.Submitted.IsZero(), g.Submitted, g.Reassign, g.Hash, g.Receipt
-			if !cur.AlreadySubmitted && !cur.RequiresClientClick && !cur.PendingExternalPatch {
-				if !attempt || cur.Version != live.Version {
-					cur.disable("unconfirmed_round")
-				} else {
-					cur.SupervisorTargetVerified, cur.DegradeReason = true, live.DegradeReason
+				cur.AlreadySubmitted, cur.SubmittedAt, cur.Reassign, cur.ChoiceHash, cur.Receipt = !g.Submitted.IsZero(), g.Submitted, g.Reassign, g.Hash, g.Receipt
+				cur.TimedOut = cur.TimedOut && cur.AlreadySubmitted
+				if !cur.AlreadySubmitted && !cur.RequiresClientClick && !cur.PendingExternalPatch {
+					if !attempt || cur.Version != live.Version || cur.CardMsgID != live.CardMsgID {
+						cur.disable("unconfirmed_round")
+					} else {
+						cur.SupervisorTargetVerified, cur.DegradeReason = true, live.DegradeReason
+					}
 				}
+				if _, err := st.guard(&cur, e.now()); err != nil {
+					return err
+				}
+				cur.NeedsPatch = true
+				st.Items[cur.Key] = cur
 			}
-			if _, err := st.guard(&cur, e.now()); err != nil {
-				return err
-			}
-			cur.NeedsPatch = true
-			st.Items[cur.Key] = cur
 			return nil
 		})
 		patch, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCardPatchTimeout)
