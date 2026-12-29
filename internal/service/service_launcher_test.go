@@ -25,6 +25,16 @@ func TestRenderStudioDaemonUnits(t *testing.T) {
 	if !strings.Contains(mac, MacStudioLabel) || !strings.Contains(mac, "<string>studio</string>") || !strings.Contains(mac, "STUDIO_INBOX_PROFILE") {
 		t.Fatalf("unexpected macOS studio plist: %s", mac)
 	}
+	if strings.Contains(mac, "<key>ProcessType</key>") || strings.Contains(mac, "<string>Background</string>") || strings.Contains(mac, "<key>Nice</key>") {
+		t.Fatalf("macOS studio plist must not throttle daemon with Background/Nice=10: %s", mac)
+	}
+	bridgeMac := RenderMacPlist("/usr/local/bin/persona-lark-studio", "/tmp/demo-home")
+	if !strings.Contains(bridgeMac, MacBridgeLabel) || !strings.Contains(bridgeMac, "<string>bridge</string>") {
+		t.Fatalf("unexpected macOS bridge plist: %s", bridgeMac)
+	}
+	if strings.Contains(bridgeMac, "<key>ProcessType</key>") || strings.Contains(bridgeMac, "<string>Background</string>") || strings.Contains(bridgeMac, "<key>Nice</key>") {
+		t.Fatalf("macOS bridge plist must not throttle daemon with Background/Nice=10: %s", bridgeMac)
+	}
 	lin := RenderSystemdStudioUnit("/usr/local/bin/persona-lark-studio", "/tmp/demo-home", "")
 	if !strings.Contains(lin, "studio --home /tmp/demo-home --port 18770") || strings.Contains(lin, "STUDIO_INBOX_PROFILE") {
 		t.Fatalf("unexpected systemd studio unit: %s", lin)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -51,12 +52,37 @@ type studioBotVerifyResp struct {
 	Error     string `json:"error"`
 }
 
-// isStudioOnline probes the local loopback API backend without throwing noisy UI errors.
+// isStudioOnline probes the lightweight local loopback config API without hitting Persona Hub
+// or slow subprocess probes, falling back to /api/overview only if a legacy server returns 404.
 func (a *app) isStudioOnline(ctx context.Context) bool {
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	var ov map[string]any
-	return a.callStudioAPI(probeCtx, http.MethodGet, "/api/overview", nil, &ov) == nil
+	var cfg map[string]any
+	err := a.callStudioAPI(probeCtx, http.MethodGet, "/api/config", nil, &cfg)
+	if err == nil {
+		return true
+	}
+	if strings.Contains(err.Error(), "HTTP 404") || strings.Contains(err.Error(), "独立网页控制台已下线") {
+		var ov map[string]any
+		return a.callStudioAPI(probeCtx, http.MethodGet, "/api/overview", nil, &ov) == nil
+	}
+	return false
+}
+
+// isStudioTimeoutErr distinguishes an overloaded/slow live local Studio response from a stopped daemon.
+func isStudioTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "client.timeout") || strings.Contains(low, "deadline exceeded") || strings.Contains(low, "i/o timeout")
 }
 
 // findStudioBinary locates the persona-lark (or legacy persona-lark-studio) executable from controlled local paths.
@@ -183,6 +209,35 @@ func (a *app) startLocalStudioBackend(ctx context.Context) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("已触发启动（%s），但 5 秒内尚未检测到接口就绪，请稍后点「重新连接」或检查 %s", startedVia, filepath.Join(home, "logs"))
+}
+
+// busyBackendSection renders a retry-first card when the local backend timed out under high load,
+// preventing users from reflexively force-restarting a healthy daemon.
+func busyBackendSection(sectionTitle, refreshAction string) wire.Section {
+	return wire.Section{
+		Title: sectionTitle,
+		Items: []wire.Component{
+			{
+				Type:     wire.ComponentEmpty,
+				Title:    "本地飞书协同后台响应超时（系统较忙）",
+				Subtitle: "后台服务仍在运行，当前高负载导致接口响应偏慢。请直接点「重新连接」刷新，无需反复重启后台。",
+				Icon:     "clock",
+			},
+			{
+				Type:   wire.ComponentButton,
+				Title:  "重新连接",
+				Action: &wire.Action{ID: refreshAction},
+			},
+		},
+	}
+}
+
+// backendErrorSection routes timeout errors to busyBackendSection and true unreachable errors to offlineBackendSection.
+func backendErrorSection(err error, sectionTitle, offlineTitle, refreshAction string) wire.Section {
+	if isStudioTimeoutErr(err) {
+		return busyBackendSection(sectionTitle, refreshAction)
+	}
+	return offlineBackendSection(sectionTitle, offlineTitle, refreshAction)
 }
 
 // offlineBackendSection renders a unified one-click startup card across all four sidebar pages.

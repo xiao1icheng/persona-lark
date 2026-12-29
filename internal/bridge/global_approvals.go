@@ -27,6 +27,9 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 	syncCtx, cancel := context.WithTimeout(ctx, globalApprovalSyncTimeout)
 	defer cancel()
 
+	// Drain any previously resolved cards whose terminal PatchCard failed before checking new items.
+	e.retryAllPendingResolvedPatches(syncCtx, now)
+
 	targetChat := e.resolveGlobalApprovalTargetChat()
 	if targetChat == "" {
 		return 0

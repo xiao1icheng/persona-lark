@@ -303,6 +303,251 @@ func (e *Engine) finalizeApprovalCardPatch(ctx context.Context, patchMsgID, base
 	return e.finalizeApprovalCardPatchWithContext(ctx, patchMsgID, baseTitle, qid, label, retryOpts, approvalPatchContext{}, writeErr)
 }
 
+func normalizeResolvedPatchKey(qid string) string {
+	k := strings.TrimSpace(qid)
+	if strings.HasPrefix(k, "ix:") {
+		return strings.TrimSpace(strings.TrimPrefix(k, "ix:"))
+	}
+	return k
+}
+
+func (e *Engine) effectivePatchRetryDelay() time.Duration {
+	if e.patchRetryDelay > 0 {
+		return e.patchRetryDelay
+	}
+	return defaultPatchRetryDelay
+}
+
+func (e *Engine) clearPendingResolvedPatchLocked(qid string) {
+	if len(e.pendingResolvedPatches) == 0 {
+		return
+	}
+	raw := strings.TrimSpace(qid)
+	norm := normalizeResolvedPatchKey(raw)
+	delete(e.pendingResolvedPatches, raw)
+	delete(e.pendingResolvedPatches, norm)
+	if norm != "" {
+		delete(e.pendingResolvedPatches, "ix:"+norm)
+	}
+}
+
+func (e *Engine) recordPendingResolvedPatch(qid, patchMsgID string, card map[string]any, now time.Time) {
+	key := normalizeResolvedPatchKey(qid)
+	if key == "" {
+		key = "msg:" + strings.TrimSpace(patchMsgID)
+	}
+	if key == "msg:" || strings.TrimSpace(patchMsgID) == "" || card == nil {
+		return
+	}
+	if now.IsZero() {
+		now = e.now()
+	}
+	e.mu.Lock()
+	if e.pendingResolvedPatches == nil {
+		e.pendingResolvedPatches = map[string]pendingResolvedCardPatch{}
+	}
+	e.pruneRecentlyResolvedLocked(now)
+	prev := e.pendingResolvedPatches[key]
+	attempts := prev.attempts + 1
+	if attempts < 1 {
+		attempts = 1
+	}
+	e.pendingResolvedPatches[key] = pendingResolvedCardPatch{
+		msgID:    strings.TrimSpace(patchMsgID),
+		card:     card,
+		queuedAt: now,
+		attempts: attempts,
+	}
+	e.mu.Unlock()
+}
+
+// patchAnsweredCardReliable applies the terminal answered/closed card patch with one immediate
+// retry on transient errors, and enqueues the card for click-triggered & background recovery if it still fails.
+func (e *Engine) patchAnsweredCardReliable(ctx context.Context, qid, patchMsgID string, card map[string]any) {
+	mid := strings.TrimSpace(patchMsgID)
+	if e.commandBot == nil || mid == "" || card == nil {
+		return
+	}
+	err := e.commandBot.PatchCard(ctx, mid, card)
+	if err == nil {
+		e.mu.Lock()
+		e.clearPendingResolvedPatchLocked(qid)
+		e.mu.Unlock()
+		return
+	}
+	if isPermanentLarkMessageGoneError(err) {
+		e.mu.Lock()
+		e.clearPendingResolvedPatchLocked(qid)
+		e.mu.Unlock()
+		return
+	}
+	if ctx.Err() == nil {
+		delay := e.effectivePatchRetryDelay()
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+			if retryErr := e.commandBot.PatchCard(ctx, mid, card); retryErr == nil {
+				e.mu.Lock()
+				e.clearPendingResolvedPatchLocked(qid)
+				e.mu.Unlock()
+				return
+			} else {
+				err = retryErr
+			}
+		}
+	}
+	if isPermanentLarkMessageGoneError(err) {
+		e.mu.Lock()
+		e.clearPendingResolvedPatchLocked(qid)
+		e.mu.Unlock()
+		return
+	}
+	e.recordPendingResolvedPatch(qid, mid, card, e.now())
+	safeErr := redact.Text(err.Error())
+	fmt.Fprintf(os.Stderr, "[bridge] card patch failed after writeback (ref=%s msg=%s), queued for retry: %s\n", safeAuditRef(qid), mid, safeErr)
+	if e.store != nil {
+		_ = e.store.AddAudit("card_patch_retry_pending", fmt.Sprintf("飞书回写成功但刷新卡片失败，已加入自动补刷队列（type=%s ref=%s）", approvalRefKind(qid), safeAuditRef(qid)))
+	}
+}
+
+// retryPendingResolvedPatchForQID attempts to recover a previously failed terminal PatchCard
+// when the owner clicks the stale Feishu card again inside the recentlyResolved deduplication window.
+func (e *Engine) retryPendingResolvedPatchForQID(ctx context.Context, qid, fallbackMsgID string) bool {
+	if e.commandBot == nil {
+		return false
+	}
+	now := e.now()
+	raw := strings.TrimSpace(qid)
+	norm := normalizeResolvedPatchKey(raw)
+
+	var (
+		matchedKey string
+		rec        pendingResolvedCardPatch
+		found      bool
+	)
+	e.mu.Lock()
+	e.pruneRecentlyResolvedLocked(now)
+	for _, cand := range []string{norm, raw, "ix:" + norm} {
+		if cand == "" {
+			continue
+		}
+		if p, ok := e.pendingResolvedPatches[cand]; ok {
+			if p.inFlight {
+				e.mu.Unlock()
+				return true
+			}
+			p.inFlight = true
+			e.pendingResolvedPatches[cand] = p
+			matchedKey = cand
+			rec = p
+			found = true
+			break
+		}
+	}
+	e.mu.Unlock()
+	if !found {
+		return false
+	}
+
+	mid := strings.TrimSpace(rec.msgID)
+	if mid == "" {
+		mid = strings.TrimSpace(fallbackMsgID)
+	}
+	if mid == "" || rec.card == nil {
+		e.mu.Lock()
+		delete(e.pendingResolvedPatches, matchedKey)
+		e.mu.Unlock()
+		return false
+	}
+
+	patchCtx, patchCancel := context.WithTimeout(ctx, defaultCardPatchTimeout)
+	defer patchCancel()
+	err := e.commandBot.PatchCard(patchCtx, mid, rec.card)
+	if err == nil {
+		nowDone := e.now()
+		e.mu.Lock()
+		e.clearPendingResolvedPatchLocked(matchedKey)
+		if e.recentlyResolved == nil {
+			e.recentlyResolved = map[string]time.Time{}
+		}
+		e.pruneRecentlyResolvedLocked(nowDone)
+		if matchedKey != "" {
+			e.recentlyResolved[matchedKey] = nowDone
+		}
+		if raw != "" {
+			e.recentlyResolved[raw] = nowDone
+		}
+		e.mu.Unlock()
+		if e.store != nil {
+			_ = e.store.AddAudit("card_patch_recovered", fmt.Sprintf("已补刷飞书已确认卡片（type=%s ref=%s）", approvalRefKind(qid), safeAuditRef(qid)))
+		}
+		return true
+	}
+	e.mu.Lock()
+	if cur, ok := e.pendingResolvedPatches[matchedKey]; ok {
+		cur.inFlight = false
+		cur.attempts++
+		if isPermanentLarkMessageGoneError(err) || cur.attempts >= maxResolvedPatchRetries {
+			delete(e.pendingResolvedPatches, matchedKey)
+		} else {
+			e.pendingResolvedPatches[matchedKey] = cur
+		}
+	}
+	e.mu.Unlock()
+	fmt.Fprintf(os.Stderr, "[bridge] card patch retry still failed (ref=%s msg=%s): %s\n", safeAuditRef(qid), mid, redact.Text(err.Error()))
+	return true
+}
+
+// retryAllPendingResolvedPatches drains any cards whose writeback succeeded but terminal PatchCard failed,
+// skipping keys currently in-flight under resolvingQIDs to prevent concurrent double-patching.
+func (e *Engine) retryAllPendingResolvedPatches(ctx context.Context, now time.Time) {
+	if e.commandBot == nil {
+		return
+	}
+	if now.IsZero() {
+		now = e.now()
+	}
+	type item struct {
+		key string
+		rec pendingResolvedCardPatch
+	}
+	var batch []item
+	e.mu.Lock()
+	e.pruneRecentlyResolvedLocked(now)
+	for k, rec := range e.pendingResolvedPatches {
+		if rec.inFlight || e.resolvingQIDs[k] || e.resolvingQIDs["ix:"+k] {
+			continue
+		}
+		batch = append(batch, item{key: k, rec: rec})
+	}
+	e.mu.Unlock()
+
+	for _, it := range batch {
+		if ctx.Err() != nil {
+			return
+		}
+		e.mu.Lock()
+		if e.resolvingQIDs == nil {
+			e.resolvingQIDs = map[string]bool{}
+		}
+		if e.resolvingQIDs[it.key] || e.resolvingQIDs["ix:"+it.key] {
+			e.mu.Unlock()
+			continue
+		}
+		if _, stillPending := e.pendingResolvedPatches[it.key]; !stillPending {
+			e.mu.Unlock()
+			continue
+		}
+		e.resolvingQIDs[it.key] = true
+		e.mu.Unlock()
+
+		e.retryPendingResolvedPatchForQID(ctx, it.key, it.rec.msgID)
+		e.clearResolvingQID(it.key)
+	}
+}
+
 func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patchMsgID, baseTitle, qid, label string, retryOpts []string, pctx approvalPatchContext, writeErr error) error {
 	if baseTitle == "" {
 		baseTitle = "请你决定"
@@ -313,7 +558,7 @@ func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patch
 			if errors.Is(writeErr, persona.ErrInteractionAlreadyHandled) {
 				notice = "该确认项已在 Persona 客户端处理，本次操作已自动收口（无需重复操作）。"
 			}
-			_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.TaskAlertCard(baseTitle+" · 已在其他端处理", "warn", []string{
+			e.patchAnsweredCardReliable(ctx, qid, patchMsgID, cards.TaskAlertCard(baseTitle+" · 已在其他端处理", "warn", []string{
 				notice,
 			}, ""))
 		}
@@ -403,7 +648,7 @@ func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patch
 			}
 		}
 		if len(pctx.multiChoices) > 0 {
-			_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
+			e.patchAnsweredCardReliable(ctx, qid, patchMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
 				Title:         baseTitle,
 				MultiChoices:  pctx.multiChoices,
 				CustomNote:    pctx.customNote,
@@ -419,7 +664,7 @@ func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patch
 			if matched && matchedTitle != "" {
 				choiceText = matchedTitle
 			}
-			_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
+			e.patchAnsweredCardReliable(ctx, qid, patchMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
 				Title:             baseTitle,
 				Choice:            choiceText,
 				ChoiceDescription: matchedDesc,

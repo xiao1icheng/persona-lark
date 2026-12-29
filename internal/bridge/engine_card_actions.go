@@ -166,13 +166,18 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 				defer patchCancel()
 				return e.finalizeApprovalCardPatchWithContext(patchCtx, patchMsgID, baseTitle, act.QuestionID, act.Label, pqOpts, pctx, writeErr)
 			}
+			if act.QuestionID != "" {
+				e.markRecentlyResolved(e.now(), act.QuestionID)
+			}
 			if e.commandBot != nil && patchMsgID != "" && act.Label != "" {
 				optKey, matchedTitle, matchedDesc, matched := cards.MatchApprovalOption(pctx.options, act.Label)
 				choiceText := act.Label
 				if matched && matchedTitle != "" {
 					choiceText = matchedTitle
 				}
-				_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
+				patchCtx, patchCancel := context.WithTimeout(ctx, defaultCardPatchTimeout)
+				defer patchCancel()
+				e.patchAnsweredCardReliable(patchCtx, act.QuestionID, patchMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
 					Title:             baseTitle,
 					Choice:            choiceText,
 					ChoiceDescription: matchedDesc,
@@ -196,6 +201,9 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 					}))
 				}
 				_ = e.store.AddAudit("approval_cancelled_blocked", fmt.Sprintf("拦截已取消任务的孤儿审批卡点击（ref=%s）", safeAuditRef(act.QuestionID)))
+				return nil
+			}
+			if e.retryPendingResolvedPatchForQID(ctx, act.QuestionID, patchMsgID) {
 				return nil
 			}
 			if e.isRecentlyResolved(act.QuestionID, e.now()) && !e.isGlobalApprovalTracked(act.QuestionID) {
@@ -332,8 +340,13 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 				defer patchCancel()
 				return e.finalizeApprovalCardPatchWithContext(patchCtx, patchMsgID, baseTitle, act.QuestionID, "", nil, pctx, writeErr)
 			}
+			if act.QuestionID != "" {
+				e.markRecentlyResolved(e.now(), act.QuestionID)
+			}
 			if e.commandBot != nil && patchMsgID != "" {
-				_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
+				patchCtx, patchCancel := context.WithTimeout(ctx, defaultCardPatchTimeout)
+				defer patchCancel()
+				e.patchAnsweredCardReliable(patchCtx, act.QuestionID, patchMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
 					Title:         baseTitle,
 					MultiChoices:  choices,
 					CustomNote:    customNote,
@@ -369,6 +382,9 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 					}))
 				}
 				_ = e.store.AddAudit("approval_cancelled_blocked", fmt.Sprintf("拦截已取消任务的孤儿表单提交（ref=%s）", safeAuditRef(act.QuestionID)))
+				return nil
+			}
+			if e.retryPendingResolvedPatchForQID(ctx, act.QuestionID, patchMsgID) {
 				return nil
 			}
 			if e.isRecentlyResolved(act.QuestionID, e.now()) && !e.isGlobalApprovalTracked(act.QuestionID) {

@@ -13,6 +13,7 @@ import (
 	"github.com/xiao1icheng/persona-lark/internal/config"
 	"github.com/xiao1icheng/persona-lark/internal/inbox"
 	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"github.com/xiao1icheng/persona-lark/internal/redact"
 	"github.com/xiao1icheng/persona-lark/internal/secrets"
 	"github.com/xiao1icheng/persona-lark/internal/store"
 	"net"
@@ -27,8 +28,12 @@ import (
 // Server hosts the 127.0.0.1 loopback API backend for the Persona sidebar extension and bridge daemon,
 // protected by a per-launch random session token and Host/Origin checks.
 type Server struct {
-	Inbox              *inbox.Monitor
-	mu                 sync.Mutex
+	Inbox               *inbox.Monitor
+	inboxMu             sync.RWMutex
+	inboxStarting       bool
+	inboxErr            string
+	inboxOpenFn         func(ctx context.Context, home, profile string) (*inbox.Monitor, error)
+	mu                  sync.Mutex
 	kbSyncMu           sync.Mutex
 	teamInitMu         sync.Mutex
 	version            string
@@ -77,6 +82,86 @@ func NewServer(version string, cfg *config.Config, vault *secrets.Vault, st *sto
 
 // SessionToken returns the transient launch token written to studio-runtime.json for local clients.
 func (s *Server) SessionToken() string { return s.sessionToken }
+
+func (s *Server) currentInbox() *inbox.Monitor {
+	s.inboxMu.RLock()
+	defer s.inboxMu.RUnlock()
+	return s.Inbox
+}
+
+func (s *Server) inboxState() (mon *inbox.Monitor, starting bool, initErr string) {
+	s.inboxMu.RLock()
+	defer s.inboxMu.RUnlock()
+	return s.Inbox, s.inboxStarting, s.inboxErr
+}
+
+func (s *Server) startInboxAsync(ctx context.Context, home, profile string) {
+	openFn := s.inboxOpenFn
+	if openFn == nil {
+		openFn = inbox.Open
+	}
+	s.inboxMu.Lock()
+	if s.Inbox != nil {
+		s.inboxStarting = false
+		s.inboxErr = ""
+		s.inboxMu.Unlock()
+		return
+	}
+	s.inboxStarting = true
+	s.inboxErr = ""
+	s.inboxMu.Unlock()
+
+	go func() {
+		backoffs := []time.Duration{0, 2 * time.Second, 5 * time.Second}
+		var lastErr error
+		for i, wait := range backoffs {
+			if wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					s.inboxMu.Lock()
+					s.inboxStarting = false
+					s.inboxMu.Unlock()
+					return
+				case <-timer.C:
+				}
+			}
+			if ctx.Err() != nil {
+				s.inboxMu.Lock()
+				s.inboxStarting = false
+				s.inboxMu.Unlock()
+				return
+			}
+			mon, err := openFn(ctx, home, profile)
+			if err == nil && mon != nil {
+				s.inboxMu.Lock()
+				s.Inbox = mon
+				s.inboxStarting = false
+				s.inboxErr = ""
+				s.inboxMu.Unlock()
+				mon.Run(ctx)
+				return
+			}
+			lastErr = err
+			if err == nil {
+				lastErr = errors.New("inbox.Open returned nil monitor")
+			}
+			// Fatal account/state mismatch should not spin retries; transient lock contention ("已在运行")
+			// during rapid launchctl restarts retries across the bounded backoff window.
+			errMsg := lastErr.Error()
+			if strings.Contains(errMsg, "停止处理") || i == len(backoffs)-1 {
+				break
+			}
+		}
+		safeErr := redact.Text(lastErr.Error())
+		s.inboxMu.Lock()
+		s.inboxStarting = false
+		s.inboxErr = safeErr
+		s.inboxMu.Unlock()
+		fmt.Fprintf(os.Stderr, "[studio] 异步初始化个人飞书消息监控失败：%s\n", safeErr)
+	}()
+}
 
 // Handler returns the hardened HTTP handler chain.
 func (s *Server) Handler() http.Handler {
@@ -179,19 +264,19 @@ func (s *Server) ListenAndServe(ctx context.Context, port int) (string, error) {
 		return "", err
 	}
 	actualAddr := ln.Addr().String()
-	if profile := strings.TrimSpace(os.Getenv("STUDIO_INBOX_PROFILE")); profile != "" {
-		s.Inbox, err = inbox.Open(ctx, s.cfg.StudioHome, profile)
-		if err != nil {
-			ln.Close()
-			return "", err
-		}
-		go s.Inbox.Run(ctx)
-	}
 	srv := &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	// Expose loopback API and runtime metadata immediately before any slow external CLI calls
+	// so sidebar extensions never stall in an offline window during startup/restarts.
+	go func() {
+		_ = srv.Serve(ln)
+	}()
 	_ = WriteRuntimeInfo(s.cfg.StudioHome, "http://"+actualAddr, s.sessionToken)
+	if profile := strings.TrimSpace(os.Getenv("STUDIO_INBOX_PROFILE")); profile != "" {
+		s.startInboxAsync(ctx, s.cfg.StudioHome, profile)
+	}
 	go func() {
 		<-ctx.Done()
 		if s.oauthMgr != nil {
@@ -201,9 +286,6 @@ func (s *Server) ListenAndServe(ctx context.Context, port int) (string, error) {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
-	}()
-	go func() {
-		_ = srv.Serve(ln)
 	}()
 	return actualAddr, nil
 }

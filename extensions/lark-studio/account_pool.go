@@ -160,11 +160,11 @@ func (a *app) callStudioAPI(ctx context.Context, method, path string, body any, 
 	}
 	client := &http.Client{
 		Transport: &http.Transport{Proxy: nil},
-		Timeout:   12 * time.Second,
+		Timeout:   15 * time.Second,
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("连接本地 Studio 失败：%v", err)
+		return fmt.Errorf("连接本地 Studio 失败：%w", err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
@@ -237,7 +237,7 @@ func (a *app) accountPoolView(ctx context.Context, r *ext.UIRequest) (*wire.View
 			State:   ext.EncodeState(s),
 			NoCache: true,
 			Sections: []wire.Section{
-				offlineBackendSection("等待连接本地飞书协同后台", "未连接到本地飞书协同后台", "refresh"),
+				backendErrorSection(err, "等待连接本地飞书协同后台", "未连接到本地飞书协同后台", "refresh"),
 			},
 		}, nil
 	}

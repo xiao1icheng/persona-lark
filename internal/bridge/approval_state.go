@@ -24,9 +24,20 @@ const (
 	recentStoreSessionWindow     = 24 * time.Hour
 	globalApprovalSyncTimeout    = 25 * time.Second
 	recentlyResolvedTTL          = 2 * time.Minute
+	pendingResolvedPatchTTL      = 10 * time.Minute
 	interactionLoopWindow        = 5 * time.Minute
 	maxExternalPatchRetries      = 10
+	maxResolvedPatchRetries      = 6
+	defaultPatchRetryDelay       = 250 * time.Millisecond
 )
+
+type pendingResolvedCardPatch struct {
+	msgID    string
+	card     map[string]any
+	queuedAt time.Time
+	attempts int
+	inFlight bool
+}
 
 var (
 	errSupervisorUnavailable      = errors.New("未找到对应督办会话，请在 Persona 客户端确认")
@@ -210,12 +221,21 @@ func (e *Engine) isGlobalApprovalTracked(key string) bool {
 }
 
 func (e *Engine) pruneRecentlyResolvedLocked(now time.Time) {
-	if len(e.recentlyResolved) == 0 {
-		return
+	if len(e.recentlyResolved) > 0 {
+		for k, ts := range e.recentlyResolved {
+			if now.Sub(ts) >= recentlyResolvedTTL {
+				delete(e.recentlyResolved, k)
+			}
+		}
 	}
-	for k, ts := range e.recentlyResolved {
-		if now.Sub(ts) >= recentlyResolvedTTL {
-			delete(e.recentlyResolved, k)
+	if len(e.pendingResolvedPatches) > 0 {
+		for k, rec := range e.pendingResolvedPatches {
+			if rec.inFlight {
+				continue
+			}
+			if now.Sub(rec.queuedAt) >= pendingResolvedPatchTTL || rec.attempts >= maxResolvedPatchRetries {
+				delete(e.pendingResolvedPatches, k)
+			}
 		}
 	}
 }

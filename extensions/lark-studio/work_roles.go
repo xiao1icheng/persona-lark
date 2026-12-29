@@ -314,7 +314,7 @@ func (a *app) workRoleDetailView(ctx context.Context, r *ext.UIRequest, s accoun
 			Title:    "角色详情",
 			State:    ext.EncodeState(s),
 			NoCache:  true,
-			Sections: []wire.Section{offlineBackendSection("连接本地后台", err.Error(), "refresh")},
+			Sections: []wire.Section{backendErrorSection(err, "连接本地后台", err.Error(), "refresh")},
 		}, nil
 	}
 	var target *studioWorkRole

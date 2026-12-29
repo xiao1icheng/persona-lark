@@ -69,10 +69,6 @@ func RenderMacPlist(binPath, studioHome string) string {
   <true/>
   <key>KeepAlive</key>
   <true/>
-  <key>Nice</key>
-  <integer>10</integer>
-  <key>ProcessType</key>
-  <string>Background</string>
   <key>ExitTimeOut</key>
   <integer>130</integer>
   <key>StandardOutPath</key>
@@ -227,10 +223,6 @@ func RenderMacStudioPlist(binPath, studioHome, inboxProfile string) string {
   <true/>
   <key>ThrottleInterval</key>
   <integer>30</integer>
-  <key>Nice</key>
-  <integer>10</integer>
-  <key>ProcessType</key>
-  <string>Background</string>
   <key>StandardOutPath</key>
   <string>%s</string>
   <key>StandardErrorPath</key>

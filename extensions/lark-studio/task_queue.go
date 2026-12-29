@@ -151,7 +151,7 @@ func (a *app) taskQueueView(ctx context.Context, r *ext.UIRequest) (*wire.View, 
 			State:   ext.EncodeState(s),
 			NoCache: true,
 			Sections: []wire.Section{
-				offlineBackendSection("等待连接本地飞书协同中枢", "未连接到本地飞书协同后台", "q_refresh"),
+				backendErrorSection(err, "等待连接本地飞书协同中枢", "未连接到本地飞书协同后台", "q_refresh"),
 			},
 		}, nil
 	}

@@ -74,6 +74,7 @@ type studioTodoItem struct {
 
 type studioInboxResponse struct {
 	Disabled            bool                      `json:"disabled"`
+	Initializing        bool                      `json:"initializing"`
 	Warning             string                    `json:"warning"`
 	Cursor              string                    `json:"cursor"`
 	Paused              bool                      `json:"paused"`
@@ -234,8 +235,21 @@ func (a *app) vipRadarView(ctx context.Context, r *ext.UIRequest) (*wire.View, e
 			State:   ext.EncodeState(s),
 			NoCache: true,
 			Sections: []wire.Section{
-				offlineBackendSection("等待连接本地消息引擎", "未连接到本地飞书协同消息引擎", "refresh"),
+				backendErrorSection(err, "等待连接本地消息引擎", "未连接到本地飞书协同消息引擎", "refresh"),
 			},
+		}, nil
+	}
+	if inb.Initializing {
+		return &wire.View{
+			Title:   "消息与老板雷达",
+			State:   ext.EncodeState(s),
+			NoCache: true,
+			Sections: []wire.Section{{
+				Items: []wire.Component{
+					{Type: wire.ComponentEmpty, Title: "本地消息引擎正在后台初始化", Subtitle: nonEmpty(strings.TrimSpace(inb.Warning), "请稍候几秒后点击刷新即可载入最新消息与老板雷达。"), Icon: "clock"},
+					{Type: wire.ComponentButton, Title: "刷新状态", Action: &wire.Action{ID: "refresh"}},
+				},
+			}},
 		}, nil
 	}
 	if inb.Disabled {

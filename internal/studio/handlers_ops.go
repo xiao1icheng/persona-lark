@@ -443,12 +443,29 @@ func (s *Server) handleBackupsRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
-	if s.Inbox == nil {
+	mon, starting, initErr := s.inboxState()
+	if mon == nil {
+		if starting {
+			writeJSON(w, 200, map[string]any{
+				"disabled":     false,
+				"initializing": true,
+				"warning":      "个人飞书消息监控正在后台初始化，请稍候点击刷新",
+				"drafts":       []any{},
+			})
+			return
+		}
+		if initErr != "" {
+			writeJSON(w, 200, map[string]any{
+				"disabled": true,
+				"warning":  "个人飞书消息监控初始化失败：" + initErr,
+			})
+			return
+		}
 		writeJSON(w, 200, map[string]bool{"disabled": true})
 		return
 	}
 	if r.Method == "GET" {
-		writeJSON(w, 200, s.Inbox.Snapshot())
+		writeJSON(w, 200, mon.Snapshot())
 		return
 	}
 	var a struct {
@@ -460,7 +477,7 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid decision", 400)
 		return
 	}
-	status, err := s.Inbox.DecideWithText(r.Context(), a.Key, a.Choice, "", a.Text)
+	status, err := mon.DecideWithText(r.Context(), a.Key, a.Choice, "", a.Text)
 	if err != nil {
 		writeJSON(w, 409, map[string]string{"error": err.Error()})
 		return
@@ -469,12 +486,13 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTodos(w http.ResponseWriter, r *http.Request) {
-	if s.Inbox == nil {
+	mon := s.currentInbox()
+	if mon == nil {
 		writeJSON(w, 200, map[string]any{"disabled": true, "items": []any{}})
 		return
 	}
 	if r.Method == "GET" {
-		items, note := s.Inbox.ListOpenTodos(r.Context())
+		items, note := mon.ListOpenTodos(r.Context())
 		writeJSON(w, 200, map[string]any{"items": items, "note": note})
 		return
 	}
@@ -492,13 +510,13 @@ func (s *Server) handleTodos(w http.ResponseWriter, r *http.Request) {
 	}
 	switch req.Action {
 	case "complete":
-		if err := s.Inbox.CompleteTodo(r.Context(), req.ID, req.Source); err != nil {
+		if err := mon.CompleteTodo(r.Context(), req.ID, req.Source); err != nil {
 			writeJSON(w, 409, map[string]string{"error": err.Error()})
 			return
 		}
 		writeJSON(w, 200, map[string]string{"status": "待办已标记完成"})
 	case "create":
-		item, msg, err := s.Inbox.CreateManualTodo(r.Context(), req.Summary, req.Description, req.Due)
+		item, msg, err := mon.CreateManualTodo(r.Context(), req.Summary, req.Description, req.Due)
 		if err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return

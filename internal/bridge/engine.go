@@ -178,6 +178,7 @@ type Engine struct {
 	resolvingQIDs           map[string]bool
 	resolvingTriageIDs      map[string]bool
 	recentlyResolved        map[string]time.Time
+	pendingResolvedPatches  map[string]pendingResolvedCardPatch
 	recentResolvedFPs       map[string]resolvedFingerprintEntry
 	pollErrLastLogged       map[string]time.Time
 	taskSupervisorCache     map[string]cachedTaskSupervisor
@@ -193,6 +194,7 @@ type Engine struct {
 	focusClientFn           func(ctx context.Context, client, validatedURL string) error
 	cardActionTimeout       time.Duration
 	cardActionSem           chan struct{}
+	patchRetryDelay         time.Duration
 	newSessionStartupGrace  time.Duration
 }
 
@@ -222,9 +224,10 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 		claimingQIDs:        map[string]bool{},
 		permFirstSeen:       map[string]time.Time{},
 		resolvingQIDs:       map[string]bool{},
-		resolvingTriageIDs:  map[string]bool{},
-		recentlyResolved:    map[string]time.Time{},
-		recentResolvedFPs:   map[string]resolvedFingerprintEntry{},
+		resolvingTriageIDs:     map[string]bool{},
+		recentlyResolved:       map[string]time.Time{},
+		pendingResolvedPatches: map[string]pendingResolvedCardPatch{},
+		recentResolvedFPs:      map[string]resolvedFingerprintEntry{},
 		pollErrLastLogged:   map[string]time.Time{},
 		taskSupervisorCache: map[string]cachedTaskSupervisor{},
 		cardActionSem:       make(chan struct{}, 16),

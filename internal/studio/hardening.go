@@ -31,11 +31,12 @@ func (s *Server) buildDigestDeps(ctx context.Context, cfg *config.Config, pc *pe
 		Vault:   s.vault,
 		Persona: pc,
 		InboxSummary: func(c context.Context) *digest.InboxDigestSummary {
-			if s.Inbox == nil {
+			mon := s.currentInbox()
+			if mon == nil {
 				return nil
 			}
-			sum := s.Inbox.StatusSummary()
-			todos, _ := s.Inbox.ListOpenTodos(c)
+			sum := mon.StatusSummary()
+			todos, _ := mon.ListOpenTodos(c)
 			var titles []string
 			for i, td := range todos {
 				if i >= 5 {

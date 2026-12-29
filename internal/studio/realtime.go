@@ -214,7 +214,8 @@ func (s *Server) handleOutboxAction(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleInboxPrefs(w http.ResponseWriter, r *http.Request) {
-	if s.Inbox == nil {
+	mon := s.currentInbox()
+	if mon == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "disabled": true, "error": "私聊监控未启用"})
 		return
 	}
@@ -248,21 +249,21 @@ func (s *Server) handleInboxPrefs(w http.ResponseWriter, r *http.Request) {
 	)
 	switch strings.ToLower(strings.TrimSpace(req.Action)) {
 	case "group_at_me":
-		err = s.Inbox.SetGroupAtMe(req.Enabled)
+		err = mon.SetGroupAtMe(req.Enabled)
 		if req.Enabled {
 			msg = "已开启群聊 @我 拟稿确认"
 		} else {
 			msg = "已关闭群聊 @我 拟稿确认"
 		}
 	case "group_skip_at_all":
-		err = s.Inbox.SetGroupSkipAtAll(req.Enabled)
+		err = mon.SetGroupSkipAtAll(req.Enabled)
 		if req.Enabled {
 			msg = "已开启过滤 @所有人 广播消息"
 		} else {
 			msg = "已关闭过滤 @所有人（群广播也会生成草稿）"
 		}
 	case "group_focus_mode":
-		err = s.Inbox.SetGroupFocusMode(req.Enabled)
+		err = mon.SetGroupFocusMode(req.Enabled)
 		if req.Enabled {
 			msg = "已切为仅核心群实时弹卡（其余群走定时/手动 /triage 汇总）"
 		} else {
@@ -273,7 +274,7 @@ func (s *Server) handleInboxPrefs(w http.ResponseWriter, r *http.Request) {
 		if modeVal == "" {
 			modeVal = strings.TrimSpace(req.Preset)
 		}
-		err = s.Inbox.SetGroupAckMode(modeVal)
+		err = mon.SetGroupAckMode(modeVal)
 		switch strings.ToLower(modeVal) {
 		case "react":
 			msg = "群聊纯确认已切换为：自动点 OK 表情（0 LLM 调用、不刷群聊）"
@@ -285,88 +286,88 @@ func (s *Server) handleInboxPrefs(w http.ResponseWriter, r *http.Request) {
 			msg = "群聊纯确认已恢复跟随自动直回开关（开启时自动点 OK，关闭时人工审）"
 		}
 	case "focus_chat":
-		err = s.Inbox.AddFocusChat(req.ChatID, req.Name)
+		err = mon.AddFocusChat(req.ChatID, req.Name)
 		msg = "已加入核心群白名单"
 	case "unfocus_chat":
-		err = s.Inbox.RemoveFocusChat(req.ChatID)
+		err = mon.RemoveFocusChat(req.ChatID)
 		msg = "已移出核心群白名单"
 	case "auto_reply":
-		err = s.Inbox.SetAutoReply(req.Enabled)
+		err = mon.SetAutoReply(req.Enabled)
 		if req.Enabled {
 			msg = "已开启私聊智能直回（红线兜底，群聊与必审联系人始终人工审核）"
 		} else {
 			msg = "已关闭私聊智能直回，恢复全人工确认"
 		}
 	case "auto_reply_notice":
-		err = s.Inbox.SetAutoReplyNotice(req.Enabled)
+		err = mon.SetAutoReplyNotice(req.Enabled)
 		if req.Enabled {
 			msg = "已开启自动直回极简飞书留痕回执"
 		} else {
 			msg = "已关闭飞书留痕回执（仅 Studio 记录）"
 		}
 	case "always_review_sender":
-		err = s.Inbox.AddAlwaysReviewSender(req.SenderID, req.Name)
+		err = mon.AddAlwaysReviewSender(req.SenderID, req.Name)
 		msg = "已加入必审联系人（绝不自动直回）"
 	case "remove_always_review_sender":
-		err = s.Inbox.RemoveAlwaysReviewSender(req.SenderID)
+		err = mon.RemoveAlwaysReviewSender(req.SenderID)
 		msg = "已移出必审联系人"
 	case "mute_sender":
-		err = s.Inbox.MuteSender(req.SenderID, req.Name)
+		err = mon.MuteSender(req.SenderID, req.Name)
 		msg = "已静音该联系人，后续不再生成草稿"
 	case "unmute_sender":
-		err = s.Inbox.UnmuteSender(req.SenderID)
+		err = mon.UnmuteSender(req.SenderID)
 		msg = "已取消静音该联系人"
 	case "mute_chat":
-		err = s.Inbox.MuteChat(req.ChatID, req.Name)
+		err = mon.MuteChat(req.ChatID, req.Name)
 		msg = "已静音该会话，后续不再生成草稿"
 	case "unmute_chat":
-		err = s.Inbox.UnmuteChat(req.ChatID)
+		err = mon.UnmuteChat(req.ChatID)
 		msg = "已取消静音该会话"
 	case "peer_tone":
-		err = s.Inbox.SetPeerTone(req.SenderID, req.Name, req.Preset, req.CustomHint)
+		err = mon.SetPeerTone(req.SenderID, req.Name, req.Preset, req.CustomHint)
 		msg = "已保存该联系人的专属语气配置"
 	case "vip_watch_enabled":
-		err = s.Inbox.SetVipWatchEnabled(req.Enabled)
+		err = mon.SetVipWatchEnabled(req.Enabled)
 		if req.Enabled {
 			msg = "已开启老板全群需求与不满雷达（未 @你 也会隐身研判推送）"
 		} else {
 			msg = "已关闭老板全群雷达"
 		}
 	case "vip_watch_sender":
-		err = s.Inbox.AddVipWatchSender(req.SenderID, req.Name)
+		err = mon.AddVipWatchSender(req.SenderID, req.Name)
 		msg = "已加入老板全群雷达名单（同步加入必审保护）"
 	case "remove_vip_watch_sender":
-		err = s.Inbox.RemoveVipWatchSender(req.SenderID)
+		err = mon.RemoveVipWatchSender(req.SenderID)
 		msg = "已移出老板全群雷达名单"
 	case "vip_sync_always_review":
 		var n int
-		n, err = s.Inbox.SyncVipFromAlwaysReview()
+		n, err = mon.SyncVipFromAlwaysReview()
 		msg = fmt.Sprintf("已从必审名单同步（新增 %d 位）", n)
 	case "vip_urgent_after_min":
-		err = s.Inbox.SetVipUrgentAfterMin(req.Minutes)
+		err = mon.SetVipUrgentAfterMin(req.Minutes)
 		if req.Minutes == 0 {
 			msg = "已关闭老板 P0 超时自动加急 DING"
 		} else {
 			msg = fmt.Sprintf("已设置老板 P0 未回复超 %d 分钟自动应用内加急 DING", req.Minutes)
 		}
 	case "vip_alert_bot_profile":
-		err = s.Inbox.SetVipAlertBotProfile(req.Profile)
+		err = mon.SetVipAlertBotProfile(req.Profile)
 		if strings.TrimSpace(req.Profile) == "" {
 			msg = "老板雷达已恢复复用默认提醒 Bot 通道"
 		} else {
 			msg = "老板雷达已绑定独立提醒 Bot Profile：" + strings.TrimSpace(req.Profile)
 		}
 	case "vip_focus_topics":
-		err = s.Inbox.SetVipFocusTopics(req.Topics)
+		err = mon.SetVipFocusTopics(req.Topics)
 		msg = "已保存重点关注业务关键词"
 	case "mute_vip_chat":
-		err = s.Inbox.MuteVipChat(req.ChatID, req.Name)
+		err = mon.MuteVipChat(req.ChatID, req.Name)
 		msg = "已将该群移出老板雷达监控（不影响常规 @我）"
 	case "unmute_vip_chat":
-		err = s.Inbox.UnmuteVipChat(req.ChatID)
+		err = mon.UnmuteVipChat(req.ChatID)
 		msg = "已恢复该群的老板雷达监控"
 	case "quiet_hours":
-		err = s.Inbox.SetQuietHours(req.Enabled, req.Start, req.End, req.Weekends)
+		err = mon.SetQuietHours(req.Enabled, req.Start, req.End, req.Weekends)
 		if req.Enabled {
 			wk := ""
 			if req.Weekends {
@@ -395,7 +396,8 @@ func (s *Server) handleInboxPrefs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleInboxChats(w http.ResponseWriter, r *http.Request) {
-	if s.Inbox == nil {
+	mon := s.currentInbox()
+	if mon == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "disabled": true, "chats": []any{}})
 		return
 	}
@@ -403,7 +405,7 @@ func (s *Server) handleInboxChats(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "GET required"})
 		return
 	}
-	chats, err := s.Inbox.ListKnownGroups(r.Context())
+	chats, err := mon.ListKnownGroups(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": redact.Text(err.Error()), "chats": []any{}})
 		return
@@ -412,7 +414,8 @@ func (s *Server) handleInboxChats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleInboxContacts(w http.ResponseWriter, r *http.Request) {
-	if s.Inbox == nil {
+	mon := s.currentInbox()
+	if mon == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "disabled": true, "users": []any{}})
 		return
 	}
@@ -425,7 +428,7 @@ func (s *Server) handleInboxContacts(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请输入搜索关键词 q", "users": []any{}})
 		return
 	}
-	users, err := s.Inbox.SearchContacts(r.Context(), q)
+	users, err := mon.SearchContacts(r.Context(), q)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": redact.Text(err.Error()), "users": []any{}})
 		return
@@ -434,7 +437,8 @@ func (s *Server) handleInboxContacts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleInboxDispatch(w http.ResponseWriter, r *http.Request) {
-	if s.Inbox == nil {
+	mon := s.currentInbox()
+	if mon == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "disabled": true, "error": "消息引擎未启用"})
 		return
 	}
@@ -453,7 +457,7 @@ func (s *Server) handleInboxDispatch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效请求体"})
 		return
 	}
-	d, ok := s.Inbox.GetDraftByKey(req.Key)
+	d, ok := mon.GetDraftByKey(req.Key)
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "未找到对应的消息草稿"})
 		return
@@ -530,7 +534,7 @@ func (s *Server) handleInboxDispatch(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "加入任务队列失败：" + qErr.Error()})
 			return
 		}
-		_ = s.Inbox.RecordDispatchedSession(d.Key, created.TaskID)
+		_ = mon.RecordDispatchedSession(d.Key, created.TaskID)
 		msg := fmt.Sprintf("已加入待执行队列（%s · %s）", created.TaskID, created.Priority)
 		if created.Status == "backlog" {
 			if overflowed {
@@ -572,7 +576,7 @@ func (s *Server) handleInboxDispatch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "拉起 Persona 会话失败：" + redact.Text(err.Error())})
 		return
 	}
-	_ = s.Inbox.RecordDispatchedSession(d.Key, sid)
+	_ = mon.RecordDispatchedSession(d.Key, sid)
 	if s.store != nil {
 		_ = s.store.AddAudit("inbox_dispatch", fmt.Sprintf("将飞书消息转交 Persona 总管排查：%s（session=%s）", d.Name, sid))
 	}
@@ -585,12 +589,13 @@ func (s *Server) handleInboxDispatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleInboxStyles(w http.ResponseWriter, r *http.Request) {
-	if s.Inbox == nil {
+	mon := s.currentInbox()
+	if mon == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "disabled": true, "examples": []any{}, "custom_rules": []any{}})
 		return
 	}
 	if r.Method == http.MethodGet {
-		snap := s.Inbox.StyleMemorySnapshot()
+		snap := mon.StyleMemorySnapshot()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":           true,
 			"examples":     snap.Examples,
@@ -620,7 +625,7 @@ func (s *Server) handleInboxStyles(w http.ResponseWriter, r *http.Request) {
 	switch strings.ToLower(strings.TrimSpace(req.Action)) {
 	case "delete_example":
 		var deleted bool
-		deleted, err = s.Inbox.DeleteStyleExample(req.SourceID)
+		deleted, err = mon.DeleteStyleExample(req.SourceID)
 		if err == nil {
 			if deleted {
 				msg = "已删除该条风格学习样本"
@@ -629,14 +634,14 @@ func (s *Server) handleInboxStyles(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case "clear_examples":
-		err = s.Inbox.ClearStyleExamples()
+		err = mon.ClearStyleExamples()
 		msg = "已清空全部本地风格学习样本"
 	case "add_rule":
-		err = s.Inbox.AddStyleRule(req.Rule)
+		err = mon.AddStyleRule(req.Rule)
 		msg = "已新增自定义回复风格规则"
 	case "delete_rule":
 		var deleted bool
-		deleted, err = s.Inbox.DeleteStyleRule(req.Index)
+		deleted, err = mon.DeleteStyleRule(req.Index)
 		if err == nil {
 			if deleted {
 				msg = "已删除该条风格规则"
@@ -652,7 +657,7 @@ func (s *Server) handleInboxStyles(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": msg, "styles": s.Inbox.StyleMemorySnapshot()})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": msg, "styles": mon.StyleMemorySnapshot()})
 }
 
 func (s *Server) liveFingerprint() (ovSig, inboxSig, logSig string) {
