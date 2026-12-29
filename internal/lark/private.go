@@ -147,6 +147,23 @@ func ChatAppLink(chatID, domain string) string {
 	return "https://" + host + "/client/chat/open?openChatId=" + cid
 }
 
+// MessageAppLink builds the official Lark/Feishu deep link to jump directly to a message.
+func MessageAppLink(chatID, messageID, domain string) string {
+	mid := strings.TrimSpace(messageID)
+	if !strings.HasPrefix(mid, "om_") {
+		return ""
+	}
+	host := "applink.larksuite.com"
+	if strings.Contains(strings.ToLower(strings.TrimSpace(domain)), "feishu") {
+		host = "applink.feishu.cn"
+	}
+	cid := strings.TrimSpace(chatID)
+	if strings.HasPrefix(cid, "oc_") {
+		return "https://" + host + "/client/message/open?openChatId=" + cid + "&openMessageId=" + mid
+	}
+	return "https://" + host + "/client/message/open?openMessageId=" + mid
+}
+
 func (c *CLIClient) searchMessages(ctx context.Context, chatType string, atMe bool, senderIDs []string, start, end time.Time) ([]PrivateMessage, error) {
 	args := []string{"im", "+messages-search", "--chat-type", chatType, "--sender-type", "user", "--page-size", "50", "--start", start.Format(time.RFC3339), "--end", end.Format(time.RFC3339)}
 	if atMe {
@@ -332,4 +349,62 @@ func (c *CLIClient) SendTextAsUser(ctx context.Context, chatID, text, key string
 		return errors.New("发送结果未知，请核对原聊天，系统不会重发")
 	}
 	return nil
+}
+
+// SendCardAsUser sends a Lark Card 2.0 interactive card to chatID (oc_...) or user open_id (ou_...)
+// using the authenticated user's own identity (`--as user` + `im:message.send_as_user`).
+func (c *CLIClient) SendCardAsUser(ctx context.Context, targetID string, card map[string]any, key string) (string, error) {
+	target := strings.TrimSpace(targetID)
+	if (!strings.HasPrefix(target, "oc_") && !strings.HasPrefix(target, "ou_")) || strings.HasPrefix(target, "on_") {
+		return "", errors.New("目标会话或用户 ID 无效（仅支持 oc_ 或 ou_），无法以本人身份发送卡片")
+	}
+	if len(card) == 0 {
+		return "", errors.New("卡片内容为空，无法发送")
+	}
+	b, err := json.Marshal(card)
+	if err != nil {
+		return "", errors.New("卡片 JSON 序列化失败")
+	}
+	if len(b) > 30000 {
+		return "", errors.New("卡片体积超过飞书 30 KB 上限，已阻止发送")
+	}
+	args := []string{"im", "+messages-send", "--as", "user", targetFlag(target), target, "--msg-type", "interactive", "--content", "-"}
+	if strings.TrimSpace(key) != "" {
+		args = append(args, "--idempotency-key", strings.TrimSpace(key))
+	}
+	r, err := c.runJSON(ctx, string(b), args...)
+	if err != nil || r["identity"] != "user" || extractMessageID(r) == "" {
+		return "", errors.New("个人身份发卡结果未知，请核对原聊天，系统不会重发")
+	}
+	return extractMessageID(r), nil
+}
+
+// ReplyCardAsUser replies to an existing message with a Lark Card 2.0 interactive card using the user's own identity.
+func (c *CLIClient) ReplyCardAsUser(ctx context.Context, messageID string, card map[string]any, key string, replyInThread bool) (string, error) {
+	mid := strings.TrimSpace(messageID)
+	if !strings.HasPrefix(mid, "om_") {
+		return "", errors.New("原消息 ID 无效，无法以本人身份回复卡片")
+	}
+	if len(card) == 0 {
+		return "", errors.New("卡片内容为空，无法回复")
+	}
+	b, err := json.Marshal(card)
+	if err != nil {
+		return "", errors.New("卡片 JSON 序列化失败")
+	}
+	if len(b) > 30000 {
+		return "", errors.New("卡片体积超过飞书 30 KB 上限，已阻止发送")
+	}
+	args := []string{"im", "+messages-reply", "--as", "user", "--message-id", mid, "--msg-type", "interactive", "--content", "-"}
+	if replyInThread {
+		args = append(args, "--reply-in-thread")
+	}
+	if strings.TrimSpace(key) != "" {
+		args = append(args, "--idempotency-key", strings.TrimSpace(key))
+	}
+	r, err := c.runJSON(ctx, string(b), args...)
+	if err != nil || r["identity"] != "user" || extractMessageID(r) == "" {
+		return "", errors.New("个人身份回复卡片结果未知，请核对原聊天，系统不会重发")
+	}
+	return extractMessageID(r), nil
 }

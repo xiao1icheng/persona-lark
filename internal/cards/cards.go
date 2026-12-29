@@ -189,23 +189,35 @@ func TriageCard(totalScanned, resolvedCount, activeCount int, decisions []store.
 
 	header := fmt.Sprintf("早间实证分拣 · %d → %d 项待拍板", totalScanned, pendingCount)
 	color := "turquoise"
+	tag := HeaderTag{Text: fmt.Sprintf("%d 项待拍板", pendingCount), Color: "turquoise"}
 	if len(decisions) == 0 {
 		header = fmt.Sprintf("早间实证分拣 · %d → 0 项待拍板", totalScanned)
 		color = "green"
+		tag = HeaderTag{Text: "全部清零", Color: "green"}
 	} else if pendingCount == 0 {
 		header = fmt.Sprintf("早间实证分拣 · %d → 全部 %d 项已处理", totalScanned, len(decisions))
 		color = "green"
+		tag = HeaderTag{Text: "已全部处理", Color: "green"}
 	}
 
-	summary := fmt.Sprintf("**已结案剔除**：%d　｜　**推进中**：%d　｜　**待拍板**：%d", resolvedCount, activeCount, pendingCount)
-	if handledCount > 0 {
-		summary += fmt.Sprintf("　｜　**已处理**：%d", handledCount)
+	metrics := []BriefMetric{
+		{Label: "已结案剔除", Value: fmt.Sprintf("%d", resolvedCount), Tone: "green"},
+		{Label: "推进中", Value: fmt.Sprintf("%d", activeCount), Tone: "blue"},
+		{Label: "待拍板", Value: fmt.Sprintf("%d", pendingCount), Tone: "orange"},
 	}
-	elems := []map[string]any{md(summary)}
+	if handledCount > 0 {
+		metrics = append(metrics, BriefMetric{Label: "本次已处理", Value: fmt.Sprintf("%d", handledCount), Tone: "turquoise"})
+	}
+	elems := []map[string]any{compactMetricsRow(metrics, color)}
 
 	if len(decisions) == 0 {
-		elems = append(elems, md("当前没有需要人工拍板的阻塞项，所有在途事项均在正常推进。"))
-		return baseCard(header, color, elems)
+		elems = append(elems, highlightBox("grey-50", md("当前没有需要人工拍板的阻塞项，所有在途事项均在正常推进。")))
+		return baseCardWithHeader(CardHeader{
+			Title:    header,
+			Subtitle: fmt.Sprintf("扫描 %d 项 · 无待拍板阻塞", totalScanned),
+			Template: color,
+			Tags:     []HeaderTag{tag},
+		}, elems)
 	}
 
 	formatQuote := func(raw string) string {
@@ -220,7 +232,7 @@ func TriageCard(totalScanned, resolvedCount, activeCount int, decisions []store.
 
 	for i, it := range decisions {
 		if i >= 8 {
-			elems = append(elems, md(fmt.Sprintf("… 另有 %d 项待拍板，请打开 Studio 控制台查看。", len(decisions)-i)))
+			elems = append(elems, mdNotation(fmt.Sprintf("<font color='grey'>… 另有 %d 项待拍板，请打开 Studio 控制台查看。</font>", len(decisions)-i)))
 			break
 		}
 		block := fmt.Sprintf("**%d. [%s] %s**\n%s", i+1, it.Source, redact.Text(it.Title), clip(redact.Text(it.Summary), 320))
@@ -235,11 +247,11 @@ func TriageCard(totalScanned, resolvedCount, activeCount int, decisions []store.
 				block += "\n**已以本人身份代发**：\n" + formatQuote(it.ProposedReply)
 			}
 			block += "\n<font color='green'>✅ 已授权并以本人身份代发</font>"
-			elems = append(elems, md(block))
+			elems = append(elems, highlightBox("green-50", md(block)))
 
 		case it.Dismissed || it.Category == "resolved":
 			block += "\n<font color='grey'>已标记暂不处理</font>"
-			elems = append(elems, md(block))
+			elems = append(elems, highlightBox("grey-50", md(block)))
 
 		case sendState == "unknown":
 			if strings.TrimSpace(it.ProposedReply) != "" {
@@ -250,30 +262,30 @@ func TriageCard(totalScanned, resolvedCount, activeCount int, decisions []store.
 				errHint = "请核对原聊天，系统已禁止自动重发"
 			}
 			block += "\n<font color='red'>⚠️ 代发结果未知：" + errHint + "</font>"
-			elems = append(elems, md(block))
-			elems = append(elems, button("暂不处理", map[string]any{
+			elems = append(elems, highlightBox("red-50", md(block), buttonRow(button("暂不处理", map[string]any{
 				"kind":      "triage_dismiss",
 				"triage_id": it.ID,
-			}, "default"))
+			}, "default"))))
 
 		case sendState == "sending":
 			block += "\n<font color='grey'>⏳ 正在以本人身份代发中…</font>"
-			elems = append(elems, md(block))
+			elems = append(elems, highlightBox("grey-50", md(block)))
 
 		case it.CanApproveSend():
 			block += "\n**拟代发内容（将以本人身份发送）**：\n" + formatQuote(it.ProposedReply)
 			if strings.TrimSpace(it.LastError) != "" {
 				block += "\n<font color='red'>⚠️ 上次未发出：" + clip(redact.Text(strings.TrimSpace(it.LastError)), 140) + "</font>"
 			}
-			elems = append(elems, md(block))
-			elems = append(elems, button("确认授权代发", map[string]any{
-				"kind":      "triage_approve",
-				"triage_id": it.ID,
-			}, "primary"))
-			elems = append(elems, button("暂不处理", map[string]any{
-				"kind":      "triage_dismiss",
-				"triage_id": it.ID,
-			}, "default"))
+			elems = append(elems, highlightBox("grey-50", md(block), buttonRow(
+				button("确认授权代发", map[string]any{
+					"kind":      "triage_approve",
+					"triage_id": it.ID,
+				}, "primary"),
+				button("暂不处理", map[string]any{
+					"kind":      "triage_dismiss",
+					"triage_id": it.ID,
+				}, "default"),
+			)))
 
 		default:
 			reason := "未生成可确认的代发草稿，请回原会话回复或点「暂不处理」。"
@@ -286,40 +298,69 @@ func TriageCard(totalScanned, resolvedCount, activeCount int, decisions []store.
 			if strings.TrimSpace(it.LastError) != "" {
 				block += "\n<font color='red'>⚠️ " + clip(redact.Text(strings.TrimSpace(it.LastError)), 140) + "</font>"
 			}
-			elems = append(elems, md(block))
-			elems = append(elems, button("暂不处理", map[string]any{
+			elems = append(elems, highlightBox("grey-50", md(block), buttonRow(button("暂不处理", map[string]any{
 				"kind":      "triage_dismiss",
 				"triage_id": it.ID,
-			}, "default"))
+			}, "default"))))
 		}
 	}
-	return baseCard(header, color, elems)
+	return baseCardWithHeader(CardHeader{
+		Title:    header,
+		Subtitle: fmt.Sprintf("扫描 %d 项 · 已结案 %d · 推进中 %d", totalScanned, resolvedCount, activeCount),
+		Template: color,
+		Tags:     []HeaderTag{tag},
+	}, elems)
 }
 
 // DailyDigestCard renders a clean read-only daily/weekly digest pushed by Digest Bot.
 func DailyDigestCard(periodLabel string, active, done, needDecision int, highlights []string) map[string]any {
-	title := fmt.Sprintf("%s · %s", periodLabel, time.Now().Format("15:04"))
-	lines := []string{
-		fmt.Sprintf("**推进中**：%d　｜　**已结案**：%d　｜　**需拍板**：%d", active, done, needDecision),
+	stamp := time.Now().Format("15:04")
+	title := fmt.Sprintf("%s · %s", periodLabel, stamp)
+	metrics := []BriefMetric{
+		{Label: "推进中", Value: fmt.Sprintf("%d", active), Tone: "blue"},
+		{Label: "已结案", Value: fmt.Sprintf("%d", done), Tone: "green"},
+		{Label: "需拍板", Value: fmt.Sprintf("%d", needDecision), Tone: "orange"},
 	}
+	elems := []map[string]any{compactMetricsRow(metrics, "blue")}
 	if len(highlights) > 0 {
-		lines = append(lines, "")
+		lines := make([]string, 0, len(highlights))
 		for _, h := range highlights {
-			lines = append(lines, "- "+clip(redact.Text(h), 240))
+			if cleaned := clip(redact.Text(strings.TrimSpace(h)), 240); cleaned != "" {
+				lines = append(lines, "· "+cleaned)
+			}
 		}
+		if len(lines) > 0 {
+			elems = append(elems, highlightBox("grey-50", md("**重点进展与事项**"), md(strings.Join(lines, "\n"))))
+		}
+	} else {
+		elems = append(elems, highlightBox("grey-50", md("本周期无新增重点异常，全部在途事项正常推进。")))
 	}
-	return baseCard(title, "blue", []map[string]any{md(strings.Join(lines, "\n"))})
+	elems = append(elems, mdNotation(fmt.Sprintf("<font color='grey'>Persona Lark 定时汇总 · %s</font>", time.Now().Format("01/02 15:04"))))
+	return baseCardWithHeader(CardHeader{
+		Title:    title,
+		Subtitle: fmt.Sprintf("推进中 %d · 已结案 %d · 需拍板 %d", active, done, needDecision),
+		Template: "blue",
+		Tags:     []HeaderTag{{Text: "周期简报", Color: "blue"}},
+	}, elems)
 }
 
 // IncidentAlertCard renders an urgent read-only P0 incident stream alert.
 func IncidentAlertCard(title, scope, rollbackPlan string) map[string]any {
-	body := fmt.Sprintf(
-		"**发现时间**：%s\n**影响范围**：%s\n**止血与回滚建议**：\n%s\n\n<font color='grey'>当前仅执行只读排查，等待你确认后再推进修复。</font>",
-		time.Now().Format("15:04:05"),
-		clip(redact.Text(scope), 300),
-		clip(redact.Text(rollbackPlan), 800),
-	)
-	return baseCard("紧急告警 · "+clip(title, 60), "red", []map[string]any{md(body)})
+	stamp := time.Now().Format("15:04:05")
+	elems := []map[string]any{
+		highlightBox("red-50",
+			md("**影响范围与发现时间**"),
+			md(fmt.Sprintf("· **发现时间**：%s\n· **影响范围**：%s", stamp, clip(redact.Text(scope), 300))),
+		),
+		md("**止血与回滚建议**\n" + clip(redact.Text(rollbackPlan), 800)),
+		mdNotation("<font color='grey'>当前仅执行只读排查，等待你确认后再推进修复。</font>"),
+	}
+	return baseCardWithHeader(CardHeader{
+		Title:    "紧急告警 · " + clip(title, 60),
+		Subtitle: "P0 只读告警 · " + stamp,
+		Template: "red",
+		Tags:     []HeaderTag{{Text: "P0 告警", Color: "red"}},
+	}, elems)
 }
 
 // SmokeTestCard is sent in Wizard Step 6 to prove full dual-bot Card 2.0 connectivity.
@@ -405,30 +446,57 @@ func VipRadarCard(o VipRadarCardOpts) map[string]any {
 		prio = "P1"
 	}
 	if o.Status != "" {
-		return baseCard("老板雷达 · "+o.Name, "grey", []map[string]any{plain(o.Status), plain(o.Reply)})
+		doneElems := []map[string]any{plain(o.Status)}
+		if strings.TrimSpace(o.Reply) != "" {
+			doneElems = append(doneElems, plain(o.Reply))
+		}
+		return baseCardWithHeader(CardHeader{
+			Title:    "老板雷达 · " + o.Name,
+			Subtitle: o.Status,
+			Template: "grey",
+			Tags:     []HeaderTag{{Text: "已处理", Color: "neutral"}},
+		}, []map[string]any{
+			highlightBox("grey-50", doneElems...),
+		})
 	}
 	template := "orange"
-	title := fmt.Sprintf("👀 老板动态[P1] · %s", o.Name)
+	title := fmt.Sprintf("老板动态[P1] · %s", o.Name)
+	focusBg := "orange-50"
+	tag := HeaderTag{Text: "P1 关注", Color: "orange"}
 	if prio == "P0" {
 		template = "red"
-		title = fmt.Sprintf("🚨 老板反馈[P0] · %s", o.Name)
+		title = fmt.Sprintf("老板反馈[P0] · %s", o.Name)
+		focusBg = "red-50"
+		tag = HeaderTag{Text: "P0 急", Color: "red"}
 	}
+	catLabel := vipCategoryLabel(o.Category)
 	summaryText := strings.TrimSpace(o.Summary)
 	if summaryText == "" {
 		summaryText = "检测到重点联系人群内发言，建议尽快查看上下文确认是否需跟进。"
 	}
+	factElems := []map[string]any{
+		md("**原话摘要**"),
+		plain(o.Source),
+	}
+	if strings.TrimSpace(o.Evidence) != "" {
+		factElems = append(factElems, mdNotation("<font color='grey'>仅你可见 · 核对依据</font>"), plain(o.Evidence))
+	}
 	elems := []map[string]any{
-		plain(fmt.Sprintf("🎯 研判提炼（%s · %s）\n%s", prio, vipCategoryLabel(o.Category), summaryText)),
-		plain("💬 原话摘要\n" + o.Source),
-		plain("🔎 仅你可见 · 核对依据\n" + o.Evidence),
+		highlightBox(focusBg,
+			md(fmt.Sprintf("**研判提炼（%s · %s）**", prio, catLabel)),
+			plain(summaryText),
+		),
+		highlightBox("grey-50", factElems...),
 	}
 	if strings.TrimSpace(o.UrgentNote) != "" {
-		elems = append(elems, plain("⚡ "+strings.TrimSpace(o.UrgentNote)))
+		elems = append(elems, highlightBox("orange-50", plain(strings.TrimSpace(o.UrgentNote))))
 	}
-	elems = append(elems, map[string]any{"tag": "hr"})
 	if strings.TrimSpace(o.Reply) != "" {
 		elems = append(elems,
-			plain("确认发送仅以你身份引用回复原群消息，不授权其他操作\n"+o.Reply),
+			highlightBox("blue-50",
+				md("**拟发送群回复** <font color='grey'>（确认发送仅以你身份引用回复原群消息，不授权其他操作）</font>"),
+				plain(o.Reply),
+			),
 			buttonRow(
 				button("确认发送", map[string]any{"inbox": o.Key, "choice": "send"}, "primary"),
 				button("精简重拟", map[string]any{"inbox": o.Key, "choice": "redraft_short"}, "default"),
@@ -436,7 +504,7 @@ func VipRadarCard(o VipRadarCardOpts) map[string]any {
 			),
 		)
 	} else {
-		elems = append(elems, plain("暂未自动拟定群回复，如需接话可在下方输入框手写后点「修改并发送」。"))
+		elems = append(elems, highlightBox("grey-50", plain("暂未自动拟定群回复，如需接话可在下方输入框手写后点「修改并发送」。")))
 	}
 	elems = append(elems, map[string]any{
 		"tag":  "form",
@@ -476,7 +544,12 @@ func VipRadarCard(o VipRadarCardOpts) map[string]any {
 		button("屏蔽此群雷达", map[string]any{"inbox": o.Key, "choice": "mute_vip_chat"}, "default"),
 	)
 	elems = append(elems, buttonRow(tail...))
-	return baseCard(title, template, elems)
+	return baseCardWithHeader(CardHeader{
+		Title:    title,
+		Subtitle: fmt.Sprintf("%s · %s", prio, catLabel),
+		Template: template,
+		Tags:     []HeaderTag{tag},
+	}, elems)
 }
 
 // PrivateReply renders untrusted message content as plain text only.
@@ -486,11 +559,24 @@ func PrivateReply(name, source, reply, key, status string, evidence ...string) m
 	}
 	isGroup := strings.HasPrefix(name, "[群")
 	donePrefix, waitPrefix := "私聊 · ", "私聊待确认 · "
+	subtitlePending := "仅发送文字 · 不授权其他操作"
 	if isGroup {
 		donePrefix, waitPrefix = "群聊 · ", "群聊待确认 · "
+		subtitlePending = "群内引用回复 · 仅发送文字"
 	}
 	if status != "" {
-		return baseCard(donePrefix+name, "grey", []map[string]any{plain(status), plain(reply)})
+		doneElems := []map[string]any{plain(status)}
+		if strings.TrimSpace(reply) != "" {
+			doneElems = append(doneElems, plain(reply))
+		}
+		return baseCardWithHeader(CardHeader{
+			Title:    donePrefix + name,
+			Subtitle: status,
+			Template: "grey",
+			Tags:     []HeaderTag{{Text: "已处理", Color: "neutral"}},
+		}, []map[string]any{
+			highlightBox("grey-50", doneElems...),
+		})
 	}
 	note := ""
 	if len(evidence) > 0 {
@@ -505,11 +591,19 @@ func PrivateReply(name, source, reply, key, status string, evidence ...string) m
 	if isGroup {
 		tailButtons = append(tailButtons, button("静音此群", map[string]any{"inbox": key, "choice": "mute_chat"}, "default"))
 	}
+	sourceElems := []map[string]any{
+		md("**对方消息**"),
+		plain(source),
+	}
+	if strings.TrimSpace(note) != "" {
+		sourceElems = append(sourceElems, mdNotation("<font color='grey'>仅你可见 · 核对依据</font>"), plain(note))
+	}
 	elems := []map[string]any{
-		plain("对方消息\n" + source),
-		plain("仅你可见 · 核对依据\n" + note),
-		{"tag": "hr"},
-		plain("确认发送仅发送文字，不授权其他操作\n" + reply),
+		highlightBox("grey-50", sourceElems...),
+		highlightBox("blue-50",
+			md("**拟发送回复** <font color='grey'>（确认发送仅发送文字，不授权其他操作）</font>"),
+			plain(reply),
+		),
 		buttonRow(
 			button("确认发送", map[string]any{"inbox": key, "choice": "send"}, "primary"),
 			button("精简重拟", map[string]any{"inbox": key, "choice": "redraft_short"}, "default"),
@@ -543,7 +637,12 @@ func PrivateReply(name, source, reply, key, status string, evidence ...string) m
 		},
 		buttonRow(tailButtons...),
 	}
-	return baseCard(waitPrefix+name, "blue", elems)
+	return baseCardWithHeader(CardHeader{
+		Title:    waitPrefix + name,
+		Subtitle: subtitlePending,
+		Template: "blue",
+		Tags:     []HeaderTag{{Text: "待确认", Color: "blue"}},
+	}, elems)
 }
 
 // TodoCardItem represents a single open todo entry for Card 2.0 display.
