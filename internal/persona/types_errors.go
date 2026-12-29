@@ -42,7 +42,7 @@ var (
 
 	// ErrInteractionQueued indicates Persona accepted the answer into a delivery queue
 	// (HTTP 202 or status="queued", e.g. Codex native_unavailable) rather than delivering immediately.
-	ErrInteractionQueued = errors.New("回答已排队等待原客户端接收，请回客户端确认")
+	ErrInteractionQueued = errors.New("回答已排队，等待原客户端接收，请勿重复提交")
 
 	// ErrInteractionAlreadyHandled indicates the interaction returned 404/410 (or 409 verified gone)
 	// because it was already resolved or withdrawn in Persona/client.
@@ -427,6 +427,9 @@ type InteractionDialog struct {
 
 // Interaction represents a pending question, permission, plan, or terminal screen approval.
 type Interaction struct {
+	TaskID           string             `json:"task_id,omitempty"`
+	TodoID           string             `json:"todo_id,omitempty"`
+	Status           string             `json:"status,omitempty"`
 	ID               string             `json:"id"`
 	MachineID        string             `json:"machine_id,omitempty"`
 	SessionID        string             `json:"session_id"`

@@ -30,6 +30,19 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 			continue
 		}
 		fa := formatInteractionCardSpec(ix, false)
+		if isQueued(ix) {
+			if e.commandBot != nil {
+				r := globalApprovalRecord{Key: claimKey, Kind: "interaction", Title: fa.title, QuestionID: ix.ID, AlreadySubmitted: true, RequiresClientClick: true, SubmittedAt: e.now(), ExpiresAt: ix.ExpiresAt}
+				mid, err := e.commandBot.SendCard(ctx, rec.ChatID, r.waitingCard())
+				if err == nil {
+					r.CardMsgID = mid
+					handled[ix.ID] = e.commitGlobalApprovalSent(claimKey, r) == nil
+					continue
+				}
+			}
+			e.releaseApprovalClaim(claimKey)
+			continue
+		}
 		clientOnly, clientGuidance := interactionClientOnlyGuidance(ix)
 		if clientOnly || (!fa.isForm && len(fa.options) == 0) {
 			// Client-only desktop/screen/elicitation prompt cannot be safely answered from Lark;
@@ -72,11 +85,7 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 				delete(handled, ix.ID)
 				return resolvedAny
 			}
-			payload := map[string]any{"answers": sub.answers}
-			if strings.TrimSpace(sub.customNote) != "" {
-				payload["message"] = strings.TrimSpace(sub.customNote)
-			}
-			writeErr := e.persona.ResolveInteraction(ctx, ix.ID, payload)
+			writeErr := e.resolveDetachedFormAnswer(ctx, ix.ID, sub.answers, sub.customNote)
 			if writeErr == nil || errors.Is(writeErr, persona.ErrInteractionAlreadyHandled) {
 				now := e.now()
 				e.markRecentlyResolved(now, claimKey, ix.ID)
@@ -112,28 +121,7 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 			delete(handled, ix.ID)
 			return resolvedAny
 		}
-		var writeErr error
-		switch ix.Kind {
-		case "permission":
-			allow := strings.HasPrefix(ans, "允许")
-			writeErr = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"allow": allow, "always": false})
-		case "plan":
-			approve := strings.HasPrefix(ans, "允许") || strings.HasPrefix(ans, "批准")
-			writeErr = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"approve": approve})
-		case "screen":
-			key, dismiss, matched := resolveScreenOptionKey(ix, ans)
-			if !matched {
-				writeErr = errScreenOptionUnmatched
-			} else if dismiss {
-				writeErr = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"dismiss": true})
-			} else {
-				writeErr = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"option": key})
-			}
-		case "question", "":
-			writeErr = e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"answers": map[string]string{fa.questionKey: ans}})
-		default:
-			writeErr = errUnsupportedInteractionKind
-		}
+		writeErr := e.resolveDetachedAnswer(ctx, ix.ID, ans)
 		if writeErr == nil || errors.Is(writeErr, persona.ErrInteractionAlreadyHandled) {
 			now := e.now()
 			e.markRecentlyResolved(now, claimKey, ix.ID)
@@ -479,25 +467,25 @@ func (e *Engine) resolveDetachedAnswer(ctx context.Context, qid, ans string) err
 		if ix.ID != qid {
 			continue
 		}
-		if clientOnly, _ := interactionClientOnlyGuidance(ix); clientOnly {
-			return errDesktopClientClickRequired
+		if err := e.checkInteraction(ix); err != nil {
+			return err
 		}
 		switch ix.Kind {
 		case "permission":
 			allow := strings.HasPrefix(ans, "允许")
-			return e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"allow": allow, "always": false})
+			return e.sendInteraction(ctx, ix, map[string]any{"allow": allow, "always": false})
 		case "plan":
 			approve := strings.HasPrefix(ans, "允许") || strings.HasPrefix(ans, "批准")
-			return e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"approve": approve})
+			return e.sendInteraction(ctx, ix, map[string]any{"approve": approve})
 		case "screen":
 			key, dismiss, matched := resolveScreenOptionKey(ix, ans)
 			if !matched {
 				return errScreenOptionUnmatched
 			}
 			if dismiss {
-				return e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"dismiss": true})
+				return e.sendInteraction(ctx, ix, map[string]any{"dismiss": true})
 			}
-			return e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"option": key})
+			return e.sendInteraction(ctx, ix, map[string]any{"option": key})
 		case "question", "":
 			key := ix.Summary
 			if len(ix.Questions) > 0 {
@@ -505,7 +493,7 @@ func (e *Engine) resolveDetachedAnswer(ctx context.Context, qid, ans string) err
 					key = strings.TrimSpace(q)
 				}
 			}
-			return e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"answers": map[string]string{key: ans}})
+			return e.sendInteraction(ctx, ix, map[string]any{"answers": map[string]string{key: ans}})
 		default:
 			return errUnsupportedInteractionKind
 		}
@@ -528,8 +516,8 @@ func (e *Engine) resolveDetachedFormAnswer(ctx context.Context, qid string, answ
 		if ix.ID != qid {
 			continue
 		}
-		if clientOnly, _ := interactionClientOnlyGuidance(ix); clientOnly {
-			return errDesktopClientClickRequired
+		if err := e.checkInteraction(ix); err != nil {
+			return err
 		}
 		if ix.Kind != "question" && ix.Kind != "" {
 			return errUnsupportedInteractionKind
@@ -538,7 +526,7 @@ func (e *Engine) resolveDetachedFormAnswer(ctx context.Context, qid string, answ
 		if note := strings.TrimSpace(customNote); note != "" {
 			payload["message"] = note
 		}
-		return e.persona.ResolveInteraction(ctx, ix.ID, payload)
+		return e.sendInteraction(ctx, ix, payload)
 	}
 	return persona.ErrInteractionAlreadyHandled
 }

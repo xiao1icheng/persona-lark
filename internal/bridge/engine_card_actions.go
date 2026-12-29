@@ -186,7 +186,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 					PromptSummary:     pqPromptSummary,
 					SourceLabel:       "Lark 卡片",
 					RecordedAt:        e.now(),
-				}))
+				}), !matched)
 			}
 			return nil
 		} else if act.QuestionID != "" {
@@ -221,7 +221,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 				patchMsgID = gMsgID
 			}
 			if handledExternally {
-				return nil
+				return resolveErr
 			}
 			patchCtx, patchCancel := context.WithTimeout(ctx, defaultCardPatchTimeout)
 			defer patchCancel()
@@ -354,7 +354,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 					PromptSummary: pqPromptSummary,
 					SourceLabel:   "Lark 表单",
 					RecordedAt:    e.now(),
-				}))
+				}), true)
 			}
 			return nil
 		}
@@ -400,7 +400,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 				patchMsgID = gMsgID
 			}
 			if handledExternally {
-				return nil
+				return resolveErr
 			}
 			patchCtx, patchCancel := context.WithTimeout(ctx, defaultCardPatchTimeout)
 			defer patchCancel()

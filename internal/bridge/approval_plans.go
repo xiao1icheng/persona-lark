@@ -17,14 +17,22 @@ func (e *Engine) retryExternalResolutionPatch(ctx context.Context, key string, r
 		e.deleteTrackedApprovalRecord(key)
 		return
 	}
+	choice := "已在 Persona 客户端完成确认"
+	if rec.Kind == "task_need" {
+		choice = "本轮已采纳或任务已推进"
+	}
+	if rec.Void {
+		choice = "原确认已失效或结果无法确认，请在客户端核实。"
+	}
 	err := e.commandBot.PatchCard(ctx, rec.CardMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
 		Title:         rec.Title,
-		Choice:        "已在 Persona 客户端完成确认",
+		Choice:        choice,
+		IsVoid:        rec.Void,
 		ContextMeta:   rec.ContextMeta,
 		PromptSummary: rec.PromptSummary,
 		SourceLabel:   "Persona 客户端",
 		RecordedAt:    now,
-		IsExternal:    true,
+		IsExternal:    !rec.Void,
 	}))
 	if err == nil {
 		e.deleteTrackedApprovalRecord(key)
@@ -276,7 +284,7 @@ func (e *Engine) collectGlobalTaskPlans(
 	inspector GlobalTaskInspector,
 	hasInspector bool,
 	fetchedTaskDetails map[string]roundTaskDetailFetch,
-) (planPollResult, []persona.SessionSummary, bool) {
+) planPollResult {
 	res := planPollResult{
 		queriedConvOK:  map[string]bool{},
 		queriedConvErr: map[string]bool{},
@@ -320,7 +328,7 @@ func (e *Engine) collectGlobalTaskPlans(
 	}
 
 	if res.globalOK && res.globalMultiConv {
-		return res, nil, false
+		return res
 	}
 
 	// Build Priority 1 (active tracked plan conversations, excluding already-resolved pending-patch rows)
@@ -473,11 +481,7 @@ func (e *Engine) collectGlobalTaskPlans(
 	}
 
 	// Priority 3: recent assistant sessions from ListSessions.
-	var cachedSessions []persona.SessionSummary
-	hasCachedSessions := false
 	if sessions, err := e.persona.ListSessions(ctx, 50); err == nil {
-		cachedSessions = sessions
-		hasCachedSessions = true
 		var assistantSessions []persona.SessionSummary
 		for _, s := range sessions {
 			if s.Assistant && strings.TrimSpace(s.ResolvedID()) != "" {
@@ -585,7 +589,7 @@ func (e *Engine) collectGlobalTaskPlans(
 	res.fallbackRan = true
 	// Require actual coverage of >=1 background conversation with zero active-session skips and zero truncation.
 	res.fallbackComplete = res.globalOK && discoveryOK && !anyFallbackErr && !truncated && !skippedActive && len(res.queriedConvOK) > 0
-	return res, cachedSessions, hasCachedSessions
+	return res
 }
 
 // resolveGlobalOrDetachedAnswer handles Lark Card 2.0 button callbacks that are not bound to an active
@@ -596,6 +600,9 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans str
 	if reason, cancelled := e.isApprovalCancelled(qid); cancelled {
 		_ = e.store.AddAudit("approval_cancelled_blocked", fmt.Sprintf("拦截已取消任务的孤儿审批卡点击（ref=%s）", safeAuditRef(qid)))
 		return "审批确认", "", nil, pctx, true, errors.New(reason)
+	}
+	if strings.HasPrefix(qid, "taskask:") && e.persona == nil {
+		return "", "", nil, pctx, true, errSupervisorUnavailable
 	}
 	if e.persona == nil || strings.HasPrefix(qid, "sa-") {
 		return "", "", nil, pctx, false, nil
@@ -646,6 +653,12 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans str
 
 		// If Persona already resolved this card externally and only PatchCard retry is pending,
 		// forbid re-executing any Persona writeback and complete the external-resolved card patch instead.
+		if matched.AlreadySubmitted && !matched.PendingExternalPatch {
+			if matched.Kind == "task_need" {
+				return baseTitle, patchMsgID, nil, pctx, true, errors.New("已提交，请勿重复拍板")
+			}
+			return baseTitle, patchMsgID, nil, pctx, true, persona.ErrInteractionQueued
+		}
 		if matched.PendingExternalPatch {
 			e.retryExternalResolutionPatch(ctx, matchedKey, *matched, e.now())
 			return baseTitle, patchMsgID, nil, pctx, true, nil
@@ -654,16 +667,16 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans str
 
 	var writeErr error
 	if strings.HasPrefix(qid, "taskask:") {
-		// Refuse writeback for legacy unverified records or client-click-only escalations with a clear client-action hint.
-		if matched != nil && (matched.RequiresClientClick || !matched.SupervisorTargetVerified) {
+		if matched == nil || matched.QuestionID != qid {
+			return baseTitle, patchMsgID, nil, pctx, true, errSupervisorUnavailable
+		}
+		if matched.RequiresClientClick && matched.DegradeReason != "" {
+			return baseTitle, patchMsgID, nil, pctx, true, errSupervisorUnavailable
+		}
+		if !matched.SupervisorTargetVerified || matched.RequiresClientClick {
 			return baseTitle, patchMsgID, nil, pctx, false, errLegacyTaskNeedClientClick
 		}
-		if matched == nil || matched.SupervisorSessionID == "" || matched.SupervisorMachineID == "" {
-			return baseTitle, patchMsgID, nil, pctx, false, errSupervisorUnavailable
-		}
-		replyText := fmt.Sprintf("我在飞书确认卡上对任务「%s」选择了：%s。请按此决定直接推进，无需再发确认卡。", matched.TaskTitle, ans)
-		msgID := fmt.Sprintf("lark-taskask-%s-%d", matched.TaskID, e.now().UnixNano())
-		writeErr = e.persona.SendMessage(ctx, matched.SupervisorMachineID, matched.SupervisorSessionID, replyText, msgID)
+		return baseTitle, patchMsgID, nil, pctx, true, e.submitDecision(ctx, *matched, ans)
 	} else {
 		writeErr = e.resolveDetachedAnswer(ctx, qid, ans)
 		if strings.HasPrefix(qid, "plan:") {
@@ -678,14 +691,13 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans str
 	}
 
 	if errors.Is(writeErr, persona.ErrInteractionQueued) {
-		if matchedKey != "" {
-			e.degradeTrackedApprovalToClientOnly(matchedKey, "回答已排队等待原客户端接收，请回到 **Codex / 原客户端** 直接点选确认；处理后本卡片会自动同步为已处理。")
-		}
 		return baseTitle, patchMsgID, nil, pctx, false, writeErr
 	}
 	if errors.Is(writeErr, errDesktopClientClickRequired) {
 		if matchedKey != "" {
-			e.degradeTrackedApprovalToClientOnly(matchedKey, "该交互属于桌面客户端原生弹窗，请回到原客户端完成确认；处理后本卡片会自动同步为已处理。")
+			if err = e.degradeTrackedApprovalToClientOnly(matchedKey, reasonNotice("desktop_native")); err != nil {
+				return baseTitle, patchMsgID, nil, pctx, true, err
+			}
 		}
 		return baseTitle, patchMsgID, nil, pctx, false, writeErr
 	}
@@ -715,7 +727,9 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans str
 	}
 
 	if matchedKey != "" {
-		e.deleteTrackedApprovalRecord(matchedKey)
+		if err = e.deleteTrackedApprovalRecord(matchedKey); err != nil {
+			return baseTitle, patchMsgID, nil, pctx, true, err
+		}
 	}
 	if writeErr == nil {
 		_ = e.store.AddAudit("global_approval_resolved", fmt.Sprintf("飞书按钮已回写 Persona 确认项（type=%s ref=%s）", approvalRefKind(qid), safeAuditRef(qid)))
@@ -730,6 +744,9 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid stri
 	pctx.sourceLabel = "Lark 表单"
 	pctx.recordedAt = e.now()
 	pctx.isForm = true
+	if strings.HasPrefix(qid, "taskask:") || strings.HasPrefix(qid, "taskneed:") {
+		return "", "", pctx, true, errSupervisorUnavailable
+	}
 
 	if reason, cancelled := e.isApprovalCancelled(qid); cancelled {
 		_ = e.store.AddAudit("approval_cancelled_blocked", fmt.Sprintf("拦截已取消任务的孤儿表单提交（ref=%s）", safeAuditRef(qid)))
@@ -777,6 +794,9 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid stri
 		pctx.questions = cloneApprovalQuestions(matched.Questions)
 		pctx.clientTarget = matched.ClientTarget
 		pctx.sessionURL = matched.SessionURL
+		if matched.AlreadySubmitted && !matched.PendingExternalPatch {
+			return baseTitle, patchMsgID, pctx, true, persona.ErrInteractionQueued
+		}
 		if matched.PendingExternalPatch {
 			e.retryExternalResolutionPatch(ctx, matchedKey, *matched, e.now())
 			return baseTitle, patchMsgID, pctx, true, nil
@@ -796,11 +816,16 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid stri
 				continue
 			}
 			foundLive = true
+			if isQueued(ix) {
+				return baseTitle, patchMsgID, pctx, false, persona.ErrInteractionQueued
+			}
 			if clientOnly, _ := interactionClientOnlyGuidance(ix); clientOnly {
 				pctx.clientTarget = interactionClientTarget(ix)
 				pctx.sessionURL = interactionSessionURL(e.cfg.PersonaURL, ix)
 				if matchedKey != "" {
-					e.degradeTrackedApprovalToClientOnly(matchedKey, "该交互属于桌面客户端原生弹窗，请回到原客户端完成确认；处理后本卡片会自动同步为已处理。")
+					if err = e.degradeTrackedApprovalToClientOnly(matchedKey, reasonNotice("desktop_native")); err != nil {
+						return baseTitle, patchMsgID, pctx, true, err
+					}
 				}
 				return baseTitle, patchMsgID, pctx, false, errDesktopClientClickRequired
 			}
@@ -822,7 +847,9 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid stri
 		}
 		if !foundLive {
 			if matchedKey != "" {
-				e.deleteTrackedApprovalRecord(matchedKey)
+				if err = e.deleteTrackedApprovalRecord(matchedKey); err != nil {
+					return baseTitle, patchMsgID, pctx, true, err
+				}
 			}
 			return baseTitle, patchMsgID, pctx, false, persona.ErrInteractionAlreadyHandled
 		}
@@ -835,14 +862,13 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid stri
 
 	writeErr := e.resolveDetachedFormAnswer(ctx, qid, answers, customNote)
 	if errors.Is(writeErr, persona.ErrInteractionQueued) {
-		if matchedKey != "" {
-			e.degradeTrackedApprovalToClientOnly(matchedKey, "回答已排队等待原客户端接收，请回到 **Codex / 原客户端** 直接点选确认；处理后本卡片会自动同步为已处理。")
-		}
 		return baseTitle, patchMsgID, pctx, false, writeErr
 	}
 	if errors.Is(writeErr, errDesktopClientClickRequired) {
 		if matchedKey != "" {
-			e.degradeTrackedApprovalToClientOnly(matchedKey, "该交互属于桌面客户端原生弹窗，请回到原客户端完成确认；处理后本卡片会自动同步为已处理。")
+			if err = e.degradeTrackedApprovalToClientOnly(matchedKey, reasonNotice("desktop_native")); err != nil {
+				return baseTitle, patchMsgID, pctx, true, err
+			}
 		}
 		return baseTitle, patchMsgID, pctx, false, writeErr
 	}
@@ -867,7 +893,9 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid stri
 		e.markRecentlyResolvedFP(now, matched.Fingerprint, qid, patchMsgID, baseTitle)
 	}
 	if matchedKey != "" {
-		e.deleteTrackedApprovalRecord(matchedKey)
+		if err = e.deleteTrackedApprovalRecord(matchedKey); err != nil {
+			return baseTitle, patchMsgID, pctx, true, err
+		}
 	}
 	if writeErr == nil {
 		_ = e.store.AddAudit("global_approval_resolved", fmt.Sprintf("飞书表单已回写 Persona 多题确认项（type=%s ref=%s questions=%d）", approvalRefKind(qid), safeAuditRef(qid), len(answers)))

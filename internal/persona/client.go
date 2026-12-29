@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -144,9 +145,19 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, out 
 		return 0, &APIError{Kind: ErrKindNetwork}
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	if readErr != nil || len(raw) > 4<<20 {
+		return resp.StatusCode, &APIError{Kind: ErrKindDecodeSchema, StatusCode: resp.StatusCode}
+	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return resp.StatusCode, &APIError{Kind: ErrKindAuth, StatusCode: resp.StatusCode}
+	}
+	if resp.StatusCode == http.StatusConflict {
+		if receipt, ok := out.(*deliveryReceipt); ok {
+			if json.Unmarshal(raw, receipt) != nil {
+				*receipt = deliveryReceipt{Error: strings.TrimSpace(string(raw))}
+			}
+		}
 	}
 	if resp.StatusCode >= 400 {
 		kind := ErrKindHTTP4xx
@@ -254,6 +265,53 @@ func (c *Client) ListSessions(ctx context.Context, limit int) ([]SessionSummary,
 	return resp.Sessions, nil
 }
 
+type pageCursor struct {
+	Next json.RawMessage `json:"next_cursor"`
+	More *bool           `json:"has_more"`
+}
+
+func (p pageCursor) cursor() (string, bool) {
+	var next string
+	if p.Next != nil && (string(p.Next) == "null" || json.Unmarshal(p.Next, &next) != nil) {
+		return "", false
+	}
+	return next, strings.TrimSpace(next) == next && (p.More == nil || *p.More == (next != ""))
+}
+
+// ListAllSessions is reserved for ownership checks. Never expose a partial registry.
+func (c *Client) ListAllSessions(ctx context.Context) ([]SessionSummary, error) {
+	var all []SessionSummary
+	seen := map[string]bool{}
+	path := "/api/v1/sessions?limit=50"
+	for range 20 {
+		var page struct {
+			deliveryReceipt
+			Sessions []SessionSummary `json:"sessions"`
+			pageCursor
+		}
+		if _, err := c.doJSON(ctx, http.MethodGet, path, nil, &page); err != nil {
+			return nil, err
+		}
+		next, valid := page.cursor()
+		if !valid || page.failed() || len(page.Sessions) == 0 || seen[next] {
+			return nil, &APIError{Kind: ErrKindDecodeSchema}
+		}
+		for _, s := range page.Sessions {
+			id := s.ResolvedID()
+			if id == "" || strings.TrimSpace(id) != id || (s.ID != "" && s.ID != id) {
+				return nil, &APIError{Kind: ErrKindDecodeSchema}
+			}
+		}
+		all = append(all, page.Sessions...)
+		if next == "" {
+			return all, nil
+		}
+		seen[next] = true
+		path = "/api/v1/sessions?limit=50&cursor=" + url.QueryEscape(next)
+	}
+	return nil, errors.New("Persona session list exceeds 20 pages")
+}
+
 // ConversationOptions specifies optional execution overrides when starting an assistant conversation.
 type ConversationOptions struct {
 	Launcher string
@@ -344,6 +402,35 @@ func (c *Client) SendMessageWithReceipt(ctx context.Context, machineID, sessionI
 		return false, err
 	}
 	return out.Queued || out.QueuedDurable, nil
+}
+
+type deliveryReceipt struct {
+	OK       *bool  `json:"ok"`
+	Error    string `json:"error"`
+	Code     string `json:"code"`
+	Status   string `json:"status"`
+	Delivery string `json:"answer_delivery"`
+	Already  bool   `json:"already"`
+	Queued   bool   `json:"queued"`
+	Durable  bool   `json:"queued_durable"`
+}
+
+func (r deliveryReceipt) failed() bool { return r.Error != "" || (r.OK != nil && !*r.OK) }
+
+// SendMessageDetailed only acknowledges an explicit receipt. It does not confirm task progress.
+func (c *Client) SendMessageDetailed(ctx context.Context, machineID, sessionID, text, id string) (bool, error) {
+	path := fmt.Sprintf("/api/v1/sessions/%s/%s/messages", url.PathEscape(machineID), url.PathEscape(sessionID))
+	var r deliveryReceipt
+	code, err := c.doJSON(ctx, http.MethodPost, path, map[string]string{"text": text, "client_msg_id": id}, &r)
+	if err != nil {
+		return false, err
+	}
+	queued := r.Queued || r.Durable || r.Status == "queued"
+	known := r.Status == "queued" || r.Status == "sent" || r.Status == "accepted" || r.Status == "ok"
+	if r.failed() || r.Already || r.Code != "" || r.Delivery != "" || r.Status != "" && !known || r.OK == nil && !queued && !known {
+		return false, &APIError{Kind: ErrKindDecodeSchema, StatusCode: code}
+	}
+	return queued, nil
 }
 
 // InterruptSession interrupts an in-flight Persona turn so clicking Stop actually halts execution.
@@ -482,11 +569,23 @@ func ExtractLatestTurnText(resp *ItemsResponse, clientMsgID, sentText string) st
 // ListInteractions returns pending interactions across sessions.
 func (c *Client) ListInteractions(ctx context.Context) ([]Interaction, error) {
 	var out struct {
+		deliveryReceipt
 		Interactions []Interaction `json:"interactions"`
+		pageCursor
 	}
 	_, err := c.doJSON(ctx, http.MethodGet, "/api/v1/interactions", nil, &out)
 	if err != nil {
 		return nil, err
+	}
+	if next, valid := out.cursor(); !valid || out.failed() || next != "" || out.Interactions == nil {
+		return nil, &APIError{Kind: ErrKindDecodeSchema}
+	}
+	seen := map[string]bool{}
+	for _, ix := range out.Interactions {
+		if strings.TrimSpace(ix.ID) == "" || ix.ID != strings.TrimSpace(ix.ID) || seen[ix.ID] {
+			return nil, &APIError{Kind: ErrKindDecodeSchema}
+		}
+		seen[ix.ID] = true
 	}
 	return out.Interactions, nil
 }
@@ -504,22 +603,30 @@ func (c *Client) classifyInteractionConflict(ctx context.Context, ixID string, c
 	return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrInteractionConflict}
 }
 
+var queuedConflict = regexp.MustCompile(`(^|[[:space:]:,;])answer_queued($|[[:space:]:,;])`)
+
 // ResolveInteraction answers a question/permission/plan interaction.
 // It distinguishes immediate delivery from HTTP 202 / status="queued" (e.g. Codex native_unavailable),
 // 404/410 already-handled closures, and 409 active conflicts.
 func (c *Client) ResolveInteraction(ctx context.Context, ixID string, payload map[string]any) error {
 	path := fmt.Sprintf("/api/v1/interactions/%s/resolve", url.PathEscape(ixID))
-	var respObj struct {
-		Status  string `json:"status"`
-		Already bool   `json:"already"`
-	}
-	code, err := c.doJSON(ctx, http.MethodPost, path, payload, &respObj)
-	if code == http.StatusAccepted {
+	var r deliveryReceipt
+	code, err := c.doJSON(ctx, http.MethodPost, path, payload, &r)
+	if code == http.StatusConflict && (r.Code == "answer_queued" || queuedConflict.MatchString(r.Error) || r.Status == "answer_queued") {
 		return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrInteractionQueued}
 	}
 	if err == nil {
-		if strings.EqualFold(strings.TrimSpace(respObj.Status), "queued") {
+		if r.failed() {
+			return ErrInteractionConflict
+		}
+		if r.Already {
+			return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrInteractionAlreadyHandled}
+		}
+		if code == http.StatusAccepted || r.Status == "queued" || r.Delivery == "queued" {
 			return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrInteractionQueued}
+		}
+		if r.OK == nil || (r.Status != "" && r.Status != "ok" && r.Status != "resolved" && r.Status != "delivered") || (r.Delivery != "" && r.Delivery != "delivered") {
+			return &APIError{Kind: ErrKindDecodeSchema, StatusCode: code}
 		}
 		return nil
 	}

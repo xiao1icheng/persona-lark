@@ -829,7 +829,7 @@ func AnsweredCardWithSpec(spec AnsweredCardSpec) map[string]any {
 }
 
 // ApprovalReminderCardWithSpec renders a consistent orange reminder card with preserved context
-// snippet and uniform full-width action buttons.
+// snippet and directs the owner back to the original decision.
 func ApprovalReminderCardWithSpec(spec ApprovalReminderSpec) map[string]any {
 	header := "待拍板催办"
 	if t := strings.TrimSpace(spec.Title); t != "" {
@@ -840,8 +840,6 @@ func ApprovalReminderCardWithSpec(spec ApprovalReminderSpec) map[string]any {
 		}
 	}
 	subtitle := fmt.Sprintf("已等待 %s · 请尽快拍板", fmtDurCN(spec.Waited))
-	opts := NormalizeApprovalOptions(spec.Options)
-
 	var elems []map[string]any
 	metaParts := make([]string, 0, 2)
 	if tt := strings.TrimSpace(redact.Text(spec.TaskTitle)); tt != "" {
@@ -854,7 +852,7 @@ func ApprovalReminderCardWithSpec(spec ApprovalReminderSpec) map[string]any {
 		elems = append(elems, highlightBox("grey-50", mdNotation("<font color='grey'>"+strings.Join(metaParts, " · ")+"</font>")))
 	}
 
-	waitHint := fmt.Sprintf("已等你拍板 **%s**，超时前仍可点击下方按钮或直接回复继续执行。", fmtDurCN(spec.Waited))
+	waitHint := fmt.Sprintf("已等你拍板 **%s**，请回到原拍板卡片或 Persona 客户端确认。", fmtDurCN(spec.Waited))
 	if spec.IsForm {
 		if spec.QuestionCount > 1 {
 			waitHint = fmt.Sprintf("已等你拍板 **%s**（共 **%d** 题表单），请回到上方原拍板表单卡片完成选择并一次提交。", fmtDurCN(spec.Waited), spec.QuestionCount)
@@ -867,10 +865,6 @@ func ApprovalReminderCardWithSpec(spec ApprovalReminderSpec) map[string]any {
 		bodyLines = append(bodyLines, "", EnhanceDecisionMarkdown(clip(ps, 600)))
 	}
 	elems = append(elems, md(strings.Join(bodyLines, "\n")))
-	if !spec.IsForm && len(opts) > 0 {
-		elems = append(elems, hrElem())
-		elems = appendApprovalOptionElements(elems, spec.QuestionID, opts)
-	}
 	elems = append(elems, mdNotation("<font color='grey'>Persona Lark 自动催办 · 若已在电脑端确认请忽略。</font>"))
 
 	return baseCardWithHeader(CardHeader{

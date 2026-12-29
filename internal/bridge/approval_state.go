@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"github.com/xiao1icheng/persona-lark/internal/cards"
 	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"os"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -75,6 +77,15 @@ type GlobalTaskInspector interface {
 }
 
 type globalApprovalRecord struct {
+	ChoiceHash               string                   `json:"choice_hash,omitempty"`
+	Round                    string                   `json:"round,omitempty"`
+	Since                    string                   `json:"since,omitempty"`
+	DegradeReason            string                   `json:"degrade_reason,omitempty"`
+	AlreadySubmitted         bool                     `json:"already_submitted,omitempty"`
+	SubmittedAt              time.Time                `json:"submitted_at,omitempty"`
+	ExpiresAt                string                   `json:"expires_at,omitempty"`
+	Void                     bool                     `json:"void,omitempty"`
+	NeedsPatch               bool                     `json:"needs_patch,omitempty"`
 	Key                      string    `json:"key"`                                  // ix:<id> | plan:<id> | taskneed:<id>@<since>
 	Kind                     string    `json:"kind"`                                 // interaction | plan | task_need
 	QuestionID               string    `json:"question_id,omitempty"`                // card button id (ixID, plan:<id>, taskask:<id>@<since>)
@@ -122,14 +133,21 @@ func (e *Engine) loadGlobalApprovalsState() globalApprovalsState {
 	return st
 }
 
-func (e *Engine) saveGlobalApprovalsState(st globalApprovalsState) {
+func (e *Engine) saveGlobalApprovalsState(st globalApprovalsState) error {
 	if e.store == nil {
-		return
+		return errors.New("missing approval store")
 	}
-	if st.Items == nil {
-		st.Items = map[string]globalApprovalRecord{}
+	reasons := map[string]string{}
+	for key, rec := range st.Items {
+		if rec.DegradeReason != "" {
+			reasons[key] = rec.DegradeReason
+		}
 	}
-	_ = e.store.SetJSON(globalApprovalsKVKey, st)
+	err := e.store.SaveApprovals(globalApprovalsKVKey, st, reasons)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "[bridge] approval state write failed:", err)
+	}
+	return err
 }
 
 // isNoiseScreenInteraction returns true for non-blocking terminal CLI nag/upsell prompts
@@ -350,15 +368,13 @@ func (e *Engine) releaseApprovalClaim(claimKey string) {
 	e.mu.Unlock()
 }
 
-func (e *Engine) commitGlobalApprovalSent(claimKey string, rec globalApprovalRecord) {
+func (e *Engine) commitGlobalApprovalSent(claimKey string, rec globalApprovalRecord) error {
 	e.globalApprovalsMu.Lock()
 	defer e.globalApprovalsMu.Unlock()
 	st := e.loadGlobalApprovalsState()
 	st.Items[rec.Key] = rec
-	e.saveGlobalApprovalsState(st)
-	e.mu.Lock()
-	delete(e.claimingQIDs, claimKey)
-	e.mu.Unlock()
+	defer e.releaseApprovalClaim(claimKey)
+	return e.saveGlobalApprovalsState(st)
 }
 
 func (e *Engine) backfillTrackedPlanConversation(key, convID string) {
@@ -440,18 +456,19 @@ func (e *Engine) lookupRecentResolvedFP(fp, currentID string, now time.Time) (re
 	return ent, true
 }
 
-func (e *Engine) degradeTrackedApprovalToClientOnly(key, clientHint string) {
+func (e *Engine) degradeTrackedApprovalToClientOnly(key, clientHint string) error {
 	if strings.TrimSpace(key) == "" {
-		return
+		return nil
 	}
 	e.globalApprovalsMu.Lock()
 	defer e.globalApprovalsMu.Unlock()
 	st := e.loadGlobalApprovalsState()
 	rec, ok := st.Items[key]
 	if !ok || rec.PendingExternalPatch {
-		return
+		return nil
 	}
 	rec.RequiresClientClick = true
+	rec.DegradeReason = "desktop_native"
 	rec.IsForm = false
 	rec.Options = nil
 	rec.OptionDetails = nil
@@ -459,7 +476,7 @@ func (e *Engine) degradeTrackedApprovalToClientOnly(key, clientHint string) {
 		rec.ClientHint = strings.TrimSpace(clientHint)
 	}
 	st.Items[key] = rec
-	e.saveGlobalApprovalsState(st)
+	return e.saveGlobalApprovalsState(st)
 }
 
 // migrateTrackedInteractionOnRotation atomically moves an existing tracked interaction record
@@ -475,7 +492,7 @@ func (e *Engine) migrateTrackedInteractionOnRotation(oldKey string, newIx person
 	defer e.globalApprovalsMu.Unlock()
 	st := e.loadGlobalApprovalsState()
 	cur, ok := st.Items[oldKey]
-	if !ok || cur.PendingExternalPatch {
+	if !ok || cur.PendingExternalPatch || cur.AlreadySubmitted {
 		return globalApprovalRecord{}, false, false
 	}
 	if _, exists := st.Items[newKey]; exists {
@@ -492,6 +509,7 @@ func (e *Engine) migrateTrackedInteractionOnRotation(oldKey string, newIx person
 	cur.QuestionID = newIx.ID
 	if trippedLoop {
 		cur.RequiresClientClick = true
+		cur.DegradeReason = "loop_breaker"
 		cur.IsForm = false
 		cur.Options = nil
 		cur.OptionDetails = nil
@@ -501,7 +519,9 @@ func (e *Engine) migrateTrackedInteractionOnRotation(oldKey string, newIx person
 	}
 	delete(st.Items, oldKey)
 	st.Items[newKey] = cur
-	e.saveGlobalApprovalsState(st)
+	if e.saveGlobalApprovalsState(st) != nil {
+		return globalApprovalRecord{}, false, false
+	}
 	return cur, trippedLoop, true
 }
 
@@ -538,23 +558,17 @@ func isAntigravityDesktopInteraction(ix persona.Interaction) bool {
 		agent == "antigravity-desktop"
 }
 
-func isCodexDesktopOrQueuedInteraction(ix persona.Interaction) bool {
+var desktopThreadID = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+
+func isCodexDesktopInteraction(ix persona.Interaction) bool {
 	id := strings.ToLower(strings.TrimSpace(ix.ID))
 	sid := strings.ToLower(strings.TrimSpace(ix.SessionID))
 	agent := strings.ToLower(strings.TrimSpace(ix.Agent))
 	if agent == "codex-desktop" || strings.HasPrefix(id, "codex-desktop-") || strings.HasPrefix(sid, "desktop-codex-") {
 		return true
 	}
-	if strings.EqualFold(strings.TrimSpace(ix.AnswerDelivery), "queued") ||
-		strings.TrimSpace(ix.AnswerWaitReason) != "" {
-		return true
-	}
-	// Codex Desktop App sessions use raw UUID thread IDs (not CLI c0de-* session IDs);
-	// their cxq_* native dialogs fail remote writeback with native_unavailable / HTTP 202 queued.
-	if strings.HasPrefix(id, "cxq_") && sid != "" && !strings.HasPrefix(sid, "c0de-") {
-		return true
-	}
-	return false
+	// Older Codex Desktop versions identify native questions by a raw UUID thread.
+	return strings.HasPrefix(id, "cxq_") && desktopThreadID.MatchString(sid)
 }
 
 func isMultiQuestionOrMultiSelect(ix persona.Interaction) bool {
@@ -577,7 +591,7 @@ func interactionClientTarget(ix persona.Interaction) string {
 	if isAntigravityDesktopInteraction(ix) {
 		return "antigravity"
 	}
-	if isCodexDesktopOrQueuedInteraction(ix) {
+	if isCodexDesktopInteraction(ix) {
 		return "codex"
 	}
 	return "persona"
@@ -598,7 +612,7 @@ func interactionClientOnlyGuidance(ix persona.Interaction) (bool, string) {
 	if isAntigravityDesktopInteraction(ix) {
 		return true, "Antigravity 桌面端原生弹窗暂不支持从飞书直接回写（点选不会生效且会反复重弹）。请回到 **Antigravity 桌面端** 完成确认，处理后本卡片会自动同步为已处理。"
 	}
-	if isCodexDesktopOrQueuedInteraction(ix) {
+	if isCodexDesktopInteraction(ix) {
 		return true, "Codex 桌面端原生弹窗暂不支持从飞书或网页端直接回写（会卡在排队态）。请回到 **Codex 桌面端** 完成确认，处理后本卡片会自动同步为已处理。"
 	}
 	return false, ""
@@ -791,17 +805,15 @@ func (e *Engine) resolveGlobalApprovalTargetChat() string {
 	return ""
 }
 
-func (e *Engine) deleteTrackedApprovalRecord(key string) {
-	if strings.TrimSpace(key) == "" {
-		return
-	}
+func (e *Engine) deleteTrackedApprovalRecord(key string) error {
 	e.globalApprovalsMu.Lock()
 	defer e.globalApprovalsMu.Unlock()
 	st := e.loadGlobalApprovalsState()
 	if _, ok := st.Items[key]; ok {
 		delete(st.Items, key)
-		e.saveGlobalApprovalsState(st)
+		return e.saveGlobalApprovalsState(st)
 	}
+	return nil
 }
 
 const cancelledQIDKVPrefix = "bridge:cancelled_qid:"
