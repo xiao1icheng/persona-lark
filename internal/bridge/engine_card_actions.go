@@ -74,6 +74,24 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 		return errors.New("unauthorized card actor")
 	}
 
+	if act.Kind == "taskask_reassign" || (act.Kind == "answer" && (strings.HasPrefix(act.QuestionID, "taskask:") || strings.HasPrefix(act.QuestionID, "taskneed:"))) {
+		wb, cancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())
+		defer cancel()
+		return e.submitDecision(wb, act)
+	}
+	if act.Kind == "answer" || act.Kind == "answer_form" {
+		st, err := e.approvals(nil)
+		if err != nil {
+			return err
+		}
+		for k, r := range st.Items {
+			if act.QuestionID != "" && (r.QuestionID == act.QuestionID || k == act.QuestionID || k == "ix:"+act.QuestionID) || act.MessageID != "" && act.MessageID == r.CardMsgID {
+				if r.Kind == "task_need" || r.ChatID == "" || r.ChatID != e.resolveGlobalApprovalTargetChat() || act.ChatID != r.ChatID || act.MessageID != r.CardMsgID || act.QuestionID != "" && act.QuestionID != r.QuestionID {
+					return errApprovalChanged
+				}
+			}
+		}
+	}
 	switch act.Kind {
 	case "stop":
 		return e.cancelTaskByID(ctx, act.TaskID, "已由负责人在飞书手动停止", false)

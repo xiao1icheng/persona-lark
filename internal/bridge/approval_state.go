@@ -5,11 +5,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/xiao1icheng/persona-lark/internal/cards"
 	"github.com/xiao1icheng/persona-lark/internal/persona"
-	"os"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -52,6 +53,7 @@ var (
 )
 
 type resolvedFingerprintEntry struct {
+	chatID    string
 	at        time.Time
 	lastID    string
 	cardMsgID string
@@ -77,6 +79,11 @@ type GlobalTaskInspector interface {
 }
 
 type globalApprovalRecord struct {
+	Version    string   `json:"ver,omitempty"`
+	Restricted []string `json:"restricted,omitempty"`
+	Reassign   bool     `json:"reassign,omitempty"`
+	Receipt    string   `json:"receipt,omitempty"`
+
 	ChoiceHash               string                   `json:"choice_hash,omitempty"`
 	Round                    string                   `json:"round,omitempty"`
 	Since                    string                   `json:"since,omitempty"`
@@ -118,35 +125,86 @@ type globalApprovalRecord struct {
 }
 
 type globalApprovalsState struct {
-	Items map[string]globalApprovalRecord `json:"items"`
+	Rounds []*roundLock                    `json:"rounds,omitempty"`
+	Items  map[string]globalApprovalRecord `json:"items"`
+}
+
+func (e *Engine) approvals(edit func(*globalApprovalsState) error) (st globalApprovalsState, err error) {
+	if e.store == nil {
+		return st, errors.New("missing approval store")
+	}
+	err = e.store.MutateApprovalsFenced(globalApprovalsKVKey, e.LeaderEpoch(), e.LeaderOwner, func(raw string) (any, map[string]string, error) {
+		if raw != "" {
+			if err := json.Unmarshal([]byte(raw), &st); err != nil || st.Items == nil {
+				return nil, nil, errors.New("invalid approval state")
+			}
+		}
+		if st.Items == nil {
+			st.Items = map[string]globalApprovalRecord{}
+		}
+		if edit == nil {
+			return nil, nil, nil
+		}
+		if err := edit(&st); err != nil {
+			return nil, nil, err
+		}
+		reasons := map[string]string{}
+		for key, r := range st.Items {
+			if r.DegradeReason != "" {
+				reasons[key] = r.DegradeReason
+			}
+		}
+		return st, reasons, nil
+	})
+	if errors.Is(err, errRoundCapacity) {
+		_ = e.store.AddAudit("approval_capacity", errRoundCapacity.Error())
+	}
+	if err != nil {
+		return globalApprovalsState{}, err
+	}
+	return st, nil
 }
 
 func (e *Engine) loadGlobalApprovalsState() globalApprovalsState {
-	st := globalApprovalsState{Items: map[string]globalApprovalRecord{}}
-	if e.store == nil {
-		return st
-	}
-	_, _ = e.store.GetJSON(globalApprovalsKVKey, &st)
-	if st.Items == nil {
-		st.Items = map[string]globalApprovalRecord{}
-	}
+	st, _ := e.approvals(nil)
 	return st
 }
 
-func (e *Engine) saveGlobalApprovalsState(st globalApprovalsState) error {
-	if e.store == nil {
-		return errors.New("missing approval store")
+// Recheck the lease, recipient and observed record after slow upstream reads.
+func (e *Engine) currentApproval(r globalApprovalRecord, chat string) bool {
+	st, err := e.approvals(nil)
+	cur := st.Items[r.Key]
+	if err != nil || chat == "" || chat != e.resolveGlobalApprovalTargetChat() || r.CardMsgID != "" && r.ChatID != chat || !cur.LastRemindedAt.Equal(r.LastRemindedAt) {
+		return false
 	}
-	reasons := map[string]string{}
-	for key, rec := range st.Items {
-		if rec.DegradeReason != "" {
-			reasons[key] = rec.DegradeReason
+	r.LastRemindedAt = cur.LastRemindedAt // JSON drops the monotonic clock.
+	return reflect.DeepEqual(cur, r)
+}
+
+var errApprovalChanged = errors.New("拍板状态已变化，请查看原卡")
+
+// Compare only the observed key, including its message identity. Never replace
+// another process's snapshot or delete the replacement card on a late retry.
+func (e *Engine) swapApproval(prev globalApprovalRecord, next *globalApprovalRecord) error {
+	_, err := e.approvals(func(st *globalApprovalsState) error {
+		if !reflect.DeepEqual(st.Items[prev.Key], prev) {
+			return errApprovalChanged
 		}
-	}
-	err := e.store.SaveApprovals(globalApprovalsKVKey, st, reasons)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "[bridge] approval state write failed:", err)
-	}
+		if next == nil || prev.Key != next.Key {
+			if _, err := st.guard(&prev, e.now()); err != nil {
+				return err
+			}
+			delete(st.Items, prev.Key)
+			if next == nil {
+				return nil
+			}
+			if _, exists := st.Items[next.Key]; exists {
+				return errApprovalChanged
+			}
+		}
+		st.Items[next.Key] = *next
+		return nil
+	})
 	return err
 }
 
@@ -207,17 +265,7 @@ func cloneApprovalQuestions(src []cards.ApprovalQuestion) []cards.ApprovalQuesti
 }
 
 func (e *Engine) snapshotGlobalApprovalsState() globalApprovalsState {
-	e.globalApprovalsMu.Lock()
-	defer e.globalApprovalsMu.Unlock()
-	st := e.loadGlobalApprovalsState()
-	cp := globalApprovalsState{Items: make(map[string]globalApprovalRecord, len(st.Items))}
-	for k, v := range st.Items {
-		v.Options = append([]string(nil), v.Options...)
-		v.OptionDetails = append([]cards.ApprovalOption(nil), v.OptionDetails...)
-		v.Questions = cloneApprovalQuestions(v.Questions)
-		cp.Items[k] = v
-	}
-	return cp
+	return e.loadGlobalApprovalsState()
 }
 
 func (e *Engine) isGlobalApprovalTracked(key string) bool {
@@ -252,6 +300,7 @@ func (e *Engine) pruneRecentlyResolvedLocked(now time.Time) {
 				continue
 			}
 			if now.Sub(rec.queuedAt) >= pendingResolvedPatchTTL || rec.attempts >= maxResolvedPatchRetries {
+				e.warnUnpatched(rec.msgID)
 				delete(e.pendingResolvedPatches, k)
 			}
 		}
@@ -324,7 +373,10 @@ func (e *Engine) tryClaimApprovalSend(claimKey, pendingQKey, globalStateKey stri
 	now := e.now()
 	e.globalApprovalsMu.Lock()
 	defer e.globalApprovalsMu.Unlock()
-	st := e.loadGlobalApprovalsState()
+	st, err := e.approvals(nil)
+	if err != nil {
+		return false
+	}
 	if globalStateKey != "" {
 		if _, exists := st.Items[globalStateKey]; exists {
 			return false
@@ -368,13 +420,40 @@ func (e *Engine) releaseApprovalClaim(claimKey string) {
 	e.mu.Unlock()
 }
 
+func (e *Engine) invalidateCard(ctx context.Context, mid string) {
+	card := cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{Title: "卡片已失效", IsVoid: true})
+	if _, err := e.approvals(nil); err == nil && ctx.Err() == nil {
+		if err := e.commandBot.PatchCard(ctx, mid, card); err == nil || isPermanentLarkMessageGoneError(err) {
+			return
+		}
+	}
+	e.recordPendingResolvedPatch(ctx, "", mid, card, e.now())
+}
+
+func (e *Engine) finishSend(ctx context.Context, claim string, r globalApprovalRecord) error {
+	err := e.commitGlobalApprovalSent(claim, r)
+	if err != nil && r.CardMsgID != "" {
+		e.invalidateCard(ctx, r.CardMsgID)
+	}
+	return err
+}
+
 func (e *Engine) commitGlobalApprovalSent(claimKey string, rec globalApprovalRecord) error {
-	e.globalApprovalsMu.Lock()
-	defer e.globalApprovalsMu.Unlock()
-	st := e.loadGlobalApprovalsState()
-	st.Items[rec.Key] = rec
 	defer e.releaseApprovalClaim(claimKey)
-	return e.saveGlobalApprovalsState(st)
+	_, err := e.approvals(func(st *globalApprovalsState) error {
+		if cur, ok := st.Items[rec.Key]; ok {
+			if cur.CardMsgID != rec.CardMsgID {
+				return errApprovalChanged
+			}
+			return nil
+		}
+		if _, err := st.guard(&rec, e.now()); err != nil {
+			return err
+		}
+		st.Items[rec.Key] = rec
+		return nil
+	})
+	return err
 }
 
 func (e *Engine) backfillTrackedPlanConversation(key, convID string) {
@@ -389,8 +468,7 @@ func (e *Engine) backfillTrackedPlanConversation(key, convID string) {
 		return
 	}
 	existing.ConversationID = strings.TrimSpace(convID)
-	st.Items[key] = existing
-	e.saveGlobalApprovalsState(st)
+	_ = e.swapApproval(st.Items[key], &existing)
 }
 
 func (e *Engine) clearResolvingQID(qid string) {
@@ -413,7 +491,7 @@ func (e *Engine) pruneRecentlyResolvedFPsLocked(now time.Time) {
 	}
 }
 
-func (e *Engine) markRecentlyResolvedFP(now time.Time, fp, ixID, cardMsgID, title string) {
+func (e *Engine) markRecentlyResolvedFP(now time.Time, fp, ixID, chatID, cardMsgID, title string) {
 	fp = strings.TrimSpace(fp)
 	if fp == "" {
 		return
@@ -428,8 +506,8 @@ func (e *Engine) markRecentlyResolvedFP(now time.Time, fp, ixID, cardMsgID, titl
 	}
 	e.pruneRecentlyResolvedFPsLocked(now)
 	e.recentResolvedFPs[fp] = resolvedFingerprintEntry{
-		at:        now,
-		lastID:    strings.TrimSpace(ixID),
+		at:     now,
+		chatID: chatID, lastID: strings.TrimSpace(ixID),
 		cardMsgID: strings.TrimSpace(cardMsgID),
 		title:     strings.TrimSpace(title),
 	}
@@ -475,8 +553,7 @@ func (e *Engine) degradeTrackedApprovalToClientOnly(key, clientHint string) erro
 	if strings.TrimSpace(clientHint) != "" {
 		rec.ClientHint = strings.TrimSpace(clientHint)
 	}
-	st.Items[key] = rec
-	return e.saveGlobalApprovalsState(st)
+	return e.swapApproval(st.Items[key], &rec)
 }
 
 // migrateTrackedInteractionOnRotation atomically moves an existing tracked interaction record
@@ -517,9 +594,7 @@ func (e *Engine) migrateTrackedInteractionOnRotation(oldKey string, newIx person
 			cur.ClientHint = strings.TrimSpace(clientHint)
 		}
 	}
-	delete(st.Items, oldKey)
-	st.Items[newKey] = cur
-	if e.saveGlobalApprovalsState(st) != nil {
+	if e.swapApproval(st.Items[oldKey], &cur) != nil {
 		return globalApprovalRecord{}, false, false
 	}
 	return cur, trippedLoop, true
@@ -803,17 +878,6 @@ func (e *Engine) resolveGlobalApprovalTargetChat() string {
 		}
 	}
 	return ""
-}
-
-func (e *Engine) deleteTrackedApprovalRecord(key string) error {
-	e.globalApprovalsMu.Lock()
-	defer e.globalApprovalsMu.Unlock()
-	st := e.loadGlobalApprovalsState()
-	if _, ok := st.Items[key]; ok {
-		delete(st.Items, key)
-		return e.saveGlobalApprovalsState(st)
-	}
-	return nil
 }
 
 const cancelledQIDKVPrefix = "bridge:cancelled_qid:"

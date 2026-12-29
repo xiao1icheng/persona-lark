@@ -7,14 +7,24 @@ import (
 	"fmt"
 	"github.com/xiao1icheng/persona-lark/internal/cards"
 	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
 )
 
 func (e *Engine) retryExternalResolutionPatch(ctx context.Context, key string, rec globalApprovalRecord, now time.Time) {
+	if ctx.Err() != nil || !reflect.DeepEqual(e.loadGlobalApprovalsState().Items[key], rec) {
+		return
+	}
+	if rec.CardMsgID != "" && (rec.ChatID == "" || rec.ChatID != e.resolveGlobalApprovalTargetChat()) {
+		if e.swapApproval(rec, nil) == nil {
+			e.invalidateCard(ctx, rec.CardMsgID)
+		}
+		return
+	}
 	if rec.CardMsgID == "" {
-		e.deleteTrackedApprovalRecord(key)
+		_ = e.swapApproval(rec, nil)
 		return
 	}
 	if rec.Kind == "task_need" || rec.Kind == "interaction" {
@@ -30,39 +40,40 @@ func (e *Engine) retryExternalResolutionPatch(ctx context.Context, key string, r
 	if rec.Void {
 		choice = "原确认已失效或结果无法确认，请在客户端核实。"
 	}
-	err := e.commandBot.PatchCard(ctx, rec.CardMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
+	if rec.Reassign {
+		choice = "原任务状态已更新 · 改派结果请以督办回复为准"
+	}
+	card := cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
 		Title:         rec.Title,
 		Choice:        choice,
-		IsVoid:        rec.Void,
+		IsVoid:        rec.Void || rec.Reassign,
 		ContextMeta:   rec.ContextMeta,
 		PromptSummary: rec.PromptSummary,
 		SourceLabel:   "Persona 客户端",
 		RecordedAt:    now,
-		IsExternal:    !rec.Void,
-	}))
+		IsExternal:    !rec.Void && !rec.Reassign,
+	})
+	err := e.commandBot.PatchCard(ctx, rec.CardMsgID, card)
 	if err == nil {
-		e.deleteTrackedApprovalRecord(key)
+		_ = e.swapApproval(rec, nil)
 		return
 	}
 	e.recordGlobalPollError("PatchCard(external)", err, now)
 	if isPermanentLarkMessageGoneError(err) {
-		e.deleteTrackedApprovalRecord(key)
+		_ = e.swapApproval(rec, nil)
 		return
 	}
-	e.globalApprovalsMu.Lock()
-	defer e.globalApprovalsMu.Unlock()
-	st := e.loadGlobalApprovalsState()
-	cur, ok := st.Items[key]
-	if !ok || !cur.PendingExternalPatch {
+	if ctx.Err() != nil {
 		return
 	}
+	cur := rec
 	cur.ExternalPatchAttempts++
 	if cur.ExternalPatchAttempts >= maxExternalPatchRetries {
-		delete(st.Items, key)
+		e.warnUnpatched(rec.CardMsgID)
+		_ = e.swapApproval(rec, nil)
 	} else {
-		st.Items[key] = cur
+		_ = e.swapApproval(rec, &cur)
 	}
-	e.saveGlobalApprovalsState(st)
 }
 
 type planPollResult struct {
@@ -607,7 +618,7 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans str
 		_ = e.store.AddAudit("approval_cancelled_blocked", fmt.Sprintf("拦截已取消任务的孤儿审批卡点击（ref=%s）", safeAuditRef(qid)))
 		return "审批确认", "", nil, pctx, true, errors.New(reason)
 	}
-	if strings.HasPrefix(qid, "taskask:") && e.persona == nil {
+	if strings.HasPrefix(qid, "taskask:") || strings.HasPrefix(qid, "taskneed:") {
 		return "", "", nil, pctx, true, errSupervisorUnavailable
 	}
 	if e.persona == nil || strings.HasPrefix(qid, "sa-") {
@@ -671,31 +682,15 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans str
 		}
 	}
 
-	var writeErr error
-	if strings.HasPrefix(qid, "taskask:") {
-		if matched == nil || matched.QuestionID != qid {
-			return baseTitle, patchMsgID, nil, pctx, true, errSupervisorUnavailable
+	writeErr := e.resolveDetachedAnswer(ctx, qid, ans)
+	if strings.HasPrefix(qid, "plan:") {
+		planID := strings.TrimPrefix(qid, "plan:")
+		wantStart := strings.HasPrefix(ans, "确认启动")
+		convID := ""
+		if matched != nil {
+			convID = matched.ConversationID
 		}
-		if matched.RequiresClientClick && matched.DegradeReason != "" {
-			return baseTitle, patchMsgID, nil, pctx, true, errSupervisorUnavailable
-		}
-		if !matched.SupervisorTargetVerified || matched.RequiresClientClick {
-			return baseTitle, patchMsgID, nil, pctx, false, errLegacyTaskNeedClientClick
-		}
-		pctx.decision = matched
-		writeErr = e.submitDecision(ctx, *matched, ans)
-		return baseTitle, patchMsgID, retryOpts, pctx, false, writeErr
-	} else {
-		writeErr = e.resolveDetachedAnswer(ctx, qid, ans)
-		if strings.HasPrefix(qid, "plan:") {
-			planID := strings.TrimPrefix(qid, "plan:")
-			wantStart := strings.HasPrefix(ans, "确认启动")
-			convID := ""
-			if matched != nil {
-				convID = matched.ConversationID
-			}
-			writeErr = e.refinePlanConflictError(ctx, convID, planID, wantStart, writeErr)
-		}
+		writeErr = e.refinePlanConflictError(ctx, convID, planID, wantStart, writeErr)
 	}
 
 	if errors.Is(writeErr, persona.ErrInteractionQueued) {
@@ -731,11 +726,11 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans str
 	e.markRecentlyResolved(now, resolvedKeys...)
 
 	if writeErr == nil && matched != nil && matched.Kind == "interaction" && matched.LoopBreakEligible && strings.TrimSpace(matched.Fingerprint) != "" {
-		e.markRecentlyResolvedFP(now, matched.Fingerprint, qid, patchMsgID, baseTitle)
+		e.markRecentlyResolvedFP(now, matched.Fingerprint, qid, matched.ChatID, patchMsgID, baseTitle)
 	}
 
 	if matchedKey != "" {
-		if err = e.deleteTrackedApprovalRecord(matchedKey); err != nil {
+		if err = e.swapApproval(*matched, nil); err != nil {
 			return baseTitle, patchMsgID, nil, pctx, true, err
 		}
 	}
@@ -855,7 +850,7 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid stri
 		}
 		if !foundLive {
 			if matchedKey != "" {
-				if err = e.deleteTrackedApprovalRecord(matchedKey); err != nil {
+				if err = e.swapApproval(*matched, nil); err != nil {
 					return baseTitle, patchMsgID, pctx, true, err
 				}
 			}
@@ -898,10 +893,10 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid stri
 	e.markRecentlyResolved(now, resolvedKeys...)
 
 	if writeErr == nil && matched != nil && matched.Kind == "interaction" && matched.LoopBreakEligible && strings.TrimSpace(matched.Fingerprint) != "" {
-		e.markRecentlyResolvedFP(now, matched.Fingerprint, qid, patchMsgID, baseTitle)
+		e.markRecentlyResolvedFP(now, matched.Fingerprint, qid, matched.ChatID, patchMsgID, baseTitle)
 	}
 	if matchedKey != "" {
-		if err = e.deleteTrackedApprovalRecord(matchedKey); err != nil {
+		if err = e.swapApproval(*matched, nil); err != nil {
 			return baseTitle, patchMsgID, pctx, true, err
 		}
 	}

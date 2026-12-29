@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/xiao1icheng/persona-lark/internal/persona"
@@ -72,30 +74,33 @@ func (e *Engine) sendInteraction(ctx context.Context, ix persona.Interaction, pa
 // Queue ownership is unknown on a pre-existing queue (including legacy 409).
 // Remember only that submission is locked, never the attempted answer or note.
 func (e *Engine) rememberQueue(qid, mid, title string, result error) (globalApprovalRecord, error) {
-	e.globalApprovalsMu.Lock()
-	defer e.globalApprovalsMu.Unlock()
-	st := e.loadGlobalApprovalsState()
-	key := "ix:" + qid
-	r, exists := st.Items[key]
-	if !exists {
-		r = globalApprovalRecord{Key: key, Kind: "interaction", Title: title, QuestionID: qid, CardMsgID: mid, SentAt: e.now()}
-	}
-	if r.PendingExternalPatch {
-		return r, persona.ErrInteractionAlreadyHandled
-	}
-	if !r.AlreadySubmitted {
-		r.SubmittedAt = e.now()
-		var queued queuedAnswer
-		if errors.As(result, &queued) {
-			r.ChoiceHash = queued.hash
-			r.ExpiresAt = queued.expires
+	var r globalApprovalRecord
+	chat := e.resolveGlobalApprovalTargetChat()
+	_, err := e.approvals(func(st *globalApprovalsState) error {
+		key := "ix:" + qid
+		var exists bool
+		r, exists = st.Items[key]
+		if !exists {
+			r = globalApprovalRecord{Key: key, Kind: "interaction", ChatID: chat, Title: title, QuestionID: qid, CardMsgID: mid, SentAt: e.now()}
 		}
-		r.DegradeReason = ""
-	}
-	r.AlreadySubmitted, r.RequiresClientClick, r.NeedsPatch = true, true, true
-	r.Options, r.OptionDetails, r.Questions, r.IsForm = nil, nil, nil, false
-	st.Items[key] = r
-	return r, e.saveGlobalApprovalsState(st)
+		if r.PendingExternalPatch || mid != "" && mid != r.CardMsgID {
+			return persona.ErrInteractionAlreadyHandled
+		}
+		if !r.AlreadySubmitted {
+			r.SubmittedAt = e.now()
+			var queued queuedAnswer
+			if errors.As(result, &queued) {
+				r.ChoiceHash = queued.hash
+				r.ExpiresAt = queued.expires
+			}
+			r.DegradeReason = ""
+		}
+		r.AlreadySubmitted, r.RequiresClientClick, r.NeedsPatch = true, true, true
+		r.Options, r.OptionDetails, r.Questions, r.IsForm = nil, nil, nil, false
+		st.Items[key] = r
+		return nil
+	})
+	return r, err
 }
 
 func (e *Engine) checkInteraction(ix persona.Interaction) error {
@@ -128,4 +133,120 @@ func (e *Engine) queueResult(ctx context.Context, qid, mid, title string, result
 		return err
 	}
 	return errors.Join(persona.ErrInteractionQueued, e.patchDecision(ctx, r))
+}
+
+// A card may disappear before the server acknowledges its round. Keep just the
+// two identity anchors, earliest deadline and submission evidence across cards.
+const maxRounds = 4096
+
+var errRoundCapacity = errors.New("拍板轮次锁已满，已暂停发卡与提交")
+
+type roundLock struct {
+	Task, Round, Since, Deadline, Block, Receipt, Hash string
+	Submitted, Closed                                  time.Time
+	Reassign                                           bool
+}
+
+func anchors(r globalApprovalRecord) (string, string) {
+	token := r.Round
+	if token == "" {
+		_, token, _ = strings.Cut(r.Key, "@")
+	}
+	since := persona.CanonicalTime(r.Since)
+	if !strings.Contains(token, "#") {
+		if since == "" {
+			since = persona.CanonicalTime(token)
+		}
+		token = ""
+	}
+	return token, since
+}
+
+func (st *globalApprovalsState) guard(r *globalApprovalRecord, now time.Time) (*roundLock, error) {
+	if r.Kind != "task_need" {
+		return nil, nil
+	}
+	if len(st.Rounds) > maxRounds {
+		return nil, errRoundCapacity
+	}
+	id, since := anchors(*r)
+	if id == "" && since == "" {
+		if r.AlreadySubmitted {
+			return nil, errApprovalChanged
+		}
+		r.disable("unconfirmed_round")
+		return nil, nil
+	}
+	var g *roundLock
+	for _, v := range st.Rounds {
+		if v == nil {
+			return nil, errApprovalChanged
+		}
+		if v.Task != r.TaskID {
+			continue
+		}
+		match := since != "" && since == v.Since
+		if id != "" && v.Round != "" {
+			match = id == v.Round
+		}
+		if !match {
+			continue
+		}
+		if g != nil {
+			r.disable("unconfirmed_round")
+			return nil, errApprovalChanged
+		}
+		g = v
+	}
+	if g == nil {
+		st.Rounds = slices.DeleteFunc(st.Rounds, func(v *roundLock) bool { return !v.Closed.IsZero() && now.Sub(v.Closed) > 7*24*time.Hour })
+		if len(st.Rounds) >= maxRounds {
+			return nil, errRoundCapacity
+		}
+		g = &roundLock{Task: r.TaskID, Since: since, Round: id}
+		st.Rounds = append(st.Rounds, g)
+	}
+	if g.Round == "" {
+		g.Round = id
+	}
+	if g.Since == "" {
+		g.Since = since
+	}
+	if g.Round != "" && id == "" {
+		r.Round = g.Round
+	}
+	if g.Round != "" && id == "" || g.Since != since {
+		r.disable("unconfirmed_round")
+	}
+	expiry, err := time.Parse(time.RFC3339Nano, r.ExpiresAt)
+	known, _ := time.Parse(time.RFC3339Nano, g.Deadline)
+	if err == nil && (known.IsZero() || expiry.Before(known)) {
+		g.Deadline = persona.CanonicalTime(r.ExpiresAt)
+	}
+	if g.Deadline != "" && (err != nil || expiry.After(known) && !known.IsZero() || !expiry.After(now)) {
+		r.disable("unconfirmed_round")
+	}
+	r.ExpiresAt = g.Deadline
+	if r.AlreadySubmitted && g.Submitted.IsZero() {
+		g.Submitted, g.Hash, g.Reassign, g.Receipt = r.SubmittedAt, r.ChoiceHash, r.Reassign, r.Receipt
+		if g.Submitted.IsZero() {
+			g.Submitted = now
+		}
+	}
+	if !g.Submitted.IsZero() {
+		r.AlreadySubmitted, r.SubmittedAt, r.ChoiceHash, r.Reassign, r.Receipt = true, g.Submitted, g.Hash, g.Reassign, g.Receipt
+		r.SupervisorTargetVerified = false
+		if now.Sub(g.Submitted) >= approvalWait && r.DegradeReason != "conflict" && r.DegradeReason != "already_answered" {
+			r.DegradeReason = "queued_timeout"
+		}
+	}
+	if g.Block == "" && (r.DegradeReason == "already_answered" || r.DegradeReason == "conflict") {
+		g.Block = r.DegradeReason
+	}
+	if g.Block != "" {
+		r.disable(g.Block)
+	} else if !g.Closed.IsZero() {
+		r.disable("already_answered")
+	}
+	return g, nil
 }

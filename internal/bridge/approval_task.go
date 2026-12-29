@@ -4,6 +4,7 @@ package bridge
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -28,6 +29,10 @@ type decisionAPI interface {
 
 func reasonNotice(reason string) string {
 	switch reason {
+	case "already_answered":
+		return "本轮已有答复，请在 Persona 查看最新状态。"
+	case "conflict":
+		return "当前轮次信息冲突，已暂停拍板，请在 Persona 查看最新状态。"
 	case "grants_execute":
 		return "涉及只读权限解锁，请在 Persona 客户端 → 待你处理 点选授权。"
 	case "missing_supervisor":
@@ -103,7 +108,7 @@ func supervisorRoute(t persona.TaskSummary, d *persona.TaskDetail, load func() (
 		if s.ResolvedMachine() == "" {
 			return sid, "", "missing_machine"
 		}
-		if !merge(&mid, s.MachineID, s.Machine) {
+		if found || !merge(&mid, s.MachineID, s.Machine) {
 			return sid, "", conflict
 		}
 		found = true
@@ -123,55 +128,127 @@ func linkedInteraction(tid string, x persona.LiveTaskAsk, ixs []persona.Interact
 	return false
 }
 
-func taskDecision(t persona.TaskSummary, d *persona.TaskDetail, ixs []persona.Interaction, load func() ([]persona.SessionSummary, error), now time.Time) (globalApprovalRecord, persona.LiveTaskAsk) {
-	x := persona.ResolveLiveTaskAsk(t, d, now)
-	r := globalApprovalRecord{TaskID: t.ID, Kind: "task_need", Since: x.Since, Round: x.Token, DegradeReason: x.Reason}
-	if linkedInteraction(t.ID, x, ixs) {
-		r.DegradeReason = "live_interaction"
-	} else if r.DegradeReason == "" {
-		r.SupervisorSessionID, r.SupervisorMachineID, r.DegradeReason = supervisorRoute(t, d, load)
+func (r *globalApprovalRecord) disable(reason string) {
+	r.DegradeReason, r.RequiresClientClick, r.SupervisorTargetVerified = reason, true, false
+	if reason == "conflict" || reason == "already_answered" {
+		r.ClientHint = ""
 	}
-	r.RequiresClientClick = r.DegradeReason != ""
-	r.SupervisorTargetVerified = !r.RequiresClientClick
-	for _, o := range x.Review.Options {
-		r.Options = append(r.Options, o.Value)
-		r.OptionDetails = append(r.OptionDetails, cards.ApprovalOption{Label: o.Label, Value: o.Value, Description: o.LeadsTo, Recommended: o.Label == x.Review.Recommend})
+	r.Restricted, r.Options, r.OptionDetails = nil, nil, nil
+}
+
+func digest(v any) string {
+	b, _ := json.Marshal(v)
+	sum := sha256.Sum256(b)
+	return fmt.Sprintf("%x", sum[:16])
+}
+
+func (e *Engine) decision(t persona.TaskSummary, d *persona.TaskDetail, x persona.LiveTaskAsk, ixs []persona.Interaction, load func() ([]persona.SessionSummary, error), prev globalApprovalRecord) globalApprovalRecord {
+	r := globalApprovalRecord{TaskID: t.ID, Kind: "task_need", Since: x.Since, Round: x.Token, ExpiresAt: x.ExpiresAt, DegradeReason: x.Reason}
+	r.Key, r.QuestionID, r.CardMsgID = prev.Key, prev.QuestionID, prev.CardMsgID
+	r.SentAt, r.LastRemindedAt, r.ChatID = prev.SentAt, prev.LastRemindedAt, prev.ChatID
+	if x.Token == "" && prev.Key != "" {
+		r.Round, r.Since = prev.Round, prev.Since
 	}
-	return r, x
+	r.TaskTitle = redact.Text(strings.TrimSpace(t.Title))
+	if r.TaskTitle == "" {
+		r.TaskTitle = t.ID
+	}
+	r.Title = "请你决定 · " + clipTitle(r.TaskTitle)
+	r.ContextMeta = "后台任务：" + clipRunes(r.TaskTitle, 64)
+	r.PromptSummary = persistPromptSummary(strings.TrimSpace(strings.Join([]string{x.Review.Headline, x.Review.Reason, x.Review.CostOfWaiting}, "\n")))
+	r.SessionURL = ValidatePersonaSessionURL(e.cfg.PersonaURL, strings.TrimRight(e.cfg.PersonaURL, "/")+"/todos/"+t.ID)
+	r.ClientTarget = "persona"
+	switch {
+	case x.Block != "":
+		r.disable(x.Block)
+	case d == nil:
+		r.disable("upstream_error")
+	case linkedInteraction(t.ID, x, ixs):
+		r.disable("live_interaction")
+	case x.Reason != "" && x.Reason != "grants_execute":
+		r.disable(x.Reason)
+	default:
+		sid, mid, reason := supervisorRoute(t, d, load)
+		r.SupervisorSessionID, r.SupervisorMachineID = sid, mid
+		for i, o := range x.Review.Options {
+			label := strings.TrimSpace(o.Label)
+			if label == "" {
+				label = fmt.Sprintf("选项 %d", i+1)
+			}
+			if x.Review.GrantsExecute == persona.GrantYes || o.GrantsExecute == persona.GrantYes {
+				r.Restricted = append(r.Restricted, redact.Text(label+" · "+o.LeadsTo))
+				continue
+			}
+			ref := "opt:" + digest(o.Value)
+			r.Options = append(r.Options, ref)
+			r.OptionDetails = append(r.OptionDetails, cards.ApprovalOption{Label: redact.Text(label), Value: ref, Description: redact.Text(o.LeadsTo), Recommended: label == x.Review.Recommend})
+		}
+		if x.Review.GrantsExecute == persona.GrantYes && len(r.Restricted) == 0 {
+			r.Restricted = []string{"本轮涉及执行权限"}
+		}
+		if reason != "" {
+			if len(r.Restricted) > 0 {
+				r.ClientHint = reasonNotice("grants_execute")
+			}
+			r.disable(reason)
+		} else {
+			r.SupervisorTargetVerified = true
+		}
+	}
+	r.Version = digest([]any{t.ID, x.Token, x.Since, x.Review, r.SupervisorSessionID, r.SupervisorMachineID})
+	return r
 }
 
 func (r globalApprovalRecord) waitingCard() map[string]any {
 	text := "回答已排队未送达，等待原客户端接收，请勿重复提交。"
 	if r.Kind == "task_need" {
-		text = "已通知督办处理中，等待任务进展。"
-		if r.ChoiceHash == "" {
-			text = "督办回执尚未核实，请在客户端查看。"
+		text = "答复"
+		if r.Reassign {
+			text = "改派方案请求"
 		}
-	}
-	if r.DegradeReason != "" {
+		switch r.Receipt {
+		case "queued":
+			text += "已排队，尚未送达督办。"
+		case "delivered":
+			text += "已送达，已通知督办处理中。"
+		default:
+			text += "的督办回执尚未核实，请勿重复提交。"
+		}
+		if r.DegradeReason == "queued_timeout" {
+			text += "等待进展超时，请在客户端核实。"
+		}
+		if r.Reassign {
+			text += "未授权执行，改派结果请以督办回复为准。"
+		} else {
+			text += "任务进展以 Persona 为准。"
+		}
+	} else if r.DegradeReason != "" {
 		text = reasonNotice(r.DegradeReason)
 	}
 	return cards.TaskAlertCard(r.Title, "warn", []string{text}, "")
 }
 
 func (r globalApprovalRecord) taskCard() map[string]any {
-	if r.AlreadySubmitted && (r.DegradeReason == "" || r.DegradeReason == "queued_timeout") {
+	if r.DegradeReason == "already_answered" || r.DegradeReason == "conflict" {
+		return cards.TaskAlertCard("拍板状态已更新", "warn", []string{reasonNotice(r.DegradeReason)}, "")
+	}
+	if r.AlreadySubmitted {
 		return r.waitingCard()
 	}
-	if r.AlreadySubmitted || r.RequiresClientClick {
+	if !r.SupervisorTargetVerified || r.RequiresClientClick {
 		template := "orange"
 		if r.CardMsgID != "" {
 			template = "grey"
 		}
 		return cards.ClientHandoffCardWithSpec(cards.ClientHandoffCardSpec{
-			Title: r.Title, Subtitle: "请回 Persona 客户端确认", Template: template, QuestionID: r.Key,
-			ContextMeta: r.ContextMeta, Preview: r.PromptSummary, ReasonNotice: reasonNotice(r.DegradeReason),
+			Title: r.Title, Version: r.Version, Subtitle: "请回 Persona 客户端确认", Template: template, QuestionID: r.Key,
+			ContextMeta: r.ContextMeta, Preview: r.PromptSummary, ReasonNotice: r.ClientHint + reasonNotice(r.DegradeReason),
 			FocusClient: "persona", FocusButtonText: "在 Mac 打开 Persona",
 			SessionURL: r.SessionURL, URLButtonText: "打开 Persona 待办页",
 		})
 	}
 	return cards.ApprovalCardWithSpec(cards.ApprovalCardSpec{
-		Title: r.Title, Subtitle: "请选择一项", Template: "blue", QuestionID: r.QuestionID,
+		Title: r.Title, Subtitle: "请核对后决定", Version: r.Version, Restricted: r.Restricted, SessionURL: r.SessionURL, FooterHint: "点击后向督办发送一次消息，任务状态以 Persona 为准。", Template: "blue", QuestionID: r.QuestionID,
 		ContextMeta: r.ContextMeta, Body: r.PromptSummary, Options: r.OptionDetails,
 	})
 }
@@ -185,42 +262,48 @@ func olderRound(prev, next string) bool {
 }
 
 func sameRound(r globalApprovalRecord, x persona.LiveTaskAsk) bool {
-	token := r.Round
-	if token == "" {
-		_, token, _ = strings.Cut(r.Key, "@")
+	id, since := anchors(r)
+	if id != "" {
+		return x.Token == id && (since == "" || since == x.Since)
 	}
-	return token != "" && (token == x.Token && (r.Since == "" || r.Since == x.Since) || token == x.Since && strings.Contains(x.Token, "#"))
+	return since != "" && since == x.Since
 }
 
-// Persist the old round's retirement before any network call for its successor.
-// The normal external-resolution pass will patch this message in place.
-func (e *Engine) retireDecision(prev globalApprovalRecord, void bool, now time.Time) bool {
-	e.globalApprovalsMu.Lock()
-	defer e.globalApprovalsMu.Unlock()
-	st := e.loadGlobalApprovalsState()
-	r, ok := st.Items[prev.Key]
-	if !ok || r.CardMsgID != prev.CardMsgID || r.Round != prev.Round || r.PendingExternalPatch {
+func (e *Engine) retireDecision(prev globalApprovalRecord, void, terminal bool, now time.Time) bool {
+	_, err := e.approvals(func(st *globalApprovalsState) error {
+		r := st.Items[prev.Key]
+		if prev.CardMsgID != r.CardMsgID || r.Round != prev.Round || r.PendingExternalPatch || r.Key == "" {
+			return errApprovalChanged
+		}
+		g, err := st.guard(&r, now)
+		if err != nil {
+			return err
+		}
+		if terminal && g != nil {
+			g.Closed = now
+		}
+		r.PendingExternalPatch, r.SupervisorTargetVerified, r.Void = true, false, void
+		st.Items[r.Key] = r
+		return nil
+	})
+	if err != nil {
 		return false
 	}
-	r.PendingExternalPatch, r.SupervisorTargetVerified, r.Void = true, false, void
-	st.Items[r.Key] = r
-	if e.saveGlobalApprovalsState(st) != nil {
-		return false
-	}
-	e.markRecentlyResolved(now, r.Key, r.QuestionID)
+	e.markRecentlyResolved(now, prev.Key, prev.QuestionID)
 	return true
 }
 
 // Keep the original key as the idempotency anchor when since gains an ask ID.
 // A changed round retires the previous card even while its callback is reading upstream.
-func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat string, tasks []persona.TaskSummary, ixs []persona.Interaction, complete bool, initial globalApprovalsState, details map[string]roundTaskDetailFetch) int {
+func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat string, tasks []persona.TaskSummary, ixs []persona.Interaction, taskOK, ixOK bool, initial globalApprovalsState, details map[string]roundTaskDetailFetch) int {
 	api, ok := e.persona.(decisionAPI)
 	if !ok {
 		return 0
 	}
 	load := sync.OnceValues(func() ([]persona.SessionSummary, error) { return api.ListAllSessions(ctx) })
+	complete := taskOK && ixOK
 	byID := map[string]persona.TaskSummary{}
-	if complete {
+	if taskOK {
 		for _, t := range tasks {
 			byID[t.ID] = t
 		}
@@ -232,22 +315,29 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 		}
 		old[r.TaskID] = r
 		t, seen := byID[r.TaskID]
-		if (!complete || t.Duplicate) && r.AlreadySubmitted && now.Sub(r.SubmittedAt) >= approvalWait {
-			r.DegradeReason = "queued_timeout"
+		if r.DegradeReason == "conflict" || r.DegradeReason == "already_answered" {
+			if r.NeedsPatch {
+				_ = e.patchDecision(ctx, r)
+			}
+			if !complete || t.Duplicate {
+				continue
+			}
+		}
+		if seen && t.Duplicate {
+			r.disable("conflict")
 			e.refreshDecision(ctx, old[r.TaskID], r)
-		} else if seen && t.Duplicate {
-			r.DegradeReason, r.RequiresClientClick, r.SupervisorTargetVerified = "unconfirmed_round", true, false
-			e.refreshDecision(ctx, old[r.TaskID], r)
-		} else if seen && (!persona.IsDecisionPhase(t.Phase) || t.IsTerminal()) {
+		} else if !complete && r.AlreadySubmitted && (!seen || !persona.IsDecisionPhase(t.Phase) || t.IsTerminal()) {
+			e.watchQueue(ctx, r, now)
+		} else if complete && seen && (!persona.IsDecisionPhase(t.Phase) || t.IsTerminal()) {
 			phase := strings.ToLower(strings.TrimSpace(t.Phase))
 			progress := phase == "working" || phase == "running" || phase == "done" || phase == "completed"
 			uncertain := t.IsCancelled() || t.AskPending || t.ActiveAsk != nil || t.Ask != nil || linkedInteraction(t.ID, persona.LiveTaskAsk{}, ixs)
-			e.retireDecision(r, !progress || uncertain, now)
+			e.retireDecision(r, !progress || uncertain, t.IsTerminal(), now)
 		} else if complete && !seen {
-			e.retireDecision(r, true, now)
+			e.retireDecision(r, true, false, now)
 		}
 	}
-	if !complete {
+	if !taskOK {
 		return 0
 	}
 	sent := 0
@@ -267,62 +357,54 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 			}
 			f.detail = nil
 		}
-		r, x := taskDecision(t, f.detail, ixs, load, now)
-		if f.detail == nil {
-			r.DegradeReason = "upstream_error"
-		}
+		x := persona.ResolveLiveTaskAsk(t, f.detail, now)
 		// A legacy snapshot cannot supersede an already known structured identity.
-		lostID := x.Token != "" && strings.Contains(prev.Round, "#") && x.Token == prev.Since && x.Since == prev.Since
-		changedSince := prev.Round == x.Token && prev.Since != "" && prev.Since != x.Since
+		lostID := x.Token != "" && strings.Contains(prev.Round, "#") && x.Token == persona.CanonicalTime(prev.Since) && x.Since == persona.CanonicalTime(prev.Since)
+		changedSince := prev.Round == x.Token && prev.Since != "" && persona.CanonicalTime(prev.Since) != x.Since
 		prevAt, _ := time.Parse(time.RFC3339Nano, prev.Since)
 		nextAt, _ := time.Parse(time.RFC3339Nano, x.Since)
 		if tracked && (lostID || changedSince || olderRound(prev.Round, x.Token) || !nextAt.IsZero() && nextAt.Before(prevAt)) {
-			x.Token, x.Closed = "", false
-			r.DegradeReason, r.RequiresClientClick, r.SupervisorTargetVerified = "unconfirmed_round", true, false
+			x.Token, x.Closed, x.Reason = "", false, "unconfirmed_round"
+		}
+		if x.Token != "" && (x.ExpiresAt != "" || x.Block != "") {
+			if _, err := e.observeRound(prev, t.ID, x); err != nil {
+				e.recordGlobalPollError("syncGlobalPersonaApprovals", err, now)
+				continue
+			}
+		}
+		if !ixOK && (!tracked || !sameRound(prev, x) || x.Block == "") {
+			if tracked && prev.AlreadySubmitted && prev.DegradeReason != "conflict" && prev.DegradeReason != "already_answered" {
+				e.watchQueue(ctx, prev, now)
+			}
+			continue
 		}
 		if tracked && x.Token != "" && !sameRound(prev, x) {
-			if !e.retireDecision(prev, true, now) {
+			if !e.retireDecision(prev, true, false, now) {
 				continue
 			}
 			tracked = false
+			prev = globalApprovalRecord{}
 		}
 		if x.Closed {
 			if tracked {
-				e.retireDecision(prev, !x.Accepted || r.DegradeReason == "live_interaction", now)
+				e.retireDecision(prev, !x.Accepted || linkedInteraction(t.ID, x, ixs), x.Block == "", now)
 			}
 			continue
 		}
-		if !tracked && r.DegradeReason == "live_interaction" {
-			continue
-		}
-		r.TaskTitle = strings.TrimSpace(t.Title)
-		if r.TaskTitle == "" {
-			r.TaskTitle = t.ID
-		}
-		r.Title = "请你决定 · " + clipTitle(redact.Text(r.TaskTitle))
-		r.ContextMeta = "后台任务：" + clipRunes(redact.Text(r.TaskTitle), 64)
-		r.PromptSummary = persistPromptSummary(strings.TrimSpace(strings.Join([]string{x.Review.Headline, x.Review.Reason, x.Review.CostOfWaiting}, "\n")))
-		r.SessionURL = ValidatePersonaSessionURL(e.cfg.PersonaURL, strings.TrimRight(e.cfg.PersonaURL, "/")+"/todos/"+t.ID)
-		r.ClientTarget = "persona"
+		r := e.decision(t, f.detail, x, ixs, load, prev)
 		if tracked {
-			r.Key, r.QuestionID, r.CardMsgID = prev.Key, prev.QuestionID, prev.CardMsgID
-			r.SentAt, r.LastRemindedAt, r.ChatID = prev.SentAt, prev.LastRemindedAt, prev.ChatID
-			if x.Token == "" {
-				r.Round, r.Since = prev.Round, prev.Since
-			}
-			if prev.AlreadySubmitted {
-				r.AlreadySubmitted, r.SubmittedAt, r.ChoiceHash = true, prev.SubmittedAt, prev.ChoiceHash
-				r.SupervisorTargetVerified = false
-				if now.Sub(r.SubmittedAt) >= approvalWait {
-					r.DegradeReason = "queued_timeout"
-				} else if r.DegradeReason == "upstream_error" {
-					r.DegradeReason = ""
-				}
+			if prev.AlreadySubmitted && now.Sub(prev.SubmittedAt) >= approvalWait && r.DegradeReason != "conflict" && r.DegradeReason != "already_answered" {
+				r.DegradeReason = "queued_timeout"
 			}
 			if r.QuestionID == "" {
 				r.QuestionID = "taskask:" + strings.TrimPrefix(r.Key, "taskneed:")
 			}
-			e.refreshDecision(ctx, prev, r)
+			if err := e.refreshDecision(ctx, prev, r); err != nil {
+				e.recordGlobalPollError("syncGlobalPersonaApprovals", err, now)
+			}
+			continue
+		}
+		if r.DegradeReason == "live_interaction" {
 			continue
 		}
 		token := x.Token
@@ -332,7 +414,11 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 		r.Key = "taskneed:" + t.ID + "@" + token
 		r.QuestionID = "taskask:" + t.ID + "@" + token
 		r.SentAt, r.ChatID = now, chat
-		if !e.tryClaimApprovalSend(r.Key, r.QuestionID, r.Key) {
+		if _, err := e.approvals(func(st *globalApprovalsState) error { _, err := st.guard(&r, now); return err }); err != nil {
+			e.recordGlobalPollError("syncGlobalPersonaApprovals", err, now)
+			continue
+		}
+		if chat == "" || chat != e.resolveGlobalApprovalTargetChat() || !e.tryClaimApprovalSend(r.Key, r.QuestionID, r.Key) {
 			continue
 		}
 		mid, err := e.commandBot.SendCard(ctx, chat, r.taskCard())
@@ -341,7 +427,7 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 			continue
 		}
 		r.CardMsgID = mid
-		if e.commitGlobalApprovalSent(r.Key, r) == nil {
+		if e.finishSend(ctx, r.Key, r) == nil {
 			sent++
 		}
 	}
@@ -350,17 +436,24 @@ func (e *Engine) syncTaskDecisions(ctx context.Context, now time.Time, chat stri
 
 // Persist revocation before patching. Failed patches are retried on the same message.
 func (e *Engine) refreshDecision(ctx context.Context, prev, r globalApprovalRecord) error {
-	e.globalApprovalsMu.Lock()
-	st := e.loadGlobalApprovalsState()
-	if prev.PendingExternalPatch || !reflect.DeepEqual(st.Items[r.Key], prev) || !r.NeedsPatch && reflect.DeepEqual(prev, r) {
-		e.globalApprovalsMu.Unlock()
+	_, err := e.approvals(func(st *globalApprovalsState) error {
+		if prev.PendingExternalPatch || !reflect.DeepEqual(st.Items[r.Key], prev) {
+			return errApprovalChanged
+		}
+		if r.Kind == "task_need" {
+			old := prev
+			if _, err := st.guard(&old, e.now()); err != nil {
+				return err
+			}
+			if _, err := st.guard(&r, e.now()); err != nil {
+				return err
+			}
+		}
+		r.NeedsPatch = r.NeedsPatch || prev.NeedsPatch || !reflect.DeepEqual(st.Items[r.Key], r)
+		st.Items[r.Key] = r
 		return nil
-	}
-	r.NeedsPatch = true
-	st.Items[r.Key] = r
-	err := e.saveGlobalApprovalsState(st)
-	e.globalApprovalsMu.Unlock()
-	if err != nil {
+	})
+	if err != nil || !r.NeedsPatch {
 		return err
 	}
 	return e.patchDecision(ctx, r)
@@ -376,111 +469,271 @@ func (e *Engine) patchDecision(ctx context.Context, ref globalApprovalRecord) er
 		return nil
 	}
 	defer e.decisionPatches.Delete(ref.CardMsgID)
-	r := e.snapshotGlobalApprovalsState().Items[ref.Key]
-	if !r.NeedsPatch || r.PendingExternalPatch || r.CardMsgID != ref.CardMsgID {
-		return nil
-	}
-	card := r.waitingCard()
-	if r.Kind == "task_need" {
-		card = r.taskCard()
-	}
-	if err := e.commandBot.PatchCard(ctx, r.CardMsgID, card); err != nil {
-		return err
-	}
-	e.globalApprovalsMu.Lock()
-	defer e.globalApprovalsMu.Unlock()
-	st := e.loadGlobalApprovalsState()
-	if !reflect.DeepEqual(st.Items[r.Key], r) {
-		return nil
-	}
-	r.NeedsPatch = false
-	st.Items[r.Key] = r
-	return e.saveGlobalApprovalsState(st)
-}
-
-func sameOptions(a, b globalApprovalRecord) bool {
-	if len(a.OptionDetails) != len(b.OptionDetails) {
-		return false
-	}
-	for _, opt := range a.OptionDetails {
-		if !slices.Contains(b.OptionDetails, opt) {
-			return false
+	for range 2 {
+		st, err := e.approvals(nil)
+		if err != nil {
+			return err
+		}
+		r := st.Items[ref.Key]
+		if r.CardMsgID == ref.CardMsgID && (r.ChatID == "" || r.ChatID != e.resolveGlobalApprovalTargetChat()) {
+			if err := e.swapApproval(r, nil); err != nil {
+				return err
+			}
+			e.invalidateCard(ctx, r.CardMsgID)
+			return nil
+		}
+		if !r.NeedsPatch || r.PendingExternalPatch || r.CardMsgID != ref.CardMsgID {
+			return nil
+		}
+		if r.Kind == "task_need" && r.SupervisorTargetVerified && expiredApproval(r, e.now()) {
+			prev := r
+			r.disable("unconfirmed_round")
+			if err := e.swapApproval(prev, &r); err != nil {
+				return err
+			}
+		}
+		card := r.waitingCard()
+		if r.Kind == "task_need" {
+			card = r.taskCard()
+		}
+		if err := e.commandBot.PatchCard(ctx, r.CardMsgID, card); err != nil {
+			if isPermanentLarkMessageGoneError(err) {
+				return e.swapApproval(r, nil)
+			}
+			return err
+		}
+		next := r
+		next.NeedsPatch = false
+		if err := e.swapApproval(r, &next); !errors.Is(err, errApprovalChanged) {
+			return err
 		}
 	}
-	return len(a.OptionDetails) > 0
+	return nil
 }
 
-type decisionBlocked string
+// Record the earliest deadline before interaction and session reads can fail.
+func (e *Engine) observeRound(prev globalApprovalRecord, tid string, x persona.LiveTaskAsk) (globalApprovalRecord, error) {
+	observed := globalApprovalRecord{TaskID: tid, Kind: "task_need", Round: x.Token, Since: x.Since, ExpiresAt: x.ExpiresAt, DegradeReason: x.Block}
+	_, err := e.approvals(func(st *globalApprovalsState) error {
+		current := st.Items[prev.Key]
+		if _, err := st.guard(&current, e.now()); err != nil {
+			return err
+		}
+		_, err := st.guard(&observed, e.now())
+		return err
+	})
+	return observed, err
+}
 
-func (d decisionBlocked) Error() string { return reasonNotice(string(d)) }
-func (d decisionBlocked) Unwrap() error { return errSupervisorUnavailable }
-
-func (e *Engine) submitDecision(ctx context.Context, r globalApprovalRecord, value string) error {
+// Serialize both actions per task, including all live reads, without blocking
+// revocations, other tasks, or a different process taking over the lease.
+func (e *Engine) submitDecision(ctx context.Context, a CardAction) error {
 	api, ok := e.persona.(decisionAPI)
-	if !ok || r.Kind != "task_need" || r.NeedsPatch || r.DegradeReason != "" || r.AlreadySubmitted ||
-		r.RequiresClientClick || !r.SupervisorTargetVerified || r.CardMsgID == "" || !slices.Contains(r.Options, value) {
+	if !ok || !strings.HasPrefix(a.QuestionID, "taskask:") {
 		return errSupervisorUnavailable
+	}
+	tid, _, _ := strings.Cut(strings.TrimPrefix(a.QuestionID, "taskask:"), "@")
+	done := make(chan struct{})
+	for {
+		ch, busy := e.decisionLocks.LoadOrStore(tid, done)
+		if !busy {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ch.(chan struct{}):
+		}
+	}
+	defer close(done)
+	defer e.decisionLocks.Delete(tid)
+	st, err := e.approvals(nil)
+	if err != nil {
+		return err
+	}
+	var prev globalApprovalRecord
+	for _, r := range st.Items {
+		if r.Kind == "task_need" && r.TaskID == tid && r.QuestionID == a.QuestionID {
+			prev = r
+		}
+	}
+	dm := e.resolveGlobalApprovalTargetChat()
+	if prev.CardMsgID != "" && prev.CardMsgID == a.MessageID && (prev.ChatID == "" || prev.ChatID != dm) {
+		if e.swapApproval(prev, nil) == nil {
+			e.invalidateCard(ctx, prev.CardMsgID)
+		}
+		return errSupervisorUnavailable
+	}
+	if dm == "" || prev.Key == "" || prev.ChatID != a.ChatID || prev.CardMsgID == "" || prev.CardMsgID != a.MessageID || prev.AlreadySubmitted || prev.PendingExternalPatch || (prev.Version != "" && !prev.SupervisorTargetVerified && a.Version != "") {
+		return errLegacyTaskNeedClientClick
 	}
 	tasks, err := api.ListTasks(ctx)
 	if err != nil {
 		return err
 	}
 	for _, t := range tasks {
-		if t.ID != r.TaskID {
+		if t.ID != tid {
 			continue
 		}
-		d, err := api.GetTask(ctx, t.ID)
+		if t.Duplicate {
+			r := prev
+			r.disable("conflict")
+			return errors.Join(errSupervisorUnavailable, e.refreshDecision(ctx, prev, r))
+		}
+		d, err := api.GetTask(ctx, tid)
 		if err != nil {
 			return err
+		}
+		x := persona.ResolveLiveTaskAsk(t, d, e.now())
+		if !sameRound(prev, x) {
+			r := prev
+			r.disable("unconfirmed_round")
+			return errors.Join(errSupervisorUnavailable, e.refreshDecision(ctx, prev, r))
+		}
+		observed, err := e.observeRound(prev, tid, x)
+		if err != nil {
+			return err
+		}
+		if x.Block != "" || x.Closed {
+			live := e.decision(t, d, x, nil, nil, prev)
+			if x.Closed && x.Block == "" {
+				live.disable("already_answered")
+			}
+			return errors.Join(errSupervisorUnavailable, e.refreshDecision(ctx, prev, live))
 		}
 		ixs, err := e.persona.ListInteractions(ctx)
 		if err != nil {
 			return err
 		}
-		live, x := taskDecision(t, d, ixs, func() ([]persona.SessionSummary, error) { return api.ListAllSessions(ctx) }, e.now())
-		if sameRound(r, x) && live.DegradeReason != "" {
-			return decisionBlocked(live.DegradeReason)
+		live := e.decision(t, d, x, ixs, func() ([]persona.SessionSummary, error) { return api.ListAllSessions(ctx) }, prev)
+		reassign := a.Kind == "taskask_reassign"
+		if a.Version == "" || prev.Version != a.Version || live.Version != a.Version || !live.SupervisorTargetVerified || !prev.SupervisorTargetVerified || prev.NeedsPatch || observed.RequiresClientClick {
+			live.NeedsPatch = true
+			return errors.Join(errSupervisorUnavailable, e.refreshDecision(ctx, prev, live))
 		}
-		if !sameRound(r, x) || !sameOptions(r, live) || !live.SupervisorTargetVerified ||
-			r.SupervisorSessionID != live.SupervisorSessionID || r.SupervisorMachineID != live.SupervisorMachineID ||
-			!slices.Contains(live.Options, value) {
-			return errSupervisorUnavailable
-		}
-		e.globalApprovalsMu.Lock()
-		defer e.globalApprovalsMu.Unlock()
-		st := e.loadGlobalApprovalsState()
-		if !reflect.DeepEqual(st.Items[r.Key], r) || persona.ResolveLiveTaskAsk(t, d, e.now()).Reason != "" {
-			return errors.New("拍板状态已变化，请查看原卡")
-		}
-		_, anchor, _ := strings.Cut(r.Key, "@")
-		sum := sha256.Sum256([]byte(fmt.Sprintf("%q/%q/%q", r.TaskID, anchor, value)))
-		text := fmt.Sprintf("我在飞书确认卡上对任务「%s」选择了：%s。请按此决定直接推进，无需再发确认卡。", r.TaskTitle, value)
-		// Reserve the action on disk before writing. A failed reservation must issue zero POSTs.
-		original := r
-		r.Round, r.Since = x.Token, x.Since
-		r.SupervisorTargetVerified = false
-		r.AlreadySubmitted, r.SubmittedAt = true, e.now()
-		r.NeedsPatch = true
-		st.Items[r.Key] = r
-		if err = e.saveGlobalApprovalsState(st); err != nil {
-			return err
-		}
-		if _, err = api.SendMessageDetailed(ctx, r.SupervisorMachineID, r.SupervisorSessionID, text, fmt.Sprintf("lark-taskask-%x", sum[:16])); err != nil {
-			// Release only on a definite rejection. Timeouts, conflicts, malformed
-			// receipts and transport errors may follow a successful upstream write.
-			var apiErr *persona.APIError
-			if errors.As(err, &apiErr) && (apiErr.Kind == persona.ErrKindHTTP4xx || apiErr.Kind == persona.ErrKindAuth) {
-				switch apiErr.StatusCode {
-				case 400, 401, 403, 404, 405, 410, 422:
-					st.Items[r.Key] = original
-					return errors.Join(err, e.saveGlobalApprovalsState(st))
+		value, prefix := "", "lark-taskask-"
+		if reassign {
+			if len(prev.Restricted) == 0 || len(live.Restricted) == 0 {
+				return errSupervisorUnavailable
+			}
+			prefix += "reassign-"
+		} else {
+			if !slices.Contains(prev.Options, a.Label) || !slices.Contains(live.Options, a.Label) {
+				return errSupervisorUnavailable
+			}
+			for _, o := range x.Review.Options {
+				if "opt:"+digest(o.Value) == a.Label {
+					value = o.Value
 				}
 			}
+			if value == "" {
+				return errSupervisorUnavailable
+			}
+		}
+		text := fmt.Sprintf("我在飞书确认卡上对任务「%s」选择了：%s。此消息不授予执行权。", live.TaskTitle, value)
+		if reassign {
+			text = fmt.Sprintf("任务「%s」（%s）：仅请督办拟定改派方案供正常流程确认，不授予执行权，未获本人授权前不得自动取消旧只读单或自启可写任务。", live.TaskTitle, tid)
+		}
+		hash := digest([]string{prev.Key, value})
+		if _, cancelled := e.isApprovalCancelled(a.QuestionID); cancelled || a.ChatID != e.resolveGlobalApprovalTargetChat() {
+			return errSupervisorUnavailable
+		}
+		_, err = e.approvals(func(st *globalApprovalsState) error {
+			if !reflect.DeepEqual(st.Items[prev.Key], prev) {
+				return errApprovalChanged
+			}
+			now := e.now()
+			g, err := st.guard(&live, now)
+			if err != nil {
+				return err
+			}
+			if g == nil || live.AlreadySubmitted || !live.SupervisorTargetVerified || ctx.Err() != nil {
+				return errApprovalChanged
+			}
+			g.Submitted, g.Reassign, g.Receipt = now, reassign, "unknown"
+			live.AlreadySubmitted, live.SubmittedAt, live.Reassign, live.Receipt = true, now, reassign, "unknown"
+			live.SupervisorTargetVerified, live.NeedsPatch = false, true
+			st.Items[live.Key] = live
+			return nil
+		})
+		if err != nil {
 			return err
 		}
-		r.ChoiceHash = fmt.Sprintf("%x", sum[:16])
-		st.Items[r.Key] = r
-		return e.saveGlobalApprovalsState(st)
+		// The flush can outlive the deadline. Check the persisted reservation
+		// and its independent earliest deadline again before any network write.
+		st, err = e.approvals(nil)
+		if err != nil {
+			return err
+		}
+		check := st.Items[live.Key]
+		_, cancelled := e.isApprovalCancelled(a.QuestionID)
+		dm = e.resolveGlobalApprovalTargetChat()
+		g, err := st.guard(&check, e.now())
+		if err != nil {
+			return err
+		}
+		attempt := g != nil && check.CardMsgID == live.CardMsgID && check.Version == live.Version &&
+			check.SubmittedAt.Equal(live.SubmittedAt) && check.Reassign == reassign && !check.PendingExternalPatch &&
+			!check.RequiresClientClick && !cancelled && dm == a.ChatID && check.ChatID == dm && ctx.Err() == nil
+		queued, sendErr := false, errApprovalChanged
+		if attempt {
+			queued, sendErr = api.SendMessageDetailed(ctx, live.SupervisorMachineID, live.SupervisorSessionID, text, prefix+hash)
+			e.auditGlobalApprovalError(a.QuestionID, sendErr)
+		}
+		_, err = e.approvals(func(st *globalApprovalsState) error {
+			cur := st.Items[live.Key]
+			ref := live
+			g, err := st.guard(&ref, e.now())
+			if err != nil {
+				return err
+			}
+			if g == nil || !g.Submitted.Equal(live.SubmittedAt) || g.Reassign != reassign {
+				return errApprovalChanged
+			}
+			var reject *persona.APIError
+			if !attempt {
+				g.Submitted, g.Receipt, g.Reassign = time.Time{}, "", false
+			} else if sendErr == nil {
+				g.Hash, g.Receipt = hash, "delivered"
+				if queued {
+					g.Receipt = "queued"
+				}
+			} else if errors.As(sendErr, &reject) && reject.DecisionBlock != "" {
+				g.Block = reject.DecisionBlock
+			} else if errors.As(sendErr, &reject) && (reject.Kind == persona.ErrKindHTTP4xx || reject.Kind == persona.ErrKindAuth) {
+				switch reject.StatusCode {
+				case 400, 401, 403, 404, 405, 410, 422:
+					g.Submitted, g.Receipt, g.Reassign = time.Time{}, "", false
+				}
+			}
+			if cur.TaskID != live.TaskID || cur.CardMsgID != live.CardMsgID || !cur.SubmittedAt.Equal(live.SubmittedAt) || cur.Reassign != reassign {
+				return nil
+			}
+			cur.AlreadySubmitted, cur.SubmittedAt, cur.Reassign, cur.ChoiceHash, cur.Receipt = !g.Submitted.IsZero(), g.Submitted, g.Reassign, g.Hash, g.Receipt
+			if !cur.AlreadySubmitted && !cur.RequiresClientClick && !cur.PendingExternalPatch && cur.Version == live.Version && (cur.DegradeReason == "" || cur.DegradeReason == "grants_execute") {
+				if !attempt || ref.RequiresClientClick {
+					cur.disable("unconfirmed_round")
+				} else {
+					cur.SupervisorTargetVerified = true
+				}
+			}
+			if g.Block != "" {
+				cur.disable(g.Block)
+			}
+			cur.ExpiresAt = g.Deadline
+			cur.NeedsPatch = true
+			st.Items[cur.Key] = cur
+			return nil
+		})
+		patch, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCardPatchTimeout)
+		defer cancel()
+		if err != nil {
+			return errors.Join(sendErr, err)
+		}
+		return errors.Join(sendErr, e.patchDecision(patch, live))
 	}
-	return errSupervisorUnavailable
+	r := prev
+	r.disable("unconfirmed_round")
+	r.ClientHint = "需在 Persona 客户端处理。"
+	return errors.Join(errLegacyTaskNeedClientClick, e.refreshDecision(ctx, prev, r))
 }

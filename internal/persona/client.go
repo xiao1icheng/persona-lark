@@ -419,11 +419,16 @@ func (c *Client) SendMessageDetailed(ctx context.Context, machineID, sessionID, 
 	path := fmt.Sprintf("/api/v1/sessions/%s/%s/messages", url.PathEscape(machineID), url.PathEscape(sessionID))
 	var r deliveryReceipt
 	code, err := c.doJSON(ctx, http.MethodPost, path, map[string]string{"text": text, "client_msg_id": id}, &r)
+	for _, v := range []string{r.Code, r.Status, r.Error} {
+		if v == "conflict" || v == "already_answered" {
+			return false, &APIError{Kind: ErrKindConflict, StatusCode: code, DecisionBlock: v}
+		}
+	}
 	if err != nil {
 		return false, err
 	}
 	queued := r.Queued || r.Durable || r.Status == "queued"
-	known := r.Status == "queued" || r.Status == "sent" || r.Status == "accepted" || r.Status == "ok"
+	known := r.Status == "delivered" || r.Status == "queued" || r.Status == "sent" || r.Status == "accepted" || r.Status == "ok"
 	if r.failed() || r.Already || r.Code != "" || r.Delivery != "" || r.Status != "" && !known || r.OK == nil && !queued && !known {
 		return false, &APIError{Kind: ErrKindDecodeSchema, StatusCode: code}
 	}

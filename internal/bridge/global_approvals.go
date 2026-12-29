@@ -31,9 +31,6 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 	e.retryAllPendingResolvedPatches(syncCtx, now)
 
 	targetChat := e.resolveGlobalApprovalTargetChat()
-	if targetChat == "" {
-		return 0
-	}
 
 	activeTasks := e.store.ListActiveTasks()
 	activeSessions := map[string]bool{}
@@ -43,9 +40,25 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 		}
 	}
 
-	initialState := e.snapshotGlobalApprovalsState()
+	initialState, readErr := e.approvals(nil)
+	if readErr != nil {
+		return 0
+	}
 	sent := 0
+	for k, r := range initialState.Items {
+		if r.CardMsgID == "" || r.ChatID != "" && (r.ChatID == targetChat || targetChat == "" && !e.isKnownGroupChat(r.ChatID)) {
+			continue
+		}
+		if e.swapApproval(r, nil) != nil {
+			return 0
+		}
+		delete(initialState.Items, k)
+		e.invalidateCard(syncCtx, r.CardMsgID)
+	}
 
+	if targetChat == "" {
+		return 0
+	}
 	// Track which keys are still live per source so we only clear resolved records when that source succeeded.
 	liveIx := map[string]bool{}
 	livePlan := map[string]bool{}
@@ -117,7 +130,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				continue
 			}
 			if trippedLoop {
-				if migrated.CardMsgID != "" {
+				if migrated.CardMsgID != "" && e.currentApproval(migrated, targetChat) {
 					faLoop := formatInteractionCardSpec(newIx, true)
 					if strings.TrimSpace(faLoop.body) == "" {
 						faLoop.body = migrated.Title
@@ -163,7 +176,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				e.mu.Unlock()
 				if !inFlight {
 					clientOnlyNow, guidanceNow := interactionClientOnlyGuidance(ix)
-					if rec, ok := initialState.Items[key]; ok && !rec.PendingExternalPatch && rec.CardMsgID != "" && (rec.RequiresClientClick || clientOnlyNow) {
+					if rec, ok := initialState.Items[key]; ok && !rec.PendingExternalPatch && rec.CardMsgID != "" && (rec.RequiresClientClick || clientOnlyNow) && e.currentApproval(rec, targetChat) {
 						faNow := formatInteractionCardSpec(ix, false)
 						targetNow := interactionClientTarget(ix)
 						sessionURLNow := interactionSessionURL(e.cfg.PersonaURL, ix)
@@ -211,8 +224,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 									cur.ClientTarget = targetNow
 									cur.SessionURL = sessionURLNow
 									cur.ClientHint = ""
-									st.Items[key] = cur
-									e.saveGlobalApprovalsState(st)
+									_ = e.swapApproval(rec, &cur)
 								}
 								e.globalApprovalsMu.Unlock()
 								_ = e.store.AddAudit("global_approval_upgraded", fmt.Sprintf("存量待拍板卡已原地升级为可交互表单/按钮卡（ref=%s）", safeAuditRef(ix.ID)))
@@ -232,8 +244,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 									cur.Options, cur.OptionDetails, cur.Questions = nil, nil, nil
 									cur.ClientHint = guidanceNow
 									cur.DegradeReason = "desktop_native"
-									st.Items[key] = cur
-									e.saveGlobalApprovalsState(st)
+									_ = e.swapApproval(rec, &cur)
 								}
 								e.globalApprovalsMu.Unlock()
 								_ = e.store.AddAudit("global_approval_upgraded", fmt.Sprintf("存量桌面端提醒卡已原地升级为瘦身直达卡（target=%s ref=%s）", targetNow, safeAuditRef(ix.ID)))
@@ -350,7 +361,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 
 			var msgID string
 			var sendErr error
-			if loopBroken && prevFP.cardMsgID != "" {
+			if loopBroken && prevFP.chatID == targetChat && prevFP.cardMsgID != "" {
 				if pErr := e.commandBot.PatchCard(syncCtx, prevFP.cardMsgID, card); pErr == nil {
 					msgID = prevFP.cardMsgID
 				} else {
@@ -367,7 +378,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			if taskTitle == "" {
 				taskTitle = fa.title
 			}
-			if err := e.commitGlobalApprovalSent(key, globalApprovalRecord{
+			if err := e.finishSend(syncCtx, key, globalApprovalRecord{
 				Key:                 key,
 				Kind:                "interaction",
 				QuestionID:          ix.ID,
@@ -482,7 +493,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			e.releaseApprovalClaim(qid)
 			continue
 		}
-		if err := e.commitGlobalApprovalSent(qid, globalApprovalRecord{
+		if err := e.finishSend(syncCtx, qid, globalApprovalRecord{
 			Key:            key,
 			Kind:           "plan",
 			QuestionID:     qid,
@@ -504,7 +515,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 	}
 
 	// 3. Task decisions need complete task and interaction snapshots.
-	sent += e.syncTaskDecisions(syncCtx, now, targetChat, allTasks, ixList, taskOK && ixOK, initialState, fetchedTaskDetails)
+	sent += e.syncTaskDecisions(syncCtx, now, targetChat, allTasks, ixList, taskOK, ixOK, initialState, fetchedTaskDetails)
 
 	// 4. Sync external resolutions (with durable pending-patch retry) & re-remind unanswered cards.
 	// Re-snapshot latest state under lock so we never clobber concurrent HandleCardAction mutations.
@@ -521,6 +532,9 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 
 	for _, k := range keys {
 		rec := latestSnap.Items[k]
+		if rec.CardMsgID != "" && rec.ChatID != targetChat {
+			continue
+		}
 
 		// Pending external-resolution patch retry: skip liveness/reminders, retry PatchCard until it succeeds.
 		if rec.PendingExternalPatch {
@@ -557,7 +571,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			e.globalApprovalsMu.Lock()
 			st := e.loadGlobalApprovalsState()
 			curRec, stillPresent := st.Items[k]
-			if stillPresent {
+			if stillPresent && curRec.CardMsgID == rec.CardMsgID {
 				e.mu.Lock()
 				inFlightResolve := e.resolvingQIDs[curRec.QuestionID] || e.resolvingQIDs[k]
 				if !inFlightResolve {
@@ -573,14 +587,12 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				e.mu.Unlock()
 				if !inFlightResolve {
 					if curRec.CardMsgID == "" {
-						delete(st.Items, k)
-						e.saveGlobalApprovalsState(st)
+						_ = e.swapApproval(curRec, nil)
 					} else {
 						curRec.PendingExternalPatch = true
 						curRec.SupervisorTargetVerified = false
 						curRec.Void = curRec.Kind == "interaction" && expiredApproval(curRec, now)
-						st.Items[k] = curRec
-						shouldPatch = e.saveGlobalApprovalsState(st) == nil
+						shouldPatch = e.swapApproval(rec, &curRec) == nil
 						patchRec = curRec
 					}
 				}
@@ -593,14 +605,14 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			continue
 		}
 
-		if rec.AlreadySubmitted || rec.DegradeReason == "live_interaction" || rec.Kind == "interaction" && !ixOK {
+		if rec.AlreadySubmitted || rec.DegradeReason == "already_answered" || rec.DegradeReason == "conflict" || rec.DegradeReason == "live_interaction" || rec.Kind == "interaction" && !ixOK {
 			continue
 		}
 		if remindDur > 0 && !rec.SentAt.IsZero() {
 			waited := now.Sub(rec.SentAt)
 			if waited >= remindDur && (rec.LastRemindedAt.IsZero() || now.Sub(rec.LastRemindedAt) >= remindCooldown) {
 				// Re-verify record still exists & isn't resolving/pending-patch before persisting LastRemindedAt.
-				// Always migrate ChatID to the verified private P2P targetChat (never reuse legacy group ChatID).
+				// Never relabel a legacy message as a verified DM.
 				var remindRec globalApprovalRecord
 				shouldRemind := false
 				e.globalApprovalsMu.Lock()
@@ -611,15 +623,14 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 					e.mu.Unlock()
 					if !inFlightResolve && (curRec.LastRemindedAt.IsZero() || now.Sub(curRec.LastRemindedAt) >= remindCooldown) {
 						curRec.LastRemindedAt = now
-						curRec.ChatID = targetChat
-						st.Items[k] = curRec
-						shouldRemind = e.saveGlobalApprovalsState(st) == nil
+
+						shouldRemind = e.swapApproval(rec, &curRec) == nil
 						remindRec = curRec
 					}
 				}
 				e.globalApprovalsMu.Unlock()
 
-				if !shouldRemind {
+				if !shouldRemind || !e.currentApproval(remindRec, targetChat) {
 					continue
 				}
 				// Strictly route all global approval reminders to verified owner P2P targetChat.
@@ -633,11 +644,11 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 						target = "persona"
 					}
 					card := cards.ClientHandoffCardWithSpec(cards.ClientHandoffCardSpec{
-						Title:           "待拍板催办 · " + remindRec.Title,
-						Subtitle:        fmt.Sprintf("已等待 %s · 请回%s确认", fmtDurSimple(waited), ClientTargetDisplayName(target)),
-						Template:        "orange",
-						Tag:             &cards.HeaderTag{Text: "催办 · 回客户端", Color: "orange"},
-						QuestionID:      remindRec.QuestionID,
+						Title:      "待拍板催办 · " + remindRec.Title,
+						Subtitle:   fmt.Sprintf("已等待 %s · 请回%s确认", fmtDurSimple(waited), ClientTargetDisplayName(target)),
+						Template:   "orange",
+						Tag:        &cards.HeaderTag{Text: "催办 · 回客户端", Color: "orange"},
+						QuestionID: remindRec.QuestionID, Version: remindRec.Version,
 						ContextMeta:     remindRec.ContextMeta,
 						Preview:         fmt.Sprintf("任务「%s」已等你确认 **%s**。", remindRec.TaskTitle, fmtDurSimple(waited)),
 						DetailBody:      remindRec.PromptSummary,

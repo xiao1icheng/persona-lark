@@ -319,7 +319,7 @@ func TestImmediateRetryHealsSingleTransientPatchFailureAndConcurrentClicksNoDoub
 	}
 	engB, _ := newScriptedPatchTestEngine(t, botB, newGlobalApprovalPersona())
 	engB.nowFn = func() time.Time { return t0 }
-	engB.recordPendingResolvedPatch("sa-conc-1", "om_sa_1", map[string]any{"title": "已确认"}, t0)
+	engB.recordPendingResolvedPatch(t.Context(), "sa-conc-1", "om_sa_1", map[string]any{"title": "已确认"}, t0)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 5; i++ {

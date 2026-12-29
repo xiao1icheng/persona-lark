@@ -24,6 +24,12 @@ import (
 const sinceOne = "2026-12-29T00:00:00Z"
 
 type decisionHub struct {
+	t                       *testing.T
+	requests, posts         atomic.Int64
+	taskJSON                string
+	texts                   []string
+	blockPost, blockSession atomic.Bool
+
 	mu                                                  sync.Mutex
 	round, replyCode                                    int
 	detailExtra                                         string
@@ -35,7 +41,17 @@ type decisionHub struct {
 }
 
 func (h *decisionHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/api/v1/tasks/t" && h.block.CompareAndSwap(true, false) {
+	h.requests.Add(1)
+	post := r.URL.Path == "/api/v1/sessions/m/sup/messages" || r.URL.Path == "/api/v1/interactions/q/resolve"
+	if r.Method == http.MethodPost {
+		h.posts.Add(1)
+	}
+	if post && r.Method != http.MethodPost || !post && r.Method != http.MethodGet {
+		h.t.Errorf("unexpected %s %s, Persona client=%t", r.Method, r.URL.Path, r.Header.Get("X-Persona-Client") != "")
+		http.Error(w, "method", 405)
+		return
+	}
+	if r.URL.Path == "/api/v1/sessions" && h.blockSession.CompareAndSwap(true, false) || post && h.blockPost.CompareAndSwap(true, false) || r.URL.Path == "/api/v1/tasks/t" && h.block.CompareAndSwap(true, false) {
 		close(h.entered)
 		select {
 		case <-h.resume:
@@ -68,6 +84,9 @@ func (h *decisionHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.round == 0 {
 			task = fmt.Sprintf(`{"id":"t","phase":"needs_you","needs":{"since":%q},"supervision":{"supervisor":"sup","reviews":[{"at":%q,"verdict":"needs_user","options":[{"label":"显示标题（推荐）","value":"real"},{"label":"保留","value":"keep"}]}]}}`, sinceOne, sinceOne)
 		}
+		if h.taskJSON != "" {
+			task = h.taskJSON
+		}
 		if !strings.EqualFold(strings.TrimSpace(h.phase), "needs_you") {
 			task = fmt.Sprintf(`{"id":"t","phase":%q%s}`, h.phase, h.extra)
 		}
@@ -91,6 +110,7 @@ func (h *decisionHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "bad request", 400)
 			return
 		}
+		h.texts = append(h.texts, body.Text)
 		h.messages = append(h.messages, body.ID)
 		switch h.reply {
 		case "disconnect":
@@ -104,19 +124,21 @@ func (h *decisionHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprint(w, h.reply)
 	default:
+		h.t.Errorf("unexpected %s %s, Persona client=%t", r.Method, r.URL.Path, r.Header.Get("X-Persona-Client") != "")
 		http.NotFound(w, r)
 	}
 }
 
 func decisionEngine(t *testing.T) (*decisionHub, *Engine, *monitorFakeBot) {
 	t.Helper()
-	h := &decisionHub{round: 1, supervisor: "sup", page: `{"sessions":[{"session_id":"sup","machine_id":"m"}]}`, phase: "needs_you", reply: `{"ok":true}`, interactions: `{"interactions":[]}`, entered: make(chan struct{}), resume: make(chan struct{})}
-	s := httptest.NewServer(h)
+	h := &decisionHub{t: t, round: 1, supervisor: "sup", page: `{"sessions":[{"session_id":"sup","machine_id":"m"}]}`, phase: "needs_you", reply: `{"ok":true}`, interactions: `{"interactions":[]}`, entered: make(chan struct{}), resume: make(chan struct{})}
+	s := httptest.NewTLSServer(h)
 	t.Cleanup(s.Close)
 	c, err := persona.NewClient(s.URL, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.HTTP.Transport = s.Client().Transport
 	b := &monitorFakeBot{sentCh: make(chan fakeCardEvent, 16), patchedCh: make(chan fakeCardEvent, 16)}
 	e, _, _ := newMonitorTestEngine(t, b, c)
 	return h, e, b
@@ -134,7 +156,7 @@ func onlyTask(t *testing.T, e *Engine) globalApprovalRecord {
 }
 
 func clickDecision(e *Engine, r globalApprovalRecord, value string) error {
-	return e.HandleCardAction(context.Background(), CardAction{SenderOpenID: "ou_owner", ChatID: "oc_owner", MessageID: r.CardMsgID, Kind: "answer", QuestionID: r.QuestionID, Label: value})
+	return e.HandleCardAction(context.Background(), CardAction{SenderOpenID: "ou_owner", ChatID: "oc_owner", MessageID: r.CardMsgID, Kind: "answer", QuestionID: r.QuestionID, Label: "opt:" + digest(value), Version: r.Version})
 }
 
 func TestLiveTaskPage51AndStrictValues(t *testing.T) {
@@ -145,7 +167,7 @@ func TestLiveTaskPage51AndStrictValues(t *testing.T) {
 		t.Fatalf("page 2 supervisor not verified: %+v", r)
 	}
 	buttons := extractAnswerButtonActions(t, waitCardEvent(t, b.sentCh, time.Second, "task").card)
-	if len(buttons) != 2 || buttons[0].text != "显示标题（推荐）" || buttons[0].label != "real" || buttons[0].questionID != r.QuestionID || buttons[1].label != "keep" {
+	if len(buttons) != 2 || buttons[0].text != "显示标题（推荐）" || buttons[0].label != "opt:"+digest("real") || buttons[0].questionID != r.QuestionID || buttons[1].label != "opt:"+digest("keep") {
 		t.Fatal(buttons)
 	}
 	for _, bad := range []string{"A", "显示标题", "显示标题（推荐）", "REAL", " real "} {
@@ -189,7 +211,7 @@ func TestTaskUpgradesAndRevokesSameMessage(t *testing.T) {
 		t.Helper()
 		e.RunMonitorTick(t.Context(), now)
 		r := onlyTask(t, e)
-		if r.DegradeReason != reason || r.SupervisorTargetVerified != (reason == "") || len(b.sentCards) != 1 {
+		if r.DegradeReason != reason || r.SupervisorTargetVerified != (reason == "" || reason == "grants_execute") || len(b.sentCards) != 1 {
 			t.Fatalf("reason %q: %+v sends=%d", reason, r, len(b.sentCards))
 		}
 		if reason != "" && clickDecision(e, r, "real") == nil {
@@ -223,6 +245,7 @@ func TestTaskUpgradesAndRevokesSameMessage(t *testing.T) {
 	}
 	h.change(func() {
 		h.page = `{"sessions":[{"id":"sup","machine_id":"m"}]}`
+		h.earlySupervisor = false
 		h.extra = `,"asks":[{"ask_id":"a","round":1,"grants_execute":true}]`
 	})
 	tick("grants_execute")
@@ -256,7 +279,7 @@ func TestTaskRevokeDuringClick(t *testing.T) {
 	got := onlyTask(t, e)
 	h.change(func() { h.extra = "" })
 	close(h.resume)
-	if err := <-result; err == nil || got.SupervisorTargetVerified || got.DegradeReason != "grants_execute" || len(h.ids()) != 0 {
+	if err := <-result; err == nil || len(got.Options) != 0 || got.DegradeReason != "grants_execute" || len(h.ids()) != 0 {
 		t.Fatal("TOCTOU", err, got, h.ids())
 	}
 }
@@ -313,7 +336,10 @@ func TestTaskReceiptAliasRetryAndProgress(t *testing.T) {
 	if next.CardMsgID != r.CardMsgID || next.Round != "a#1" || len(b.sentCards) != 1 {
 		t.Fatal("lost alias", next)
 	}
-	if err := clickDecision(e, r, "real"); err != nil {
+	if clickDecision(e, r, "real") == nil || len(h.ids()) != 1 {
+		t.Fatal("pre-upgrade version accepted")
+	}
+	if err := clickDecision(e, next, "real"); err != nil {
 		t.Fatal(err)
 	}
 	ids := h.ids()
@@ -354,7 +380,7 @@ func TestQueuedFormAndPrivateRetry(t *testing.T) {
 			}
 			const secret = "FREE_PRIVATE_172"
 			const note = "OTHER_PRIVATE_173"
-			act := CardAction{Kind: "answer_form", QuestionID: "q", SenderOpenID: "ou_owner", MessageID: b.sentMsgIDs[0], FormValues: map[string]any{"q_0": secret, "q_1": "__other__", "custom_note": note}}
+			act := CardAction{Kind: "answer_form", QuestionID: "q", SenderOpenID: "ou_owner", ChatID: "oc_owner", MessageID: b.sentMsgIDs[0], FormValues: map[string]any{"q_0": secret, "q_1": "__other__", "custom_note": note}}
 			err := e.HandleCardAction(t.Context(), act)
 			if queued {
 				if !errors.Is(err, persona.ErrInteractionQueued) {
@@ -415,7 +441,7 @@ func TestActiveQueueOwnershipBeforeSubmit(t *testing.T) {
 			h.change(func() {
 				h.interactions = strings.Replace(h.interactions, `"id":"q"`, `"id":"q","answer_delivery":"queued","queued_answer":"first"`, 1)
 			})
-			act := CardAction{SenderOpenID: "ou_owner", MessageID: original.msgID, Kind: "answer", QuestionID: "q", Label: "second"}
+			act := CardAction{SenderOpenID: "ou_owner", ChatID: "oc_owner", MessageID: original.msgID, Kind: "answer", QuestionID: "q", Label: "second"}
 			if form {
 				act.Kind = "answer_form"
 				act.FormValues = map[string]any{"q_0": "second", "q_1": "1"}
@@ -484,7 +510,7 @@ func TestQueuedDeliveryBeforeAndAfterExpiry(t *testing.T) {
 			h.interactions = fmt.Sprintf(`{"interactions":[{"id":"q","kind":"question","expires_at":%q,"questions":[{"question":"choose","options":[{"label":"first"},{"label":"second"}]}]}]}`, now.Add(time.Minute).Format(time.RFC3339))
 			h.reply = `{"answer_delivery":"queued"}`
 			e.RunMonitorTick(t.Context(), now)
-			a := CardAction{SenderOpenID: "ou_owner", MessageID: b.sentMsgIDs[0], QuestionID: "q", Kind: "answer", Label: "second"}
+			a := CardAction{SenderOpenID: "ou_owner", ChatID: "oc_owner", MessageID: b.sentMsgIDs[0], QuestionID: "q", Kind: "answer", Label: "second"}
 			if err := e.HandleCardAction(t.Context(), a); !errors.Is(err, persona.ErrInteractionQueued) {
 				t.Fatal(err)
 			}
@@ -522,9 +548,18 @@ func TestDecisionReservationWriteFailureNoPOST(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = clickDecision(e, r, "real")
-	if !errors.Is(err, syscall.ENAMETOOLONG) || len(h.ids()) != 0 || onlyTask(t, e).AlreadySubmitted {
-		t.Fatalf("expected actual flush failure before POST, got %v %v", err, h.ids())
+	for _, tc := range []struct {
+		name, task string
+		reads      int64
+	}{{"reserve", "", 5}, {"deadline", deadline("2036-01-01T00:00:00Z"), 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.change(func() { h.taskJSON = tc.task })
+			before := h.requests.Load()
+			err = clickDecision(e, r, "real")
+			if reads := h.requests.Load() - before; !errors.Is(err, syscall.ENAMETOOLONG) || reads != tc.reads || h.posts.Load() != 0 || onlyTask(t, e).AlreadySubmitted {
+				t.Fatalf("expected flush failure before POST, got %d requests, %d posts, error %v", reads, h.posts.Load(), err)
+			}
+		})
 	}
 }
 
@@ -603,22 +638,29 @@ func TestDecisionCombinedFailureSequence(t *testing.T) {
 	if clickDecision(e, r, "real") == nil || len(h.ids()) != 0 {
 		t.Fatal("same-round privilege change allowed POST", h.ids())
 	}
-	if got := onlyTask(t, e); got.DegradeReason != "grants_execute" || len(b.patchedCards) != 1 ||
-		!strings.Contains(marshalBridgeCardUnescaped(t, b.patchedCards[0]), reasonNotice("grants_execute")) {
+	if got := onlyTask(t, e); got.DegradeReason != "conflict" || len(b.patchedCards) != 1 ||
+		!strings.Contains(marshalBridgeCardUnescaped(t, b.patchedCards[0]), reasonNotice("conflict")) {
 		t.Errorf("click lost the verified reason: %q", got.DegradeReason)
 	}
 	tick()
-	if got := onlyTask(t, e); got.DegradeReason != "grants_execute" || got.SupervisorTargetVerified {
+	if got := onlyTask(t, e); got.DegradeReason != "conflict" || got.SupervisorTargetVerified {
 		t.Fatal(got)
 	}
 	h.change(func() { h.detailExtra = `,"ask":{"id":"a","round":1,"state":"accepted"}` })
 	tick()
-	if got := onlyTask(t, e); got.DegradeReason != "unconfirmed_round" || got.CardMsgID != r.CardMsgID {
+	if got := onlyTask(t, e); got.DegradeReason != "conflict" || got.CardMsgID != r.CardMsgID {
 		t.Fatal(got)
 	}
 	h.change(func() { h.detailExtra = ""; h.reply = `{"ok":true,"already":true}` })
 	tick()
-	if got := onlyTask(t, e); !got.SupervisorTargetVerified || got.CardMsgID != r.CardMsgID {
+	if got := onlyTask(t, e); got.DegradeReason != "conflict" || got.SupervisorTargetVerified {
+		t.Fatal(got)
+	}
+	h.change(func() { h.round++ })
+	tick()
+	prior := r
+	r = onlyTask(t, e)
+	if got := r; !got.SupervisorTargetVerified || got.CardMsgID == prior.CardMsgID {
 		t.Fatal(got)
 	}
 	b.failPatchErr = errors.New("offline")
@@ -653,7 +695,7 @@ func TestDecisionCombinedFailureSequence(t *testing.T) {
 	}
 	h.change(func() { h.phase = " DONE "; h.extra = `,"cancelled_at":"0001-01-01T00:00:00Z"` })
 	tick()
-	if len(e.snapshotGlobalApprovalsState().Items) != 0 || !strings.Contains(last(), `"template":"green"`) || len(b.sentCards) != 1 {
+	if len(e.snapshotGlobalApprovalsState().Items) != 0 || !strings.Contains(last(), `"template":"green"`) || len(b.sentCards) != 2 {
 		t.Fatal("confirmed progress not closed", last())
 	}
 }
@@ -788,7 +830,7 @@ func TestInteractionQueueReceiptVariantsAndRestart(t *testing.T) {
 			h.interactions = `{"interactions":[{"id":"q","kind":"question","questions":[{"question":"choose","options":[{"label":"first"},{"label":"second"}]}]}],"next_cursor":null}`
 			h.reply = `{"ok":true,` + fields + `}`
 			e.RunMonitorTick(t.Context(), time.Now())
-			a := CardAction{SenderOpenID: "ou_owner", MessageID: b.sentMsgIDs[0], QuestionID: "q", Kind: "answer", Label: "first"}
+			a := CardAction{SenderOpenID: "ou_owner", ChatID: "oc_owner", MessageID: b.sentMsgIDs[0], QuestionID: "q", Kind: "answer", Label: "first"}
 			if err := e.HandleCardAction(t.Context(), a); !errors.Is(err, persona.ErrInteractionQueued) {
 				t.Fatal(err)
 			}

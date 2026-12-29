@@ -13,8 +13,6 @@ import (
 	"github.com/xiao1icheng/persona-lark/internal/redact"
 	"net/http"
 	"os"
-	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -168,7 +166,6 @@ type formattedApproval struct {
 }
 
 type approvalPatchContext struct {
-	decision      *globalApprovalRecord
 	contextMeta   string
 	promptSummary string
 	deadline      string
@@ -245,22 +242,7 @@ func (e *Engine) patchApprovalWritebackFailure(ctx context.Context, patchMsgID, 
 	safeReason := formatSafeApprovalFailureReason(err)
 	opts := resolveStructuredOptions(pctx.options, retryOpts)
 	var errCard map[string]any
-	if errors.Is(err, errLegacyTaskNeedClientClick) {
-		errCard = cards.ClientHandoffCardWithSpec(cards.ClientHandoffCardSpec{
-			Title:           "需在 Persona 客户端处理",
-			Subtitle:        "该旧版待拍板记录需回 Persona 客户端处理",
-			Template:        "orange",
-			Tag:             &cards.HeaderTag{Text: "需回 Persona", Color: "orange"},
-			QuestionID:      qid,
-			ContextMeta:     pctx.contextMeta,
-			Preview:         fmt.Sprintf("**你的选择**：%s", label),
-			ReasonNotice:    "该旧版持久化待拍板记录无法在飞书直接回写，请打开 **Persona 客户端 → 待你处理** 完成确认。",
-			FocusClient:     "persona",
-			FocusButtonText: "在 Mac 打开 Persona",
-			SessionURL:      pctx.sessionURL,
-			URLButtonText:   "打开 Persona 会话页",
-		})
-	} else if pctx.isForm && len(pctx.questions) > 0 && !errors.Is(err, errSupervisorUnavailable) {
+	if pctx.isForm && len(pctx.questions) > 0 && !errors.Is(err, errSupervisorUnavailable) {
 		banner := fmt.Sprintf("⚠️ **提交未成功，表单已保留可直接修改后重提**\n- **原因**：%s", safeReason)
 		errCard = cards.ApprovalFormCardWithSpec(cards.ApprovalFormCardSpec{
 			Title:       "拍板提交失败 · 请修改重试",
@@ -334,7 +316,7 @@ func (e *Engine) clearPendingResolvedPatchLocked(qid string) {
 	}
 }
 
-func (e *Engine) recordPendingResolvedPatch(qid, patchMsgID string, card map[string]any, now time.Time) {
+func (e *Engine) recordPendingResolvedPatch(ctx context.Context, qid, patchMsgID string, card map[string]any, now time.Time) {
 	key := normalizeResolvedPatchKey(qid)
 	if key == "" {
 		key = "msg:" + strings.TrimSpace(patchMsgID)
@@ -350,10 +332,15 @@ func (e *Engine) recordPendingResolvedPatch(qid, patchMsgID string, card map[str
 		e.pendingResolvedPatches = map[string]pendingResolvedCardPatch{}
 	}
 	e.pruneRecentlyResolvedLocked(now)
+	if _, ok := e.pendingResolvedPatches[key]; !ok && len(e.pendingResolvedPatches) >= 128 {
+		e.mu.Unlock()
+		e.warnUnpatched(patchMsgID)
+		return
+	}
 	prev := e.pendingResolvedPatches[key]
-	attempts := prev.attempts + 1
-	if attempts < 1 {
-		attempts = 1
+	attempts := prev.attempts
+	if ctx.Err() == nil {
+		attempts++
 	}
 	e.pendingResolvedPatches[key] = pendingResolvedCardPatch{
 		msgID:    strings.TrimSpace(patchMsgID),
@@ -362,6 +349,13 @@ func (e *Engine) recordPendingResolvedPatch(qid, patchMsgID string, card map[str
 		attempts: attempts,
 	}
 	e.mu.Unlock()
+}
+
+func (e *Engine) warnUnpatched(mid string) {
+	fmt.Fprintf(os.Stderr, "[bridge] 卡片补丁待人工处理 ref=%s\n", safeAuditRef(mid))
+	if e.store != nil {
+		_ = e.store.AddAudit("card_patch_unresolved", "卡片待人工处理 ref="+safeAuditRef(mid))
+	}
 }
 
 // patchAnsweredCardReliable applies the terminal answered/closed card patch with one immediate
@@ -410,7 +404,7 @@ func (e *Engine) patchAnsweredCardReliable(ctx context.Context, qid, patchMsgID 
 	if private {
 		card = cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{Title: "已答复", Choice: "已提交，内容已隐藏", RecordedAt: e.now()})
 	}
-	e.recordPendingResolvedPatch(qid, mid, card, e.now())
+	e.recordPendingResolvedPatch(ctx, qid, mid, card, e.now())
 	safeErr := redact.Text(err.Error())
 	fmt.Fprintf(os.Stderr, "[bridge] card patch failed after writeback (ref=%s msg=%s), queued for retry: %s\n", safeAuditRef(qid), mid, safeErr)
 	if e.store != nil {
@@ -423,6 +417,10 @@ func (e *Engine) patchAnsweredCardReliable(ctx context.Context, qid, patchMsgID 
 func (e *Engine) retryPendingResolvedPatchForQID(ctx context.Context, qid, fallbackMsgID string) bool {
 	if e.commandBot == nil {
 		return false
+	}
+	st, err := e.approvals(nil)
+	if err != nil || ctx.Err() != nil {
+		return true
 	}
 	now := e.now()
 	raw := strings.TrimSpace(qid)
@@ -440,7 +438,7 @@ func (e *Engine) retryPendingResolvedPatchForQID(ctx context.Context, qid, fallb
 			continue
 		}
 		if p, ok := e.pendingResolvedPatches[cand]; ok {
-			if p.inFlight {
+			if p.inFlight || fallbackMsgID != "" && fallbackMsgID != p.msgID {
 				e.mu.Unlock()
 				return true
 			}
@@ -470,7 +468,13 @@ func (e *Engine) retryPendingResolvedPatchForQID(ctx context.Context, qid, fallb
 
 	patchCtx, patchCancel := context.WithTimeout(ctx, defaultCardPatchTimeout)
 	defer patchCancel()
-	err := e.commandBot.PatchCard(patchCtx, mid, rec.card)
+	for _, r := range st.Items {
+		if r.CardMsgID == mid && (r.ChatID == "" || r.ChatID != e.resolveGlobalApprovalTargetChat()) {
+			rec.card = cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{Title: "卡片已失效", IsVoid: true})
+			break
+		}
+	}
+	err = e.commandBot.PatchCard(patchCtx, mid, rec.card)
 	if err == nil {
 		nowDone := e.now()
 		e.mu.Lock()
@@ -494,7 +498,12 @@ func (e *Engine) retryPendingResolvedPatchForQID(ctx context.Context, qid, fallb
 	e.mu.Lock()
 	if cur, ok := e.pendingResolvedPatches[matchedKey]; ok {
 		cur.inFlight = false
-		cur.attempts++
+		if patchCtx.Err() == nil && !errors.Is(err, context.Canceled) {
+			cur.attempts++
+		}
+		if cur.attempts >= maxResolvedPatchRetries {
+			e.warnUnpatched(mid)
+		}
 		if isPermanentLarkMessageGoneError(err) || cur.attempts >= maxResolvedPatchRetries {
 			delete(e.pendingResolvedPatches, matchedKey)
 		} else {
@@ -527,6 +536,9 @@ func (e *Engine) retryAllPendingResolvedPatches(ctx context.Context, now time.Ti
 			continue
 		}
 		batch = append(batch, item{key: k, rec: rec})
+		if len(batch) >= 8 {
+			break
+		}
 	}
 	e.mu.Unlock()
 
@@ -555,33 +567,6 @@ func (e *Engine) retryAllPendingResolvedPatches(ctx context.Context, now time.Ti
 }
 
 func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patchMsgID, baseTitle, qid, label string, retryOpts []string, pctx approvalPatchContext, writeErr error) error {
-	if ref := pctx.decision; ref != nil {
-		e.auditGlobalApprovalError(qid, writeErr)
-		cur := e.snapshotGlobalApprovalsState().Items[ref.Key]
-		if cur.CardMsgID != ref.CardMsgID || cur.PendingExternalPatch {
-			return writeErr
-		}
-		if cur.AlreadySubmitted || cur.NeedsPatch {
-			return errors.Join(writeErr, e.patchDecision(ctx, cur))
-		}
-		if writeErr != nil && reflect.DeepEqual(cur, *ref) && slices.Contains(cur.Options, label) {
-			if errors.Is(writeErr, errSupervisorUnavailable) {
-				cur.SupervisorTargetVerified, cur.RequiresClientClick, cur.DegradeReason = false, true, "unconfirmed_round"
-				var blocked decisionBlocked
-				if errors.As(writeErr, &blocked) {
-					cur.DegradeReason = string(blocked)
-				}
-				return errors.Join(writeErr, e.refreshDecision(ctx, *ref, cur))
-			}
-			if _, busy := e.decisionPatches.LoadOrStore(cur.CardMsgID, true); !busy {
-				defer e.decisionPatches.Delete(cur.CardMsgID)
-				if reflect.DeepEqual(e.snapshotGlobalApprovalsState().Items[cur.Key], cur) {
-					e.patchApprovalWritebackFailure(ctx, cur.CardMsgID, qid, label, retryOpts, pctx, writeErr)
-				}
-			}
-		}
-		return writeErr
-	}
 	if baseTitle == "" {
 		baseTitle = "请你决定"
 	}
@@ -783,18 +768,13 @@ func isPermanentLarkMessageGoneError(err error) bool {
 		return false
 	}
 	low := strings.ToLower(err.Error())
-	if strings.Contains(low, "230001") && strings.Contains(low, "message") {
+	if strings.Contains(low, "230001") && (strings.Contains(low, "invalid message_id") || strings.Contains(low, "invalid message id")) {
 		return true
 	}
 	for _, marker := range []string{
 		"230011",
 		"231003",
-		"230072",
-		"not found",
-		"does not exist",
-		"withdrawn",
-		"recalled",
-		"deleted",
+		"230110", "message not found", "message does not exist", "message withdrawn", "message recalled", "message deleted",
 		"消息不存在",
 		"消息已撤回",
 		"消息已被撤回",

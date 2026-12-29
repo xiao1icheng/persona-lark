@@ -1047,12 +1047,12 @@ func TaskAlertCard(title, severity string, lines []string, taskID string) map[st
 		elems = append(elems, hrElem(), fullWidthButton("停止任务", map[string]any{"kind": "stop", "task_id": taskID}, "danger"))
 	}
 	elems = append(elems, mdNotation(fmt.Sprintf("<font color='grey'>Persona Lark · %s · 随时发「进度」查全局状态</font>", time.Now().Format("01/02 15:04"))))
-	return baseCardWithHeader(CardHeader{
+	return boundedDecision(baseCardWithHeader(CardHeader{
 		Title:    title,
 		Subtitle: subtitle,
 		Template: color,
 		Tags:     []HeaderTag{tag},
-	}, elems)
+	}, elems))
 }
 
 // QueueBoardMeta carries live queue concurrency and pending items for Lark /queue cards.

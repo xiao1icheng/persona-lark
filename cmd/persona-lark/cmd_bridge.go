@@ -563,6 +563,7 @@ func runBridge(args []string) {
 		hostName = "local"
 	}
 	leaderOwnerID := fmt.Sprintf("%s:%d:%d", hostName, os.Getpid(), time.Now().UTC().UnixNano())
+	eng.LeaderOwner = leaderOwnerID
 	if lease, won, lErr := st.AcquireOrRenewLease(leaderOwnerID, os.Getpid(), 45*time.Second, time.Now().UTC()); lErr == nil {
 		if won {
 			fmt.Fprintf(os.Stderr, "[bridge] acquired leader lease epoch=%d owner=%s\n", lease.Epoch, leaderOwnerID)

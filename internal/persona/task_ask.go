@@ -3,10 +3,50 @@ package persona
 
 import (
 	"fmt"
-	"maps"
 	"strings"
 	"time"
 )
+
+// An omitted restriction inherits evidence from another source. Explicit
+// contradictory permissions and malformed wire values never authorize a write.
+type GrantFlag uint8
+
+const (
+	GrantAbsent GrantFlag = iota
+	GrantNo
+	GrantYes
+	GrantInvalid
+)
+
+func (g *GrantFlag) UnmarshalJSON(b []byte) error {
+	switch string(b) {
+	case "true":
+		*g = GrantYes
+	case "false":
+		*g = GrantNo
+	default:
+		*g = GrantInvalid
+	}
+	return nil
+}
+func (g GrantFlag) MarshalJSON() ([]byte, error) {
+	return []byte([...]string{"null", "false", "true", "null"}[g]), nil
+}
+func (g *GrantFlag) merge(next GrantFlag) bool {
+	if next != GrantAbsent {
+		if *g != GrantAbsent && *g != next {
+			return false
+		}
+		*g = next
+	}
+	return *g != GrantInvalid
+}
+func CanonicalTime(v string) string {
+	if at, err := time.Parse(time.RFC3339Nano, v); err == nil {
+		return at.UTC().Format(time.RFC3339Nano)
+	}
+	return v
+}
 
 type TaskAskSources struct {
 	AskID         string    `json:"ask_id,omitempty"`
@@ -25,7 +65,7 @@ type TaskAsk struct {
 	State         string             `json:"state,omitempty"`
 	Question      string             `json:"question,omitempty"`
 	Options       []TaskReviewOption `json:"options,omitempty"`
-	GrantsExecute bool               `json:"grants_execute,omitempty"`
+	GrantsExecute GrantFlag          `json:"grants_execute,omitempty"`
 	InteractionID string             `json:"interaction_id,omitempty"`
 	AnsweredAt    string             `json:"answered_at,omitempty"`
 	ExpiresAt     string             `json:"expires_at,omitempty"`
@@ -35,9 +75,9 @@ type TaskAsk struct {
 }
 
 type LiveTaskAsk struct {
-	Token, Since, Reason, InteractionID string
-	Review                              TaskReview
-	Closed, Accepted                    bool
+	Token, Since, Reason, InteractionID, ExpiresAt, Block string
+	Review                                                TaskReview
+	Closed, Accepted                                      bool
 }
 
 func (a TaskAsk) token() string {
@@ -62,6 +102,8 @@ func (a TaskAsk) outcome(now time.Time) string {
 			v = "open"
 		case "accepted":
 			v = "accepted"
+		case "already_answered", "conflict":
+			return strings.ToLower(strings.TrimSpace(status))
 		case "answered", "resolved":
 			v = "answered"
 		case "expired", "void", "voided", "withdrawn", "cancelled", "canceled", "dismissed", "rejected", "closed":
@@ -112,7 +154,7 @@ func (a TaskAsk) outcome(now time.Time) string {
 func ResolveLiveTaskAsk(t TaskSummary, d *TaskDetail, now time.Time) LiveTaskAsk {
 	x := LiveTaskAsk{Reason: "unconfirmed_round"}
 	if t.Needs != nil {
-		x.Since = t.Needs.Since
+		x.Since = CanonicalTime(t.Needs.Since)
 	}
 	if d == nil || t.Duplicate || strings.Contains(t.ID, "@") || t.ID == "" || t.ID != d.Task.ID ||
 		t.IsTerminal() || !IsDecisionPhase(t.Phase) || !IsDecisionPhase(d.Task.Phase) ||
@@ -123,7 +165,7 @@ func ResolveLiveTaskAsk(t TaskSummary, d *TaskDetail, now time.Time) LiveTaskAsk
 	if d.Task.Needs != nil {
 		detailSince = d.Task.Needs.Since
 	}
-	if detailSince != x.Since {
+	if CanonicalTime(detailSince) != x.Since {
 		return x
 	}
 	since, err := time.Parse(time.RFC3339Nano, x.Since)
@@ -207,6 +249,7 @@ func ResolveLiveTaskAsk(t TaskSummary, d *TaskDetail, now time.Time) LiveTaskAsk
 			return x
 		}
 		x.Review = reviews[len(reviews)-1]
+		x.Review.Headline = ""
 	} else {
 		var round int
 		for _, a := range current {
@@ -238,62 +281,92 @@ func ResolveLiveTaskAsk(t TaskSummary, d *TaskDetail, now time.Time) LiveTaskAsk
 		}
 	}
 	structured := len(current)
-	conflict, grant, void := false, false, false
+	conflict, void := false, false
 	for _, rv := range reviews {
 		conflict = conflict || rv.Verdict != "needs_user"
-		current = append(current, TaskAsk{Options: rv.Options, GrantsExecute: rv.GrantsExecute})
+		if rv.Verdict == "already_answered" || rv.Verdict == "conflict" {
+			x.Block = rv.Verdict
+		}
+		question := rv.Question
+		if question == "" {
+			question = rv.Headline
+		}
+		current = append(current, TaskAsk{Question: question, ExpiresAt: rv.ExpiresAt, Options: rv.Options, GrantsExecute: rv.GrantsExecute})
 	}
-	var values map[string]string
+	var values map[string]TaskReviewOption
 	var status string
+	var expiry time.Time
 	for index, a := range current {
 		if !link(a.InteractionID) || strings.HasPrefix(a.AskID, "ix:") && !link(a.AskID) || strings.HasPrefix(a.ID, "ix:") && !link(a.ID) {
-			return x
+			conflict = true
 		}
-		grant = grant || a.GrantsExecute
+		if !x.Review.GrantsExecute.merge(a.GrantsExecute) {
+			conflict = true
+		}
+		if at, err := time.Parse(time.RFC3339Nano, a.ExpiresAt); err == nil && (expiry.IsZero() || at.Before(expiry)) {
+			expiry, x.ExpiresAt = at, CanonicalTime(a.ExpiresAt)
+		}
 		if st := a.outcome(now); st != "" {
+			if st == "already_answered" || st == "conflict" {
+				x.Block = st
+			}
 			void = void || st == "void"
 			conflict = conflict || st == "invalid" || status != "" && st != status
 			if status == "" {
 				status = st
 			}
 		}
-		if x.Review.Headline == "" {
+		if a.Question != "" {
+			conflict = conflict || x.Review.Headline != "" && x.Review.Headline != a.Question
 			x.Review.Headline = a.Question
 		}
 		if a.Options == nil {
 			continue
 		}
-		options := append([]TaskReviewOption(nil), a.Options...)
-		set := map[string]string{}
-		for i, o := range options {
-			grant = grant || o.GrantsExecute
+		set := map[string]TaskReviewOption{}
+		for _, o := range a.Options {
 			if legacy && o.Value == "" {
 				o.Value = o.Label
 			}
-			if o.Label == "" {
-				o.Label = o.Value
-			}
-			if o.Value == "" || strings.TrimSpace(o.Value) != o.Value || set[o.Value] != "" {
+			if _, dup := set[o.Value]; dup || o.Value == "" || strings.TrimSpace(o.Value) != o.Value || o.GrantsExecute == GrantInvalid {
 				conflict = true
 			}
-			set[o.Value] = o.Label
-			options[i] = o
+			if values != nil {
+				old, ok := values[o.Value]
+				if !ok || old.Label != o.Label || old.LeadsTo != o.LeadsTo || !o.GrantsExecute.merge(old.GrantsExecute) {
+					conflict = true
+				}
+			}
+			set[o.Value] = o
 		}
-		if values != nil && !maps.Equal(values, set) {
+		if values != nil && len(set) != len(values) {
 			conflict = true
 		}
+		values = set
 		if legacy || index < structured {
-			values, x.Review.Options = set, options
+			x.Review.Options = append([]TaskReviewOption(nil), a.Options...)
 		}
 	}
-	// Explicit revocation wins. Contradictory positive evidence cannot retire a card.
-	x.Closed = void || !conflict && !grant && (status == "accepted" || status == "answered")
+	restricted := 0
+	for i, o := range x.Review.Options {
+		if legacy && o.Value == "" {
+			o.Value = o.Label
+		}
+		x.Review.Options[i] = values[o.Value]
+		if values[o.Value].GrantsExecute == GrantYes {
+			restricted++
+		}
+	}
+	if conflict && x.Block == "" {
+		x.Block = "conflict"
+	}
+	x.Closed = void || !conflict && (status == "accepted" || status == "answered")
 	x.Accepted = x.Closed && !void && status == "accepted"
 	switch {
-	case grant:
+	case conflict || x.Closed || x.Block != "":
+	case x.Review.GrantsExecute == GrantYes || restricted > 0 && restricted == len(values):
 		x.Reason = "grants_execute"
-	case conflict || x.Closed:
-	case len(values) == 0:
+	case len(x.Review.Options) == 0:
 		x.Reason = "missing_options"
 	default:
 		x.Reason = ""

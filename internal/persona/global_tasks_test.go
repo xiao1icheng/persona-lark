@@ -58,7 +58,7 @@ func TestGlobalTaskPlansAndTasksHTTPDeserialization(t *testing.T) {
 	if err != nil || detail.Task.Supervision == nil || detail.Task.Supervision.Supervisor != "agy-sup-1" {
 		t.Fatalf("GetTask failed: detail=%+v err=%v", detail, err)
 	}
-	if len(detail.Task.Supervision.Reviews) != 1 || !detail.Task.Supervision.Reviews[0].Options[0].GrantsExecute {
+	if len(detail.Task.Supervision.Reviews) != 1 || detail.Task.Supervision.Reviews[0].Options[0].GrantsExecute != GrantYes {
 		t.Fatalf("expected GrantsExecute=true parsed from review options, got %+v", detail.Task.Supervision.Reviews)
 	}
 }

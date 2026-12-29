@@ -197,15 +197,15 @@ func TestLiveAskReviewAndRoundBoundaries(t *testing.T) {
 		change       func(*TaskSummary, *TaskDetail, *TaskReview)
 	}{
 		{"matching", "", func(*TaskSummary, *TaskDetail, *TaskReview) {}},
-		{"grant", "grants_execute", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) { r.GrantsExecute = true }},
-		{"option grant", "grants_execute", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) { r.Options[0].GrantsExecute = true }},
+		{"grant", "grants_execute", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) { r.GrantsExecute = GrantYes }},
+		{"option grant", "grants_execute", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) { r.Options[0].GrantsExecute = GrantYes }},
 		{"equivalent timestamp", "grants_execute", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) {
 			r.At = "2026-12-29T08:00:00+08:00"
-			r.GrantsExecute = true
+			r.GrantsExecute = GrantYes
 		}},
 		{"historical", "", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) {
 			r.At = "2026-12-28T23:59:59Z"
-			r.GrantsExecute = true
+			r.GrantsExecute = GrantYes
 		}},
 		{"verdict", "unconfirmed_round", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) { r.Verdict = "done" }},
 		{"option conflict", "unconfirmed_round", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) { r.Options[0].Value = "no" }},

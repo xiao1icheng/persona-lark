@@ -437,15 +437,17 @@ func (t TaskSummary) PlanDiscoveryConversations() []string {
 
 // TaskReviewOption describes one owner decision choice inside a supervisor needs_user review.
 type TaskReviewOption struct {
-	Value         string `json:"value,omitempty"`
-	Label         string `json:"label"`
-	LeadsTo       string `json:"leads_to,omitempty"`
-	GrantsExecute bool   `json:"grants_execute,omitempty"`
+	Value         string    `json:"value,omitempty"`
+	Label         string    `json:"label"`
+	LeadsTo       string    `json:"leads_to,omitempty"`
+	GrantsExecute GrantFlag `json:"grants_execute,omitempty"`
 }
 
 // TaskReview captures one supervisor review record from GET /api/v1/tasks/{id}.
 type TaskReview struct {
-	GrantsExecute  bool               `json:"grants_execute,omitempty"`
+	ExpiresAt      string             `json:"expires_at,omitempty"`
+	Question       string             `json:"question,omitempty"`
+	GrantsExecute  GrantFlag          `json:"grants_execute,omitempty"`
 	At             string             `json:"at,omitempty"`
 	Headline       string             `json:"headline,omitempty"`
 	Reason         string             `json:"reason,omitempty"`

@@ -82,6 +82,7 @@ type InboundMessage struct {
 
 // CardAction is a normalized Lark Card 2.0 callback action.
 type CardAction struct {
+	Version       string
 	EventID       string
 	SenderOpenID  string
 	SenderUnionID string
@@ -158,6 +159,8 @@ type Engine struct {
 	maxQueueSize            atomic.Int64
 	lastConfigMod           atomic.Int64
 	leaderEpoch             atomic.Int64
+	LeaderOwner             string // set once before starting the leader runtime
+	decisionLocks           sync.Map
 	activeSteerCoordinators atomic.Int64
 	wg                      sync.WaitGroup
 	mu                      sync.Mutex
