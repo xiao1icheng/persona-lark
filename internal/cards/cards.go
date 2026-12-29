@@ -1182,7 +1182,7 @@ func QueueBoardCard(m QueueBoardMeta) map[string]any {
 	return baseCard("任务队列与并发看板", tpl, elems)
 }
 
-// ApprovalReminderCard re-reminds the owner about an unanswered approval/decision card with direct action buttons.
+// ApprovalReminderCard re-reminds the owner about an unanswered decision and points back to its original card.
 func ApprovalReminderCard(title, questionID, taskTitle string, waited time.Duration, options []string) map[string]any {
 	return ApprovalReminderCardWithSpec(ApprovalReminderSpec{
 		Title:      title,

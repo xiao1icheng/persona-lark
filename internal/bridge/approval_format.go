@@ -13,6 +13,8 @@ import (
 	"github.com/xiao1icheng/persona-lark/internal/redact"
 	"net/http"
 	"os"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -95,7 +97,7 @@ func formatSafeApprovalFailureReason(err error) string {
 		return errFormOtherMissingNote.Error()
 	}
 	if errors.Is(err, persona.ErrInteractionQueued) {
-		return "Persona 已接收回答但处于排队等待态，尚未写入原客户端，请回客户端确认"
+		return "回答已排队，等待原客户端接收，请勿重复提交"
 	}
 	if errors.Is(err, persona.ErrInteractionAlreadyHandled) {
 		return "该确认项已在 Persona 客户端处理"
@@ -166,6 +168,7 @@ type formattedApproval struct {
 }
 
 type approvalPatchContext struct {
+	decision      *globalApprovalRecord
 	contextMeta   string
 	promptSummary string
 	deadline      string
@@ -363,7 +366,7 @@ func (e *Engine) recordPendingResolvedPatch(qid, patchMsgID string, card map[str
 
 // patchAnsweredCardReliable applies the terminal answered/closed card patch with one immediate
 // retry on transient errors, and enqueues the card for click-triggered & background recovery if it still fails.
-func (e *Engine) patchAnsweredCardReliable(ctx context.Context, qid, patchMsgID string, card map[string]any) {
+func (e *Engine) patchAnsweredCardReliable(ctx context.Context, qid, patchMsgID string, card map[string]any, private bool) {
 	mid := strings.TrimSpace(patchMsgID)
 	if e.commandBot == nil || mid == "" || card == nil {
 		return
@@ -403,6 +406,9 @@ func (e *Engine) patchAnsweredCardReliable(ctx context.Context, qid, patchMsgID 
 		e.clearPendingResolvedPatchLocked(qid)
 		e.mu.Unlock()
 		return
+	}
+	if private {
+		card = cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{Title: "已答复", Choice: "已提交，内容已隐藏", RecordedAt: e.now()})
 	}
 	e.recordPendingResolvedPatch(qid, mid, card, e.now())
 	safeErr := redact.Text(err.Error())
@@ -549,6 +555,33 @@ func (e *Engine) retryAllPendingResolvedPatches(ctx context.Context, now time.Ti
 }
 
 func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patchMsgID, baseTitle, qid, label string, retryOpts []string, pctx approvalPatchContext, writeErr error) error {
+	if ref := pctx.decision; ref != nil {
+		e.auditGlobalApprovalError(qid, writeErr)
+		cur := e.snapshotGlobalApprovalsState().Items[ref.Key]
+		if cur.CardMsgID != ref.CardMsgID || cur.PendingExternalPatch {
+			return writeErr
+		}
+		if cur.AlreadySubmitted || cur.NeedsPatch {
+			return errors.Join(writeErr, e.patchDecision(ctx, cur))
+		}
+		if writeErr != nil && reflect.DeepEqual(cur, *ref) && slices.Contains(cur.Options, label) {
+			if errors.Is(writeErr, errSupervisorUnavailable) {
+				cur.SupervisorTargetVerified, cur.RequiresClientClick, cur.DegradeReason = false, true, "unconfirmed_round"
+				var blocked decisionBlocked
+				if errors.As(writeErr, &blocked) {
+					cur.DegradeReason = string(blocked)
+				}
+				return errors.Join(writeErr, e.refreshDecision(ctx, *ref, cur))
+			}
+			if _, busy := e.decisionPatches.LoadOrStore(cur.CardMsgID, true); !busy {
+				defer e.decisionPatches.Delete(cur.CardMsgID)
+				if reflect.DeepEqual(e.snapshotGlobalApprovalsState().Items[cur.Key], cur) {
+					e.patchApprovalWritebackFailure(ctx, cur.CardMsgID, qid, label, retryOpts, pctx, writeErr)
+				}
+			}
+		}
+		return writeErr
+	}
 	if baseTitle == "" {
 		baseTitle = "请你决定"
 	}
@@ -560,38 +593,12 @@ func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patch
 			}
 			e.patchAnsweredCardReliable(ctx, qid, patchMsgID, cards.TaskAlertCard(baseTitle+" · 已在其他端处理", "warn", []string{
 				notice,
-			}, ""))
+			}, ""), false)
 		}
 		return nil
 	}
 	if errors.Is(writeErr, persona.ErrInteractionQueued) {
-		e.auditGlobalApprovalError(qid, writeErr)
-		if e.commandBot != nil && patchMsgID != "" {
-			target := NormalizeClientTarget(pctx.clientTarget)
-			if target == "" {
-				target = "codex"
-			}
-			preview := pctx.promptSummary
-			if strings.TrimSpace(label) != "" {
-				preview = fmt.Sprintf("**你的选择**：%s", label)
-			}
-			_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.ClientHandoffCardWithSpec(cards.ClientHandoffCardSpec{
-				Title:           baseTitle,
-				Subtitle:        "回答处于排队未送达态 · 请回原客户端点选",
-				Template:        "orange",
-				Tag:             &cards.HeaderTag{Text: "需回客户端", Color: "orange"},
-				QuestionID:      qid,
-				ContextMeta:     pctx.contextMeta,
-				Preview:         preview,
-				DetailBody:      pctx.promptSummary,
-				ReasonNotice:    "Persona 已接收回答但未能直接写入原桌面客户端（处于排队等待态）。请直接回到 **Codex / 原客户端** 点选确认，处理后本卡片会自动同步为已处理。",
-				FocusClient:     target,
-				FocusButtonText: focusButtonLabelForClient(target),
-				SessionURL:      pctx.sessionURL,
-				URLButtonText:   "打开 Persona 会话页",
-			}))
-		}
-		return writeErr
+		return e.queueResult(ctx, qid, patchMsgID, baseTitle, writeErr)
 	}
 	if errors.Is(writeErr, errDesktopClientClickRequired) {
 		e.auditGlobalApprovalError(qid, writeErr)
@@ -648,6 +655,10 @@ func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patch
 			}
 		}
 		if len(pctx.multiChoices) > 0 {
+			private := pctx.customNote != "" || len(pctx.questions) == 0
+			for _, q := range pctx.questions {
+				private = private || len(q.Options) == 0
+			}
 			e.patchAnsweredCardReliable(ctx, qid, patchMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
 				Title:         baseTitle,
 				MultiChoices:  pctx.multiChoices,
@@ -656,7 +667,7 @@ func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patch
 				PromptSummary: pctx.promptSummary,
 				SourceLabel:   srcLabel,
 				RecordedAt:    recordedAt,
-			}))
+			}), private)
 		} else {
 			opts := resolveStructuredOptions(pctx.options, retryOpts)
 			optKey, matchedTitle, matchedDesc, matched := cards.MatchApprovalOption(opts, label)
@@ -674,7 +685,7 @@ func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patch
 				PromptSummary:     pctx.promptSummary,
 				SourceLabel:       srcLabel,
 				RecordedAt:        recordedAt,
-			}))
+			}), !matched || pctx.sourceLabel == "Lark 话题回复")
 		}
 	}
 	return nil
@@ -1255,237 +1266,6 @@ func formatTaskPlanCardSpec(pl persona.TaskPlan) formattedApproval {
 	}
 }
 
-func (e *Engine) buildTaskNeedCard(
-	ctx context.Context,
-	inspector GlobalTaskInspector,
-	t persona.TaskSummary,
-	targetChat, key, since string,
-	now time.Time,
-	fetchedTaskDetails map[string]roundTaskDetailFetch,
-	cachedSessions *[]persona.SessionSummary,
-	hasCachedSessions *bool,
-) (globalApprovalRecord, map[string]any, bool) {
-	taskTitle := strings.TrimSpace(t.Title)
-	if taskTitle == "" {
-		taskTitle = t.ID
-	}
-	cardTitle := "Persona 任务待拍板 · " + taskTitle
-	var latestReview *persona.TaskReview
-
-	// Strictly separate writeback target from read-only origin discovery:
-	// ONLY accept explicit supervision.supervisor / review.supervisor (or summary explicit supervisor).
-	// NEVER fall back to brief.conversation / t.Conversation and NEVER steal an unrelated worker's machine_id.
-	supervisorID := t.ExplicitSupervisor()
-	machineID := ""
-
-	var detail *persona.TaskDetail
-	if fetched, ok := fetchedTaskDetails[t.ID]; ok {
-		detail = fetched.detail
-	} else {
-		d, err := inspector.GetTask(ctx, t.ID)
-		if err == nil && d != nil {
-			detail = d
-			if fetchedTaskDetails != nil {
-				fetchedTaskDetails[t.ID] = roundTaskDetailFetch{detail: d}
-			}
-		} else if err != nil {
-			e.recordGlobalPollError("GetTask", err, now)
-			if isTransientGetTaskError(err) {
-				// Never cache transient GetTask errors or persist a degraded client-only card for the whole round.
-				return globalApprovalRecord{}, nil, true
-			}
-			if fetchedTaskDetails != nil {
-				fetchedTaskDetails[t.ID] = roundTaskDetailFetch{detail: nil, err: err}
-			}
-		}
-	}
-
-	if detail != nil {
-		if dSup, dMach := detail.ExplicitSupervisorTarget(); dSup != "" {
-			supervisorID = dSup
-			machineID = dMach
-		}
-		if detail.Task.Supervision != nil {
-			for i := len(detail.Task.Supervision.Reviews) - 1; i >= 0; i-- {
-				rv := detail.Task.Supervision.Reviews[i]
-				if rv.Verdict == "needs_user" || rv.Headline != "" || len(rv.Options) > 0 {
-					cp := rv
-					latestReview = &cp
-					break
-				}
-			}
-		}
-	}
-
-	requiresClientClick := false
-	var opts []string
-	var optDetails []cards.ApprovalOption
-	var optDesc []string
-	recLabel := ""
-	if latestReview != nil {
-		recLabel = strings.TrimSpace(latestReview.Recommend)
-		for _, o := range latestReview.Options {
-			if o.GrantsExecute {
-				requiresClientClick = true
-			}
-			lbl := strings.TrimSpace(o.Label)
-			if lbl == "" {
-				continue
-			}
-			leadsTo := strings.TrimSpace(o.LeadsTo)
-			isRec := recLabel != "" && cards.IsOptionLabelMatch(lbl, recLabel)
-			opts = append(opts, lbl)
-			optDetails = append(optDetails, cards.ApprovalOption{
-				Label:       lbl,
-				Description: leadsTo,
-				Recommended: isRec,
-				Value:       lbl,
-			})
-			if leadsTo != "" {
-				optDesc = append(optDesc, fmt.Sprintf("- **%s**：%s", lbl, leadsTo))
-			}
-		}
-	}
-
-	contextMeta := "后台任务：" + clipRunes(redact.Text(taskTitle), 64)
-	var bodyLines []string
-	if latestReview != nil {
-		if h := strings.TrimSpace(latestReview.Headline); h != "" {
-			bodyLines = append(bodyLines, "**"+h+"**")
-		}
-		if r := strings.TrimSpace(latestReview.Reason); r != "" {
-			bodyLines = append(bodyLines, fmt.Sprintf("**原因**：%s", r))
-		}
-		if c := strings.TrimSpace(latestReview.CostOfWaiting); c != "" {
-			bodyLines = append(bodyLines, fmt.Sprintf("**等待影响**：%s", c))
-		}
-	} else {
-		bodyLines = append(bodyLines, "该后台任务已进入「待你处理」状态，需要你拍板后才能继续推进。")
-	}
-
-	// Verify or resolve supervisor machine ownership strictly matching supervisorID via Persona sessions.
-	if !requiresClientClick && supervisorID != "" {
-		if hasCachedSessions != nil && !*hasCachedSessions {
-			if s, err := e.persona.ListSessions(ctx, 50); err == nil {
-				if cachedSessions != nil {
-					*cachedSessions = s
-				}
-				*hasCachedSessions = true
-			} else {
-				e.recordGlobalPollError("ListSessions", err, now)
-				if machineID == "" && isTransientGetTaskError(err) {
-					return globalApprovalRecord{}, nil, true
-				}
-			}
-		}
-		var sessions []persona.SessionSummary
-		if cachedSessions != nil {
-			sessions = *cachedSessions
-		}
-		for _, s := range sessions {
-			if s.ResolvedID() == supervisorID {
-				sessMach := strings.TrimSpace(s.ResolvedMachine())
-				if sessMach != "" {
-					if machineID == "" {
-						machineID = sessMach
-					} else if machineID != sessMach {
-						// Machine ownership conflict between task detail and session registry:
-						// do not guess — degrade cleanly to native Persona client click.
-						machineID = ""
-					}
-				}
-				break
-			}
-		}
-	}
-
-	bodyText := strings.Join(bodyLines, "\n\n")
-	rec := globalApprovalRecord{
-		Key:                 key,
-		Kind:                "task_need",
-		Title:               "请你决定 · " + clipTitle(redact.Text(taskTitle)),
-		TaskTitle:           taskTitle,
-		ChatID:              targetChat,
-		ContextMeta:         contextMeta,
-		PromptSummary:       persistPromptSummary(bodyText),
-		RequiresClientClick: requiresClientClick,
-		TaskID:              t.ID,
-		SupervisorSessionID: supervisorID,
-		SupervisorMachineID: machineID,
-		SentAt:              now,
-	}
-
-	// If this decision involves read-only -> execute permission escalation (grants_execute=true),
-	// or if explicit supervisor session + verified machine ownership cannot be determined,
-	// degrade cleanly to guiding the owner to click in Persona Client.
-	if requiresClientClick || supervisorID == "" || machineID == "" || len(opts) == 0 {
-		rec.RequiresClientClick = true
-		rec.SupervisorTargetVerified = false
-		rec.ClientTarget = "persona"
-		rec.Title = cardTitle
-		todoURL := ""
-		if base := strings.TrimRight(strings.TrimSpace(e.cfg.PersonaURL), "/"); base != "" {
-			todoURL = ValidatePersonaSessionURL(base, fmt.Sprintf("%s/todos/%s", base, t.ID))
-		}
-		rec.SessionURL = todoURL
-
-		tpl := "orange"
-		tag := &cards.HeaderTag{Text: "需回 Persona", Color: "orange"}
-		subtitle := "请回 Persona 客户端完成拍板 · 处理后自动同步"
-		reason := "请打开 **Persona 客户端 → 待你处理** 完成拍板；处理后本卡片会自动同步为已处理。"
-		if requiresClientClick {
-			tpl = "red"
-			tag = &cards.HeaderTag{Text: "需客户端授权", Color: "red"}
-			subtitle = "涉及只读权限解锁 · 需在 Persona 客户端点选授权"
-			reason = "⚠️ **涉及只读权限解锁**：Persona 安全校验要求直接打开 **Persona 客户端 → 待你处理** 点击原卡片按钮确认（在聊天里回复文字无法解锁）。"
-		}
-		preview := ""
-		if len(bodyLines) > 0 {
-			preview = bodyLines[0]
-		}
-		detail := strings.Join(bodyLines, "\n\n")
-		if recLabel != "" {
-			detail = strings.TrimSpace(detail + "\n\n**建议选择**：" + recLabel)
-		}
-		return rec, cards.ClientHandoffCardWithSpec(cards.ClientHandoffCardSpec{
-			Title:           cardTitle,
-			Subtitle:        subtitle,
-			Template:        tpl,
-			Tag:             tag,
-			QuestionID:      key,
-			ContextMeta:     contextMeta,
-			Preview:         preview,
-			DetailBody:      detail,
-			ReadOnlyOptions: optDesc,
-			ReasonNotice:    reason,
-			FocusClient:     "persona",
-			FocusButtonText: "在 Mac 打开 Persona",
-			SessionURL:      todoURL,
-			URLButtonText:   "打开 Persona 待办页",
-		}), false
-	}
-
-	roundToken := strings.TrimSpace(since)
-	if roundToken == "" {
-		roundToken = fmt.Sprintf("%d", now.UnixNano())
-	}
-	qid := "taskask:" + t.ID + "@" + roundToken
-	rec.QuestionID = qid
-	rec.SupervisorTargetVerified = true
-	rec.Options = append([]string(nil), opts...)
-	rec.OptionDetails = append([]cards.ApprovalOption(nil), optDetails...)
-	return rec, cards.ApprovalCardWithSpec(cards.ApprovalCardSpec{
-		Title:       rec.Title,
-		Subtitle:    "请选择一项",
-		Template:    "blue",
-		Tag:         &cards.HeaderTag{Text: "待拍板", Color: "blue"},
-		QuestionID:  qid,
-		ContextMeta: contextMeta,
-		Body:        bodyText,
-		Options:     optDetails,
-	}), false
-}
-
 func focusButtonLabelForClient(target string) string {
 	switch NormalizeClientTarget(target) {
 	case "codex":
@@ -1796,5 +1576,5 @@ func resolveFormOptionToken(opts []cards.ApprovalOption, tok string) (exactValue
 			}
 		}
 	}
-	return t, t
+	return "", ""
 }

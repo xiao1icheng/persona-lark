@@ -380,8 +380,11 @@ func TestProgressAlertAndReminderCardsAlignedHeaderStyle(t *testing.T) {
 	if rHdr["title"].(map[string]any)["content"] != "待拍板催办 · 结算口径" {
 		t.Fatalf("reminder title must dedupe leading 请你决定 prefix, got %v", rHdr["title"])
 	}
+	if len(collectButtons(rem)) != 0 {
+		t.Fatal("reminder must not carry independent answer actions")
+	}
 	rRaw, _ := json.Marshal(rem)
-	for _, want := range []string{"已等待 15 分钟", "选择方案 A（推荐）", "选择方案 B", "选择方案 C", "1. **区域汇总看板**：建议拆出五列。"} {
+	for _, want := range []string{"已等待 15 分钟", "请回到原拍板卡片", "1. **区域汇总看板**：建议拆出五列。"} {
 		if !strings.Contains(string(rRaw), want) {
 			t.Fatalf("reminder card missing %q, got: %s", want, rRaw)
 		}

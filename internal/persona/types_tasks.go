@@ -8,8 +8,11 @@ import (
 
 // TaskNeeds describes why a Persona background task is waiting on the owner (phase == "needs_you").
 type TaskNeeds struct {
-	Kind  string `json:"kind"`
-	Since string `json:"since"`
+	AskID         string `json:"ask_id,omitempty"`
+	Round         int    `json:"round,omitempty"`
+	InteractionID string `json:"interaction_id,omitempty"`
+	Kind          string `json:"kind"`
+	Since         string `json:"since"`
 }
 
 // TaskWorking describes live execution metadata on a working Persona task.
@@ -66,6 +69,8 @@ type TaskRolePipeline struct {
 
 // TaskSummary summarizes one task from GET /api/v1/tasks.
 type TaskSummary struct {
+	Duplicate bool `json:"-"` // duplicate rows are safe to list but unsafe to approve
+	TaskAskSources
 	ID             string            `json:"id"`
 	Manager        string            `json:"manager,omitempty"`
 	Title          string            `json:"title"`
@@ -100,13 +105,27 @@ func isNonZeroTimestamp(raw string) bool {
 	return true
 }
 
+// IsDecisionPhase accepts only explicit owner-decision phases.
+func IsDecisionPhase(phase string) bool {
+	switch strings.ToLower(strings.TrimSpace(phase)) {
+	case "needs_you", "needs_user":
+		return true
+	}
+	return false
+}
+
+func (t TaskSummary) IsCancelled() bool {
+	phase := strings.ToLower(strings.TrimSpace(t.Phase))
+	return isNonZeroTimestamp(t.CancelledAt) || phase == "cancelled" || phase == "canceled"
+}
+
 // IsTerminal reports whether the Persona task has finished or been closed.
 func (t TaskSummary) IsTerminal() bool {
-	if isNonZeroTimestamp(t.DoneAt) || isNonZeroTimestamp(t.CancelledAt) {
+	if isNonZeroTimestamp(t.DoneAt) || t.IsCancelled() {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(t.Phase)) {
-	case "done", "completed", "cancelled", "canceled", "archived", "dismissed", "closed":
+	case "done", "completed", "archived", "dismissed", "closed":
 		return true
 	default:
 		return false
@@ -119,8 +138,7 @@ func (t TaskSummary) NeedsOwnerApproval() bool {
 	if t.IsTerminal() {
 		return false
 	}
-	phaseLow := strings.ToLower(strings.TrimSpace(t.Phase))
-	if phaseLow == "needs_you" || phaseLow == "needs_user" {
+	if IsDecisionPhase(t.Phase) {
 		return true
 	}
 	if t.AskPending {
@@ -419,6 +437,7 @@ func (t TaskSummary) PlanDiscoveryConversations() []string {
 
 // TaskReviewOption describes one owner decision choice inside a supervisor needs_user review.
 type TaskReviewOption struct {
+	Value         string `json:"value,omitempty"`
 	Label         string `json:"label"`
 	LeadsTo       string `json:"leads_to,omitempty"`
 	GrantsExecute bool   `json:"grants_execute,omitempty"`
@@ -426,6 +445,7 @@ type TaskReviewOption struct {
 
 // TaskReview captures one supervisor review record from GET /api/v1/tasks/{id}.
 type TaskReview struct {
+	GrantsExecute  bool               `json:"grants_execute,omitempty"`
 	At             string             `json:"at,omitempty"`
 	Headline       string             `json:"headline,omitempty"`
 	Reason         string             `json:"reason,omitempty"`
@@ -439,6 +459,7 @@ type TaskReview struct {
 
 // TaskSupervision carries supervisor session metadata and review entries for a task.
 type TaskSupervision struct {
+	TaskAskSources
 	Supervisor string       `json:"supervisor,omitempty"`
 	MachineID  string       `json:"machine_id,omitempty"`
 	Machine    string       `json:"machine,omitempty"`
@@ -466,7 +487,13 @@ type TaskReviewMeta struct {
 
 // TaskDetail represents the detailed response from GET /api/v1/tasks/{id}.
 type TaskDetail struct {
-	Task struct {
+	TaskAskSources
+	Supervision *TaskSupervision `json:"supervision,omitempty"`
+	Task        struct {
+		TaskAskSources
+		Supervisor  string           `json:"supervisor,omitempty"`
+		DoneAt      string           `json:"done_at,omitempty"`
+		CancelledAt string           `json:"cancelled_at,omitempty"`
 		ID          string           `json:"id"`
 		Title       string           `json:"title"`
 		Phase       string           `json:"phase"`

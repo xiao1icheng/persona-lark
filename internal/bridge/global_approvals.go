@@ -13,8 +13,8 @@ import (
 
 // syncGlobalPersonaApprovals polls Persona Hub globally for pending interactions, pending task plans,
 // and background tasks in phase == "needs_you" across ALL sessions (including detached/supervisor threads
-// whose original Lark turn already finished). Network I/O runs strictly outside globalApprovalsMu so
-// concurrent Lark button callbacks are never blocked by slow upstream calls.
+// whose original Lark turn already finished). Upstream reads run outside globalApprovalsMu. Task submissions
+// serialize their final permission check and write with revocations.
 func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) int {
 	if e.persona == nil || e.commandBot == nil {
 		return 0
@@ -49,11 +49,11 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 	// Track which keys are still live per source so we only clear resolved records when that source succeeded.
 	liveIx := map[string]bool{}
 	livePlan := map[string]bool{}
-	liveTaskNeed := map[string]bool{}
 	ixOK, taskOK := false, false
 
 	// 1. Global pending interactions (ask_user / plan / permission).
-	if ixList, err := e.persona.ListInteractions(syncCtx); err == nil {
+	ixList, err := e.persona.ListInteractions(syncCtx)
+	if err == nil {
 		ixOK = true
 		seenPermIDs := map[string]bool{}
 		var assistantSessions map[string]bool
@@ -138,6 +138,19 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			}
 			key := "ix:" + ix.ID
 
+			if r, ok := initialState.Items[key]; ok && !r.PendingExternalPatch {
+				if r.AlreadySubmitted {
+					if ix.ExpiresAt != "" && r.ExpiresAt != ix.ExpiresAt {
+						r.ExpiresAt = ix.ExpiresAt
+						e.refreshDecision(syncCtx, initialState.Items[key], r)
+					}
+					continue
+				}
+				if isQueued(ix) {
+					e.queueResult(syncCtx, ix.ID, r.CardMsgID, r.Title, queuedAnswer{error: persona.ErrInteractionQueued, expires: ix.ExpiresAt})
+					continue
+				}
+			}
 			if ix.SessionID != "" && activeSessions[ix.SessionID] {
 				continue
 			}
@@ -149,12 +162,12 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				inFlight := e.resolvingQIDs[ix.ID] || e.resolvingQIDs[key]
 				e.mu.Unlock()
 				if !inFlight {
-					if rec, ok := initialState.Items[key]; ok && !rec.PendingExternalPatch && rec.CardMsgID != "" && rec.RequiresClientClick {
-						clientOnlyNow, guidanceNow := interactionClientOnlyGuidance(ix)
+					clientOnlyNow, guidanceNow := interactionClientOnlyGuidance(ix)
+					if rec, ok := initialState.Items[key]; ok && !rec.PendingExternalPatch && rec.CardMsgID != "" && (rec.RequiresClientClick || clientOnlyNow) {
 						faNow := formatInteractionCardSpec(ix, false)
 						targetNow := interactionClientTarget(ix)
 						sessionURLNow := interactionSessionURL(e.cfg.PersonaURL, ix)
-						isLoopOrQueued := strings.Contains(rec.ClientHint, "已熔断") || strings.Contains(rec.ClientHint, "回答已排队")
+						isLoopOrQueued := rec.DegradeReason == "loop_breaker" || rec.AlreadySubmitted || strings.Contains(rec.ClientHint, "已熔断") || strings.Contains(rec.ClientHint, "回答已排队")
 						if !clientOnlyNow && !isLoopOrQueued && (faNow.isForm || len(faNow.options) > 0) {
 							var upgCard map[string]any
 							if faNow.isForm {
@@ -184,7 +197,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 							if pErr := e.commandBot.PatchCard(syncCtx, rec.CardMsgID, upgCard); pErr == nil {
 								e.globalApprovalsMu.Lock()
 								st := e.loadGlobalApprovalsState()
-								if cur, exists := st.Items[key]; exists && !cur.PendingExternalPatch {
+								if cur, exists := st.Items[key]; exists && !cur.PendingExternalPatch && !cur.AlreadySubmitted {
 									cur.Title = faNow.title
 									cur.ContextMeta = faNow.contextMeta
 									cur.PromptSummary = persistPromptSummary(faNow.body)
@@ -194,6 +207,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 									cur.Questions = cloneApprovalQuestions(faNow.questions)
 									cur.IsForm = faNow.isForm
 									cur.RequiresClientClick = false
+									cur.DegradeReason = ""
 									cur.ClientTarget = targetNow
 									cur.SessionURL = sessionURLNow
 									cur.ClientHint = ""
@@ -203,18 +217,21 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 								e.globalApprovalsMu.Unlock()
 								_ = e.store.AddAudit("global_approval_upgraded", fmt.Sprintf("存量待拍板卡已原地升级为可交互表单/按钮卡（ref=%s）", safeAuditRef(ix.ID)))
 							}
-						} else if clientOnlyNow && strings.TrimSpace(rec.ClientTarget) == "" {
+						} else if clientOnlyNow && !isLoopOrQueued && (rec.DegradeReason != "desktop_native" || rec.ClientTarget != targetNow) {
 							upgCard := buildInteractionClientHandoffCard(faNow, ix, guidanceNow, e.cfg.PersonaURL, false)
 							if pErr := e.commandBot.PatchCard(syncCtx, rec.CardMsgID, upgCard); pErr == nil {
 								e.globalApprovalsMu.Lock()
 								st := e.loadGlobalApprovalsState()
-								if cur, exists := st.Items[key]; exists && !cur.PendingExternalPatch {
+								if cur, exists := st.Items[key]; exists && !cur.PendingExternalPatch && !cur.AlreadySubmitted {
 									cur.Title = faNow.title
 									cur.ContextMeta = faNow.contextMeta
 									cur.PromptSummary = persistPromptSummary(faNow.body)
 									cur.ClientTarget = targetNow
 									cur.SessionURL = sessionURLNow
+									cur.RequiresClientClick, cur.IsForm = true, false
+									cur.Options, cur.OptionDetails, cur.Questions = nil, nil, nil
 									cur.ClientHint = guidanceNow
+									cur.DegradeReason = "desktop_native"
 									st.Items[key] = cur
 									e.saveGlobalApprovalsState(st)
 								}
@@ -285,13 +302,26 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			}
 			requiresClientClick := clientOnly || (!fa.isForm && len(fa.options) == 0)
 			if requiresClientClick && strings.TrimSpace(clientGuidance) == "" {
-				clientGuidance = "请打开 **Persona 客户端** 处理该终端/表单交互；处理后本卡片会自动同步为已处理。"
+				clientGuidance = reasonNotice("missing_options")
 			}
 			clientTarget := interactionClientTarget(ix)
 			sessionURL := interactionSessionURL(e.cfg.PersonaURL, ix)
 
 			var card map[string]any
-			if requiresClientClick {
+			reason := ""
+			var submittedAt time.Time
+			if isQueued(ix) {
+				requiresClientClick = true
+				submittedAt = now
+				card = globalApprovalRecord{Title: fa.title}.waitingCard()
+			} else if requiresClientClick {
+				reason = "missing_options"
+				if clientOnly {
+					reason = "desktop_native"
+				}
+				if loopBroken {
+					reason = "loop_breaker"
+				}
 				card = buildInteractionClientHandoffCard(fa, ix, clientGuidance, e.cfg.PersonaURL, loopBroken)
 			} else if fa.isForm {
 				card = cards.ApprovalFormCardWithSpec(cards.ApprovalFormCardSpec{
@@ -337,7 +367,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			if taskTitle == "" {
 				taskTitle = fa.title
 			}
-			e.commitGlobalApprovalSent(key, globalApprovalRecord{
+			if err := e.commitGlobalApprovalSent(key, globalApprovalRecord{
 				Key:                 key,
 				Kind:                "interaction",
 				QuestionID:          ix.ID,
@@ -353,13 +383,19 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				Questions:           cloneApprovalQuestions(fa.questions),
 				IsForm:              fa.isForm && !requiresClientClick,
 				RequiresClientClick: requiresClientClick,
+				DegradeReason:       reason,
+				AlreadySubmitted:    isQueued(ix),
+				SubmittedAt:         submittedAt,
+				ExpiresAt:           ix.ExpiresAt,
 				ClientTarget:        clientTarget,
 				SessionURL:          sessionURL,
 				ClientHint:          clientGuidance,
 				Fingerprint:         fp,
 				LoopBreakEligible:   loopEligible,
 				SentAt:              now,
-			})
+			}); err != nil {
+				continue
+			}
 			sent++
 			if loopBroken {
 				_ = e.store.AddAudit("global_approval_loop_broken", fmt.Sprintf("检测到同指纹确认项回写后重弹，已熔断并降级为客户端处理（kind=%s ref=%s）", safeInteractionKind(ix.Kind), safeAuditRef(ix.ID)))
@@ -395,7 +431,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 	fetchedTaskDetails := map[string]roundTaskDetailFetch{}
 
 	// 2. Global + per-conversation fallback pending task plans.
-	planRes, cachedSessions, hasCachedSessions := e.collectGlobalTaskPlans(
+	planRes := e.collectGlobalTaskPlans(
 		syncCtx, now, initialState, activeSessions, allTasks, taskOK, inspector, hasInspector, fetchedTaskDetails,
 	)
 	for _, pl := range planRes.plans {
@@ -446,7 +482,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			e.releaseApprovalClaim(qid)
 			continue
 		}
-		e.commitGlobalApprovalSent(qid, globalApprovalRecord{
+		if err := e.commitGlobalApprovalSent(qid, globalApprovalRecord{
 			Key:            key,
 			Kind:           "plan",
 			QuestionID:     qid,
@@ -460,51 +496,15 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			Options:        opts,
 			OptionDetails:  append([]cards.ApprovalOption(nil), fa.options...),
 			SentAt:         now,
-		})
+		}); err != nil {
+			continue
+		}
 		sent++
 		_ = e.store.AddAudit("global_plan_push", fmt.Sprintf("转发 Persona 待启动计划卡到飞书（ref=%s tasks=%d）", safeAuditRef(planID), len(pl.Tasks)))
 	}
 
-	// 3. Global background tasks waiting on owner decision (phase == "needs_you").
-	// A partial page can confirm a pending decision, but cannot clear an unseen one.
-	if hasInspector {
-		for _, t := range allTasks {
-			if strings.TrimSpace(t.ID) == "" || t.IsTerminal() || strings.ToLower(strings.TrimSpace(t.Phase)) != "needs_you" {
-				continue
-			}
-			since := ""
-			if t.Needs != nil {
-				since = strings.TrimSpace(t.Needs.Since)
-			}
-			if since == "" {
-				since = strings.TrimSpace(t.UpdatedAt)
-			}
-			key := "taskneed:" + t.ID + "@" + since
-			liveTaskNeed[key] = true
-
-			if e.isGlobalApprovalTracked(key) {
-				continue
-			}
-			if !e.tryClaimApprovalSend(key, "", key) {
-				continue
-			}
-
-			rec, card, skip := e.buildTaskNeedCard(syncCtx, inspector, t, targetChat, key, since, now, fetchedTaskDetails, &cachedSessions, &hasCachedSessions)
-			if skip {
-				e.releaseApprovalClaim(key)
-				continue
-			}
-			msgID, sendErr := e.commandBot.SendCard(syncCtx, targetChat, card)
-			if sendErr != nil {
-				e.releaseApprovalClaim(key)
-				continue
-			}
-			rec.CardMsgID = msgID
-			e.commitGlobalApprovalSent(key, rec)
-			sent++
-			_ = e.store.AddAudit("global_task_need_push", fmt.Sprintf("转发 Persona 后台待拍板任务到飞书（ref=%s client_click=%v）", safeAuditRef(t.ID), rec.RequiresClientClick))
-		}
-	}
+	// 3. Task decisions need complete task and interaction snapshots.
+	sent += e.syncTaskDecisions(syncCtx, now, targetChat, allTasks, ixList, taskOK && ixOK, initialState, fetchedTaskDetails)
 
 	// 4. Sync external resolutions (with durable pending-patch retry) & re-remind unanswered cards.
 	// Re-snapshot latest state under lock so we never clobber concurrent HandleCardAction mutations.
@@ -531,6 +531,10 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 		stillLive := true
 		switch rec.Kind {
 		case "interaction":
+			if rec.AlreadySubmitted && (!ixOK || liveIx[k]) {
+				e.watchQueue(syncCtx, rec, now)
+				continue
+			}
 			if ixOK && !liveIx[k] {
 				stillLive = false
 			}
@@ -539,8 +543,8 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				stillLive = false
 			}
 		case "task_need":
-			if taskOK && !liveTaskNeed[k] {
-				stillLive = false
+			if !ixOK || !taskOK {
+				continue
 			}
 		}
 
@@ -573,10 +577,11 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 						e.saveGlobalApprovalsState(st)
 					} else {
 						curRec.PendingExternalPatch = true
+						curRec.SupervisorTargetVerified = false
+						curRec.Void = curRec.Kind == "interaction" && expiredApproval(curRec, now)
 						st.Items[k] = curRec
-						e.saveGlobalApprovalsState(st)
+						shouldPatch = e.saveGlobalApprovalsState(st) == nil
 						patchRec = curRec
-						shouldPatch = true
 					}
 				}
 			}
@@ -588,6 +593,9 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			continue
 		}
 
+		if rec.AlreadySubmitted || rec.DegradeReason == "live_interaction" || rec.Kind == "interaction" && !ixOK {
+			continue
+		}
 		if remindDur > 0 && !rec.SentAt.IsZero() {
 			waited := now.Sub(rec.SentAt)
 			if waited >= remindDur && (rec.LastRemindedAt.IsZero() || now.Sub(rec.LastRemindedAt) >= remindCooldown) {
@@ -597,7 +605,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				shouldRemind := false
 				e.globalApprovalsMu.Lock()
 				st := e.loadGlobalApprovalsState()
-				if curRec, ok := st.Items[k]; ok && !curRec.PendingExternalPatch {
+				if curRec, ok := st.Items[k]; ok && !curRec.PendingExternalPatch && !curRec.AlreadySubmitted {
 					e.mu.Lock()
 					inFlightResolve := e.resolvingQIDs[curRec.QuestionID] || e.resolvingQIDs[k]
 					e.mu.Unlock()
@@ -605,9 +613,8 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 						curRec.LastRemindedAt = now
 						curRec.ChatID = targetChat
 						st.Items[k] = curRec
-						e.saveGlobalApprovalsState(st)
+						shouldRemind = e.saveGlobalApprovalsState(st) == nil
 						remindRec = curRec
-						shouldRemind = true
 					}
 				}
 				e.globalApprovalsMu.Unlock()
@@ -620,13 +627,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				chat := targetChat
 				remindIdemKey := fmt.Sprintf("remind:global-approval:%s:%d", safeAuditRef(k), now.Unix()/1800)
 				if remindRec.RequiresClientClick || (!remindRec.IsForm && len(remindRec.Options) == 0) {
-					clientHint := strings.TrimSpace(remindRec.ClientHint)
-					if clientHint == "" {
-						clientHint = "该项涉及权限解锁，请打开 **Persona 客户端** 在对应待办卡片上直接点选确认按钮。"
-						if remindRec.Kind == "interaction" {
-							clientHint = "该项需在原客户端处理，请切回对应客户端完成确认。"
-						}
-					}
+					clientHint := reasonNotice(remindRec.DegradeReason)
 					target := NormalizeClientTarget(remindRec.ClientTarget)
 					if target == "" {
 						target = "persona"
@@ -655,7 +656,6 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 						ContextMeta:   remindRec.ContextMeta,
 						PromptSummary: remindRec.PromptSummary,
 						Waited:        waited,
-						Options:       resolveStructuredOptions(remindRec.OptionDetails, remindRec.Options),
 						QuestionCount: len(remindRec.Questions),
 						IsForm:        remindRec.IsForm,
 					})

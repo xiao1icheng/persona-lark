@@ -96,6 +96,13 @@ func (p *globalApprovalPersona) GetItems(_ context.Context, _, _ string, _ int) 
 func (p *globalApprovalPersona) GetLatestTurnItems(_ context.Context, _, _ string) (*persona.ItemsResponse, error) {
 	return &persona.ItemsResponse{}, nil
 }
+func (p *globalApprovalPersona) ListAllSessions(ctx context.Context) ([]persona.SessionSummary, error) {
+	return p.ListSessions(ctx, 0)
+}
+func (p *globalApprovalPersona) SendMessageDetailed(ctx context.Context, mid, sid, text, id string) (bool, error) {
+	return false, p.SendMessage(ctx, mid, sid, text, id)
+}
+
 func (p *globalApprovalPersona) ListSessions(_ context.Context, _ int) ([]persona.SessionSummary, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -708,6 +715,9 @@ func TestGlobalApprovalsNeedsYouTasksSplitEscalationVsNormalReply(t *testing.T) 
 		},
 	}
 	p.taskDetails["todo_escalate"] = dEsc
+	dEsc.Task.Phase = "needs_you"
+	dEsc.Task.Needs = p.tasks[0].Needs
+	dEsc.Task.Supervision.Reviews[0].At = dEsc.Task.Needs.Since
 
 	dNorm := &persona.TaskDetail{}
 	dNorm.Task.ID = "todo_normal"
@@ -727,6 +737,9 @@ func TestGlobalApprovalsNeedsYouTasksSplitEscalationVsNormalReply(t *testing.T) 
 		},
 	}
 	p.taskDetails["todo_normal"] = dNorm
+	dNorm.Task.Phase = "needs_you"
+	dNorm.Task.Needs = p.tasks[1].Needs
+	dNorm.Task.Supervision.Reviews[0].At = dNorm.Task.Needs.Since
 
 	eng, _, _ := newMonitorTestEngine(t, bot, p)
 	base := time.Date(2026, 12, 24, 11, 20, 0, 0, time.Local)
@@ -763,6 +776,8 @@ func TestGlobalApprovalsNeedsYouTasksSplitEscalationVsNormalReply(t *testing.T) 
 	eng.nowFn = func() time.Time { return base2 }
 	p.mu.Lock()
 	p.tasks[1].Needs = &persona.TaskNeeds{Kind: "decision", Since: "2026-12-24T03:00:20Z"}
+	dNorm.Task.Needs = p.tasks[1].Needs
+	dNorm.Task.Supervision.Reviews[0].At = dNorm.Task.Needs.Since
 	p.mu.Unlock()
 	if sent := eng.RunMonitorTick(t.Context(), base2); sent != 1 {
 		t.Fatalf("expected Round 2 card sent for consecutive supervision turn, got %d", sent)
@@ -937,12 +952,18 @@ func TestGlobalApprovalsNeedsYouOriginSupervisorWorkerSeparationAndLegacyGuard(t
 	d1.Task.Agents = []persona.TaskAgentRef{{MachineID: "mac_worker_wrong", SessionID: "worker-1"}}
 	d1.Task.Supervision = &persona.TaskSupervision{Supervisor: "agy-sup-verified", Reviews: makeReview("核对机器归属")}
 	p.taskDetails["todo_sep_ok"] = d1
+	d1.Task.Phase = "needs_you"
+	d1.Task.Needs = p.tasks[0].Needs
+	d1.Task.Supervision.Reviews[0].At = d1.Task.Needs.Since
 
 	d2 := &persona.TaskDetail{}
 	d2.Task.ID = "todo_no_sup_mach"
 	d2.Task.Agents = []persona.TaskAgentRef{{MachineID: "mac_worker_only", SessionID: "worker-2"}}
 	d2.Task.Supervision = &persona.TaskSupervision{Supervisor: "agy-sup-unknown-machine", Reviews: makeReview("督办不在会话表")}
 	p.taskDetails["todo_no_sup_mach"] = d2
+	d2.Task.Phase = "needs_you"
+	d2.Task.Needs = p.tasks[1].Needs
+	d2.Task.Supervision.Reviews[0].At = d2.Task.Needs.Since
 
 	d3 := &persona.TaskDetail{}
 	d3.Task.ID = "todo_origin_only"
@@ -950,17 +971,26 @@ func TestGlobalApprovalsNeedsYouOriginSupervisorWorkerSeparationAndLegacyGuard(t
 	d3.Task.Agents = []persona.TaskAgentRef{{MachineID: "mac_origin", SessionID: "worker-3"}}
 	d3.Task.Supervision = &persona.TaskSupervision{Reviews: makeReview("无明确督办")}
 	p.taskDetails["todo_origin_only"] = d3
+	d3.Task.Phase = "needs_you"
+	d3.Task.Needs = p.tasks[2].Needs
+	d3.Task.Supervision.Reviews[0].At = d3.Task.Needs.Since
 
 	d4 := &persona.TaskDetail{}
 	d4.Task.ID = "todo_summary_sup"
 	d4.Task.Brief = &persona.TaskBrief{Conversation: "agy-origin-only"}
 	d4.Task.Supervision = &persona.TaskSupervision{Reviews: makeReview("保留摘要明确督办")}
 	p.taskDetails["todo_summary_sup"] = d4
+	d4.Task.Phase = "needs_you"
+	d4.Task.Needs = p.tasks[3].Needs
+	d4.Task.Supervision.Reviews[0].At = d4.Task.Needs.Since
 
 	d5 := &persona.TaskDetail{}
 	d5.Task.ID = "todo_mach_conflict"
 	d5.Task.Supervision = &persona.TaskSupervision{Supervisor: "agy-sup-conflict", MachineID: "mac_from_detail", Reviews: makeReview("机器归属冲突")}
 	p.taskDetails["todo_mach_conflict"] = d5
+	d5.Task.Phase = "needs_you"
+	d5.Task.Needs = p.tasks[4].Needs
+	d5.Task.Supervision.Reviews[0].At = d5.Task.Needs.Since
 
 	eng, _, _ := newMonitorTestEngine(t, bot, p)
 	base := time.Date(2026, 12, 24, 11, 20, 0, 0, time.Local)
@@ -2391,6 +2421,9 @@ func TestHardeningGetTaskTransientFailureNotCachedAndDoesNotPersistDegradedCard(
 			Supervisor: "sup_flaky_1",
 			Reviews:    []persona.TaskReview{{Verdict: "needs_user", Headline: "确认方案", Options: []persona.TaskReviewOption{{Label: "方案A"}, {Label: "方案B"}}}},
 		}
+		goodDetail.Task.Phase = "needs_you"
+		goodDetail.Task.Needs = p.tasks[0].Needs
+		goodDetail.Task.Supervision.Reviews[0].At = goodDetail.Task.Needs.Since
 		var calls atomic.Int32
 		p.getTaskFn = func(_ context.Context, taskID string) (*persona.TaskDetail, error) {
 			if taskID == "todo_flaky_same" && calls.Add(1) == 1 {
@@ -2427,6 +2460,9 @@ func TestHardeningGetTaskTransientFailureNotCachedAndDoesNotPersistDegradedCard(
 			Supervisor: "sup_flaky_2",
 			Reviews:    []persona.TaskReview{{Verdict: "needs_user", Headline: "选择分支", Options: []persona.TaskReviewOption{{Label: "继续"}}}},
 		}
+		goodDetail.Task.Phase = "needs_you"
+		goodDetail.Task.Needs = p.tasks[0].Needs
+		goodDetail.Task.Supervision.Reviews[0].At = goodDetail.Task.Needs.Since
 		var fail503 atomic.Bool
 		fail503.Store(true)
 		p.getTaskFn = func(_ context.Context, _ string) (*persona.TaskDetail, error) {

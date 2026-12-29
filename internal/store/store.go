@@ -270,7 +270,11 @@ func (s *Store) withWriteLock(fn func() (bool, error)) error {
 		return err
 	}
 	if dirty {
-		return s.flushLocked()
+		if err := s.flushLocked(); err != nil {
+			// The atomic rename did not happen. Discard the uncommitted in-memory mutation.
+			s.loaded = false
+			return errors.Join(err, s.reloadLocked(true))
+		}
 	}
 	return nil
 }
@@ -740,6 +744,45 @@ func (s *Store) ListTriageItems(limit int) []TriageItem {
 		}
 	})
 	return out
+}
+
+const ApprovalDegradeCounts = "bridge:approval_degrade_counts"
+
+// SaveApprovals commits the snapshot and its reason transitions under the same file lock.
+func (s *Store) SaveApprovals(key string, state any, reasons map[string]string) error {
+	b, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	return s.withWriteLock(func() (bool, error) {
+		var prev struct {
+			Items map[string]struct {
+				Reason string `json:"degrade_reason"`
+			} `json:"items"`
+		}
+		if raw := s.data.KV[key]; raw != "" {
+			if err := json.Unmarshal([]byte(raw), &prev); err != nil {
+				return false, err
+			}
+		}
+		counts := map[string]uint64{}
+		if raw := s.data.KV[ApprovalDegradeCounts]; raw != "" {
+			if err := json.Unmarshal([]byte(raw), &counts); err != nil || counts == nil {
+				return false, errors.New("invalid approval counters")
+			}
+		}
+		for id, reason := range reasons {
+			if reason != "" && prev.Items[id].Reason != reason {
+				counts[reason]++
+			}
+		}
+		stats, err := json.Marshal(counts)
+		if err != nil {
+			return false, err
+		}
+		s.data.KV[key], s.data.KV[ApprovalDegradeCounts] = string(b), string(stats)
+		return true, nil
+	})
 }
 
 // SetKV stores a string key/value pair.

@@ -130,7 +130,7 @@ func (c *Client) ListTasks(ctx context.Context) ([]TaskSummary, error) {
 		maxPages  = 5
 	)
 	var all []TaskSummary
-	seenIDs := map[string]bool{}
+	seenIDs := map[string]int{}
 	seenCursors := map[string]bool{}
 	cursor := ""
 	for page := 0; page < maxPages; page++ {
@@ -139,28 +139,30 @@ func (c *Client) ListTasks(ctx context.Context) ([]TaskSummary, error) {
 			path += "&cursor=" + url.QueryEscape(cursor)
 		}
 		var out struct {
-			Tasks      []TaskSummary `json:"tasks"`
-			NextCursor string        `json:"next_cursor"`
+			deliveryReceipt
+			Tasks []TaskSummary `json:"tasks"`
+			pageCursor
 		}
 		_, err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 		if err != nil {
 			return all, err
 		}
-		if out.Tasks == nil {
+		next, valid := out.cursor()
+		if !valid || out.failed() || out.Tasks == nil {
 			return all, &APIError{Kind: ErrKindDecodeSchema}
 		}
 		for _, t := range out.Tasks {
 			tid := strings.TrimSpace(t.ID)
-			if tid == "" {
+			if tid == "" || tid != t.ID {
 				return all, &APIError{Kind: ErrKindDecodeSchema}
 			}
-			if seenIDs[tid] {
+			if idx, ok := seenIDs[tid]; ok {
+				all[idx].Duplicate = true
 				continue
 			}
-			seenIDs[tid] = true
+			seenIDs[tid] = len(all)
 			all = append(all, t)
 		}
-		next := strings.TrimSpace(out.NextCursor)
 		if next == "" {
 			return all, nil
 		}
@@ -179,13 +181,19 @@ func (c *Client) GetTask(ctx context.Context, taskID string) (*TaskDetail, error
 	if id == "" {
 		return nil, errors.New("task id is required")
 	}
-	var out TaskDetail
+	var out struct {
+		deliveryReceipt
+		TaskDetail
+	}
 	path := fmt.Sprintf("/api/v1/tasks/%s", url.PathEscape(id))
 	_, err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 	if err != nil {
 		return nil, err
 	}
-	return &out, nil
+	if out.failed() || out.Task.ID != id {
+		return nil, &APIError{Kind: ErrKindDecodeSchema}
+	}
+	return &out.TaskDetail, nil
 }
 
 func (c *Client) classifyPlanConflict(ctx context.Context, planID string, wantStart bool, code int) error {
