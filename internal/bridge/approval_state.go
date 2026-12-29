@@ -12,6 +12,7 @@ import (
 	"github.com/xiao1icheng/persona-lark/internal/persona"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -194,8 +195,11 @@ func (e *Engine) swapApproval(prev globalApprovalRecord, next *globalApprovalRec
 			return errApprovalChanged
 		}
 		if next == nil || prev.Key != next.Key {
-			if _, err := st.guard(&prev, e.now()); err != nil {
-				return err
+			// Retired cards already have a durable lock, except pre-upgrade records.
+			if next != nil || !prev.PendingExternalPatch || !slices.ContainsFunc(st.Rounds, func(g *roundLock) bool { return g.covers(prev) }) {
+				if _, err := st.guard(&prev, e.now()); err != nil {
+					return err
+				}
 			}
 			delete(st.Items, prev.Key)
 			if next == nil {

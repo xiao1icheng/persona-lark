@@ -206,6 +206,12 @@ func (g *roundLock) matches(id, since string) bool {
 	return g.Since != "" && g.Since == since
 }
 
+// Match the submission time and action when several rounds share a legacy timestamp.
+func (g *roundLock) covers(r globalApprovalRecord) bool {
+	return g != nil && g.Task == r.TaskID && g.matches(anchors(r)) &&
+		(!r.AlreadySubmitted || g.Submitted.Equal(r.SubmittedAt) && g.Reassign == r.Reassign)
+}
+
 func (st *globalApprovalsState) guard(r *globalApprovalRecord, now time.Time) (*roundLock, error) {
 	if r.Kind != "task_need" {
 		return nil, nil

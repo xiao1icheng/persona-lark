@@ -710,27 +710,30 @@ func (e *Engine) submitDecision(ctx context.Context, a CardAction) error {
 		check := st.Items[live.Key]
 		_, cancelled := e.isApprovalCancelled(a.QuestionID)
 		dm = e.resolveGlobalApprovalTargetChat()
-		g, err := st.guard(&check, e.now())
-		if err != nil {
-			return err
+		var lock *roundLock
+		if !check.PendingExternalPatch {
+			lock, err = st.guard(&check, e.now())
 		}
-		attempt := g != nil && check.CardMsgID == live.CardMsgID && check.Version == live.Version &&
-			check.SubmittedAt.Equal(live.SubmittedAt) && check.Reassign == reassign && !check.PendingExternalPatch &&
-			!check.RequiresClientClick && !cancelled && dm == a.ChatID && check.ChatID == dm && ctx.Err() == nil
-		queued, sendErr := false, errApprovalChanged
+		attempt := err == nil && lock.covers(live) && check.CardMsgID == live.CardMsgID && check.Version == live.Version &&
+			check.SubmittedAt.Equal(live.SubmittedAt) && check.Reassign == reassign && !check.RequiresClientClick &&
+			!cancelled && dm == a.ChatID && check.ChatID == dm && ctx.Err() == nil
+		queued, sendErr := false, cmp.Or(ctx.Err(), err, errLegacyTaskNeedClientClick)
 		if attempt {
 			queued, sendErr = api.SendMessageDetailed(ctx, live.SupervisorMachineID, live.SupervisorSessionID, text, prefix+hash)
 			e.auditGlobalApprovalError(a.QuestionID, sendErr)
 		}
 		var updated []globalApprovalRecord
 		_, err = e.approvals(func(st *globalApprovalsState) error {
-			ref := live
-			ref.AlreadySubmitted = false
-			g, err := st.guard(&ref, e.now())
-			if err != nil {
-				return err
+			var g *roundLock
+			for _, v := range st.Rounds {
+				if v.covers(live) {
+					if g != nil {
+						return errApprovalChanged
+					}
+					g = v
+				}
 			}
-			if g == nil || !g.Submitted.Equal(live.SubmittedAt) || g.Reassign != reassign {
+			if g == nil {
 				return errApprovalChanged
 			}
 			var reject *persona.APIError
@@ -765,6 +768,10 @@ func (e *Engine) submitDecision(ctx context.Context, a CardAction) error {
 						cur.SupervisorTargetVerified, cur.DegradeReason = true, live.DegradeReason
 					}
 				}
+				if g.Round != "" && cur.Round != g.Round && !cur.PendingExternalPatch {
+					cur.disable("unconfirmed_round")
+				}
+				cur.Round = cmp.Or(g.Round, cur.Round)
 				if _, err := st.guard(&cur, e.now()); err != nil {
 					return err
 				}

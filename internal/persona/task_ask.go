@@ -2,6 +2,7 @@
 package persona
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 	"time"
@@ -81,10 +82,7 @@ type LiveTaskAsk struct {
 }
 
 func (a TaskAsk) token() string {
-	id := a.AskID
-	if id == "" {
-		id = a.ID
-	}
+	id := cmp.Or(a.AskID, a.ID)
 	if id == "" || strings.TrimSpace(id) != id || strings.ContainsAny(id, "@#") || a.ID != "" && id != a.ID || a.Round <= 0 {
 		return ""
 	}
@@ -249,33 +247,21 @@ func ResolveLiveTaskAsk(t TaskSummary, d *TaskDetail, now time.Time) LiveTaskAsk
 		x.Review = reviews[len(reviews)-1]
 		x.Review.Headline = ""
 	} else {
-		var round int
-		for _, a := range current {
-			if a.token() == "" || x.Token != "" && a.token() != x.Token {
-				x.Token = ""
-				return x
-			}
-			x.Token, round = a.token(), a.Round
-		}
 		for _, a := range history {
 			if a.token() == "" {
 				return x
 			}
-			if a.Round > round {
-				if len(current) > 0 {
-					return x
-				}
-				x.Token, round = a.token(), a.Round
-			}
-		}
-		for _, a := range history {
-			if a.Round == round {
-				if a.token() != x.Token {
-					x.Token = ""
-					return x
-				}
+			if a.Round == latest[0] {
 				current = append(current, a)
 			}
+		}
+		for _, a := range current {
+			token := a.token()
+			if token == "" || a.Round != latest[0] || x.Token != "" && token != x.Token {
+				x.Token = ""
+				return x
+			}
+			x.Token = token
 		}
 	}
 	structured := len(current)
