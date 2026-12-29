@@ -7,14 +7,24 @@ import (
 	"fmt"
 	"github.com/xiao1icheng/persona-lark/internal/cards"
 	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
 )
 
 func (e *Engine) retryExternalResolutionPatch(ctx context.Context, key string, rec globalApprovalRecord, now time.Time) {
+	if ctx.Err() != nil || !reflect.DeepEqual(e.loadGlobalApprovalsState().Items[key], rec) {
+		return
+	}
+	if rec.CardMsgID != "" && (rec.ChatID == "" || rec.ChatID != e.resolveGlobalApprovalTargetChat()) {
+		if e.swapApproval(rec, nil) == nil {
+			e.invalidateCard(ctx, rec.CardMsgID)
+		}
+		return
+	}
 	if rec.CardMsgID == "" {
-		e.deleteTrackedApprovalRecord(key)
+		_ = e.swapApproval(rec, nil)
 		return
 	}
 	if rec.Kind == "task_need" || rec.Kind == "interaction" {
@@ -27,42 +37,40 @@ func (e *Engine) retryExternalResolutionPatch(ctx context.Context, key string, r
 	if rec.Kind == "task_need" {
 		choice = "本轮已采纳或任务已推进"
 	}
-	if rec.Void {
+	void := rec.Void || rec.DegradeReason == "conflict" || rec.DegradeReason == "inactive_round"
+	if void {
 		choice = "原确认已失效或结果无法确认，请在客户端核实。"
 	}
-	err := e.commandBot.PatchCard(ctx, rec.CardMsgID, cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
+	if rec.Reassign {
+		choice = "原任务状态已更新 · 改派结果请以督办回复为准"
+	}
+	card := cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{
 		Title:         rec.Title,
 		Choice:        choice,
-		IsVoid:        rec.Void,
+		IsVoid:        void || rec.Reassign,
 		ContextMeta:   rec.ContextMeta,
 		PromptSummary: rec.PromptSummary,
 		SourceLabel:   "Persona 客户端",
 		RecordedAt:    now,
-		IsExternal:    !rec.Void,
-	}))
-	if err == nil {
-		e.deleteTrackedApprovalRecord(key)
+		IsExternal:    !void && !rec.Reassign,
+	})
+	err := e.commandBot.PatchCard(ctx, rec.CardMsgID, card)
+	if err == nil || isPermanentLarkMessageGoneError(err) {
+		_ = e.swapApproval(rec, nil)
 		return
 	}
 	e.recordGlobalPollError("PatchCard(external)", err, now)
-	if isPermanentLarkMessageGoneError(err) {
-		e.deleteTrackedApprovalRecord(key)
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return
 	}
-	e.globalApprovalsMu.Lock()
-	defer e.globalApprovalsMu.Unlock()
-	st := e.loadGlobalApprovalsState()
-	cur, ok := st.Items[key]
-	if !ok || !cur.PendingExternalPatch {
-		return
-	}
+	cur := rec
 	cur.ExternalPatchAttempts++
 	if cur.ExternalPatchAttempts >= maxExternalPatchRetries {
-		delete(st.Items, key)
+		e.warnUnpatched(rec.CardMsgID)
+		_ = e.swapApproval(rec, nil)
 	} else {
-		st.Items[key] = cur
+		_ = e.swapApproval(rec, &cur)
 	}
-	e.saveGlobalApprovalsState(st)
 }
 
 type planPollResult struct {
@@ -598,52 +606,61 @@ func (e *Engine) collectGlobalTaskPlans(
 	return res
 }
 
+// HandleCardAction owns resolvingQIDs through the terminal patch. Synchronize
+// with late SendCard returns as well as backfills, without locking across I/O.
+func (e *Engine) trackedApproval(qid string) (*globalApprovalRecord, error) {
+	st, err := e.approvals(nil)
+	for k, rec := range st.Items {
+		if rec.QuestionID == qid || k == qid || k == "ix:"+qid {
+			return &rec, nil
+		}
+	}
+	return nil, err
+}
+
+func (e *Engine) finishDetached(qid, mid string, matched *globalApprovalRecord, success bool, now time.Time) error {
+	e.globalApprovalsMu.Lock()
+	defer e.globalApprovalsMu.Unlock()
+	e.markRecentlyResolved(now, qid)
+	if matched == nil {
+		late, err := e.trackedApproval(qid)
+		if err != nil || late == nil {
+			return err
+		}
+		if mid == "" || late.CardMsgID != mid {
+			return errApprovalChanged
+		}
+		matched = late
+	}
+	e.markRecentlyResolved(now, matched.Key, matched.QuestionID)
+	if success && matched.Kind == "interaction" && matched.LoopBreakEligible {
+		e.markRecentlyResolvedFP(now, matched.Fingerprint, qid, matched.ChatID, matched.CardMsgID, matched.Title)
+	}
+	return e.swapApproval(*matched, nil)
+}
+
 // resolveGlobalOrDetachedAnswer handles Lark Card 2.0 button callbacks that are not bound to an active
 // in-memory askOwner waiter (e.g. globally forwarded background approvals or post-restart callbacks).
-func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans string) (baseTitle, patchMsgID string, retryOpts []string, pctx approvalPatchContext, handledExternally bool, err error) {
+func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, mid, ans string) (baseTitle, patchMsgID string, retryOpts []string, pctx approvalPatchContext, handledExternally bool, err error) {
 	pctx.sourceLabel = "Lark 卡片"
 	pctx.recordedAt = e.now()
 	if reason, cancelled := e.isApprovalCancelled(qid); cancelled {
 		_ = e.store.AddAudit("approval_cancelled_blocked", fmt.Sprintf("拦截已取消任务的孤儿审批卡点击（ref=%s）", safeAuditRef(qid)))
 		return "审批确认", "", nil, pctx, true, errors.New(reason)
 	}
-	if strings.HasPrefix(qid, "taskask:") && e.persona == nil {
+	if strings.HasPrefix(qid, "taskask:") || strings.HasPrefix(qid, "taskneed:") {
 		return "", "", nil, pctx, true, errSupervisorUnavailable
 	}
 	if e.persona == nil || strings.HasPrefix(qid, "sa-") {
 		return "", "", nil, pctx, false, nil
 	}
 
-	// Acquire resolvingQIDs defensively if caller invoked resolveGlobalOrDetachedAnswer directly.
-	e.mu.Lock()
-	if e.resolvingQIDs == nil {
-		e.resolvingQIDs = map[string]bool{}
-	}
-	ownedHere := false
-	if !e.resolvingQIDs[qid] {
-		e.resolvingQIDs[qid] = true
-		ownedHere = true
-	}
-	e.mu.Unlock()
-	if ownedHere {
-		defer e.clearResolvingQID(qid)
-	}
-
-	// Look up matching globally tracked approval record (if any) without holding the lock across HTTP I/O.
-	var matched *globalApprovalRecord
-	var matchedKey string
 	e.globalApprovalsMu.Lock()
-	st := e.loadGlobalApprovalsState()
-	for k, rec := range st.Items {
-		if rec.QuestionID == qid || k == qid || k == "ix:"+qid {
-			cp := rec
-			matched = &cp
-			matchedKey = k
-			break
-		}
-	}
+	matched, err := e.trackedApproval(qid)
 	e.globalApprovalsMu.Unlock()
-
+	if err != nil {
+		return baseTitle, patchMsgID, nil, pctx, true, err
+	}
 	if matched != nil {
 		baseTitle = matched.Title
 		patchMsgID = matched.CardMsgID
@@ -660,50 +677,31 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans str
 		// If Persona already resolved this card externally and only PatchCard retry is pending,
 		// forbid re-executing any Persona writeback and complete the external-resolved card patch instead.
 		if matched.AlreadySubmitted && !matched.PendingExternalPatch {
-			if matched.Kind == "task_need" {
-				return baseTitle, patchMsgID, nil, pctx, true, errors.New("已提交，请勿重复拍板")
-			}
 			return baseTitle, patchMsgID, nil, pctx, true, persona.ErrInteractionQueued
 		}
 		if matched.PendingExternalPatch {
-			e.retryExternalResolutionPatch(ctx, matchedKey, *matched, e.now())
+			e.retryExternalResolutionPatch(ctx, matched.Key, *matched, e.now())
 			return baseTitle, patchMsgID, nil, pctx, true, nil
 		}
 	}
 
-	var writeErr error
-	if strings.HasPrefix(qid, "taskask:") {
-		if matched == nil || matched.QuestionID != qid {
-			return baseTitle, patchMsgID, nil, pctx, true, errSupervisorUnavailable
+	writeErr := e.resolveDetachedAnswer(ctx, qid, ans)
+	if strings.HasPrefix(qid, "plan:") {
+		planID := strings.TrimPrefix(qid, "plan:")
+		wantStart := strings.HasPrefix(ans, "确认启动")
+		convID := ""
+		if matched != nil {
+			convID = matched.ConversationID
 		}
-		if matched.RequiresClientClick && matched.DegradeReason != "" {
-			return baseTitle, patchMsgID, nil, pctx, true, errSupervisorUnavailable
-		}
-		if !matched.SupervisorTargetVerified || matched.RequiresClientClick {
-			return baseTitle, patchMsgID, nil, pctx, false, errLegacyTaskNeedClientClick
-		}
-		pctx.decision = matched
-		writeErr = e.submitDecision(ctx, *matched, ans)
-		return baseTitle, patchMsgID, retryOpts, pctx, false, writeErr
-	} else {
-		writeErr = e.resolveDetachedAnswer(ctx, qid, ans)
-		if strings.HasPrefix(qid, "plan:") {
-			planID := strings.TrimPrefix(qid, "plan:")
-			wantStart := strings.HasPrefix(ans, "确认启动")
-			convID := ""
-			if matched != nil {
-				convID = matched.ConversationID
-			}
-			writeErr = e.refinePlanConflictError(ctx, convID, planID, wantStart, writeErr)
-		}
+		writeErr = e.refinePlanConflictError(ctx, convID, planID, wantStart, writeErr)
 	}
 
 	if errors.Is(writeErr, persona.ErrInteractionQueued) {
 		return baseTitle, patchMsgID, nil, pctx, false, writeErr
 	}
 	if errors.Is(writeErr, errDesktopClientClickRequired) {
-		if matchedKey != "" {
-			if err = e.degradeTrackedApprovalToClientOnly(matchedKey, reasonNotice("desktop_native")); err != nil {
+		if matched != nil {
+			if err = e.degradeTrackedApprovalToClientOnly(matched.Key, reasonNotice("desktop_native")); err != nil {
 				return baseTitle, patchMsgID, nil, pctx, true, err
 			}
 		}
@@ -720,24 +718,8 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans str
 
 	// Mark resolved BEFORE deleting from persisted state so slow background snapshots cannot resurrect the card.
 	now := e.now()
-	var resolvedKeys []string
-	if matchedKey != "" {
-		resolvedKeys = append(resolvedKeys, matchedKey)
-	}
-	if matched != nil && matched.QuestionID != "" {
-		resolvedKeys = append(resolvedKeys, matched.QuestionID)
-	}
-	resolvedKeys = append(resolvedKeys, qid)
-	e.markRecentlyResolved(now, resolvedKeys...)
-
-	if writeErr == nil && matched != nil && matched.Kind == "interaction" && matched.LoopBreakEligible && strings.TrimSpace(matched.Fingerprint) != "" {
-		e.markRecentlyResolvedFP(now, matched.Fingerprint, qid, patchMsgID, baseTitle)
-	}
-
-	if matchedKey != "" {
-		if err = e.deleteTrackedApprovalRecord(matchedKey); err != nil {
-			return baseTitle, patchMsgID, nil, pctx, true, err
-		}
+	if err = e.finishDetached(qid, mid, matched, writeErr == nil, now); err != nil {
+		return baseTitle, patchMsgID, nil, pctx, true, err
 	}
 	if writeErr == nil {
 		_ = e.store.AddAudit("global_approval_resolved", fmt.Sprintf("飞书按钮已回写 Persona 确认项（type=%s ref=%s）", approvalRefKind(qid), safeAuditRef(qid)))
@@ -748,7 +730,7 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, ans str
 
 // resolveGlobalOrDetachedFormAnswer handles Card 2.0 multi-question / multi-select form submissions
 // for globally tracked or post-restart Persona interactions.
-func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid string, formValues map[string]any) (baseTitle, patchMsgID string, pctx approvalPatchContext, handledExternally bool, err error) {
+func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid, mid string, formValues map[string]any) (baseTitle, patchMsgID string, pctx approvalPatchContext, handledExternally bool, err error) {
 	pctx.sourceLabel = "Lark 表单"
 	pctx.recordedAt = e.now()
 	pctx.isForm = true
@@ -764,35 +746,12 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid stri
 		return "", "", pctx, false, nil
 	}
 
-	e.mu.Lock()
-	if e.resolvingQIDs == nil {
-		e.resolvingQIDs = map[string]bool{}
-	}
-	ownedHere := false
-	if !e.resolvingQIDs[qid] {
-		e.resolvingQIDs[qid] = true
-		ownedHere = true
-	}
-	e.mu.Unlock()
-	if ownedHere {
-		defer e.clearResolvingQID(qid)
-	}
-
-	var matched *globalApprovalRecord
-	var matchedKey string
 	e.globalApprovalsMu.Lock()
-	st := e.loadGlobalApprovalsState()
-	for k, rec := range st.Items {
-		if rec.QuestionID == qid || k == qid || k == "ix:"+qid {
-			cp := rec
-			cp.Questions = cloneApprovalQuestions(rec.Questions)
-			matched = &cp
-			matchedKey = k
-			break
-		}
-	}
+	matched, err := e.trackedApproval(qid)
 	e.globalApprovalsMu.Unlock()
-
+	if err != nil {
+		return baseTitle, patchMsgID, pctx, true, err
+	}
 	if matched != nil {
 		baseTitle = matched.Title
 		patchMsgID = matched.CardMsgID
@@ -806,7 +765,7 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid stri
 			return baseTitle, patchMsgID, pctx, true, persona.ErrInteractionQueued
 		}
 		if matched.PendingExternalPatch {
-			e.retryExternalResolutionPatch(ctx, matchedKey, *matched, e.now())
+			e.retryExternalResolutionPatch(ctx, matched.Key, *matched, e.now())
 			return baseTitle, patchMsgID, pctx, true, nil
 		}
 	}
@@ -830,8 +789,8 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid stri
 			if clientOnly, _ := interactionClientOnlyGuidance(ix); clientOnly {
 				pctx.clientTarget = interactionClientTarget(ix)
 				pctx.sessionURL = interactionSessionURL(e.cfg.PersonaURL, ix)
-				if matchedKey != "" {
-					if err = e.degradeTrackedApprovalToClientOnly(matchedKey, reasonNotice("desktop_native")); err != nil {
+				if matched != nil {
+					if err = e.degradeTrackedApprovalToClientOnly(matched.Key, reasonNotice("desktop_native")); err != nil {
 						return baseTitle, patchMsgID, pctx, true, err
 					}
 				}
@@ -854,10 +813,8 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid stri
 			break
 		}
 		if !foundLive {
-			if matchedKey != "" {
-				if err = e.deleteTrackedApprovalRecord(matchedKey); err != nil {
-					return baseTitle, patchMsgID, pctx, true, err
-				}
+			if err = e.finishDetached(qid, mid, matched, false, e.now()); err != nil {
+				return baseTitle, patchMsgID, pctx, true, err
 			}
 			return baseTitle, patchMsgID, pctx, false, persona.ErrInteractionAlreadyHandled
 		}
@@ -873,8 +830,8 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid stri
 		return baseTitle, patchMsgID, pctx, false, writeErr
 	}
 	if errors.Is(writeErr, errDesktopClientClickRequired) {
-		if matchedKey != "" {
-			if err = e.degradeTrackedApprovalToClientOnly(matchedKey, reasonNotice("desktop_native")); err != nil {
+		if matched != nil {
+			if err = e.degradeTrackedApprovalToClientOnly(matched.Key, reasonNotice("desktop_native")); err != nil {
 				return baseTitle, patchMsgID, pctx, true, err
 			}
 		}
@@ -887,23 +844,8 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid stri
 	}
 
 	now := e.now()
-	var resolvedKeys []string
-	if matchedKey != "" {
-		resolvedKeys = append(resolvedKeys, matchedKey)
-	}
-	if matched != nil && matched.QuestionID != "" {
-		resolvedKeys = append(resolvedKeys, matched.QuestionID)
-	}
-	resolvedKeys = append(resolvedKeys, qid)
-	e.markRecentlyResolved(now, resolvedKeys...)
-
-	if writeErr == nil && matched != nil && matched.Kind == "interaction" && matched.LoopBreakEligible && strings.TrimSpace(matched.Fingerprint) != "" {
-		e.markRecentlyResolvedFP(now, matched.Fingerprint, qid, patchMsgID, baseTitle)
-	}
-	if matchedKey != "" {
-		if err = e.deleteTrackedApprovalRecord(matchedKey); err != nil {
-			return baseTitle, patchMsgID, pctx, true, err
-		}
+	if err = e.finishDetached(qid, mid, matched, writeErr == nil, now); err != nil {
+		return baseTitle, patchMsgID, pctx, true, err
 	}
 	if writeErr == nil {
 		_ = e.store.AddAudit("global_approval_resolved", fmt.Sprintf("飞书表单已回写 Persona 多题确认项（type=%s ref=%s questions=%d）", approvalRefKind(qid), safeAuditRef(qid), len(answers)))

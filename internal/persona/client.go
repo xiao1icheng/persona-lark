@@ -152,7 +152,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, out 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return resp.StatusCode, &APIError{Kind: ErrKindAuth, StatusCode: resp.StatusCode}
 	}
-	if resp.StatusCode == http.StatusConflict {
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
 		if receipt, ok := out.(*deliveryReceipt); ok {
 			if json.Unmarshal(raw, receipt) != nil {
 				*receipt = deliveryReceipt{Error: strings.TrimSpace(string(raw))}
@@ -419,12 +419,17 @@ func (c *Client) SendMessageDetailed(ctx context.Context, machineID, sessionID, 
 	path := fmt.Sprintf("/api/v1/sessions/%s/%s/messages", url.PathEscape(machineID), url.PathEscape(sessionID))
 	var r deliveryReceipt
 	code, err := c.doJSON(ctx, http.MethodPost, path, map[string]string{"text": text, "client_msg_id": id}, &r)
+	for _, block := range []string{"conflict", "already_answered"} {
+		if r.Code == block || r.Status == block || r.Error == block {
+			return false, &APIError{Kind: ErrKindConflict, StatusCode: code, DecisionBlock: block}
+		}
+	}
 	if err != nil {
 		return false, err
 	}
 	queued := r.Queued || r.Durable || r.Status == "queued"
-	known := r.Status == "queued" || r.Status == "sent" || r.Status == "accepted" || r.Status == "ok"
-	if r.failed() || r.Already || r.Code != "" || r.Delivery != "" || r.Status != "" && !known || r.OK == nil && !queued && !known {
+	known := r.Status == "delivered" || r.Status == "queued" || r.Status == "sent" || r.Status == "ok"
+	if code == http.StatusAccepted && !queued || r.failed() || r.Already || r.Code != "" || r.Delivery != "" || r.Status != "" && !known || r.OK == nil && !queued && !known {
 		return false, &APIError{Kind: ErrKindDecodeSchema, StatusCode: code}
 	}
 	return queued, nil

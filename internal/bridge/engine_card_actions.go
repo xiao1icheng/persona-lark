@@ -74,6 +74,24 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 		return errors.New("unauthorized card actor")
 	}
 
+	if act.Kind == "taskask_reassign" || (act.Kind == "answer" && (strings.HasPrefix(act.QuestionID, "taskask:") || strings.HasPrefix(act.QuestionID, "taskneed:"))) {
+		wb, cancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())
+		defer cancel()
+		return e.submitDecision(wb, act)
+	}
+	if act.Kind == "answer" || act.Kind == "answer_form" {
+		st, err := e.approvals(nil)
+		if err != nil {
+			return err
+		}
+		for k, r := range st.Items {
+			if act.QuestionID != "" && (r.QuestionID == act.QuestionID || k == act.QuestionID || k == "ix:"+act.QuestionID) || act.MessageID != "" && act.MessageID == r.CardMsgID {
+				if r.Kind == "task_need" || r.ChatID == "" || r.ChatID != e.resolveGlobalApprovalTargetChat() || act.ChatID != r.ChatID || act.MessageID != r.CardMsgID || act.QuestionID != "" && act.QuestionID != r.QuestionID {
+					return errApprovalChanged
+				}
+			}
+		}
+	}
 	switch act.Kind {
 	case "stop":
 		return e.cancelTaskByID(ctx, act.TaskID, "已由负责人在飞书手动停止", false)
@@ -212,7 +230,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			// Restart-safe & global-approval fallback: resolve directly against Persona Hub with
 			// an independent timeout so a stalled Hub call cannot hang card callbacks indefinitely.
 			wbCtx, wbCancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())
-			gTitle, gMsgID, gOpts, gCtx, handledExternally, resolveErr := e.resolveGlobalOrDetachedAnswer(wbCtx, act.QuestionID, act.Label)
+			gTitle, gMsgID, gOpts, gCtx, handledExternally, resolveErr := e.resolveGlobalOrDetachedAnswer(wbCtx, act.QuestionID, act.MessageID, act.Label)
 			wbCancel()
 			if gTitle != "" {
 				baseTitle = gTitle
@@ -391,7 +409,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 				return nil
 			}
 			wbCtx, wbCancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())
-			gTitle, gMsgID, gCtx, handledExternally, resolveErr := e.resolveGlobalOrDetachedFormAnswer(wbCtx, act.QuestionID, act.FormValues)
+			gTitle, gMsgID, gCtx, handledExternally, resolveErr := e.resolveGlobalOrDetachedFormAnswer(wbCtx, act.QuestionID, act.MessageID, act.FormValues)
 			wbCancel()
 			if gTitle != "" {
 				baseTitle = gTitle

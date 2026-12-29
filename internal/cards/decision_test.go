@@ -558,3 +558,13 @@ func TestClientHandoffCardHonestHeaderCollapsibleDetailsAndClickableActions(t *t
 		t.Fatalf("client handoff card must not render unclickable raw code URL text:\n%s", s)
 	}
 }
+
+func TestHandoffMixedCaseLoopback(t *testing.T) {
+	const u = "http://LocalHost:1234/todos/t"
+	raw := marshalCardUnescaped(t, ClientHandoffCardWithSpec(ClientHandoffCardSpec{SessionURL: u}))
+	for _, want := range []string{"电脑端", "手机端", u} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+}

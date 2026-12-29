@@ -309,7 +309,10 @@ func (c *CLIClient) ListUserGroups(ctx context.Context, pageSize int) ([]ChatIte
 }
 
 func (c *CLIClient) PrivateCard(ctx context.Context, owner, key string, card map[string]any) (string, error) {
-	b, _ := json.Marshal(card)
+	b, err := marshalCard(card)
+	if err != nil {
+		return "", err
+	}
 	r, err := c.runJSON(ctx, string(b), "im", "+messages-send", "--as", "bot", "--user-id", owner, "--msg-type", "interactive", "--content", "-", "--idempotency-key", key)
 	if err != nil || extractMessageID(r) == "" {
 		return "", errors.New("卡片投递未确认，请在 Studio 处理")
@@ -361,12 +364,9 @@ func (c *CLIClient) SendCardAsUser(ctx context.Context, targetID string, card ma
 	if len(card) == 0 {
 		return "", errors.New("卡片内容为空，无法发送")
 	}
-	b, err := json.Marshal(card)
+	b, err := marshalCard(card)
 	if err != nil {
-		return "", errors.New("卡片 JSON 序列化失败")
-	}
-	if len(b) > 30000 {
-		return "", errors.New("卡片体积超过飞书 30 KB 上限，已阻止发送")
+		return "", err
 	}
 	args := []string{"im", "+messages-send", "--as", "user", targetFlag(target), target, "--msg-type", "interactive", "--content", "-"}
 	if strings.TrimSpace(key) != "" {
@@ -388,12 +388,9 @@ func (c *CLIClient) ReplyCardAsUser(ctx context.Context, messageID string, card 
 	if len(card) == 0 {
 		return "", errors.New("卡片内容为空，无法回复")
 	}
-	b, err := json.Marshal(card)
+	b, err := marshalCard(card)
 	if err != nil {
-		return "", errors.New("卡片 JSON 序列化失败")
-	}
-	if len(b) > 30000 {
-		return "", errors.New("卡片体积超过飞书 30 KB 上限，已阻止发送")
+		return "", err
 	}
 	args := []string{"im", "+messages-reply", "--as", "user", "--message-id", mid, "--msg-type", "interactive", "--content", "-"}
 	if replyInThread {

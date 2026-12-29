@@ -64,6 +64,7 @@ func normalizeErrorKind(k ErrorKind) ErrorKind {
 
 // APIError represents a structured, sanitized Persona Hub error without raw upstream free text.
 type APIError struct {
+	DecisionBlock    string // allowlisted decision conflict, never upstream free text
 	Kind             ErrorKind
 	StatusCode       int
 	QueuePreexisting bool  // the Hub already held a queued answer

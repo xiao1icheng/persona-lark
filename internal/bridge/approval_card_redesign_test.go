@@ -111,7 +111,7 @@ func TestApprovalCardRedesignEndToEndRestartPreservesContextAndOptionDescription
 	engAfterRestart.nowFn = func() time.Time { return answerAt }
 
 	if err := engAfterRestart.HandleCardAction(t.Context(), CardAction{
-		EventID:      "ev_click_opt_b",
+		EventID: "ev_click_opt_b", MessageID: sentEv.msgID,
 		SenderOpenID: "ou_owner",
 		ChatID:       "oc_owner",
 		Kind:         "answer",

@@ -197,15 +197,15 @@ func TestLiveAskReviewAndRoundBoundaries(t *testing.T) {
 		change       func(*TaskSummary, *TaskDetail, *TaskReview)
 	}{
 		{"matching", "", func(*TaskSummary, *TaskDetail, *TaskReview) {}},
-		{"grant", "grants_execute", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) { r.GrantsExecute = true }},
-		{"option grant", "grants_execute", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) { r.Options[0].GrantsExecute = true }},
+		{"grant", "grants_execute", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) { r.GrantsExecute = GrantYes }},
+		{"option grant", "grants_execute", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) { r.Options[0].GrantsExecute = GrantYes }},
 		{"equivalent timestamp", "grants_execute", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) {
 			r.At = "2026-12-29T08:00:00+08:00"
-			r.GrantsExecute = true
+			r.GrantsExecute = GrantYes
 		}},
 		{"historical", "", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) {
 			r.At = "2026-12-28T23:59:59Z"
-			r.GrantsExecute = true
+			r.GrantsExecute = GrantYes
 		}},
 		{"verdict", "unconfirmed_round", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) { r.Verdict = "done" }},
 		{"option conflict", "unconfirmed_round", func(_ *TaskSummary, _ *TaskDetail, r *TaskReview) { r.Options[0].Value = "no" }},
@@ -240,7 +240,8 @@ func TestLiveAskOutcomeOrder(t *testing.T) {
 		a, b   string
 		closed bool
 	}{
-		{"open", "accepted", false}, {"answered", "active", false}, {"accepted", "invalid", false}, {"void", "open", true}, {"pending", "withdrawn", true}, {"accepted", "cancelled", true},
+		{"open", "accepted", false}, {"answered", "active", false}, {"accepted", "invalid", false}, {"void", "open", true}, {"pending", "withdrawn", true}, {"accepted", "cancelled", false},
+		{"answered", "rejected", false}, {"resolved", "void", false}, {"accepted", "withdrawn", false}, {"answered", "canceled", false},
 	} {
 		for _, pair := range [][2]string{{tc.a, tc.b}, {tc.b, tc.a}} {
 			s := TaskSummary{ID: "t", Phase: "needs_you"}
@@ -248,7 +249,11 @@ func TestLiveAskOutcomeOrder(t *testing.T) {
 			var d TaskDetail
 			d.Task.ID, d.Task.Phase = s.ID, s.Phase
 			d.Asks = []TaskAsk{{ID: "a", Round: 1, Status: pair[1]}}
-			if x := ResolveLiveTaskAsk(s, &d, time.Now()); x.Reason == "" || x.Accepted || x.Closed != tc.closed {
+			want := "conflict"
+			if tc.closed {
+				want = "inactive_round"
+			}
+			if x := ResolveLiveTaskAsk(s, &d, time.Now()); x.Reason == "" || x.Accepted || x.Closed != tc.closed || x.Block != want {
 				t.Errorf("%v: %+v", pair, x)
 			}
 		}
@@ -278,17 +283,40 @@ func TestNullCursorAcrossApprovalReads(t *testing.T) {
 	}
 }
 
-func TestAskExplicitVoidOverridesOtherEvidence(t *testing.T) {
-	now := time.Now()
-	for _, a := range []TaskAsk{
-		{Status: "open", State: "void"},
-		{Status: "canceled", State: "pending"},
-		{Status: "invalid", Voided: true},
-		{State: "withdrawn", Accepted: true},
-		{State: "accepted", Status: "open", ExpiresAt: now.Format(time.RFC3339Nano)},
+func TestAskVoidEvidence(t *testing.T) {
+	now := time.Now().UTC()
+	at := now.Format(time.RFC3339Nano)
+	for _, tc := range []struct {
+		ask  TaskAsk
+		want string
+	}{
+		{TaskAsk{Status: "open", State: "void"}, "inactive_round"},
+		{TaskAsk{Status: "canceled", State: "pending"}, "inactive_round"},
+		{TaskAsk{Status: "pending", ExpiresAt: at}, "inactive_round"},
+		{TaskAsk{Status: "open", ExpiresAt: now.Add(-time.Nanosecond).Format(time.RFC3339Nano)}, "inactive_round"},
+		{TaskAsk{Status: "invalid", Voided: true}, "conflict"},
+		{TaskAsk{State: "withdrawn", Accepted: true}, "conflict"},
+		{TaskAsk{State: "accepted", Status: "open", ExpiresAt: at}, "conflict"},
+		{TaskAsk{Status: "pending", State: "answered", Void: true}, "conflict"},
+		{TaskAsk{Status: "pending", State: "answered", ExpiresAt: at}, "conflict"},
+		{TaskAsk{Status: "closed", State: "mystery_future_state"}, "conflict"},
+		{TaskAsk{Status: "mystery_future_state", ExpiresAt: at}, "conflict"},
+		{TaskAsk{Status: "rejected", State: "accepted"}, "conflict"},
+		{TaskAsk{Status: "cancelled", Accepted: true}, "conflict"},
+		{TaskAsk{Status: "void", AnsweredAt: at}, "conflict"},
+		{TaskAsk{Status: "resolved", Voided: true}, "conflict"},
 	} {
-		if got := a.outcome(now); got != "void" {
-			t.Errorf("%+v: %s", a, got)
+		a := tc.ask
+		a.ID, a.Round = "a", 1
+		s := TaskSummary{ID: "t", Phase: "needs_you"}
+		s.Ask = &a
+		var d TaskDetail
+		d.Task.ID, d.Task.Phase, d.Task.Ask = s.ID, s.Phase, &a
+		for range 2 {
+			if x := ResolveLiveTaskAsk(s, &d, now); x.Block != tc.want || x.Closed != (tc.want == "inactive_round") || x.Accepted {
+				t.Errorf("%+v: block=%q closed=%v accepted=%v", a, x.Block, x.Closed, x.Accepted)
+			}
+			a.Status, a.State = a.State, a.Status
 		}
 	}
 }

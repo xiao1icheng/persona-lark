@@ -257,6 +257,7 @@ func (p *globalApprovalPersona) GetTask(ctx context.Context, taskID string) (*pe
 }
 
 type cardButtonAction struct {
+	version    string
 	text       string
 	kind       string
 	questionID string
@@ -292,6 +293,7 @@ func extractCardButtonActions(t *testing.T, card map[string]any) []cardButtonAct
 							act.kind, _ = val["kind"].(string)
 							act.questionID, _ = val["id"].(string)
 							act.label, _ = val["label"].(string)
+							act.version, _ = val["ver"].(string)
 						}
 					}
 				}
@@ -299,6 +301,7 @@ func extractCardButtonActions(t *testing.T, card map[string]any) []cardButtonAct
 					act.kind, _ = val["kind"].(string)
 					act.questionID, _ = val["id"].(string)
 					act.label, _ = val["label"].(string)
+					act.version, _ = val["ver"].(string)
 				}
 				out = append(out, act)
 			}
@@ -336,7 +339,7 @@ func assertRetryButtonsPresent(t *testing.T, card map[string]any, wantQID string
 	for _, want := range wantLabels {
 		found := false
 		for _, b := range btns {
-			if b.kind == "answer" && b.questionID == wantQID && b.label == want && b.text == want {
+			if b.kind == "answer" && b.questionID == wantQID && (b.label == want || strings.HasPrefix(wantQID, "taskask:") && b.label == "opt:"+digest(want) && b.version != "") && b.text == want {
 				found = true
 				break
 			}
@@ -465,7 +468,7 @@ func TestGlobalApprovalsForwardDetachedQuestionAndPlanWithRestartDedup(t *testin
 
 	if err := engRestarted.HandleCardAction(t.Context(), CardAction{
 		EventID: "ev_ans_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-		Kind: "answer", QuestionID: "ix_bg_1", Label: "推送并起预览（推荐）",
+		Kind: "answer", QuestionID: "ix_bg_1", MessageID: engRestarted.snapshotGlobalApprovalsState().Items["ix:ix_bg_1"].CardMsgID, Label: "推送并起预览（推荐）",
 	}); err != nil {
 		t.Fatalf("HandleCardAction for global interaction failed: %v", err)
 	}
@@ -479,7 +482,7 @@ func TestGlobalApprovalsForwardDetachedQuestionAndPlanWithRestartDedup(t *testin
 
 	if err := engRestarted.HandleCardAction(t.Context(), CardAction{
 		EventID: "ev_plan_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-		Kind: "answer", QuestionID: "plan:plan_bg_1", Label: "确认启动（推荐）",
+		Kind: "answer", QuestionID: "plan:plan_bg_1", MessageID: engRestarted.snapshotGlobalApprovalsState().Items["plan:plan_bg_1"].CardMsgID, Label: "确认启动（推荐）",
 	}); err != nil {
 		t.Fatalf("HandleCardAction for global plan failed: %v", err)
 	}
@@ -510,7 +513,7 @@ func TestGlobalApprovalsAdversarialWritebackFailureDoesNotFakeGreen(t *testing.T
 
 	err := eng.HandleCardAction(t.Context(), CardAction{
 		EventID: "ev_fail_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-		Kind: "answer", QuestionID: "plan:plan_fail", Label: "确认启动（推荐）",
+		Kind: "answer", QuestionID: "plan:plan_fail", MessageID: eng.snapshotGlobalApprovalsState().Items["plan:plan_fail"].CardMsgID, Label: "确认启动（推荐）",
 	})
 	if err == nil {
 		t.Fatalf("expected HandleCardAction to return error when StartTaskPlan fails")
@@ -532,7 +535,7 @@ func TestGlobalApprovalsAdversarialWritebackFailureDoesNotFakeGreen(t *testing.T
 	p.startErr = nil
 	if err := eng.HandleCardAction(t.Context(), CardAction{
 		EventID: "ev_retry_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-		Kind: "answer", QuestionID: "plan:plan_fail", Label: "确认启动（推荐）",
+		Kind: "answer", QuestionID: "plan:plan_fail", MessageID: eng.snapshotGlobalApprovalsState().Items["plan:plan_fail"].CardMsgID, Label: "确认启动（推荐）",
 	}); err != nil {
 		t.Fatalf("expected retry after transient error to succeed, got %v", err)
 	}
@@ -708,7 +711,7 @@ func TestGlobalApprovalsNeedsYouTasksSplitEscalationVsNormalReply(t *testing.T) 
 				CostOfWaiting: "预览尚未启动",
 				Recommend:     "批准推送（推荐）",
 				Options: []persona.TaskReviewOption{
-					{Label: "批准推送（推荐）", LeadsTo: "解锁可写权限", GrantsExecute: true},
+					{Label: "批准推送（推荐）", LeadsTo: "解锁可写权限", GrantsExecute: persona.GrantYes},
 					{Label: "暂不操作", LeadsTo: "保持本地提交"},
 				},
 			},
@@ -762,7 +765,7 @@ func TestGlobalApprovalsNeedsYouTasksSplitEscalationVsNormalReply(t *testing.T) 
 
 	if err := eng.HandleCardAction(t.Context(), CardAction{
 		EventID: "ev_norm_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-		Kind: "answer", QuestionID: round1QID, Label: "排在最后（推荐）",
+		Kind: "answer", QuestionID: round1QID, Label: "opt:" + digest("排在最后（推荐）"), Version: extractAnswerButtonActions(t, normEv.card)[0].version, MessageID: normEv.msgID,
 	}); err != nil {
 		t.Fatalf("HandleCardAction for taskask round 1 failed: %v", err)
 	}
@@ -788,7 +791,7 @@ func TestGlobalApprovalsNeedsYouTasksSplitEscalationVsNormalReply(t *testing.T) 
 
 	if err := eng.HandleCardAction(t.Context(), CardAction{
 		EventID: "ev_norm_2", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-		Kind: "answer", QuestionID: round2QID, Label: "保持原位置",
+		Kind: "answer", QuestionID: round2QID, Label: "opt:" + digest("保持原位置"), Version: extractAnswerButtonActions(t, round2Ev.card)[0].version, MessageID: round2Ev.msgID,
 	}); err != nil {
 		t.Fatalf("HandleCardAction for consecutive Round 2 was swallowed or failed: %v", err)
 	}
@@ -1023,7 +1026,7 @@ func TestGlobalApprovalsNeedsYouOriginSupervisorWorkerSeparationAndLegacyGuard(t
 	// Clicking Case 1 writes back strictly to mac_sup_right/agy-sup-verified.
 	if err := eng.HandleCardAction(t.Context(), CardAction{
 		EventID: "ev_sep_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-		Kind: "answer", QuestionID: r1.QuestionID, Label: "方案A",
+		Kind: "answer", QuestionID: r1.QuestionID, Label: "opt:" + digest("方案A"), MessageID: r1.CardMsgID, Version: r1.Version,
 	}); err != nil {
 		t.Fatalf("HandleCardAction for todo_sep_ok failed: %v", err)
 	}
@@ -1775,7 +1778,7 @@ func TestAuditAndStderrZeroSensitiveLeakIncludingIDsAndExactCooldownBoundary(t *
 		// R3-15: Assert HandleCardAction succeeds (err == nil) AND actually hit /resolve!
 		if err := eng.HandleCardAction(t.Context(), CardAction{
 			EventID: "ev_sec_ans", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-			Kind: "answer", QuestionID: "SYNTH_IX_ID_SECRET_110", Label: "SYNTH_ANS_SECRET_108",
+			Kind: "answer", QuestionID: "SYNTH_IX_ID_SECRET_110", MessageID: eng.snapshotGlobalApprovalsState().Items["ix:SYNTH_IX_ID_SECRET_110"].CardMsgID, Label: "SYNTH_ANS_SECRET_108",
 		}); err != nil {
 			t.Errorf("HandleCardAction for sensitive answer failed: %v", err)
 		}
@@ -1894,7 +1897,7 @@ func TestSlowSyncStaleSnapshotNoResurrectionGetTaskErrorCacheAndDurableExternalP
 	go func() {
 		cbDone <- eng.HandleCardAction(t.Context(), CardAction{
 			EventID: "ev_fast_cb", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-			Kind: "answer", QuestionID: "plan:plan_tracked_fast", Label: "确认启动（推荐）",
+			Kind: "answer", QuestionID: "plan:plan_tracked_fast", MessageID: eng.snapshotGlobalApprovalsState().Items["plan:plan_tracked_fast"].CardMsgID, Label: "确认启动（推荐）",
 		})
 	}()
 	select {
@@ -2230,8 +2233,8 @@ func TestGlobalApprovalsScreenInteractionNoiseFilterAndRealOptionResolve(t *test
 		SenderOpenID: "ou_owner",
 		ChatID:       "oc_owner",
 		Kind:         "answer",
-		QuestionID:   "scr_real_1",
-		Label:        "允许继续",
+		QuestionID:   "scr_real_1", MessageID: eng.snapshotGlobalApprovalsState().Items["ix:scr_real_1"].CardMsgID,
+		Label: "允许继续",
 	}); err == nil {
 		t.Fatalf("expected unmatched screen option label to return error")
 	}
@@ -2248,8 +2251,8 @@ func TestGlobalApprovalsScreenInteractionNoiseFilterAndRealOptionResolve(t *test
 		SenderOpenID: "ou_owner",
 		ChatID:       "oc_owner",
 		Kind:         "answer",
-		QuestionID:   "scr_real_1",
-		Label:        "Apply now",
+		QuestionID:   "scr_real_1", MessageID: eng.snapshotGlobalApprovalsState().Items["ix:scr_real_1"].CardMsgID,
+		Label: "Apply now",
 	}); err != nil {
 		t.Fatalf("expected valid screen option resolve to succeed, got %v", err)
 	}
@@ -2313,7 +2316,7 @@ func TestHardeningPlanStillPending409ReturnsRetryableNotAlreadyHandled(t *testin
 
 	err := eng.HandleCardAction(t.Context(), CardAction{
 		EventID: "ev_409_pend_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-		Kind: "answer", QuestionID: "plan:plan_still_409", Label: "确认启动（推荐）",
+		Kind: "answer", QuestionID: "plan:plan_still_409", MessageID: eng.snapshotGlobalApprovalsState().Items["plan:plan_still_409"].CardMsgID, Label: "确认启动（推荐）",
 	})
 	if !errors.Is(err, persona.ErrPlanStillPending) {
 		t.Fatalf("expected retryable ErrPlanStillPending when plan is still pending on 409, got %v", err)
@@ -2337,7 +2340,7 @@ func TestHardeningPlanStillPending409ReturnsRetryableNotAlreadyHandled(t *testin
 	p.mu.Unlock()
 	if err := eng.HandleCardAction(t.Context(), CardAction{
 		EventID: "ev_409_pend_2", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-		Kind: "answer", QuestionID: "plan:plan_still_409", Label: "确认启动（推荐）",
+		Kind: "answer", QuestionID: "plan:plan_still_409", MessageID: eng.snapshotGlobalApprovalsState().Items["plan:plan_still_409"].CardMsgID, Label: "确认启动（推荐）",
 	}); err != nil {
 		t.Fatalf("expected retry after transient 409 to succeed, got %v", err)
 	}
@@ -2674,7 +2677,7 @@ func TestHardeningCardCallbackConcurrentNonBlockingAndIndependentTimeout(t *test
 	cardADone := make(chan error, 1)
 	eng.DispatchCardActionAsync(context.Background(), CardAction{
 		EventID: "ev_hang_A", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-		Kind: "answer", QuestionID: "plan:plan_hang_hub", Label: "确认启动（推荐）",
+		Kind: "answer", QuestionID: "plan:plan_hang_hub", MessageID: eng.snapshotGlobalApprovalsState().Items["plan:plan_hang_hub"].CardMsgID, Label: "确认启动（推荐）",
 	}, func(err error) { cardADone <- err })
 
 	select {
@@ -2693,7 +2696,7 @@ func TestHardeningCardCallbackConcurrentNonBlockingAndIndependentTimeout(t *test
 	}, func(err error) { stopDone <- err })
 	eng.DispatchCardActionAsync(context.Background(), CardAction{
 		EventID: "ev_fast_C", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-		Kind: "answer", QuestionID: "ix_fast_ok", Label: "允许继续",
+		Kind: "answer", QuestionID: "ix_fast_ok", MessageID: eng.snapshotGlobalApprovalsState().Items["ix:ix_fast_ok"].CardMsgID, Label: "允许继续",
 	}, func(err error) { fastAnsDone <- err })
 
 	// Both Stop and Fast Answer MUST complete quickly without waiting for Card A!
@@ -2733,7 +2736,7 @@ func TestHardeningCardCallbackConcurrentNonBlockingAndIndependentTimeout(t *test
 	blockHub.Store(false)
 	if err := eng.HandleCardAction(t.Context(), CardAction{
 		EventID: "ev_hang_A_retry", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-		Kind: "answer", QuestionID: "plan:plan_hang_hub", Label: "确认启动（推荐）",
+		Kind: "answer", QuestionID: "plan:plan_hang_hub", MessageID: eng.snapshotGlobalApprovalsState().Items["plan:plan_hang_hub"].CardMsgID, Label: "确认启动（推荐）",
 	}); err != nil {
 		t.Fatalf("expected Card A retry after Hub recovery to succeed, got %v", err)
 	}
@@ -2767,7 +2770,7 @@ func TestHardeningLegacyTaskNeedClickMessageClearClientGuidance(t *testing.T) {
 
 	err := eng.HandleCardAction(t.Context(), CardAction{
 		EventID: "ev_legacy_msg", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-		Kind: "answer", QuestionID: "taskask:todo_legacy_msg", Label: "批准",
+		Kind: "answer", QuestionID: "taskask:todo_legacy_msg", MessageID: "om_legacy_card_msg", Label: "批准",
 	})
 	if !errors.Is(err, errLegacyTaskNeedClientClick) || !errors.Is(err, errSupervisorUnavailable) {
 		t.Fatalf("expected errLegacyTaskNeedClientClick wrapping errSupervisorUnavailable, got %v", err)

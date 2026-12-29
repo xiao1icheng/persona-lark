@@ -86,3 +86,15 @@ func TestParseCardActionFormValuesAndFocusClient(t *testing.T) {
 		t.Fatalf("expected unwrapped q_2 array of len 3, got %#v", fbAct.FormValues["q_2"])
 	}
 }
+
+func TestTaskAskVersionSurvivesBothEnvelopes(t *testing.T) {
+	for _, ev := range []map[string]any{
+		{"type": "card.action.trigger", "operator_id": "ou_owner", "message_id": "om_task", "chat_id": "oc_dm", "action_value": `{"kind":"taskask_reassign","id":"taskask:t@a#1","ver":"v"}`},
+		{"event": map[string]any{"operator": map[string]any{"open_id": "ou_owner"}, "context": map[string]any{"open_message_id": "om_task", "open_chat_id": "oc_dm"}, "action": map[string]any{"value": map[string]any{"kind": "answer", "id": "taskask:t@a#1", "ver": "v", "label": "opt:a"}}}},
+	} {
+		a, ok := parseCardAction(ev)
+		if !ok || a.Version != "v" || a.ChatID != "oc_dm" || a.MessageID != "om_task" || a.QuestionID != "taskask:t@a#1" {
+			t.Fatal(a, ok)
+		}
+	}
+}

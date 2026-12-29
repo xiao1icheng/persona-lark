@@ -748,13 +748,25 @@ func (s *Store) ListTriageItems(limit int) []TriageItem {
 
 const ApprovalDegradeCounts = "bridge:approval_degrade_counts"
 
-// SaveApprovals commits the snapshot and its reason transitions under the same file lock.
-func (s *Store) SaveApprovals(key string, state any, reasons map[string]string) error {
-	b, err := json.Marshal(state)
-	if err != nil {
-		return err
-	}
+// MutateApprovalsFenced reloads and verifies the writer in the same file lock
+// as the edit and transition counters. A nil result is a fenced read.
+func (s *Store) MutateApprovalsFenced(key string, epoch int64, expectedOwner string, edit func(string) (any, map[string]string, error)) error {
 	return s.withWriteLock(func() (bool, error) {
+		l := s.data.Leader
+		if epoch < 0 || epoch != l.Epoch || epoch > 0 && (expectedOwner == "" || expectedOwner != l.OwnerID || !time.Now().Before(l.LeaseUntil)) {
+			return false, ErrStaleLeaderEpoch
+		}
+		state, reasons, err := edit(s.data.KV[key])
+		if err != nil || state == nil {
+			return false, err
+		}
+		b, err := json.Marshal(state)
+		if err != nil {
+			return false, err
+		}
+		if string(b) == s.data.KV[key] {
+			return false, nil
+		}
 		var prev struct {
 			Items map[string]struct {
 				Reason string `json:"degrade_reason"`
@@ -779,6 +791,9 @@ func (s *Store) SaveApprovals(key string, state any, reasons map[string]string) 
 		stats, err := json.Marshal(counts)
 		if err != nil {
 			return false, err
+		}
+		if epoch > 0 && !time.Now().Before(l.LeaseUntil) {
+			return false, ErrStaleLeaderEpoch
 		}
 		s.data.KV[key], s.data.KV[ApprovalDegradeCounts] = string(b), string(stats)
 		return true, nil

@@ -26,7 +26,9 @@ func TestApprovalCountsAtomicAndRollback(t *testing.T) {
 			s := []*Store{a, b}[i%2]
 			id := fmt.Sprint(i)
 			value := map[string]any{"items": map[string]any{id: map[string]string{"degrade_reason": "machine_conflict"}}}
-			if err := s.SaveApprovals("approvals", value, map[string]string{id: "machine_conflict"}); err != nil {
+			if err := s.MutateApprovalsFenced("approvals", 0, "", func(string) (any, map[string]string, error) {
+				return value, map[string]string{id: "machine_conflict"}, nil
+			}); err != nil {
 				t.Error(err)
 			}
 		})
@@ -41,7 +43,7 @@ func TestApprovalCountsAtomicAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SaveApprovals("approvals", "invalid", map[string]string{"x": "x"}); err == nil {
+	if err := s.MutateApprovalsFenced("approvals", 0, "", func(string) (any, map[string]string, error) { return "invalid", map[string]string{"x": "x"}, nil }); err == nil {
 		t.Fatal("flush unexpectedly succeeded")
 	}
 	if s.GetKV("approvals") != "" || s.GetKV(ApprovalDegradeCounts) != "" || s.data.Revision != 0 {

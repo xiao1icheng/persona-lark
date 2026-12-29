@@ -35,8 +35,8 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 				r := globalApprovalRecord{Key: claimKey, Kind: "interaction", Title: fa.title, QuestionID: ix.ID, AlreadySubmitted: true, RequiresClientClick: true, SubmittedAt: e.now(), ExpiresAt: ix.ExpiresAt}
 				mid, err := e.commandBot.SendCard(ctx, rec.ChatID, r.waitingCard())
 				if err == nil {
-					r.CardMsgID = mid
-					handled[ix.ID] = e.commitGlobalApprovalSent(claimKey, r) == nil
+					r.CardMsgID, r.ChatID = mid, rec.ChatID
+					handled[ix.ID] = e.finishSend(ctx, claimKey, r) == nil
 					continue
 				}
 			}
@@ -91,7 +91,7 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 				e.markRecentlyResolved(now, claimKey, ix.ID)
 				if writeErr == nil && shouldLoopBreakOnFingerprint(ix) {
 					if fp := interactionFingerprint(ix); fp != "" {
-						e.markRecentlyResolvedFP(now, fp, ix.ID, "", fa.title)
+						e.markRecentlyResolvedFP(now, fp, ix.ID, "", "", fa.title)
 					}
 				}
 				handled[ix.ID] = true
@@ -127,7 +127,7 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 			e.markRecentlyResolved(now, claimKey, ix.ID)
 			if writeErr == nil && shouldLoopBreakOnFingerprint(ix) {
 				if fp := interactionFingerprint(ix); fp != "" {
-					e.markRecentlyResolvedFP(now, fp, ix.ID, "", fa.title)
+					e.markRecentlyResolvedFP(now, fp, ix.ID, "", "", fa.title)
 				}
 			}
 			handled[ix.ID] = true

@@ -4,6 +4,8 @@ package cards
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -77,6 +79,7 @@ type AnsweredChoiceItem struct {
 // genuinely cannot be written back from Lark (e.g. Codex/Antigravity desktop native dialogs,
 // read-only -> execute permission escalations, or loop-broken prompts).
 type ClientHandoffCardSpec struct {
+	Version         string
 	Title           string
 	Subtitle        string
 	Template        string // "orange" | "red" | "grey"
@@ -97,17 +100,19 @@ type ClientHandoffCardSpec struct {
 
 // ApprovalCardSpec configures a rich Lark Card 2.0 pending decision/approval card.
 type ApprovalCardSpec struct {
-	Title          string
-	Subtitle       string
-	Template       string
-	Tag            *HeaderTag
-	QuestionID     string
-	ContextMeta    string
-	Body           string
-	Deadline       string
-	Options        []ApprovalOption
-	FooterHint     string
-	SummaryPreview string
+	Version, SessionURL string
+	Restricted          []string
+	Title               string
+	Subtitle            string
+	Template            string
+	Tag                 *HeaderTag
+	QuestionID          string
+	ContextMeta         string
+	Body                string
+	Deadline            string
+	Options             []ApprovalOption
+	FooterHint          string
+	SummaryPreview      string
 }
 
 // AnsweredCardSpec configures a rich Lark Card 2.0 resolved/voided decision card that preserves context.
@@ -510,7 +515,7 @@ func MatchApprovalOption(opts []ApprovalOption, choice string) (optKey, displayT
 	return "", "", "", false
 }
 
-func appendApprovalOptionElements(elems []map[string]any, questionID string, rawOpts []ApprovalOption) []map[string]any {
+func appendApprovalOptionElements(elems []map[string]any, questionID, version string, rawOpts []ApprovalOption) []map[string]any {
 	opts := NormalizeApprovalOptions(rawOpts)
 	if len(opts) == 0 {
 		return elems
@@ -545,6 +550,9 @@ func appendApprovalOptionElements(elems []map[string]any, questionID string, raw
 			"label": opt.Value,
 		}
 
+		if version != "" {
+			val["ver"] = version
+		}
 		if lettered {
 			letter := optionLetterKey(idx)
 			title := cleanOptionDisplayTitle(opt.Label)
@@ -581,6 +589,16 @@ func defaultApprovalTag(template string) HeaderTag {
 		return HeaderTag{Text: "请重试", Color: "red"}
 	default:
 		return HeaderTag{Text: "待拍板", Color: "blue"}
+	}
+}
+
+// Check the final wire size, including header, callback values and URLs.
+func boundedDecision(card map[string]any) map[string]any {
+	for {
+		if raw, err := json.Marshal(card); err == nil && len(raw) <= MaxCardBytes {
+			return card
+		}
+		card = baseCardWithHeader(CardHeader{Title: "请在 Persona 客户端查看", Template: "grey"}, []map[string]any{md("卡片内容过长。回环地址仅限电脑端本机使用，手机端请打开 Persona 客户端查看。")})
 	}
 }
 
@@ -632,7 +650,14 @@ func ApprovalCardWithSpec(spec ApprovalCardSpec) map[string]any {
 			if len(elems) > 0 {
 				elems = append(elems, hrElem())
 			}
-			elems = appendApprovalOptionElements(elems, spec.QuestionID, opts)
+			elems = appendApprovalOptionElements(elems, spec.QuestionID, spec.Version, opts)
+		}
+		if len(spec.Restricted) > 0 {
+			elems = append(elems, hrElem(), md("**仅限 Persona 客户端授权（只读）**\n"+redact.Text(strings.Join(spec.Restricted, "\n"))))
+			if spec.SessionURL != "" {
+				elems = append(elems, fullWidthOpenURLButton("电脑端打开 Persona 待办页", spec.SessionURL, "default"))
+			}
+			elems = append(elems, mdNotation("手机端请使用 Persona 客户端。改派仅请求方案，不授予执行权。"), fullWidthButton("请督办拟定可执行任务改派方案", map[string]any{"kind": "taskask_reassign", "id": spec.QuestionID, "ver": spec.Version}, "default"))
 		}
 		elems = append(elems, mdNotation("<font color='grey'>"+footerText+"</font>"))
 
@@ -654,7 +679,7 @@ func ApprovalCardWithSpec(spec ApprovalCardSpec) map[string]any {
 		}
 		card = build(nextBudget)
 	}
-	return card
+	return boundedDecision(card)
 }
 
 // AnsweredCardWithSpec replaces a pending decision card with a context-preserving final card
@@ -825,7 +850,7 @@ func AnsweredCardWithSpec(spec AnsweredCardSpec) map[string]any {
 		}
 		card = build(nextBudget)
 	}
-	return card
+	return boundedDecision(card)
 }
 
 // ApprovalReminderCardWithSpec renders a consistent orange reminder card with preserved context
@@ -867,12 +892,12 @@ func ApprovalReminderCardWithSpec(spec ApprovalReminderSpec) map[string]any {
 	elems = append(elems, md(strings.Join(bodyLines, "\n")))
 	elems = append(elems, mdNotation("<font color='grey'>Persona Lark 自动催办 · 若已在电脑端确认请忽略。</font>"))
 
-	return baseCardWithHeader(CardHeader{
+	return boundedDecision(baseCardWithHeader(CardHeader{
 		Title:    header,
 		Subtitle: subtitle,
 		Template: "orange",
 		Tags:     []HeaderTag{{Text: "催办", Color: "orange"}},
-	}, elems)
+	}, elems))
 }
 
 func collapsiblePanel(title string, elements ...map[string]any) map[string]any {
@@ -1210,7 +1235,7 @@ func ApprovalFormCardWithSpec(spec ApprovalFormCardSpec) map[string]any {
 			return card
 		}
 	}
-	return card
+	return boundedDecision(card)
 }
 
 // ClientHandoffCardWithSpec renders a clean, honest, low-noise Card 2.0 reminder when an interaction
@@ -1292,7 +1317,7 @@ func ClientHandoffCardWithSpec(spec ClientHandoffCardSpec) map[string]any {
 				btnLabel = "在 Mac 切到原客户端"
 			}
 			actionBtns = append(actionBtns, fullWidthButton(btnLabel, map[string]any{
-				"kind":   "focus_client",
+				"kind": "focus_client", "ver": spec.Version,
 				"client": fc,
 				"id":     spec.QuestionID,
 			}, "primary_filled"))
@@ -1301,6 +1326,10 @@ func ClientHandoffCardWithSpec(spec ClientHandoffCardSpec) map[string]any {
 			urlLabel := strings.TrimSpace(spec.URLButtonText)
 			if urlLabel == "" {
 				urlLabel = "打开 Persona 会话页"
+			}
+			if parsed, err := url.Parse(u); err == nil && (strings.EqualFold(parsed.Hostname(), "localhost") || net.ParseIP(parsed.Hostname()).IsLoopback()) {
+				urlLabel = "电脑端 · " + urlLabel
+				elems = append(elems, mdNotation("手机端请打开 Persona 客户端查看。"))
 			}
 			btnType := "default"
 			if len(actionBtns) == 0 {
@@ -1328,5 +1357,5 @@ func ClientHandoffCardWithSpec(spec ClientHandoffCardSpec) map[string]any {
 	if raw, err := json.Marshal(card); err == nil && len(raw) > MaxCardBytes {
 		card = build(1800)
 	}
-	return card
+	return boundedDecision(card)
 }
