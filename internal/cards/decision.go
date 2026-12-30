@@ -40,8 +40,15 @@ type ApprovalOption struct {
 }
 
 // ApprovalFormOtherValue is the sentinel option value emitted in Card 2.0 decision forms
-// when the owner wants to supply a custom answer via the form's custom_note input.
+// when the owner wants to supply a custom answer via that question's dedicated q_<i>_other input
+// (or legacy form-level custom_note for already-sent cards).
 const ApprovalFormOtherValue = "__other__"
+
+// ApprovalFormOtherInputName returns the Card 2.0 form field name for question idx's inline
+// custom-answer / tweak input placed directly below its selector.
+func ApprovalFormOtherInputName(idx int) string {
+	return fmt.Sprintf("q_%d_other", idx)
+}
 
 // ApprovalQuestion describes one question inside a multi-question or multi-select decision form card.
 type ApprovalQuestion struct {
@@ -995,13 +1002,9 @@ func ApprovalFormCardWithSpec(spec ApprovalFormCardSpec) map[string]any {
 	}
 	qCount := len(spec.Questions)
 	hasMulti := false
-	hasChoiceQuestion := false
 	for _, q := range spec.Questions {
 		if q.MultiSelect {
 			hasMulti = true
-		}
-		if len(q.Options) > 0 {
-			hasChoiceQuestion = true
 		}
 	}
 
@@ -1036,9 +1039,9 @@ func ApprovalFormCardWithSpec(spec ApprovalFormCardSpec) map[string]any {
 	footerText := strings.TrimSpace(spec.FooterHint)
 	if footerText == "" {
 		if qCount > 1 {
-			footerText = "每题选完后点击「提交全部拍板结果」一次性生效；如某题选「其他」请在底部补充说明。"
+			footerText = "每题选完后点击「提交全部拍板结果」一次性生效；某题选「其他」或需微调时，直接在该题下方输入框填写。"
 		} else {
-			footerText = "选择后点击底部提交立即生效；如需自定义意见可选「其他」并在补充说明填写。"
+			footerText = "选择后点击底部提交立即生效；如需自定义意见或微调，直接在下方输入框填写。"
 		}
 	}
 
@@ -1051,7 +1054,7 @@ func ApprovalFormCardWithSpec(spec ApprovalFormCardSpec) map[string]any {
 			elems = append(elems, highlightBox("red-50", md(errBanner)))
 		}
 
-		formElems := make([]map[string]any, 0, qCount*5+4)
+		formElems := make([]map[string]any, 0, qCount*6+2)
 		for idx, q := range spec.Questions {
 			if idx > 0 {
 				formElems = append(formElems, hrElem())
@@ -1123,7 +1126,7 @@ func ApprovalFormCardWithSpec(spec ApprovalFormCardSpec) map[string]any {
 				selectOpts = append(selectOpts, map[string]any{
 					"text": map[string]any{
 						"tag":     "plain_text",
-						"content": "其他 · 按下方补充说明回复",
+						"content": "其他 · 在下方本题输入框填写",
 					},
 					"value": ApprovalFormOtherValue,
 				})
@@ -1155,6 +1158,19 @@ func ApprovalFormCardWithSpec(spec ApprovalFormCardSpec) map[string]any {
 						"options":     selectOpts,
 					})
 				}
+				otherPh := "选「其他」时在此填写具体决定（选已有方案可留空或补微调）"
+				if qCount > 1 {
+					otherPh = fmt.Sprintf("选「其他」时填问题 %d 具体决定（选已有方案可留空或补本题微调）", idx+1)
+				}
+				formElems = append(formElems, map[string]any{
+					"tag":         "input",
+					"name":        ApprovalFormOtherInputName(idx),
+					"required":    false,
+					"width":       "fill",
+					"input_type":  "text",
+					"max_length":  500,
+					"placeholder": map[string]any{"tag": "plain_text", "content": otherPh},
+				})
 			} else {
 				formElems = append(formElems, map[string]any{
 					"tag":         "input",
@@ -1167,19 +1183,6 @@ func ApprovalFormCardWithSpec(spec ApprovalFormCardSpec) map[string]any {
 					"placeholder": map[string]any{"tag": "plain_text", "content": "请输入你的拍板决定或补充要求"},
 				})
 			}
-		}
-
-		if hasChoiceQuestion {
-			formElems = append(formElems, map[string]any{
-				"tag":         "input",
-				"name":        "custom_note",
-				"required":    false,
-				"width":       "fill",
-				"input_type":  "text",
-				"max_length":  500,
-				"label":       map[string]any{"tag": "plain_text", "content": "补充说明（可选，选「其他」时必填）"},
-				"placeholder": map[string]any{"tag": "plain_text", "content": "有额外要求或逐项微调意见可填在这里"},
-			})
 		}
 
 		submitText := "提交拍板结果"

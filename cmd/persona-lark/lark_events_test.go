@@ -85,6 +85,23 @@ func TestParseCardActionFormValuesAndFocusClient(t *testing.T) {
 	if !ok || len(q2Arr) != 3 {
 		t.Fatalf("expected unwrapped q_2 array of len 3, got %#v", fbAct.FormValues["q_2"])
 	}
+
+	// 5. Card 2.0 form submit with per-question q_<i>_other fields nested under decision_form
+	evPerQOther := map[string]any{
+		"type":         "card.action.trigger",
+		"event_id":     "ev_form_per_q_other",
+		"operator_id":  "ou_owner",
+		"message_id":   "om_form_per_q",
+		"chat_id":      "oc_owner",
+		"action_tag":   "button",
+		"action_name":  "btn_submit_decision",
+		"action_value": "",
+		"form_value":   `{"decision_form":{"q_0":"__other__","q_0_other":"先发王脘卿","q_1":"__other__","q_1_other":"延后到周五"}}`,
+	}
+	pqAct, ok := parseCardAction(evPerQOther)
+	if !ok || pqAct.Kind != "answer_form" || pqAct.FormValues["q_0_other"] != "先发王脘卿" || pqAct.FormValues["q_1_other"] != "延后到周五" {
+		t.Fatalf("expected per-question other fields unwrapped cleanly, got ok=%v act=%+v", ok, pqAct)
+	}
 }
 
 func TestTaskAskVersionSurvivesBothEnvelopes(t *testing.T) {

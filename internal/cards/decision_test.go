@@ -4,6 +4,7 @@ package cards
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -449,19 +450,61 @@ func TestApprovalFormCardMultiQuestionMultiSelectAndByteBudget(t *testing.T) {
 		`"tag":"select_static"`,
 		`"tag":"multi_select_static"`,
 		`"name":"q_0"`,
+		`"name":"q_0_other"`,
 		`"name":"q_1"`,
+		`"name":"q_1_other"`,
 		`"name":"q_2"`,
-		`"name":"custom_note"`,
+		`"name":"q_2_other"`,
 		`"name":"btn_submit_decision"`,
 		`"form_action_type":"submit"`,
 		`"kind":"answer_form"`,
 		`"id":"ix_gate_3q"`,
 		`"value":"__other__"`,
+		"其他 · 在下方本题输入框填写",
 		"提交全部 3 题拍板结果",
 	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("form card missing %q:\n%s", want, s)
 		}
+	}
+	if strings.Contains(s, `"name":"custom_note"`) {
+		t.Fatalf("form card must not emit shared bottom custom_note when per-question inputs are rendered:\n%s", s)
+	}
+	// Verify every choice selector q_i is immediately followed by its own optional q_i_other input.
+	bodyElems := card["body"].(map[string]any)["elements"].([]map[string]any)
+	var formElems []map[string]any
+	for _, el := range bodyElems {
+		if el["tag"] == "form" {
+			formElems = el["elements"].([]map[string]any)
+			break
+		}
+	}
+	for i := 0; i < 3; i++ {
+		qName := fmt.Sprintf("q_%d", i)
+		otherName := ApprovalFormOtherInputName(i)
+		found := false
+		for j := 0; j+1 < len(formElems); j++ {
+			if formElems[j]["name"] == qName {
+				next := formElems[j+1]
+				if next["tag"] != "input" || next["name"] != otherName || next["required"] != false || next["input_type"] != "text" {
+					t.Fatalf("expected optional text input %s immediately after %s, got %#v", otherName, qName, next)
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("selector %s not found in form elements", qName)
+		}
+	}
+	// Optionless free-text question must NOT emit a redundant q_0_other input.
+	freeCard := ApprovalFormCardWithSpec(ApprovalFormCardSpec{
+		QuestionID: "ix_free_1",
+		Questions:  []ApprovalQuestion{{Key: "请直接输入方案", Question: "请直接输入方案"}},
+	})
+	freeStr := marshalCardUnescaped(t, freeCard)
+	if !strings.Contains(freeStr, `"name":"q_0"`) || strings.Contains(freeStr, `"name":"q_0_other"`) || strings.Contains(freeStr, `"name":"custom_note"`) {
+		t.Fatalf("optionless form question should only emit q_0 input, got:\n%s", freeStr)
 	}
 	// Neutral question must NOT pre-select initial_option.
 	if strings.Contains(s, `"initial_option"`) || strings.Contains(s, `"initial_index"`) {

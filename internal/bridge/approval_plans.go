@@ -820,10 +820,11 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid, mid
 		}
 	}
 
-	answers, customNote, choices, valErr := extractFormSubmissionAnswers(pctx.questions, formValues)
+	answers, customNote, choices, hasFreeText, valErr := extractFormSubmissionAnswers(pctx.questions, formValues)
 	if valErr != nil {
 		return baseTitle, patchMsgID, pctx, false, valErr
 	}
+	pctx.hasFreeText = hasFreeText
 
 	writeErr := e.resolveDetachedFormAnswer(ctx, qid, answers, customNote)
 	if errors.Is(writeErr, persona.ErrInteractionQueued) {

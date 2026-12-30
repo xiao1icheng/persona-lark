@@ -50,7 +50,7 @@ var (
 	errUnsupportedInteractionKind = errors.New("暂不支持在飞书直接回写该类型交互，请在 Persona 客户端确认")
 	errDesktopClientClickRequired = errors.New("该交互属于桌面客户端原生弹窗，请回到原客户端完成确认")
 	errFormIncomplete             = errors.New("尚有必选问题未选择，请补全后再提交")
-	errFormOtherMissingNote       = errors.New("选择了「其他」时请在底部补充说明输入框填写你的具体决定")
+	errFormOtherMissingNote       = errors.New("选择了「其他」，请在该题下方的补充说明输入框填写你的具体决定")
 )
 
 type resolvedFingerprintEntry struct {

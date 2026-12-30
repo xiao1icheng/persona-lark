@@ -385,6 +385,206 @@ func TestMultiQuestionFormEndToEndRestartAndAdversarialEdgeCases(t *testing.T) {
 	}
 }
 
+// TestMultiQuestionFormPerQuestionOtherInputsAndIsolation verifies:
+//  1. Each choice question has its own q_i_other input; selecting "__other__" on multiple questions
+//     delivers independent answers per question without cross-contamination.
+//  2. Leaving any "__other__" question's q_i_other empty fails with exact 1-based question numbers
+//     and does NOT steal another question's input or a stale custom_note field.
+//  3. Selecting a regular option AND filling that question's q_i_other preserves the exact option
+//     value in answers and forwards the per-question tweak in message & green card.
+func TestMultiQuestionFormPerQuestionOtherInputsAndIsolation(t *testing.T) {
+	bot := &monitorFakeBot{
+		sentCh:    make(chan fakeCardEvent, 8),
+		patchedCh: make(chan fakeCardEvent, 8),
+	}
+	p := newGlobalApprovalPersona()
+	optCommaA := "方案 A, 含灰度, 先不动旧表"
+	optCommaB := "方案 B, 全量直切"
+	p.interactions = []persona.Interaction{
+		{
+			ID:           "ix_form_perq_1",
+			MachineID:    "mac_1",
+			SessionID:    "agy-perq-demo",
+			SessionTitle: "1230 多题独立其他输入框",
+			CWD:          "/workspace/assistant",
+			Kind:         "question",
+			Questions: []map[string]any{
+				{
+					"header":   "草稿外发",
+					"question": "两条草稿怎么发？",
+					"options": []any{
+						map[string]any{"label": "两条都发"},
+						map[string]any{"label": "暂不代发"},
+					},
+				},
+				{
+					"question":     "勾选需要同步开启的模块（多选）",
+					"multi_select": true,
+					"options": []any{
+						map[string]any{"label": optCommaA},
+						map[string]any{"label": optCommaB},
+					},
+				},
+				{
+					"question": "生产旧参数停用节奏（中性）",
+					"options": []any{
+						map[string]any{"label": "两阶段切换"},
+						map[string]any{"label": "同窗口一次停旧"},
+					},
+				},
+			},
+		},
+	}
+
+	eng, _, _ := newMonitorTestEngine(t, bot, p)
+	t0 := time.Date(2026, 12, 30, 10, 10, 0, 0, time.Local)
+	eng.nowFn = func() time.Time { return t0 }
+
+	if sent := eng.RunMonitorTick(t.Context(), t0); sent != 1 {
+		t.Fatalf("expected 1 form card sent, got %d", sent)
+	}
+	sentEv := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "per-question form card")
+	sentRaw := marshalBridgeCardUnescaped(t, sentEv.card)
+	for _, want := range []string{`"name":"q_0_other"`, `"name":"q_1_other"`, `"name":"q_2_other"`} {
+		if !strings.Contains(sentRaw, want) {
+			t.Fatalf("sent form card missing %s", want)
+		}
+	}
+	if strings.Contains(sentRaw, `"name":"custom_note"`) {
+		t.Fatalf("sent form card must not contain legacy shared custom_note")
+	}
+
+	// Adversarial 1: Q0 filled q_0_other, but Q1 and Q2 both picked "__other__" with empty inputs -> reject naming 问题 2、3!
+	err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID:      "ev_perq_missing_2_3",
+		SenderOpenID: "ou_owner",
+		ChatID:       "oc_owner",
+		MessageID:    sentEv.msgID,
+		Kind:         "answer_form",
+		QuestionID:   "ix_form_perq_1",
+		FormValues: map[string]any{
+			"q_0":       "__other__",
+			"q_0_other": "只发给王脘卿，李斯我自己回",
+			"q_1":       []any{"0", "__other__"},
+			"q_1_other": "   ",
+			"q_2":       "__other__",
+			"q_2_other": "",
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "问题 2、3") || !strings.Contains(err.Error(), "补充说明") {
+		t.Fatalf("expected missing-note error naming 问题 2、3, got %v", err)
+	}
+	if len(p.resolvedIx) != 0 {
+		t.Fatalf("missing per-question note must NOT call Persona, got %#v", p.resolvedIx)
+	}
+	retryEv := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "per-question missing note retry")
+	retryRaw := marshalBridgeCardUnescaped(t, retryEv.card)
+	if !strings.Contains(retryRaw, "问题 2、3") || !strings.Contains(retryRaw, `"name":"q_1_other"`) {
+		t.Fatalf("retry card must show exact missing questions and keep q_i_other inputs:\n%s", retryRaw)
+	}
+
+	// Adversarial 2: When q_0_other is explicitly present and empty, must NOT fall back to a stale custom_note!
+	err = eng.HandleCardAction(t.Context(), CardAction{
+		EventID:      "ev_perq_no_legacy_leak",
+		SenderOpenID: "ou_owner",
+		ChatID:       "oc_owner",
+		MessageID:    sentEv.msgID,
+		Kind:         "answer_form",
+		QuestionID:   "ix_form_perq_1",
+		FormValues: map[string]any{
+			"q_0":         "__other__",
+			"q_0_other":   "",
+			"q_1":         []any{"0"},
+			"q_1_other":   "",
+			"q_2":         "0",
+			"q_2_other":   "",
+			"custom_note": "不该串台的旧备注",
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "问题 1") {
+		t.Fatalf("explicit empty q_0_other must reject instead of stealing custom_note, got %v", err)
+	}
+	_ = waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "no-legacy-leak retry")
+
+	// Valid submit: Q0="__other__", Q1=[A, "__other__"] with distinct text, Q2=B with inline tweak.
+	if err := eng.HandleCardAction(t.Context(), CardAction{
+		EventID:      "ev_perq_valid_submit",
+		SenderOpenID: "ou_owner",
+		ChatID:       "oc_owner",
+		MessageID:    sentEv.msgID,
+		Kind:         "answer_form",
+		QuestionID:   "ix_form_perq_1",
+		FormValues: map[string]any{
+			"q_0":       "__other__",
+			"q_0_other": "只发给王脘卿，李斯我自己回",
+			"q_1":       []any{"0", "__other__"},
+			"q_1_other": "追加渠道审计",
+			"q_2":       "1",
+			"q_2_other": "观察满24小时再停旧",
+		},
+	}); err != nil {
+		t.Fatalf("valid per-question submit failed: %v", err)
+	}
+
+	resolved := p.resolvedIx["ix_form_perq_1"]
+	answers, _ := resolved["answers"].(map[string]string)
+	if answers["两条草稿怎么发？"] != "只发给王脘卿，李斯我自己回" {
+		t.Fatalf("unexpected Q0 isolated other answer: %#v", answers)
+	}
+	wantQ1 := optCommaA + ", 追加渠道审计"
+	if answers["勾选需要同步开启的模块（多选）"] != wantQ1 {
+		t.Fatalf("expected Q1 %q, got %q", wantQ1, answers["勾选需要同步开启的模块（多选）"])
+	}
+	if answers["生产旧参数停用节奏（中性）"] != "同窗口一次停旧" {
+		t.Fatalf("expected Q2 exact option preserved, got %#v", answers)
+	}
+	if resolved["message"] != "问题 3：观察满24小时再停旧" {
+		t.Fatalf("expected Q2 inline tweak forwarded in message, got %#v", resolved["message"])
+	}
+
+	greenEv := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "per-question green answered card")
+	greenRaw := marshalBridgeCardUnescaped(t, greenEv.card)
+	for _, want := range []string{
+		`"template":"green"`,
+		"其他 · 只发给王脘卿，李斯我自己回",
+		"A · " + optCommaA + "；其他 · 追加渠道审计",
+		"B · 同窗口一次停旧",
+		"💬 **补充说明**：问题 3：观察满24小时再停旧",
+	} {
+		if !strings.Contains(greenRaw, want) {
+			t.Fatalf("green answered card missing %q:\n%s", want, greenRaw)
+		}
+	}
+}
+
+func TestMultiQuestionFormDualOtherNoRedundantMessage(t *testing.T) {
+	questions := []cards.ApprovalQuestion{
+		{Key: "Q1", Question: "Q1", Options: []cards.ApprovalOption{{Label: "A1", Value: "A1"}}},
+		{Key: "Q2", Question: "Q2", Options: []cards.ApprovalOption{{Label: "A2", Value: "A2"}}},
+	}
+	answers, customNote, choices, hasFreeText, err := extractFormSubmissionAnswers(questions, map[string]any{
+		"q_0":       "__other__",
+		"q_0_other": "先做第一步",
+		"q_1":       "__other__",
+		"q_1_other": "延后到明天",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if answers["Q1"] != "先做第一步" || answers["Q2"] != "延后到明天" {
+		t.Fatalf("unexpected answers: %#v", answers)
+	}
+	if customNote != "" {
+		t.Fatalf("expected empty customNote when both inputs were consumed by __other__, got %q", customNote)
+	}
+	if !hasFreeText {
+		t.Fatalf("expected hasFreeText=true whenever q_i_other carries user free text")
+	}
+	if len(choices) != 2 || choices[0].Choice != "其他 · 先做第一步" || choices[1].Choice != "其他 · 延后到明天" {
+		t.Fatalf("unexpected choices: %#v", choices)
+	}
+}
+
 // TestFocusClientActionSecurityAndURLValidation verifies:
 //  1. Whitelisted client ("codex") triggers focusClientFn with server-validated PersonaURL.
 //  2. Arbitrary/injected client names ("Terminal", "rm -rf /") and unauthorized actors are rejected.
