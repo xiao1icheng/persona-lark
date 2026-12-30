@@ -92,7 +92,7 @@ func formatSafeApprovalFailureReason(err error) string {
 		return errFormIncomplete.Error()
 	}
 	if errors.Is(err, errFormOtherMissingNote) {
-		return errFormOtherMissingNote.Error()
+		return err.Error()
 	}
 	if errors.Is(err, persona.ErrInteractionQueued) {
 		return "回答已排队，等待原客户端接收，请勿重复提交"
@@ -174,6 +174,7 @@ type approvalPatchContext struct {
 	isForm        bool
 	multiChoices  []cards.AnsweredChoiceItem
 	customNote    string
+	hasFreeText   bool
 	clientTarget  string
 	sessionURL    string
 	sourceLabel   string
@@ -630,7 +631,7 @@ func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patch
 			}
 		}
 		if len(pctx.multiChoices) > 0 {
-			private := pctx.customNote != "" || len(pctx.questions) == 0
+			private := pctx.hasFreeText || pctx.customNote != "" || len(pctx.questions) == 0
 			for _, q := range pctx.questions {
 				private = private || len(q.Options) == 0
 			}
@@ -1398,22 +1399,26 @@ func parseMultiSelectTokens(raw any) []string {
 	}
 }
 
-// extractFormSubmissionAnswers maps Lark Card 2.0 form_value fields (q_0..q_n and optional custom_note)
-// back to exact Persona ResolveInteraction answers map keys and human-readable answered summary items.
+// extractFormSubmissionAnswers maps Lark Card 2.0 form_value fields (q_0..q_n, per-question
+// q_0_other..q_n_other, and legacy custom_note) back to exact Persona ResolveInteraction answers
+// map keys and human-readable answered summary items.
 // Multi-select answers are joined with ", " to match Persona's runtime parser exactly.
-func extractFormSubmissionAnswers(questions []cards.ApprovalQuestion, formValues map[string]any) (answers map[string]string, customNote string, choices []cards.AnsweredChoiceItem, err error) {
+func extractFormSubmissionAnswers(questions []cards.ApprovalQuestion, formValues map[string]any) (answers map[string]string, customNote string, choices []cards.AnsweredChoiceItem, hasFreeText bool, err error) {
 	if len(questions) == 0 {
-		return nil, "", nil, errFormIncomplete
+		return nil, "", nil, false, errFormIncomplete
 	}
 	if formValues == nil {
-		return nil, "", nil, errFormIncomplete
+		return nil, "", nil, false, errFormIncomplete
 	}
+	legacyNote := ""
 	if rawNote, ok := formValues["custom_note"].(string); ok {
-		customNote = strings.TrimSpace(rawNote)
+		legacyNote = strings.TrimSpace(rawNote)
 	}
 
 	answers = make(map[string]string, len(questions))
 	choices = make([]cards.AnsweredChoiceItem, 0, len(questions))
+	var missingOtherQs []string
+	var extraNotes []string
 
 	for idx, q := range questions {
 		fieldName := fmt.Sprintf("q_%d", idx)
@@ -1436,18 +1441,32 @@ func extractFormSubmissionAnswers(questions []cards.ApprovalQuestion, formValues
 		if len(opts) == 0 {
 			toks := parseFormFieldTokens(formValues[fieldName])
 			if len(toks) == 0 || strings.TrimSpace(toks[0]) == "" {
-				return nil, customNote, nil, errFormIncomplete
+				return nil, legacyNote, nil, hasFreeText, errFormIncomplete
 			}
 			txt := strings.TrimSpace(toks[0])
+			hasFreeText = true
 			answers[qKey] = txt
 			choices = append(choices, cards.AnsweredChoiceItem{Question: qDisplay, Choice: txt})
 			continue
 		}
 
+		rawQNote, hasPerQuestionField := formValues[cards.ApprovalFormOtherInputName(idx)]
+		qNote := ""
+		if s, ok := rawQNote.(string); ok {
+			qNote = strings.TrimSpace(s)
+		}
+		if qNote != "" {
+			hasFreeText = true
+		}
+		otherText := qNote
+		if otherText == "" && !hasPerQuestionField && legacyNote != "" {
+			otherText = legacyNote
+		}
+
 		if q.MultiSelect {
 			rawToks := parseMultiSelectTokens(formValues[fieldName])
 			if len(rawToks) == 0 {
-				return nil, customNote, nil, errFormIncomplete
+				return nil, legacyNote, nil, hasFreeText, errFormIncomplete
 			}
 			seen := map[string]bool{}
 			var resolvedVals []string
@@ -1467,17 +1486,25 @@ func extractFormSubmissionAnswers(questions []cards.ApprovalQuestion, formValues
 				displayVals = append(displayVals, disp)
 			}
 			if usedOther {
-				if customNote == "" {
-					return nil, "", nil, errFormOtherMissingNote
+				if otherText == "" {
+					missingOtherQs = append(missingOtherQs, strconv.Itoa(idx+1))
+					continue
 				}
-				if !seen[customNote] {
-					seen[customNote] = true
-					resolvedVals = append(resolvedVals, customNote)
-					displayVals = append(displayVals, "其他 · "+customNote)
+				hasFreeText = true
+				if !seen[otherText] {
+					seen[otherText] = true
+					resolvedVals = append(resolvedVals, otherText)
+					displayVals = append(displayVals, "其他 · "+otherText)
+				}
+			} else if qNote != "" {
+				if len(questions) > 1 {
+					extraNotes = append(extraNotes, fmt.Sprintf("问题 %d：%s", idx+1, qNote))
+				} else {
+					extraNotes = append(extraNotes, qNote)
 				}
 			}
 			if len(resolvedVals) == 0 {
-				return nil, customNote, nil, errFormIncomplete
+				return nil, legacyNote, nil, hasFreeText, errFormIncomplete
 			}
 			answers[qKey] = strings.Join(resolvedVals, ", ")
 			choices = append(choices, cards.AnsweredChoiceItem{
@@ -1489,34 +1516,61 @@ func extractFormSubmissionAnswers(questions []cards.ApprovalQuestion, formValues
 
 		toks := parseFormFieldTokens(formValues[fieldName])
 		if len(toks) == 0 {
-			return nil, customNote, nil, errFormIncomplete
+			return nil, legacyNote, nil, hasFreeText, errFormIncomplete
 		}
 		tok := strings.TrimSpace(toks[0])
 		if tok == "" {
-			return nil, customNote, nil, errFormIncomplete
+			return nil, legacyNote, nil, hasFreeText, errFormIncomplete
 		}
 		if tok == cards.ApprovalFormOtherValue {
-			if customNote == "" {
-				return nil, "", nil, errFormOtherMissingNote
+			if otherText == "" {
+				missingOtherQs = append(missingOtherQs, strconv.Itoa(idx+1))
+				continue
 			}
-			answers[qKey] = customNote
+			hasFreeText = true
+			answers[qKey] = otherText
 			choices = append(choices, cards.AnsweredChoiceItem{
 				Question: qDisplay,
-				Choice:   "其他 · " + customNote,
+				Choice:   "其他 · " + otherText,
 			})
 			continue
 		}
 		val, disp := resolveFormOptionToken(opts, tok)
 		if val == "" {
-			return nil, customNote, nil, errFormIncomplete
+			return nil, legacyNote, nil, hasFreeText, errFormIncomplete
 		}
 		answers[qKey] = val
 		choices = append(choices, cards.AnsweredChoiceItem{
 			Question: qDisplay,
 			Choice:   disp,
 		})
+		if qNote != "" {
+			if len(questions) > 1 {
+				extraNotes = append(extraNotes, fmt.Sprintf("问题 %d：%s", idx+1, qNote))
+			} else {
+				extraNotes = append(extraNotes, qNote)
+			}
+		}
 	}
-	return answers, customNote, choices, nil
+
+	if len(missingOtherQs) > 0 {
+		if len(questions) > 1 {
+			return nil, "", nil, false, fmt.Errorf("问题 %s %w", strings.Join(missingOtherQs, "、"), errFormOtherMissingNote)
+		}
+		return nil, "", nil, false, errFormOtherMissingNote
+	}
+	if legacyNote != "" {
+		hasFreeText = true
+		if len(extraNotes) > 0 {
+			extraNotes = append(extraNotes, legacyNote)
+		} else {
+			customNote = legacyNote
+		}
+	}
+	if len(extraNotes) > 0 {
+		customNote = strings.Join(extraNotes, "；")
+	}
+	return answers, customNote, choices, hasFreeText, nil
 }
 
 func resolveFormOptionToken(opts []cards.ApprovalOption, tok string) (exactValue, displayLabel string) {

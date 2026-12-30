@@ -283,7 +283,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			pqContextMeta := pq.contextMeta
 			pqPromptSummary := pq.promptSummary
 			pqDeadline := pq.deadline
-			answers, customNote, choices, valErr := extractFormSubmissionAnswers(pqQuestions, act.FormValues)
+			answers, customNote, choices, hasFreeText, valErr := extractFormSubmissionAnswers(pqQuestions, act.FormValues)
 			if valErr != nil {
 				// Keep pq alive in e.pendingQ so the owner can fix missing fields and resubmit immediately.
 				e.mu.Unlock()
@@ -342,6 +342,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 				isForm:        true,
 				multiChoices:  choices,
 				customNote:    customNote,
+				hasFreeText:   hasFreeText,
 				sourceLabel:   "Lark 表单",
 				recordedAt:    e.now(),
 			}

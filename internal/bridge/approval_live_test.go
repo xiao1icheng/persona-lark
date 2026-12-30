@@ -427,6 +427,47 @@ func TestQueuedFormAndPrivateRetry(t *testing.T) {
 	}
 }
 
+func TestPerQuestionOtherInputStaysPrivateOnPatchRetry(t *testing.T) {
+	h, e, b := decisionEngine(t)
+	h.phase = "working"
+	h.interactions = `{"interactions":[{"id":"q","kind":"question","session_id":"cli","questions":[{"question":"q1","options":[{"label":"a1"},{"label":"b1"}]},{"question":"q2","options":[{"label":"a2"},{"label":"b2"}]}]}]}`
+	now := time.Now()
+	e.RunMonitorTick(t.Context(), now)
+	e.patchRetryDelay = time.Millisecond
+	b.failPatchErr = errors.New("patch offline")
+
+	const secret1 = "PERQ_SECRET_901"
+	const secret2 = "PERQ_SECRET_902"
+	act := CardAction{
+		Kind:         "answer_form",
+		QuestionID:   "q",
+		SenderOpenID: "ou_owner",
+		ChatID:       "oc_owner",
+		MessageID:    b.sentMsgIDs[0],
+		FormValues: map[string]any{
+			"q_0":       "__other__",
+			"q_0_other": secret1,
+			"q_1":       "__other__",
+			"q_1_other": secret2,
+		},
+	}
+	if err := e.HandleCardAction(t.Context(), act); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(e.pendingResolvedPatches) != 1 {
+		t.Fatalf("expected 1 pending patch, got %d", len(e.pendingResolvedPatches))
+	}
+	state, err := os.ReadFile(e.store.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{string(state), fmt.Sprint(e.pendingResolvedPatches)} {
+		if strings.Contains(raw, secret1) || strings.Contains(raw, secret2) {
+			t.Fatal("per-question other secret leaked into cached state or pending patch")
+		}
+	}
+}
+
 func TestActiveQueueOwnershipBeforeSubmit(t *testing.T) {
 	for _, form := range []bool{false, true} {
 		t.Run(fmt.Sprint(form), func(t *testing.T) {
