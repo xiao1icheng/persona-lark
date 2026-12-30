@@ -46,10 +46,16 @@ func (e *Engine) SyncQueueControl() store.QueueControl {
 						qCopy = &q
 					}
 					nCopy := loaded.EffectiveNotifications()
+					autoCopy := loaded.EffectiveAutoApproveOutbound()
+					var autoPtr *config.AutoApproveOutboundConfig
+					if loaded.AutoApproveOutbound != nil {
+						autoPtr = &autoCopy
+					}
 					e.mu.Lock()
 					e.cfg.MaxConcurrent = loaded.MaxConcurrent
 					e.cfg.Queue = qCopy
 					e.cfg.Notifications = &nCopy
+					e.cfg.AutoApproveOutbound = autoPtr
 					e.mu.Unlock()
 					defConc = loaded.MaxConcurrent
 					defCap = loaded.EffectiveQueue().MaxQueueSize

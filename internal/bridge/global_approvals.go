@@ -69,6 +69,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 	if err == nil {
 		ixOK = true
 		seenPermIDs := map[string]bool{}
+		seenAutoIDs := map[string]bool{}
 		var assistantSessions map[string]bool
 		assistantSessionsLoaded := false
 		loadAssistantSessions := func() map[string]bool {
@@ -145,6 +146,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			if strings.TrimSpace(ix.ID) == "" {
 				continue
 			}
+			seenAutoIDs[ix.ID] = true
 			// Suppress non-blocking CLI rate-limit/upsell terminal menus so they never spam Lark approval cards.
 			if isNoiseScreenInteraction(ix) {
 				continue
@@ -254,6 +256,13 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				}
 				continue
 			}
+			// Auto-approve explicitly whitelisted outbound sends (e.g. production alert group)
+			// before sending a Lark confirmation card to the owner.
+			switch e.tryAutoApproveOutbound(syncCtx, ix, now) {
+			case autoApproveResolved, autoApproveRetryLater:
+				continue
+			}
+
 			// Internal worker permissions are usually auto-approved by Persona's supervisor within seconds,
 			// so they wait permissionGracePeriod before forwarding to Lark. Assistant/main-chat prompts
 			// and explicit owner-approval native tools (e.g. watch_source, schedule_routine, outbound sends)
@@ -414,7 +423,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				_ = e.store.AddAudit("global_approval_push", fmt.Sprintf("转发 Persona 后台确认卡到飞书（kind=%s ref=%s）", safeInteractionKind(ix.Kind), safeAuditRef(ix.ID)))
 			}
 		}
-		// Prune stale entries from permFirstSeen so the map stays bounded.
+		// Prune stale entries from permFirstSeen and autoApproveFailures so maps stay bounded.
 		e.mu.Lock()
 		for pid := range e.permFirstSeen {
 			if !seenPermIDs[pid] {
@@ -422,6 +431,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			}
 		}
 		e.mu.Unlock()
+		e.pruneAutoApproveFailures(seenAutoIDs)
 	} else {
 		e.recordGlobalPollError("ListInteractions", err, now)
 	}
