@@ -15,9 +15,10 @@ import (
 )
 
 var (
-	reTeamChatID    = regexp.MustCompile(`^oc_[A-Za-z0-9]{8,}$`)
-	reTeamBaseToken = regexp.MustCompile(`^[A-Za-z0-9]{10,48}$`)
-	reTeamTableID   = regexp.MustCompile(`^tbl[A-Za-z0-9]{6,}$`)
+	reTeamChatID     = regexp.MustCompile(`^oc_[A-Za-z0-9]{8,}$`)
+	reTeamBaseToken  = regexp.MustCompile(`^[A-Za-z0-9]{10,48}$`)
+	reTeamTableID    = regexp.MustCompile(`^tbl[A-Za-z0-9]{6,}$`)
+	reOutboundChatID = regexp.MustCompile(`^[A-Za-z0-9_.:-]{4,128}$`)
 )
 
 // BotConfig represents one Lark/Feishu bot identity (no plaintext secrets stored here).
@@ -268,6 +269,23 @@ func (c *Config) EffectiveNotifications() NotificationsConfig {
 	return n
 }
 
+// AutoApproveOutboundRule defines one explicit, fail-closed allowlist entry for automatically
+// resolving Persona outward-send permission interactions (e.g. production alert triage group).
+type AutoApproveOutboundRule struct {
+	ToolName             string   `json:"tool_name,omitempty"`              // defaults to "larkx_send"; only "larkx_send" is permitted
+	ChatID               string   `json:"chat_id"`                          // exact larkx chat ID (wildcards forbidden)
+	ChatName             string   `json:"chat_name,omitempty"`              // optional human-readable label for operators
+	SessionTitleContains []string `json:"session_title_contains,omitempty"` // optional substring filter (any match); empty allows any session
+	AllowMedia           bool     `json:"allow_media,omitempty"`            // default false: image/file attachments still require manual approval
+}
+
+// AutoApproveOutboundConfig governs opt-in automatic approval of whitelisted outbound messages.
+// Disabled by default (fail-closed).
+type AutoApproveOutboundConfig struct {
+	Enabled bool                      `json:"enabled"`
+	Rules   []AutoApproveOutboundRule `json:"rules,omitempty"`
+}
+
 // QueueConfig governs the persistent task queue, hot-adjustable concurrency, and waiting-slot release policy.
 type QueueConfig struct {
 	MaxQueueSize         int   `json:"max_queue_size,omitempty"`          // 0 = unlimited; 1..200 caps queued count
@@ -344,9 +362,10 @@ type Config struct {
 	AccountPools  *AccountPoolsConfig  `json:"account_pools,omitempty"`
 	Archive       *ArchiveConfig       `json:"archive,omitempty"`
 	Execution     *ExecutionConfig     `json:"execution,omitempty"`
-	Backup        BackupConfig         `json:"backup"`
-	Notifications *NotificationsConfig `json:"notifications,omitempty"`
-	Queue         *QueueConfig         `json:"queue,omitempty"`
+	Backup              BackupConfig               `json:"backup"`
+	Notifications       *NotificationsConfig       `json:"notifications,omitempty"`
+	Queue               *QueueConfig               `json:"queue,omitempty"`
+	AutoApproveOutbound *AutoApproveOutboundConfig `json:"auto_approve_outbound,omitempty"`
 
 	PromptTemplate string `json:"prompt_template"`
 	PresetName     string `json:"preset_name,omitempty"`
@@ -572,12 +591,90 @@ func (c *Config) Validate() error {
 	if err := c.ValidateTeamCollab(); err != nil {
 		return err
 	}
+	if err := c.ValidateAutoApproveOutbound(); err != nil {
+		return err
+	}
 	if c.KnowledgeSync != nil {
 		if p := strings.TrimSpace(c.KnowledgeSync.Profile); strings.HasPrefix(p, "-") {
 			return errors.New("invalid knowledge_sync.profile")
 		}
 	}
 	return nil
+}
+
+// ValidateAutoApproveOutbound enforces fail-closed invariants on opt-in outbound auto-approval rules.
+func (c *Config) ValidateAutoApproveOutbound() error {
+	if c == nil || c.AutoApproveOutbound == nil {
+		return nil
+	}
+	if len(c.AutoApproveOutbound.Rules) > 32 {
+		return errors.New("auto_approve_outbound.rules allows at most 32 rules")
+	}
+	for i, r := range c.AutoApproveOutbound.Rules {
+		tool := strings.TrimSpace(r.ToolName)
+		if tool == "" {
+			tool = "larkx_send"
+		}
+		if tool != "larkx_send" {
+			return fmt.Errorf("auto_approve_outbound.rules[%d].tool_name only supports larkx_send, got %q", i, r.ToolName)
+		}
+		cid := strings.TrimSpace(r.ChatID)
+		if !reOutboundChatID.MatchString(cid) {
+			return fmt.Errorf("auto_approve_outbound.rules[%d].chat_id must be an exact chat ID without wildcards", i)
+		}
+		for j, sub := range r.SessionTitleContains {
+			s := strings.TrimSpace(sub)
+			if s == "" || len(s) > 120 {
+				return fmt.Errorf("auto_approve_outbound.rules[%d].session_title_contains[%d] must be 1..120 characters", i, j)
+			}
+		}
+	}
+	return nil
+}
+
+// EffectiveAutoApproveOutbound returns a normalized, deep-copied outbound auto-approval policy.
+func (c *Config) EffectiveAutoApproveOutbound() AutoApproveOutboundConfig {
+	if c == nil || c.AutoApproveOutbound == nil || !c.AutoApproveOutbound.Enabled {
+		return AutoApproveOutboundConfig{}
+	}
+	out := AutoApproveOutboundConfig{
+		Enabled: true,
+		Rules:   make([]AutoApproveOutboundRule, 0, len(c.AutoApproveOutbound.Rules)),
+	}
+	for _, r := range c.AutoApproveOutbound.Rules {
+		tool := strings.TrimSpace(r.ToolName)
+		if tool == "" {
+			tool = "larkx_send"
+		}
+		if tool != "larkx_send" {
+			continue
+		}
+		cid := strings.TrimSpace(r.ChatID)
+		if !reOutboundChatID.MatchString(cid) {
+			continue
+		}
+		var filters []string
+		invalidFilter := false
+		for _, sub := range r.SessionTitleContains {
+			s := strings.TrimSpace(sub)
+			if s == "" || len(s) > 120 {
+				invalidFilter = true
+				break
+			}
+			filters = append(filters, s)
+		}
+		if invalidFilter {
+			continue
+		}
+		out.Rules = append(out.Rules, AutoApproveOutboundRule{
+			ToolName:             tool,
+			ChatID:               cid,
+			ChatName:             strings.TrimSpace(r.ChatName),
+			SessionTitleContains: filters,
+			AllowMedia:           r.AllowMedia,
+		})
+	}
+	return out
 }
 
 // EffectiveInboundDebounce returns the short-window coalescing duration for consecutive Lark commands.
