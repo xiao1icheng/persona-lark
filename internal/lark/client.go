@@ -228,6 +228,37 @@ func (c *CLIClient) SendText(ctx context.Context, chatID, text string) (string, 
 	return extractMessageID(res), nil
 }
 
+// SendMarkdown sends a rich-text Markdown message as bot to a chat (oc_...) or user open_id (ou_...).
+func (c *CLIClient) SendMarkdown(ctx context.Context, chatID, markdown string) (string, error) {
+	target := strings.TrimSpace(chatID)
+	if target == "" {
+		return "", errors.New("chat_id is required")
+	}
+	res, err := c.runJSON(ctx, "", "im", "+messages-send", "--as", "bot", targetFlag(target), target, "--markdown", markdown)
+	if err != nil {
+		return "", err
+	}
+	return extractMessageID(res), nil
+}
+
+// ReplyMarkdown replies to messageID with a rich-text Markdown message as bot.
+func (c *CLIClient) ReplyMarkdown(ctx context.Context, messageID, markdown string, inThread bool) (string, error) {
+	mid := strings.TrimSpace(messageID)
+	if mid == "" {
+		return "", errors.New("message_id is required")
+	}
+	args := []string{"im", "+messages-reply", "--as", "bot", "--message-id", mid}
+	if inThread {
+		args = append(args, "--reply-in-thread")
+	}
+	args = append(args, "--markdown", markdown)
+	res, err := c.runJSON(ctx, "", args...)
+	if err != nil {
+		return "", err
+	}
+	return extractMessageID(res), nil
+}
+
 // PatchCard updates an already sent Card 2.0 message in place.
 func (c *CLIClient) PatchCard(ctx context.Context, messageID string, card map[string]any) error {
 	mid := strings.TrimSpace(messageID)
