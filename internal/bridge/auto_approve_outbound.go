@@ -751,6 +751,7 @@ func (e *Engine) StartOutboundAutoApproveLoop(ctx context.Context, interval time
 		case <-ticker.C:
 			now := e.now()
 			e.RunOutboundAutoApprovePass(ctx, now)
+			e.RunPermissionAutoApprovePass(ctx, now)
 			e.RunTaskPlanAutoApprovePass(ctx, now)
 		}
 	}

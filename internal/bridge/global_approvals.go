@@ -262,6 +262,12 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			case autoApproveResolved, autoApproveRetryLater:
 				continue
 			}
+			// Auto-approve eligible non-outward local tool permissions (e.g. Bash / Codex sandbox escalations)
+			// before waiting on grace periods or sending a Lark "操作审批" card.
+			switch e.tryAutoApprovePermission(syncCtx, ix, now) {
+			case autoApproveResolved, autoApproveRetryLater:
+				continue
+			}
 
 			// Internal worker permissions are usually auto-approved by Persona's supervisor within seconds,
 			// so they wait permissionGracePeriod before forwarding to Lark. Assistant/main-chat prompts
@@ -432,6 +438,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 		}
 		e.mu.Unlock()
 		e.pruneAutoApproveFailures(seenAutoIDs)
+		e.pruneAutoApprovePermFailures(seenAutoIDs)
 	} else {
 		e.recordGlobalPollError("ListInteractions", err, now)
 	}

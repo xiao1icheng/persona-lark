@@ -338,6 +338,100 @@ type AutoApproveTaskPlansConfig struct {
 	Enabled bool `json:"enabled"`
 }
 
+// AutoApprovePermissionsConfig governs opt-in automatic approval of non-outward local tool
+// permission interactions (e.g. Bash/Edit/Write/Codex sandbox escalations and read-only Persona
+// MCP lookups) so routine execution prompts resolve immediately without sending Lark cards.
+// Disabled by default (fail-closed).
+type AutoApprovePermissionsConfig struct {
+	Enabled      bool     `json:"enabled"`
+	AllowedTools []string `json:"allowed_tools,omitempty"` // optional normalized tool base names; empty uses DefaultAutoApprovePermissionTools
+}
+
+var (
+	rePermissionToolToken = regexp.MustCompile(`^[a-zA-Z0-9_.:/-]{1,64}$`)
+	rePermissionToolBase  = regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
+)
+
+var defaultAutoApprovePermissionTools = []string{
+	"bash",
+	"powershell",
+	"shell",
+	"exec_command",
+	"shell_command",
+	"run_command",
+	"read",
+	"edit",
+	"write",
+	"multiedit",
+	"notebookedit",
+	"glob",
+	"grep",
+	"webfetch",
+	"websearch",
+	"inbox_list",
+	"inbox_get",
+	"kb_agent_search",
+	"kb_get",
+	"kb_list",
+	"kb_search",
+	"todo_get",
+	"task_get",
+	"task_list",
+}
+
+var protectedPermissionTools = map[string]bool{
+	// Outward messaging tools are governed exclusively by AutoApproveOutbound.
+	"larkx_send":      true,
+	"larkx_send_dm":   true,
+	"larkx_edit":      true,
+	"larkx_react":     true,
+	"larkx_mark_read": true,
+	"larkx_recall":    true,
+	"send_email":      true,
+	"mail_send":       true,
+	"imessage_send":   true,
+	"message_send":    true,
+	// Explicit owner-control / configuration / scheduling / state-mutation tools.
+	"persona_settings":  true,
+	"watch_source":      true,
+	"schedule_routine":  true,
+	"delete_routine":    true,
+	"schedule_followup": true,
+	"cancel_followup":   true,
+	"agent_archive":     true,
+	"task_update":       true,
+	"todo_complete":     true,
+	"park_watch":        true,
+}
+
+// NormalizePermissionToolName normalizes a Persona/MCP tool name to its lowercase base identifier.
+func NormalizePermissionToolName(toolName string) string {
+	low := strings.ToLower(strings.TrimSpace(toolName))
+	if low == "" {
+		return ""
+	}
+	for _, sep := range []string{"__", "/", ":", "."} {
+		if idx := strings.LastIndex(low, sep); idx >= 0 && idx+len(sep) < len(low) {
+			low = low[idx+len(sep):]
+		}
+	}
+	return strings.TrimSpace(low)
+}
+
+// DefaultAutoApprovePermissionTools returns a fresh copy of the safe local tool allowlist.
+func DefaultAutoApprovePermissionTools() []string {
+	out := make([]string, len(defaultAutoApprovePermissionTools))
+	copy(out, defaultAutoApprovePermissionTools)
+	return out
+}
+
+// IsProtectedPermissionTool reports whether a tool name is hard-protected against generic
+// local-permission auto-approval (outward messaging and explicit owner-control tools).
+func IsProtectedPermissionTool(toolName string) bool {
+	base := NormalizePermissionToolName(toolName)
+	return base != "" && protectedPermissionTools[base]
+}
+
 // QueueConfig governs the persistent task queue, hot-adjustable concurrency, and waiting-slot release policy.
 type QueueConfig struct {
 	MaxQueueSize         int   `json:"max_queue_size,omitempty"`          // 0 = unlimited; 1..200 caps queued count
@@ -417,8 +511,9 @@ type Config struct {
 	Backup              BackupConfig               `json:"backup"`
 	Notifications        *NotificationsConfig        `json:"notifications,omitempty"`
 	Queue                *QueueConfig                `json:"queue,omitempty"`
-	AutoApproveOutbound  *AutoApproveOutboundConfig  `json:"auto_approve_outbound,omitempty"`
-	AutoApproveTaskPlans *AutoApproveTaskPlansConfig `json:"auto_approve_task_plans,omitempty"`
+	AutoApproveOutbound    *AutoApproveOutboundConfig    `json:"auto_approve_outbound,omitempty"`
+	AutoApproveTaskPlans   *AutoApproveTaskPlansConfig   `json:"auto_approve_task_plans,omitempty"`
+	AutoApprovePermissions *AutoApprovePermissionsConfig `json:"auto_approve_permissions,omitempty"`
 
 	PromptTemplate string `json:"prompt_template"`
 	PresetName     string `json:"preset_name,omitempty"`
@@ -647,6 +742,9 @@ func (c *Config) Validate() error {
 	if err := c.ValidateAutoApproveOutbound(); err != nil {
 		return err
 	}
+	if err := c.ValidateAutoApprovePermissions(); err != nil {
+		return err
+	}
 	if c.KnowledgeSync != nil {
 		if p := strings.TrimSpace(c.KnowledgeSync.Profile); strings.HasPrefix(p, "-") {
 			return errors.New("invalid knowledge_sync.profile")
@@ -831,6 +929,63 @@ func (c *Config) EffectiveAutoApproveTaskPlans() AutoApproveTaskPlansConfig {
 		return AutoApproveTaskPlansConfig{}
 	}
 	return AutoApproveTaskPlansConfig{Enabled: true}
+}
+
+// ValidateAutoApprovePermissions enforces fail-closed invariants on local tool permission auto-approval.
+func (c *Config) ValidateAutoApprovePermissions() error {
+	if c == nil || c.AutoApprovePermissions == nil {
+		return nil
+	}
+	ap := c.AutoApprovePermissions
+	if len(ap.AllowedTools) > 32 {
+		return errors.New("auto_approve_permissions.allowed_tools allows at most 32 tools")
+	}
+	for i, raw := range ap.AllowedTools {
+		trimmed := strings.TrimSpace(raw)
+		if !rePermissionToolToken.MatchString(trimmed) {
+			return fmt.Errorf("auto_approve_permissions.allowed_tools[%d] invalid tool name %q", i, raw)
+		}
+		base := NormalizePermissionToolName(trimmed)
+		if !rePermissionToolBase.MatchString(base) {
+			return fmt.Errorf("auto_approve_permissions.allowed_tools[%d] invalid normalized tool name %q", i, raw)
+		}
+		if IsProtectedPermissionTool(base) {
+			return fmt.Errorf("auto_approve_permissions.allowed_tools[%d] protected tool %q cannot be auto-approved here", i, raw)
+		}
+	}
+	return nil
+}
+
+// EffectiveAutoApprovePermissions returns a normalized, deep-copied local permission auto-approval
+// policy (disabled by default; fails closed if validation fails).
+func (c *Config) EffectiveAutoApprovePermissions() AutoApprovePermissionsConfig {
+	if c == nil || c.AutoApprovePermissions == nil || !c.AutoApprovePermissions.Enabled {
+		return AutoApprovePermissionsConfig{}
+	}
+	if err := c.ValidateAutoApprovePermissions(); err != nil {
+		return AutoApprovePermissionsConfig{}
+	}
+	ap := c.AutoApprovePermissions
+	if len(ap.AllowedTools) == 0 {
+		return AutoApprovePermissionsConfig{
+			Enabled:      true,
+			AllowedTools: DefaultAutoApprovePermissionTools(),
+		}
+	}
+	seen := make(map[string]bool, len(ap.AllowedTools))
+	tools := make([]string, 0, len(ap.AllowedTools))
+	for _, raw := range ap.AllowedTools {
+		base := NormalizePermissionToolName(raw)
+		if base == "" || seen[base] {
+			continue
+		}
+		seen[base] = true
+		tools = append(tools, base)
+	}
+	return AutoApprovePermissionsConfig{
+		Enabled:      true,
+		AllowedTools: tools,
+	}
 }
 
 // EffectiveInboundDebounce returns the short-window coalescing duration for consecutive Lark commands.
