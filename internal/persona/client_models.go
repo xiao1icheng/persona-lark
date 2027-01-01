@@ -229,6 +229,11 @@ func (c *Client) classifyPlanConflict(ctx context.Context, planID string, wantSt
 			return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrPlanStillPending}
 		}
 	}
+	// A failed or incomplete global lookup cannot prove a 409 plan is gone.
+	// The bridge may still be able to verify it in the owning conversation.
+	if code == http.StatusConflict {
+		return &APIError{Kind: ErrKindConflict, StatusCode: code}
+	}
 	return &APIError{Kind: ErrKindConflict, StatusCode: code, Cause: ErrPlanAlreadyHandled}
 }
 

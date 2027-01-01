@@ -93,7 +93,7 @@ func (e *Engine) tryAutoApprovePermission(ctx context.Context, ix persona.Intera
 	writeCtx, cancel := context.WithTimeout(ctx, autoApprovalWriteTimeout)
 	defer cancel()
 	err := e.persona.ResolveInteraction(writeCtx, ix.ID, map[string]any{"allow": true, "always": false})
-	if terminalApprovalResult(err) || errors.Is(err, persona.ErrInteractionQueued) {
+	if terminalApprovalResult(err) || errors.Is(err, persona.ErrInteractionQueued) && !approvalConflict(err) {
 		e.finishUntrackedApproval(ix.ID, err)
 		e.mu.Lock()
 		delete(e.autoApprovePermFailures, ix.ID)
@@ -110,8 +110,7 @@ func (e *Engine) tryAutoApprovePermission(ctx context.Context, ix persona.Intera
 		return autoApproveResolved
 	}
 
-	e.recordGlobalPollError("ResolveInteraction(auto-perm)", err, now)
-	return e.autoApprovalFailed(ix.ID, e.autoApprovePermFailures, maxAutoApprovePermissionAttempts, err)
+	return e.autoApprovalFailed("ResolveInteraction(auto-perm)", ix.ID, e.autoApprovePermFailures, maxAutoApprovePermissionAttempts, err, now)
 }
 
 // RunPermissionAutoApprovePass performs a lightweight local-only scan of Persona Hub interactions

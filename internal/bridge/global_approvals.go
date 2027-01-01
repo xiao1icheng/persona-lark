@@ -160,6 +160,9 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				continue
 			}
 			if r, ok := initialState.Items[key]; ok && !r.PendingExternalPatch {
+				if r.blocked() {
+					continue
+				}
 				if r.AlreadySubmitted {
 					if ix.ExpiresAt != "" && r.ExpiresAt != ix.ExpiresAt {
 						r.ExpiresAt = ix.ExpiresAt
@@ -661,7 +664,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			continue
 		}
 
-		if rec.AlreadySubmitted || rec.blocked() || rec.DegradeReason == "live_interaction" || rec.Kind == "interaction" && !ixOK {
+		if rec.AlreadySubmitted || rec.blocked() || rec.DegradeReason == "retry_pending" || rec.DegradeReason == "live_interaction" || rec.Kind == "interaction" && !ixOK {
 			continue
 		}
 		if remindDur > 0 && !rec.SentAt.IsZero() {

@@ -17,6 +17,18 @@ func (e *Engine) retryExternalResolutionPatch(ctx context.Context, key string, r
 	if ctx.Err() != nil || !reflect.DeepEqual(e.loadGlobalApprovalsState().Items[key], rec) {
 		return
 	}
+	// A complete poll has now verified closure. A future stale snapshot
+	// must not re-arm a previously conflicted card after this patch.
+	retire := func() {
+		switch {
+		case rec.Kind == "interaction" && rec.blocked():
+			_ = e.finishApproval(rec.QuestionID, rec.CardMsgID, &rec, persona.ErrInteractionAlreadyHandled, now)
+		case rec.Kind == "plan" && rec.DegradeReason == "retry_pending":
+			_ = e.finishApproval(rec.QuestionID, rec.CardMsgID, &rec, persona.ErrPlanAlreadyHandled, now)
+		default:
+			_ = e.swapApproval(rec, nil)
+		}
+	}
 	if rec.CardMsgID != "" && (rec.ChatID == "" || rec.ChatID != e.resolveGlobalApprovalTargetChat()) {
 		if e.swapApproval(rec, nil) == nil {
 			e.invalidateCard(ctx, rec.CardMsgID)
@@ -24,7 +36,7 @@ func (e *Engine) retryExternalResolutionPatch(ctx context.Context, key string, r
 		return
 	}
 	if rec.CardMsgID == "" {
-		_ = e.swapApproval(rec, nil)
+		retire()
 		return
 	}
 	if rec.Kind == "task_need" || rec.Kind == "interaction" {
@@ -56,7 +68,7 @@ func (e *Engine) retryExternalResolutionPatch(ctx context.Context, key string, r
 	})
 	err := e.commandBot.PatchCard(ctx, rec.CardMsgID, card)
 	if err == nil || isPermanentLarkMessageGoneError(err) {
-		_ = e.swapApproval(rec, nil)
+		retire()
 		return
 	}
 	e.recordGlobalPollError("PatchCard(external)", err, now)
@@ -67,7 +79,7 @@ func (e *Engine) retryExternalResolutionPatch(ctx context.Context, key string, r
 	cur.ExternalPatchAttempts++
 	if cur.ExternalPatchAttempts >= maxExternalPatchRetries {
 		e.warnUnpatched(rec.CardMsgID)
-		_ = e.swapApproval(rec, nil)
+		retire()
 	} else {
 		_ = e.swapApproval(rec, &cur)
 	}
@@ -643,7 +655,11 @@ func (e *Engine) finishApproval(qid, mid string, matched *globalApprovalRecord, 
 		if st.Terminal == nil {
 			st.Terminal = make(map[string]approvalTerminal)
 		}
-		st.Terminal[key] = approvalTerminal{At: now.Unix(), Conflict: approvalConflict(result)}
+		terminal := approvalTerminal{At: now.Unix(), Conflict: approvalConflict(result)}
+		if mid != "" {
+			terminal.CardRef = safeAuditRef(mid)
+		}
+		st.Terminal[key] = terminal
 		return nil
 	})
 	if err == nil && result == nil && matched != nil && matched.Kind == "interaction" && matched.LoopBreakEligible {
@@ -683,6 +699,9 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, mid, an
 	if matched != nil {
 		baseTitle = matched.Title
 		patchMsgID = matched.CardMsgID
+		if matched.blocked() && !matched.PendingExternalPatch {
+			return baseTitle, patchMsgID, nil, pctx, true, nil
+		}
 		retryOpts = append([]string(nil), matched.Options...)
 		pctx.contextMeta = matched.ContextMeta
 		pctx.promptSummary = matched.PromptSummary
@@ -767,6 +786,9 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid, mid
 	if matched != nil {
 		baseTitle = matched.Title
 		patchMsgID = matched.CardMsgID
+		if matched.blocked() && !matched.PendingExternalPatch {
+			return baseTitle, patchMsgID, pctx, true, nil
+		}
 		pctx.contextMeta = matched.ContextMeta
 		pctx.promptSummary = matched.PromptSummary
 		pctx.deadline = matched.Deadline

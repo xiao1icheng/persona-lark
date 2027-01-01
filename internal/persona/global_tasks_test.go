@@ -586,6 +586,32 @@ func TestTaskSupervisorVsDiscoverySeparation(t *testing.T) {
 	}
 }
 
+func TestPlan409UnverifiedIsNotAlreadyHandled(t *testing.T) {
+	for _, body := range []string{"", `{"plans":[]}`, `{"plans":[{"id":"p","state":"unknown"}]}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusConflict)
+			} else if body == "" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			} else {
+				fmt.Fprint(w, body)
+			}
+		}))
+		c, err := NewClient(srv.URL, "test")
+		if err != nil {
+			srv.Close()
+			t.Fatal(err)
+		}
+		for _, call := range []func(context.Context, string) error{c.StartTaskPlan, c.DismissTaskPlan} {
+			err := call(t.Context(), "p")
+			if kind, code := ClassifyError(err); kind != ErrKindConflict || code != 409 || errors.Is(err, ErrPlanAlreadyHandled) || errors.Is(err, ErrPlanStateConflict) {
+				t.Errorf("unverified 409 with %q: %v", body, err)
+			}
+		}
+		srv.Close()
+	}
+}
+
 func TestPlanConflictStillPendingReturnsRetryableError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

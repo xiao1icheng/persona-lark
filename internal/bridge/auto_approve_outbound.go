@@ -79,10 +79,22 @@ func (e *Engine) releaseAutoApproval(qid string) {
 	e.mu.Unlock()
 }
 
-func (e *Engine) autoApprovalFailed(id string, failures map[string]int, limit int, err error) autoApproveResult {
+func (e *Engine) autoApprovalFailed(source, id string, failures map[string]int, limit int, err error, now time.Time) autoApproveResult {
+	kind, code := persona.ClassifyError(err)
+	if approvalConflict(err) || errors.Is(err, persona.ErrInteractionConflict) || errors.Is(err, persona.ErrPlanStillPending) {
+		// The fast poll must also yield to the next manual pass, without a second POST.
+		e.mu.Lock()
+		failures[id] = limit
+		e.mu.Unlock()
+		// Poll diagnostics are throttled per source. Each manual handoff needs its own audit.
+		if e.store != nil {
+			_ = e.store.AddAudit("global_approval_poll_error", fmt.Sprintf("自动审批转人工（source=%s ref=%s kind=%s status=%d）", sanitizePollSource(source), safeAuditRef(id), kind, code))
+		}
+		return autoApproveFallbackManual
+	}
+	e.recordGlobalPollError(source, err, now)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	kind, _ := persona.ClassifyError(err)
 	if kind == persona.ErrKindTimeout || kind == persona.ErrKindCanceled {
 		// The Hub may already have accepted this write. Re-read before
 		// falling back to manual confirmation, never auto-submit it again.
@@ -699,7 +711,7 @@ func (e *Engine) tryAutoApproveOutbound(ctx context.Context, ix persona.Interact
 	writeCtx, cancel := context.WithTimeout(ctx, autoApprovalWriteTimeout)
 	defer cancel()
 	err := e.persona.ResolveInteraction(writeCtx, ix.ID, map[string]any{"allow": true})
-	if terminalApprovalResult(err) || errors.Is(err, persona.ErrInteractionQueued) {
+	if terminalApprovalResult(err) || errors.Is(err, persona.ErrInteractionQueued) && !approvalConflict(err) {
 		e.finishUntrackedApproval(ix.ID, err)
 		e.mu.Lock()
 		delete(e.autoApproveFailures, ix.ID)
@@ -716,8 +728,7 @@ func (e *Engine) tryAutoApproveOutbound(ctx context.Context, ix persona.Interact
 		return autoApproveResolved
 	}
 
-	e.recordGlobalPollError("ResolveInteraction(auto)", err, now)
-	return e.autoApprovalFailed(ix.ID, e.autoApproveFailures, maxAutoApproveOutboundAttempts, err)
+	return e.autoApprovalFailed("ResolveInteraction(auto)", ix.ID, e.autoApproveFailures, maxAutoApproveOutboundAttempts, err, now)
 }
 
 // RunOutboundAutoApprovePass performs a lightweight local-only scan of Persona Hub interactions

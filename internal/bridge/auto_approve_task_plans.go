@@ -49,10 +49,7 @@ func (e *Engine) tryAutoApproveTaskPlan(ctx context.Context, pl persona.TaskPlan
 	writeCtx, cancel := context.WithTimeout(ctx, autoApprovalWriteTimeout)
 	defer cancel()
 	rawStartErr := e.persona.StartTaskPlan(writeCtx, planID)
-	writeErr := rawStartErr
-	if !approvalConflict(rawStartErr) {
-		writeErr = e.refinePlanConflictError(writeCtx, pl.ResolvedConversationID(), planID, true, rawStartErr)
-	}
+	writeErr := e.refinePlanConflictError(writeCtx, pl.ResolvedConversationID(), planID, true, rawStartErr)
 	if terminalApprovalResult(writeErr) {
 		e.finishUntrackedApproval(qid, writeErr)
 		e.mu.Lock()
@@ -70,8 +67,7 @@ func (e *Engine) tryAutoApproveTaskPlan(ctx context.Context, pl persona.TaskPlan
 		return autoApproveResolved
 	}
 
-	e.recordGlobalPollError("StartTaskPlan(auto)", writeErr, now)
-	return e.autoApprovalFailed(planID, e.autoApprovePlanFailures, maxAutoApproveTaskPlanAttempts, writeErr)
+	return e.autoApprovalFailed("StartTaskPlan(auto)", planID, e.autoApprovePlanFailures, maxAutoApproveTaskPlanAttempts, writeErr, now)
 }
 
 // RunTaskPlanAutoApprovePass performs a lightweight local-only scan of Persona Hub task plans

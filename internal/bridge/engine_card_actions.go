@@ -93,6 +93,10 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 				if r.Kind == "task_need" || r.ChatID == "" || r.ChatID != e.resolveGlobalApprovalTargetChat() || act.ChatID != r.ChatID || act.MessageID != r.CardMsgID || act.QuestionID != "" && act.QuestionID != r.QuestionID {
 					return errApprovalChanged
 				}
+				if r.blocked() {
+					e.retryPendingResolvedPatchForQID(ctx, r.QuestionID, r.CardMsgID)
+					return nil
+				}
 			}
 		}
 	}
@@ -169,6 +173,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			default:
 			}
 			pctx := approvalPatchContext{
+				chatID:        pq.chatID,
 				contextMeta:   pqContextMeta,
 				promptSummary: pqPromptSummary,
 				options:       resolveStructuredOptions(pqOptDetails, pqOpts),
@@ -236,6 +241,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			wbCtx, wbCancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())
 			gTitle, gMsgID, gOpts, gCtx, handledExternally, resolveErr := e.resolveGlobalOrDetachedAnswer(wbCtx, act.QuestionID, act.MessageID, act.Label)
 			wbCancel()
+			gCtx.chatID = act.ChatID
 			if gTitle != "" {
 				baseTitle = gTitle
 			}
@@ -339,6 +345,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			default:
 			}
 			pctx := approvalPatchContext{
+				chatID:        pq.chatID,
 				contextMeta:   pqContextMeta,
 				promptSummary: pqPromptSummary,
 				deadline:      pqDeadline,
@@ -416,6 +423,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			wbCtx, wbCancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())
 			gTitle, gMsgID, gCtx, handledExternally, resolveErr := e.resolveGlobalOrDetachedFormAnswer(wbCtx, act.QuestionID, act.MessageID, act.FormValues)
 			wbCancel()
+			gCtx.chatID = act.ChatID
 			if gTitle != "" {
 				baseTitle = gTitle
 			}

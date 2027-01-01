@@ -69,15 +69,14 @@ func safeInteractionKind(kind string) string {
 	}
 }
 
-// Only a structured HTTP 409 closes the bridge on a still-live conflict.
-// A malformed 2xx receipt can also carry ErrInteractionConflict.
+// HTTP status is diagnostic only. A conflict alone says nothing about liveness.
 func approvalConflict(err error) bool {
 	var api *persona.APIError
 	return errors.As(err, &api) && api != nil && api.StatusCode == http.StatusConflict
 }
 
 func terminalApprovalResult(err error) bool {
-	return err == nil || approvalConflict(err) || errors.Is(err, persona.ErrInteractionAlreadyHandled) ||
+	return err == nil || errors.Is(err, persona.ErrInteractionAlreadyHandled) ||
 		errors.Is(err, persona.ErrPlanAlreadyHandled) || errors.Is(err, persona.ErrPlanStateConflict)
 }
 
@@ -116,9 +115,6 @@ func formatSafeApprovalFailureReason(err error) string {
 		return "该确认项状态冲突或正被原客户端占用，请在客户端核对"
 	}
 	if errors.Is(err, persona.ErrPlanStillPending) {
-		if approvalConflict(err) {
-			return "该计划仍待启动，本卡已失效，请在 Persona 客户端核对"
-		}
 		return "该计划仍处于待启动状态（可能发生短暂冲突），请直接点击按钮重试"
 	}
 	if errors.Is(err, persona.ErrPlanStateConflict) {
@@ -181,6 +177,7 @@ type formattedApproval struct {
 }
 
 type approvalPatchContext struct {
+	chatID        string
 	contextMeta   string
 	promptSummary string
 	deadline      string
@@ -298,7 +295,7 @@ func (e *Engine) patchApprovalWritebackFailure(ctx context.Context, patchMsgID, 
 // finalizeApprovalCardPatch applies the final card state according to the real Persona writeback outcome:
 //   - nil: green confirmed card
 //   - ErrPlanAlreadyHandled: neutral already-handled card (returns nil)
-//   - HTTP 409 / ErrPlanStateConflict: neutral conflict notice card (returns writeErr; never lies green)
+//   - ErrPlanStateConflict: neutral conflict notice card (returns writeErr; never lies green)
 //   - other error: sanitized audit + red retry card retaining real buttons (returns writeErr)
 func (e *Engine) finalizeApprovalCardPatch(ctx context.Context, patchMsgID, baseTitle, qid, label string, retryOpts []string, writeErr error) error {
 	return e.finalizeApprovalCardPatchWithContext(ctx, patchMsgID, baseTitle, qid, label, retryOpts, approvalPatchContext{}, writeErr)
@@ -572,9 +569,59 @@ func (e *Engine) retryAllPendingResolvedPatches(ctx context.Context, now time.Ti
 	}
 }
 
+// Active-turn cards leave pendingQ on click. Keep the original message across
+// polls and restarts just like a global card, without persisting the answer.
+func (e *Engine) rememberLiveConflict(qid, mid, title string, pctx approvalPatchContext) error {
+	key := approvalKey(qid)
+	_, err := e.approvals(func(st *globalApprovalsState) error {
+		r, exists := st.Items[key]
+		if _, closed := st.Terminal[key]; closed || r.PendingExternalPatch || r.AlreadySubmitted || exists && r.CardMsgID != mid {
+			return errApprovalChanged
+		}
+		if !exists {
+			if mid == "" || pctx.chatID == "" {
+				return errApprovalChanged
+			}
+			r = globalApprovalRecord{Key: key, Kind: approvalRefKind(qid), QuestionID: qid, CardMsgID: mid, ChatID: pctx.chatID, Title: title, SentAt: e.now()}
+		}
+		if r.Kind == "plan" {
+			r.DegradeReason = "retry_pending"
+			r.OptionDetails, r.Options = pctx.options, optionValues(pctx.options)
+		} else {
+			r.disable("conflict")
+			r.Questions, r.IsForm = nil, false
+		}
+		st.Items[key] = r
+		return nil
+	})
+	return err
+}
+
 func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patchMsgID, baseTitle, qid, label string, retryOpts []string, pctx approvalPatchContext, writeErr error) error {
 	if baseTitle == "" {
 		baseTitle = "请你决定"
+	}
+	if approvalConflict(writeErr) {
+		e.auditGlobalApprovalError(qid, writeErr)
+		if !terminalApprovalResult(writeErr) {
+			if err := e.rememberLiveConflict(qid, patchMsgID, baseTitle, pctx); err != nil {
+				return errors.Join(writeErr, err)
+			}
+			if strings.HasPrefix(qid, "plan:") {
+				// A detached click may beat the initial SendCard return. Never
+				// replace the original buttons with a non-actionable error.
+				if len(pctx.options) != 0 || len(retryOpts) != 0 {
+					e.patchApprovalWritebackFailure(ctx, patchMsgID, qid, label, retryOpts, pctx, writeErr)
+				}
+			} else {
+				notice := "提交结果尚未确认，请回 Persona 客户端核对，勿重复提交。"
+				if errors.Is(writeErr, persona.ErrInteractionQueued) {
+					notice = "已有回答排队，请在 Persona 客户端核对接收状态，勿重复提交。"
+				}
+				e.patchAnsweredCardReliable(ctx, qid, patchMsgID, cards.TaskAlertCard(baseTitle+" · 状态已变更", "warn", []string{notice}, ""), false)
+			}
+			return writeErr
+		}
 	}
 	if errors.Is(writeErr, persona.ErrPlanAlreadyHandled) || errors.Is(writeErr, persona.ErrInteractionAlreadyHandled) {
 		if e.commandBot != nil && patchMsgID != "" {
@@ -588,13 +635,8 @@ func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patch
 		}
 		return nil
 	}
-	if approvalConflict(writeErr) || errors.Is(writeErr, persona.ErrPlanStateConflict) {
-		notice := "审批状态冲突，本卡已失效，请在 Persona 客户端核对处理结果。"
-		if errors.Is(writeErr, persona.ErrPlanStateConflict) {
-			notice = "该计划已在 Persona 客户端进入相反终态，本次操作未生效，请以 Persona 客户端为准。"
-		} else if errors.Is(writeErr, persona.ErrInteractionQueued) {
-			notice = "已有回答排队，本卡已失效，请在 Persona 客户端核对接收状态。"
-		}
+	if errors.Is(writeErr, persona.ErrPlanStateConflict) {
+		notice := "该计划已在 Persona 客户端进入相反终态，本次操作未生效，请以 Persona 客户端为准。"
 		e.patchAnsweredCardReliable(ctx, qid, patchMsgID, cards.TaskAlertCard(baseTitle+" · 状态已变更", "warn", []string{notice}, ""), false)
 		return writeErr
 	}
@@ -687,7 +729,8 @@ func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patch
 // the owning conversation's task-plan list when available, distinguishing idempotent success,
 // contradictory terminal states, and retryable still-pending conflicts.
 func (e *Engine) refinePlanConflictError(ctx context.Context, convID, planID string, wantStart bool, err error) error {
-	if (!errors.Is(err, persona.ErrPlanAlreadyHandled) && !errors.Is(err, persona.ErrPlanStillPending)) || e.persona == nil {
+	if e.persona == nil || errors.Is(err, persona.ErrPlanStateConflict) ||
+		(!errors.Is(err, persona.ErrPlanAlreadyHandled) && !errors.Is(err, persona.ErrPlanStillPending) && !approvalConflict(err)) {
 		return err
 	}
 	cid := strings.TrimSpace(convID)

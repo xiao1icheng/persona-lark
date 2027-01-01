@@ -2290,9 +2290,7 @@ func TestGlobalApprovalsScreenInteractionNoiseFilterAndRealOptionResolve(t *test
 	}
 }
 
-// A pending plan after HTTP 409 is not a successful start. Retire the Lark
-// action without claiming success or inviting a second write.
-func TestPlanStillPending409RetiresAction(t *testing.T) {
+func TestPlanStillPending409KeepsRetryAcrossRestart(t *testing.T) {
 	bot := &monitorFakeBot{
 		sentCh:    make(chan fakeCardEvent, 4),
 		patchedCh: make(chan fakeCardEvent, 4),
@@ -2318,19 +2316,28 @@ func TestPlanStillPending409RetiresAction(t *testing.T) {
 	if err := eng.HandleCardAction(t.Context(), act); !errors.Is(err, persona.ErrPlanStillPending) {
 		t.Fatalf("expected ErrPlanStillPending, got %v", err)
 	}
-	if _, tracked := eng.snapshotGlobalApprovalsState().Items[act.QuestionID]; tracked {
-		t.Fatal("409 retained actionable plan")
+	state := eng.snapshotGlobalApprovalsState()
+	if state.Items[act.QuestionID].CardMsgID != sent.msgID || len(state.Terminal) != 0 {
+		t.Fatal("lost original pending plan")
+	}
+	audits := countAuditsByKind(eng.store, "global_approval_error")
+	if len(audits) != 1 || !strings.Contains(audits[0].Message, "status=409") || strings.Contains(audits[0].Message, "plan_still_409") {
+		t.Fatalf("expected one sanitized conflict audit: %v", audits)
 	}
 	patch := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "conflict notice")
 	raw := marshalBridgeCardUnescaped(t, patch.card)
-	if !strings.Contains(raw, "状态已变更") || strings.Contains(raw, "已在其他端处理") || len(extractCardButtonActions(t, patch.card)) != 0 {
+	if !strings.Contains(raw, "重试") || strings.Contains(raw, "失效") || len(extractAnswerButtonActions(t, patch.card)) != 2 {
 		t.Fatalf("wrong conflict notice: %s", raw)
 	}
 	p.startErr = nil
 	eng = NewEngine(eng.cfg, eng.store, p, bot, nil)
+	eng.RunMonitorTick(t.Context(), base.Add(time.Hour))
+	if err := eng.HandleCardAction(t.Context(), act); err != nil || len(p.startedPlan) != 0 || botCardCount(bot) != 1 {
+		t.Fatalf("duplicate event or reminder: %v, starts=%v cards=%d", err, p.startedPlan, botCardCount(bot))
+	}
 	act.EventID = "ev_409_pend_2"
-	if err := eng.HandleCardAction(t.Context(), act); err != nil || len(p.startedPlan) != 0 {
-		t.Fatalf("stale click after restart: %v, starts=%v", err, p.startedPlan)
+	if err := eng.HandleCardAction(t.Context(), act); err != nil || len(p.startedPlan) != 1 || len(eng.snapshotGlobalApprovalsState().Items) != 0 {
+		t.Fatalf("retry after restart: %v, starts=%v", err, p.startedPlan)
 	}
 	if sent := eng.RunMonitorTick(t.Context(), base.Add(time.Hour)); sent != 0 {
 		t.Fatalf("re-pushed %d cards", sent)
@@ -3215,7 +3222,7 @@ func TestDesktopAndMultiQuestionInteractionHardeningAndLoopBreaker(t *testing.T)
 			t.Fatalf("stale desktop degraded card must have zero answer buttons, got %+v", btns)
 		}
 
-		// Subcase C: 409 while still pending retires the card and prevents re-push.
+		// Subcase C: keep tracking a live conflict without re-submitting or reminding.
 		p.mu.Lock()
 		p.interactions = []persona.Interaction{
 			{
@@ -3240,15 +3247,16 @@ func TestDesktopAndMultiQuestionInteractionHardeningAndLoopBreaker(t *testing.T)
 		if !errors.Is(err409, persona.ErrInteractionConflict) {
 			t.Fatalf("expected ErrInteractionConflict on 409, got %v", err409)
 		}
-		if _, tracked := eng.snapshotGlobalApprovalsState().Items["ix:ix_409_live"]; tracked {
-			t.Fatal("409 retained actionable interaction")
+		state := eng.snapshotGlobalApprovalsState()
+		if r := state.Items["ix:ix_409_live"]; !r.blocked() || r.CardMsgID != ev409.msgID || state.Terminal["ix:ix_409_live"].At != 0 {
+			t.Fatal("live interaction must remain tracked for client confirmation")
 		}
 		for {
 			patch := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "ix_409_live error patch")
 			if patch.msgID != ev409.msgID {
 				continue
 			}
-			if len(extractAnswerButtonActions(t, patch.card)) != 0 || !strings.Contains(marshalBridgeCardUnescaped(t, patch.card), "状态已变更") {
+			if len(extractAnswerButtonActions(t, patch.card)) != 0 || !strings.Contains(marshalBridgeCardUnescaped(t, patch.card), "客户端") {
 				t.Fatalf("unexpected conflict card: %v", patch.card)
 			}
 			break

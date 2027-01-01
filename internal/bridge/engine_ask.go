@@ -744,7 +744,7 @@ func (e *Engine) tryAnswerPendingByTask(taskID, text string) bool {
 	var matchedCh chan string
 	var writebackCh chan error
 	var deferPatch bool
-	var cardMsgID, cardTitle, contextMeta, promptSummary string
+	var cardMsgID, cardTitle, contextMeta, promptSummary, chatID string
 	var opts []string
 	var optDetails []cards.ApprovalOption
 	for qid, pq := range e.pendingQ {
@@ -756,6 +756,7 @@ func (e *Engine) tryAnswerPendingByTask(taskID, text string) bool {
 			writebackCh = pq.writebackCh
 			deferPatch = pq.deferPatch
 			cardMsgID = pq.cardMsgID
+			chatID = pq.chatID
 			cardTitle = pq.cardTitle
 			contextMeta = pq.contextMeta
 			promptSummary = pq.promptSummary
@@ -779,6 +780,7 @@ func (e *Engine) tryAnswerPendingByTask(taskID, text string) bool {
 	default:
 	}
 	pctx := approvalPatchContext{
+		chatID:        chatID,
 		contextMeta:   contextMeta,
 		promptSummary: promptSummary,
 		options:       resolveStructuredOptions(optDetails, opts),
