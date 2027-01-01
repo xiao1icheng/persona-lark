@@ -40,7 +40,8 @@ echo '{"ok":true,"data":{"message_id":"om_card"}}'
 	}
 	var posts atomic.Int32
 	const task = `{"id":"t","phase":"NEEDS_YOU","supervisor":"s","ask":{"id":"q","round":3,"options":[{"label":"Start","value":"go"},{"label":"Stop","value":"stop"}]}}`
-	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Keep plaintext loopback port probes out of the strict route assertions.
+	hub := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/v1/tasks":
 			fmt.Fprint(w, `{"tasks":[`+task+`],"next_cursor":null}`)
@@ -69,6 +70,7 @@ echo '{"ok":true,"data":{"message_id":"om_card"}}'
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.HTTP.Transport = hub.Client().Transport
 	st, err := store.Open(filepath.Join(dir, "state.json"))
 	if err != nil {
 		t.Fatal(err)
