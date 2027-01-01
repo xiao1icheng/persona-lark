@@ -243,3 +243,17 @@ func TestUpgradedHubCardsPreserveSecurityAndCalmLayout(t *testing.T) {
 	}})
 	assertNoColumnCornerRadius(t, triage)
 }
+
+func TestHookNoticeCard_AllSeveritiesAndSchema(t *testing.T) {
+	for _, sev := range []string{"green", "blue", "orange", "red", ""} {
+		card := HookNoticeCard("群打包回执", "群指令路由 · demo", sev, "- 版本 `2.0.13+184`\n- 新增特性：测试摘要")
+		assertNoColumnCornerRadius(t, card)
+		raw := marshalCardUnescaped(t, card)
+		if !strings.Contains(raw, `"schema":"2.0"`) {
+			t.Fatalf("expected Card 2.0 schema for severity=%q, got %s", sev, raw)
+		}
+		if !strings.Contains(raw, "群打包回执") || !strings.Contains(raw, "测试摘要") {
+			t.Fatalf("expected title and body present for severity=%q, got %s", sev, raw)
+		}
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"github.com/xiao1icheng/persona-lark/internal/cards"
 	"github.com/xiao1icheng/persona-lark/internal/config"
 	"github.com/xiao1icheng/persona-lark/internal/digest"
+	"github.com/xiao1icheng/persona-lark/internal/grouphook"
 	"github.com/xiao1icheng/persona-lark/internal/inbox"
 	"github.com/xiao1icheng/persona-lark/internal/lark"
 	"github.com/xiao1icheng/persona-lark/internal/models"
@@ -110,6 +111,7 @@ func runBridge(args []string) {
 		leaderCancel context.CancelFunc
 		coalescer    *bridge.InboundCoalescer
 		bridgeInbox  *inbox.Monitor
+		groupHooks   *grouphook.Manager
 	)
 	getBridgeInbox := func() *inbox.Monitor {
 		leaderMu.Lock()
@@ -459,6 +461,64 @@ func runBridge(args []string) {
 				go mon.Run(lCtx)
 			}
 		}
+		if hooks := cfg.EffectiveGroupCommandHooks(); len(hooks) > 0 {
+			resolvedLark := config.ResolveBinary(cfg.LarkBin)
+			botClients := make(map[string]grouphook.Messenger)
+			var botClientsMu sync.Mutex
+			messengerFor := func(profile string) grouphook.Messenger {
+				p := strings.TrimSpace(profile)
+				if p == "" {
+					return nil
+				}
+				botClientsMu.Lock()
+				defer botClientsMu.Unlock()
+				if cli, ok := botClients[p]; ok {
+					return cli
+				}
+				cli := lark.NewCLIClient(resolvedLark, p)
+				botClients[p] = cli
+				return cli
+			}
+			notifyOwner := func(nCtx context.Context, hookID, title, level, body, idemKey string) {
+				targetBot := guardedCmdBot
+				botRole := "command"
+				if targetBot == nil {
+					targetBot = digBot
+					botRole = "digest"
+				}
+				if targetBot == nil {
+					return
+				}
+				ownerChat := ""
+				if botRole == "command" {
+					ownerChat = strings.TrimSpace(st.GetKV("bridge:command_p2p_chat_id"))
+				}
+				if ownerChat == "" {
+					ownerChat = strings.TrimSpace(cfg.OwnerChatID)
+				}
+				if ownerChat == "" {
+					return
+				}
+				card := cards.HookNoticeCard(title, fmt.Sprintf("群指令路由 · %s", hookID), level, body)
+				_, _ = bridge.ReliableSendFenced(nCtx, st, targetBot, botRole, idemKey, "send_card", ownerChat, false, card, "", eng.LeaderEpoch())
+			}
+			ghMgr := grouphook.NewManager(hooks, grouphook.Deps{
+				Store:        st,
+				MessengerFor: messengerFor,
+				NotifyOwner:  notifyOwner,
+			})
+			groupHooks = ghMgr
+			for _, prof := range ghMgr.Profiles() {
+				p := prof
+				ghStream := &lark.EventStream{Bin: resolvedLark, Profile: p, EventKey: "im.message.receive_v1"}
+				fmt.Fprintf(os.Stderr, "[bridge] started isolated group command hook stream profile=%s hooks=%d\n", p, len(hooks))
+				go func() {
+					_ = ghStream.Run(lCtx, func(ev map[string]any) {
+						ghMgr.HandleEvent(lCtx, p, ev)
+					})
+				}()
+			}
+		}
 		leaderMu.Unlock()
 
 		// Only the active Leader reconciles stale tasks/outbox from a prior crashed Leader.
@@ -551,9 +611,14 @@ func runBridge(args []string) {
 		leaderCancel = nil
 		coalescer = nil
 		bridgeInbox = nil
+		gh := groupHooks
+		groupHooks = nil
 		leaderMu.Unlock()
 		if c != nil {
 			c()
+		}
+		if gh != nil {
+			gh.Wait(15 * time.Second)
 		}
 	}
 

@@ -347,6 +347,34 @@ type AutoApprovePermissionsConfig struct {
 	AllowedTools []string `json:"allowed_tools,omitempty"` // optional normalized tool base names; empty uses DefaultAutoApprovePermissionTools
 }
 
+// GroupCommandHookConfig routes @-mentioned human messages in allowlisted group chats from a
+// dedicated bot profile to a deterministic local command handler, completely isolated from the
+// owner's general AI command engine. Disabled / empty by default (fail-closed).
+type GroupCommandHookConfig struct {
+	ID             string            `json:"id"`
+	Enabled        bool              `json:"enabled"`
+	BotProfile     string            `json:"bot_profile"`
+	BotOpenID      string            `json:"bot_open_id,omitempty"`
+	AllowedChatIDs []string          `json:"allowed_chat_ids"`
+	Command        string            `json:"command"`
+	Args           []string          `json:"args,omitempty"`
+	WorkDir        string            `json:"work_dir,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	TimeoutS       int               `json:"timeout_s,omitempty"`
+	MaxConcurrent  int               `json:"max_concurrent,omitempty"`
+	BusyReply      string            `json:"busy_reply,omitempty"`
+	ReactionEmoji  string            `json:"reaction_emoji,omitempty"`
+	NotifyOwner    bool              `json:"notify_owner,omitempty"`
+	SkipOlderThanS int               `json:"skip_older_than_s,omitempty"`
+}
+
+var (
+	reGroupHookID     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	reGroupHookChatID = regexp.MustCompile(`^oc_[A-Za-z0-9_-]{4,96}$`)
+	reGroupHookOpenID = regexp.MustCompile(`^ou_[A-Za-z0-9_-]{4,96}$`)
+	reGroupHookEnvKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
+)
+
 var (
 	rePermissionToolToken = regexp.MustCompile(`^[a-zA-Z0-9_.:/-]{1,64}$`)
 	rePermissionToolBase  = regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
@@ -514,6 +542,7 @@ type Config struct {
 	AutoApproveOutbound    *AutoApproveOutboundConfig    `json:"auto_approve_outbound,omitempty"`
 	AutoApproveTaskPlans   *AutoApproveTaskPlansConfig   `json:"auto_approve_task_plans,omitempty"`
 	AutoApprovePermissions *AutoApprovePermissionsConfig `json:"auto_approve_permissions,omitempty"`
+	GroupCommandHooks      []GroupCommandHookConfig      `json:"group_command_hooks,omitempty"`
 
 	PromptTemplate string `json:"prompt_template"`
 	PresetName     string `json:"preset_name,omitempty"`
@@ -743,6 +772,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.ValidateAutoApprovePermissions(); err != nil {
+		return err
+	}
+	if err := c.ValidateGroupCommandHooks(); err != nil {
 		return err
 	}
 	if c.KnowledgeSync != nil {
@@ -986,6 +1018,151 @@ func (c *Config) EffectiveAutoApprovePermissions() AutoApprovePermissionsConfig 
 		Enabled:      true,
 		AllowedTools: tools,
 	}
+}
+
+// ValidateGroupCommandHooks enforces fail-closed invariants on dedicated group bot command hooks.
+func (c *Config) ValidateGroupCommandHooks() error {
+	if c == nil || len(c.GroupCommandHooks) == 0 {
+		return nil
+	}
+	if len(c.GroupCommandHooks) > 16 {
+		return errors.New("group_command_hooks allows at most 16 entries")
+	}
+	feedChat := ""
+	if c.TeamCollab != nil {
+		feedChat = strings.TrimSpace(c.TeamCollab.FeedChatID)
+	}
+	seenIDs := make(map[string]bool, len(c.GroupCommandHooks))
+	for i, h := range c.GroupCommandHooks {
+		id := strings.TrimSpace(h.ID)
+		if !reGroupHookID.MatchString(id) {
+			return fmt.Errorf("group_command_hooks[%d].id invalid: %q", i, h.ID)
+		}
+		if seenIDs[id] {
+			return fmt.Errorf("group_command_hooks[%d].id duplicated: %q", i, id)
+		}
+		seenIDs[id] = true
+
+		if !h.Enabled {
+			continue
+		}
+		prof := strings.TrimSpace(h.BotProfile)
+		if prof == "" || strings.HasPrefix(prof, "-") || strings.ContainsAny(prof, " \t\r\n") {
+			return fmt.Errorf("group_command_hooks[%d].bot_profile invalid: %q", i, h.BotProfile)
+		}
+		if c.CommandBot.Enabled && strings.EqualFold(prof, strings.TrimSpace(c.CommandBot.Profile)) {
+			return fmt.Errorf("group_command_hooks[%d].bot_profile %q conflicts with command_bot.profile", i, prof)
+		}
+		if oid := strings.TrimSpace(h.BotOpenID); oid != "" && !reGroupHookOpenID.MatchString(oid) {
+			return fmt.Errorf("group_command_hooks[%d].bot_open_id invalid: %q", i, h.BotOpenID)
+		}
+		if len(h.AllowedChatIDs) == 0 {
+			return fmt.Errorf("group_command_hooks[%d].allowed_chat_ids must be non-empty when enabled", i)
+		}
+		if len(h.AllowedChatIDs) > 32 {
+			return fmt.Errorf("group_command_hooks[%d].allowed_chat_ids allows at most 32 chats", i)
+		}
+		for j, rawChat := range h.AllowedChatIDs {
+			cid := strings.TrimSpace(rawChat)
+			if !reGroupHookChatID.MatchString(cid) {
+				return fmt.Errorf("group_command_hooks[%d].allowed_chat_ids[%d] invalid chat_id %q", i, j, rawChat)
+			}
+			if feedChat != "" && cid == feedChat {
+				return fmt.Errorf("group_command_hooks[%d].allowed_chat_ids[%d] conflicts with team_collab.feed_chat_id", i, j)
+			}
+		}
+		cmdRaw := strings.TrimSpace(h.Command)
+		if cmdRaw == "" || strings.ContainsAny(cmdRaw, "\r\n\x00") {
+			return fmt.Errorf("group_command_hooks[%d].command is required", i)
+		}
+		cmdPath := ExpandHome(cmdRaw)
+		if !filepath.IsAbs(cmdPath) {
+			return fmt.Errorf("group_command_hooks[%d].command must be an absolute path: %q", i, h.Command)
+		}
+		if wd := strings.TrimSpace(h.WorkDir); wd != "" {
+			if strings.ContainsAny(wd, "\r\n\x00") || !filepath.IsAbs(ExpandHome(wd)) {
+				return fmt.Errorf("group_command_hooks[%d].work_dir must be an absolute path: %q", i, h.WorkDir)
+			}
+		}
+		for k, v := range h.Env {
+			if !reGroupHookEnvKey.MatchString(k) {
+				return fmt.Errorf("group_command_hooks[%d].env key invalid: %q", i, k)
+			}
+			if strings.ContainsRune(v, '\x00') {
+				return fmt.Errorf("group_command_hooks[%d].env[%q] contains NUL byte", i, k)
+			}
+		}
+		if h.TimeoutS != 0 && (h.TimeoutS < 10 || h.TimeoutS > 7200) {
+			return fmt.Errorf("group_command_hooks[%d].timeout_s must be between 10 and 7200", i)
+		}
+		if h.MaxConcurrent != 0 && (h.MaxConcurrent < 1 || h.MaxConcurrent > 8) {
+			return fmt.Errorf("group_command_hooks[%d].max_concurrent must be between 1 and 8", i)
+		}
+		if h.SkipOlderThanS != 0 && (h.SkipOlderThanS < 30 || h.SkipOlderThanS > 86400) {
+			return fmt.Errorf("group_command_hooks[%d].skip_older_than_s must be between 30 and 86400", i)
+		}
+	}
+	return nil
+}
+
+// EffectiveGroupCommandHooks returns normalized, deep-copied enabled group command hooks
+// (fails closed to empty if validation fails).
+func (c *Config) EffectiveGroupCommandHooks() []GroupCommandHookConfig {
+	if c == nil || len(c.GroupCommandHooks) == 0 {
+		return nil
+	}
+	if err := c.ValidateGroupCommandHooks(); err != nil {
+		return nil
+	}
+	out := make([]GroupCommandHookConfig, 0, len(c.GroupCommandHooks))
+	for _, h := range c.GroupCommandHooks {
+		if !h.Enabled {
+			continue
+		}
+		cp := GroupCommandHookConfig{
+			ID:             strings.TrimSpace(h.ID),
+			Enabled:        true,
+			BotProfile:     strings.TrimSpace(h.BotProfile),
+			BotOpenID:      strings.TrimSpace(h.BotOpenID),
+			Command:        ExpandHome(h.Command),
+			WorkDir:        ExpandHome(h.WorkDir),
+			BusyReply:      strings.TrimSpace(h.BusyReply),
+			ReactionEmoji:  strings.TrimSpace(h.ReactionEmoji),
+			NotifyOwner:    h.NotifyOwner,
+			TimeoutS:       h.TimeoutS,
+			MaxConcurrent:  h.MaxConcurrent,
+			SkipOlderThanS: h.SkipOlderThanS,
+		}
+		if cp.TimeoutS <= 0 {
+			cp.TimeoutS = 1800
+		}
+		if cp.MaxConcurrent <= 0 {
+			cp.MaxConcurrent = 4
+		}
+		if cp.SkipOlderThanS <= 0 {
+			cp.SkipOlderThanS = 600
+		}
+		seenChats := make(map[string]bool, len(h.AllowedChatIDs))
+		for _, rawChat := range h.AllowedChatIDs {
+			cid := strings.TrimSpace(rawChat)
+			if cid == "" || seenChats[cid] {
+				continue
+			}
+			seenChats[cid] = true
+			cp.AllowedChatIDs = append(cp.AllowedChatIDs, cid)
+		}
+		if len(h.Args) > 0 {
+			cp.Args = append([]string(nil), h.Args...)
+		}
+		if len(h.Env) > 0 {
+			cp.Env = make(map[string]string, len(h.Env))
+			for k, v := range h.Env {
+				cp.Env[k] = v
+			}
+		}
+		out = append(out, cp)
+	}
+	return out
 }
 
 // EffectiveInboundDebounce returns the short-window coalescing duration for consecutive Lark commands.

@@ -1055,6 +1055,39 @@ func TaskAlertCard(title, severity string, lines []string, taskID string) map[st
 	}, elems))
 }
 
+// HookNoticeCard renders a concise owner notification card for isolated group command hooks.
+func HookNoticeCard(title, subtitle, severity, body string) map[string]any {
+	color := "blue"
+	tag := HeaderTag{Text: "群指令同步", Color: "blue"}
+	switch strings.ToLower(strings.TrimSpace(severity)) {
+	case "green", "ok", "success":
+		color = "green"
+		tag = HeaderTag{Text: "已完成", Color: "green"}
+	case "orange", "warn", "warning", "blocked":
+		color = "orange"
+		tag = HeaderTag{Text: "需确认", Color: "orange"}
+	case "red", "error", "critical":
+		color = "red"
+		tag = HeaderTag{Text: "异常", Color: "red"}
+	}
+	if strings.TrimSpace(title) == "" {
+		title = "群指令通知"
+	}
+	if strings.TrimSpace(subtitle) == "" {
+		subtitle = "独立群指令路由"
+	}
+	elems := []map[string]any{
+		md(ClipCardMarkdown(SanitizeLarkMarkdown(strings.TrimSpace(body)), MaxCardBytes-2000)),
+		mdNotation(fmt.Sprintf("<font color='grey'>Persona Lark · %s</font>", time.Now().Format("01/02 15:04"))),
+	}
+	return boundedDecision(baseCardWithHeader(CardHeader{
+		Title:    title,
+		Subtitle: subtitle,
+		Template: color,
+		Tags:     []HeaderTag{tag},
+	}, elems))
+}
+
 // QueueBoardMeta carries live queue concurrency and pending items for Lark /queue cards.
 type QueueBoardMeta struct {
 	ActiveSlots        int
