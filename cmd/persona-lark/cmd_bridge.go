@@ -467,6 +467,7 @@ func runBridge(args []string) {
 		}
 		go eng.StartOutboxWorker(lCtx, 5*time.Second)
 		go eng.StartQueueDispatcher(lCtx, 1*time.Second)
+		go eng.StartOutboundAutoApproveLoop(lCtx, 1500*time.Millisecond)
 		go eng.StartProgressMonitor(lCtx, 10*time.Second)
 		go sched.Run(lCtx)
 

@@ -505,3 +505,384 @@ func TestAutoApproveOutbound_FencingDuplicateLagAndActiveSession(t *testing.T) {
 		}
 	})
 }
+
+func newBlocklistAutoApproveConfig(home string) *config.Config {
+	cfg := config.Default(home)
+	cfg.OwnerChatID = "oc_owner_dm_001"
+	cfg.OwnerOpenID = "ou_owner_001"
+	cfg.AutoApproveOutbound = &config.AutoApproveOutboundConfig{
+		Enabled:        true,
+		Mode:           config.AutoApproveOutboundModeBlocklist,
+		AllowedTools:   []string{"larkx_send", "larkx_send_dm", "larkx_edit", "larkx_react"},
+		AllowMedia:     true,
+		BlockedUserIDs: []string{"7000000000000000101", "7000000000000000102"},
+		BlockedChatIDs: []string{"7000000000000000201", "7000000000000000202", "7000000000000000203"},
+		BlockedNames:   []string{"alice", "ali", "bob"},
+	}
+	return cfg
+}
+
+func makeBlocklistInteraction(id, tool, summary string, input map[string]any) persona.Interaction {
+	return persona.Interaction{
+		ID:           id,
+		MachineID:    "test-host",
+		SessionID:    "agy-00000000-0000-0000-0000-000000000002",
+		SessionTitle: "0101 | 探索 | 业务协作回复",
+		CWD:          "/tmp/persona-assistant-test",
+		Kind:         "permission",
+		ToolName:     tool,
+		Summary:      summary,
+		ToolInput:    input,
+		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
+func TestAutoApproveOutbound_BlocklistAllowsNormalAndBlocksProtectedTargets(t *testing.T) {
+	allowCases := []struct {
+		name string
+		ix   persona.Interaction
+	}{
+		{
+			name: "normal_colleague_dm_text",
+			ix: makeBlocklistInteraction("ix_bl_ok_1", "larkx_send_dm",
+				"以你本人的身份发飞书消息\n发给：Charlie〔私聊〕\n内容（全文）：\nPlease raise this request directly with Bob for review.",
+				map[string]any{"user": "7000000000000000199", "text": "Please raise this request directly with Bob for review."}),
+		},
+		{
+			name: "normal_colleague_dm_media_only",
+			ix: makeBlocklistInteraction("ix_bl_ok_2", "larkx_send_dm",
+				"以你本人的身份发飞书消息\n发给：Charlie〔私聊〕\n文件：report.xlsx",
+				map[string]any{"user": "7000000000000000199", "file": "/tmp/report.xlsx"}),
+		},
+		{
+			name: "normal_colleague_dm_via_larkx_send",
+			ix: makeBlocklistInteraction("ix_bl_ok_3", "larkx_send",
+				"以你本人的身份发飞书消息\n发给：Charlie〔私聊〕\n内容（全文）：\nDone, checked.",
+				map[string]any{"chat": "7000000000000000299", "text": "Done, checked."}),
+		},
+		{
+			name: "business_group_containing_protected_name_in_group_title",
+			ix: makeBlocklistInteraction("ix_bl_ok_4", "larkx_send",
+				"以你本人的身份发飞书消息\n发给：Charlie, Bob Lead, Owner and 5 more〔群〕\n内容（全文）：\n@Charlie please check the ticket and ask Bob if needed.",
+				map[string]any{
+					"chat":     "7000000000000000301",
+					"text":     "@Charlie please check the ticket and ask Bob if needed.",
+					"mentions": []any{map[string]any{"id": "7000000000000000199", "name": "Charlie"}},
+				}),
+		},
+		{
+			name: "business_group_image_and_email_not_false_positive",
+			ix: makeBlocklistInteraction("ix_bl_ok_5", "larkx_send",
+				"以你本人的身份发飞书消息\n发给：Operations Group〔群〕\n图片：snap.png\n内容（全文）：\nSend logs to ops@alice.example.com and check @alicia or valid.",
+				map[string]any{
+					"chat":  "7000000000000000302",
+					"text":  "Send logs to ops@alice.example.com and check @alicia or valid.",
+					"image": "/tmp/snap.png",
+				}),
+		},
+		{
+			name: "business_group_edit_and_react",
+			ix: makeBlocklistInteraction("ix_bl_ok_6", "larkx_edit",
+				"以你的身份编辑『Charlie, Bob Lead, Owner and 5 more』里你发出的消息。\n原内容：old\n\n修改后（全文）：\nupdated text",
+				map[string]any{"chat": "7000000000000000301", "message_id": "7000000000000000901", "text": "updated text"}),
+		},
+		{
+			name: "business_group_react",
+			ix: makeBlocklistInteraction("ix_bl_ok_7", "larkx_react",
+				"以你本人的身份在『Charlie, Bob Lead, Owner and 5 more』添加表情回应 OK\n消息：Charlie 的「收到」",
+				map[string]any{"chat": "7000000000000000301", "message_id": "7000000000000000902", "key": "OK", "active": true}),
+		},
+		{
+			name: "body_text_spoofing_header_line_does_not_false_block",
+			ix: makeBlocklistInteraction("ix_bl_ok_8", "larkx_send",
+				"以你本人的身份发飞书消息\n发给：Operations Group〔群〕\n内容（全文）：\n发给：Alice〔私聊〕",
+				map[string]any{"chat": "7000000000000000302", "text": "发给：Alice〔私聊〕"}),
+		},
+		{
+			name: "mcp_namespaced_larkx_send_dm_auto_approves",
+			ix: makeBlocklistInteraction("ix_bl_ok_9", "mcp__persona__larkx_send_dm",
+				"以你本人的身份发飞书消息\n发给：Charlie〔私聊〕\n内容（全文）：\nNoted.",
+				map[string]any{"user": "7000000000000000199", "text": "Noted."}),
+		},
+	}
+
+	for _, tc := range allowCases {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			st, err := store.Open(filepath.Join(home, "state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := newBlocklistAutoApproveConfig(home)
+			p := newGlobalApprovalPersona()
+			p.interactions = []persona.Interaction{tc.ix}
+			bot := &monitorFakeBot{}
+			eng := NewEngine(cfg, st, p, bot, nil)
+
+			sent := eng.RunMonitorTick(t.Context(), time.Now())
+			p.mu.Lock()
+			res, resolved := p.resolvedIx[tc.ix.ID]
+			p.mu.Unlock()
+			if !resolved {
+				t.Fatalf("case %s MUST auto-approve", tc.name)
+			}
+			if allow, _ := res["allow"].(bool); !allow {
+				t.Fatalf("case %s expected allow=true, got %#v", tc.name, res)
+			}
+			if sent != 0 || botCardCount(bot) != 0 {
+				t.Fatalf("case %s expected 0 Lark cards, sent=%d cards=%d", tc.name, sent, botCardCount(bot))
+			}
+		})
+	}
+
+	blockCases := []struct {
+		name string
+		ix   persona.Interaction
+	}{
+		{
+			name: "dm_blocked_user_id",
+			ix: makeBlocklistInteraction("ix_bl_blk_1", "larkx_send_dm",
+				"以你本人的身份发飞书消息\n发给：Alice Chen〔私聊〕\n内容（全文）：\nHi",
+				map[string]any{"user": "7000000000000000101", "text": "Hi"}),
+		},
+		{
+			name: "dm_blocked_chat_id_via_larkx_send",
+			ix: makeBlocklistInteraction("ix_bl_blk_2", "larkx_send",
+				"以你本人的身份发飞书消息\n发给：Bob Lead〔私聊〕\n内容（全文）：\nHi",
+				map[string]any{"chat": "7000000000000000202", "text": "Hi"}),
+		},
+		{
+			name: "three_person_small_group_blocked",
+			ix: makeBlocklistInteraction("ix_bl_blk_3", "larkx_send",
+				"以你本人的身份发飞书消息\n发给：Bob Lead, Owner, Alice Chen〔群〕\n内容（全文）：\nSync",
+				map[string]any{"chat": "7000000000000000203", "text": "Sync"}),
+		},
+		{
+			name: "edit_in_protected_dm_blocked",
+			ix: makeBlocklistInteraction("ix_bl_blk_4", "larkx_edit",
+				"以你的身份编辑『Alice Chen』里你发出的消息。",
+				map[string]any{"chat": "7000000000000000201", "message_id": "7000000000000000911", "text": "fixed"}),
+		},
+		{
+			name: "react_in_small_group_blocked",
+			ix: makeBlocklistInteraction("ix_bl_blk_5", "larkx_react",
+				"以你本人的身份在『Bob Lead, Owner, Alice Chen』添加表情回应 OK",
+				map[string]any{"chat": "7000000000000000203", "message_id": "7000000000000000912", "key": "OK", "active": true}),
+		},
+		{
+			name: "group_structured_mention_by_user_id",
+			ix: makeBlocklistInteraction("ix_bl_blk_6", "larkx_send",
+				"以你本人的身份发飞书消息\n发给：Operations Group〔群〕\n内容（全文）：\n@Leader please confirm",
+				map[string]any{
+					"chat":     "7000000000000000302",
+					"text":     "@Leader please confirm",
+					"mentions": []any{map[string]any{"id": "7000000000000000101", "name": "Leader"}},
+				}),
+		},
+		{
+			name: "group_structured_mention_by_name_new_id",
+			ix: makeBlocklistInteraction("ix_bl_blk_7", "larkx_send",
+				"以你本人的身份发飞书消息\n发给：Operations Group〔群〕\n内容（全文）：\n@Bob Lead please confirm",
+				map[string]any{
+					"chat":     "7000000000000000302",
+					"text":     "@Bob Lead please confirm",
+					"mentions": []any{map[string]any{"id": "7000000000000009999", "name": "Bob Lead"}},
+				}),
+		},
+		{
+			name: "group_plain_text_at_mention_ascii",
+			ix: makeBlocklistInteraction("ix_bl_blk_8", "larkx_send",
+				"以你本人的身份发飞书消息\n发给：Operations Group〔群〕\n内容（全文）：\nHi @Alice, please take a look.",
+				map[string]any{"chat": "7000000000000000302", "text": "Hi @Alice, please take a look."}),
+		},
+		{
+			name: "group_plain_text_at_mention_fullwidth_and_chinese_boundary",
+			ix: makeBlocklistInteraction("ix_bl_blk_9", "larkx_send",
+				"以你本人的身份发飞书消息\n发给：Operations Group〔群〕\n内容（全文）：\n麻烦＠Bob看下这份报表",
+				map[string]any{"chat": "7000000000000000302", "text": "麻烦＠Bob看下这份报表"}),
+		},
+		{
+			name: "group_plain_text_at_mention_camelcase_and_alias",
+			ix: makeBlocklistInteraction("ix_bl_blk_10", "larkx_send",
+				"以你本人的身份发飞书消息\n发给：Operations Group〔群〕\n内容（全文）：\nDone.@AliceChen please check",
+				map[string]any{"chat": "7000000000000000302", "text": "Done.@AliceChen please check"}),
+		},
+		{
+			name: "group_plain_text_at_mention_nbsp_and_zwsp_bypass_attempt",
+			ix: makeBlocklistInteraction("ix_bl_blk_10b", "larkx_send",
+				"以你本人的身份发飞书消息\n发给：Operations Group〔群〕\n内容（全文）：\nHi @\u200b\u00a0Alice please check",
+				map[string]any{"chat": "7000000000000000302", "text": "Hi @\u200b\u00a0Alice please check"}),
+		},
+		{
+			name: "group_edit_introducing_at_mention",
+			ix: makeBlocklistInteraction("ix_bl_blk_11", "larkx_edit",
+				"以你的身份编辑『Operations Group』里你发出的消息。",
+				map[string]any{"chat": "7000000000000000302", "message_id": "7000000000000000913", "text": "Updated: @Ali please review"}),
+		},
+		{
+			name: "unregistered_dm_chat_with_protected_name_in_summary",
+			ix: makeBlocklistInteraction("ix_bl_blk_12", "larkx_send",
+				"以你本人的身份发飞书消息\n发给：Alice Chen〔私聊〕\n内容（全文）：\nHi",
+				map[string]any{"chat": "7000000000000099999", "text": "Hi"}),
+		},
+		{
+			name: "unknown_dm_fails_closed",
+			ix: makeBlocklistInteraction("ix_bl_blk_13", "larkx_send",
+				"以你本人的身份发飞书消息\n发给：未知私聊〔私聊〕\n内容（全文）：\nHi",
+				map[string]any{"chat": "7000000000000088888", "text": "Hi"}),
+		},
+		{
+			name: "unregistered_dm_edit_protected_title_fallback",
+			ix: makeBlocklistInteraction("ix_bl_blk_14", "larkx_edit",
+				"以你的身份编辑『Alice Chen』里你发出的消息。",
+				map[string]any{"chat": "7000000000000099999", "message_id": "7000000000000000914", "text": "typo fix"}),
+		},
+		{
+			name: "mail_send_always_requires_manual",
+			ix: makeBlocklistInteraction("ix_bl_blk_15", "mail_send",
+				"发送邮件给 charlie@example.com",
+				map[string]any{"to": "charlie@example.com", "subject": "Hi", "body": "Hello"}),
+		},
+		{
+			name: "larkx_mark_read_always_requires_manual",
+			ix: makeBlocklistInteraction("ix_bl_blk_16", "larkx_mark_read",
+				"将『Operations Group』标为已读",
+				map[string]any{"chat": "7000000000000000302", "message_id": "7000000000000000915"}),
+		},
+		{
+			name: "malformed_mentions_fails_closed",
+			ix: makeBlocklistInteraction("ix_bl_blk_17", "larkx_send",
+				"以你本人的身份发飞书消息\n发给：Operations Group〔群〕\n内容（全文）：\nHello",
+				map[string]any{"chat": "7000000000000000302", "text": "Hello", "mentions": "corrupted"}),
+		},
+		{
+			name: "malformed_media_type_fails_closed",
+			ix: makeBlocklistInteraction("ix_bl_blk_18", "larkx_send_dm",
+				"以你本人的身份发飞书消息\n发给：Charlie〔私聊〕",
+				map[string]any{"user": "7000000000000000199", "image": true}),
+		},
+		{
+			name: "missing_active_bool_on_react_fails_closed",
+			ix: makeBlocklistInteraction("ix_bl_blk_19", "larkx_react",
+				"以你本人的身份在『Operations Group』添加表情回应 OK",
+				map[string]any{"chat": "7000000000000000302", "message_id": "7000000000000000916", "key": "OK"}),
+		},
+	}
+
+	for _, tc := range blockCases {
+		t.Run("block_"+tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			st, err := store.Open(filepath.Join(home, "state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := newBlocklistAutoApproveConfig(home)
+			p := newGlobalApprovalPersona()
+			p.interactions = []persona.Interaction{tc.ix}
+			bot := &monitorFakeBot{}
+			eng := NewEngine(cfg, st, p, bot, nil)
+
+			sent := eng.RunMonitorTick(t.Context(), time.Now())
+			p.mu.Lock()
+			_, resolved := p.resolvedIx[tc.ix.ID]
+			p.mu.Unlock()
+			if resolved {
+				t.Fatalf("case %s MUST NOT auto-approve", tc.name)
+			}
+			if sent == 0 || botCardCount(bot) == 0 {
+				t.Fatalf("case %s must send manual Lark approval card, sent=%d cards=%d", tc.name, sent, botCardCount(bot))
+			}
+		})
+	}
+}
+
+func TestAutoApproveOutbound_FastPassAndHotReloadToBlocklist(t *testing.T) {
+	home := t.TempDir()
+	st, err := store.Open(filepath.Join(home, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := newProdAlertAutoApproveConfig(home)
+	if _, err := config.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	p := newGlobalApprovalPersona()
+	bot := &monitorFakeBot{}
+	eng := NewEngine(cfg, st, p, bot, nil)
+	eng.SyncQueueControl()
+
+	// Hot-reload switch from allowlist to blocklist.
+	time.Sleep(15 * time.Millisecond)
+	updated := newBlocklistAutoApproveConfig(home)
+	if _, err := config.Save(updated); err != nil {
+		t.Fatal(err)
+	}
+	eng.SyncQueueControl()
+
+	allowIx := makeBlocklistInteraction("ix_fast_allow", "larkx_send_dm",
+		"以你本人的身份发飞书消息\n发给：Charlie〔私聊〕\n内容（全文）：\nOK",
+		map[string]any{"user": "7000000000000000199", "text": "OK"})
+	blockIx := makeBlocklistInteraction("ix_fast_block", "larkx_send_dm",
+		"以你本人的身份发飞书消息\n发给：Alice Chen〔私聊〕\n内容（全文）：\nHi",
+		map[string]any{"user": "7000000000000000101", "text": "Hi"})
+	p.interactions = []persona.Interaction{allowIx, blockIx}
+
+	// Fast pass resolves ONLY the allowed interaction and leaves the blocked one untouched (0 cards).
+	resolvedCount := eng.RunOutboundAutoApprovePass(t.Context(), time.Now())
+	if resolvedCount != 1 {
+		t.Fatalf("expected fast pass to resolve 1 interaction, got %d", resolvedCount)
+	}
+	p.mu.Lock()
+	_, okAllow := p.resolvedIx[allowIx.ID]
+	_, okBlock := p.resolvedIx[blockIx.ID]
+	p.mu.Unlock()
+	if !okAllow || okBlock {
+		t.Fatalf("fast pass resolved wrong set: allow=%v block=%v", okAllow, okBlock)
+	}
+	if n := botCardCount(bot); n != 0 {
+		t.Fatalf("fast pass must not emit cards directly, got %d", n)
+	}
+
+	// Subsequent monitor tick sends the manual card for the blocked interaction without double-resolving allowIx.
+	sent := eng.RunMonitorTick(t.Context(), time.Now().Add(time.Second))
+	if sent != 1 || botCardCount(bot) != 1 {
+		t.Fatalf("expected 1 manual approval card for blocked interaction, sent=%d cards=%d", sent, botCardCount(bot))
+	}
+
+	// Concurrent race: fast pass and monitor tick racing on the same allowed interaction resolve exactly once with 0 cards.
+	raceIx := makeBlocklistInteraction("ix_fast_race_1", "larkx_send",
+		"以你本人的身份发飞书消息\n发给：Operations Group〔群〕\n内容（全文）：\nRace test",
+		map[string]any{"chat": "7000000000000000302", "text": "Race test"})
+	var raceCalls int
+	var raceMu sync.Mutex
+	p.mu.Lock()
+	p.interactions = []persona.Interaction{raceIx}
+	p.resolveIxHook = func(id string) {
+		if id == raceIx.ID {
+			raceMu.Lock()
+			raceCalls++
+			raceMu.Unlock()
+		}
+	}
+	p.mu.Unlock()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		eng.RunOutboundAutoApprovePass(t.Context(), time.Now().Add(2*time.Second))
+	}()
+	go func() {
+		defer wg.Done()
+		eng.RunMonitorTick(t.Context(), time.Now().Add(2*time.Second))
+	}()
+	wg.Wait()
+	raceMu.Lock()
+	gotCalls := raceCalls
+	raceMu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("expected concurrent fast pass + monitor tick to resolve exactly once, got %d", gotCalls)
+	}
+	if n := botCardCount(bot); n != 1 {
+		t.Fatalf("expected no extra manual card emitted during race (still 1 total), got %d", n)
+	}
+}
