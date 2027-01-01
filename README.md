@@ -39,11 +39,11 @@ https://github.com/user-attachments/assets/fb1537e8-ce7c-44f6-a069-36b4641cf181
 - **回复前有草稿，查资料有出处。** 私聊和群里 @ 你的消息可以先拟稿再确认。同步飞书 Wiki、云文档或本地 Markdown 后，各角色按授权检索，云端结果附原文链接。
 - **改代码前，查查谁在动同一条分支。** 启用团队协同黑板后，发 `/conflicts 仓库名 分支名` 查询同事登记的在改分支。用 `/team` 查看近期改动、踩坑记录和发版通告。
 
-### [v2.6.2](https://github.com/xiao1icheng/persona-lark/releases/tag/v2.6.2) 的三处变化
+### [v2.7.0](https://github.com/xiao1icheng/persona-lark/releases/tag/v2.7.0) 的三处变化
 
-- **刚启动也能停。** 在看板点停止后，即使会话编号稍后才返回，桥接服务也会中断这次执行。重试后，上一轮的结果不会覆盖本次执行。
-- **多任务纠偏不占普通名额。** 普通任务排满时仍可纠偏。重试和定向续办不会重复释放纠偏名额，服务退出时也会归还已预留的名额。
-- **少来回切换窗口。** 在飞书一次回答多个问题，或直接在消息卡片上确认、忽略回复草稿。任务看板支持即时切换同目录任务是否串行执行。
+- **低风险审批可按规则自动放行。** 可按需开启非外发本地工具自动批准、待启动执行计划自动启动，以及白名单或黑名单模式的外发审批策略，减少高频重复点卡。
+- **飞书拍板卡更完整、更防误操作。** 拍板表单支持每题独立“其他”输入框、分级选项与合规改派；多轮提交、409 冲突和过期卡片状态都会持久化核对，避免重复写入或漏跟进。
+- **队列、配额与发版链路更稳。** 任务看板补全分页与排队状态展示；多账号配额告警去重并显示本地重置时间；全平台 9 个安装包与官网下载校验已由流水线自动核对发布。
 
 ## 快速开始
 
@@ -152,7 +152,7 @@ STUDIO_INBOX_DEBOUNCE_SEC=12 \
 
 从仓库根目录运行 `go run ./cmd/persona-lark leak-check --dir .` 检查敏感信息。按目标平台选择对应的 [macOS](packaging/build-macos.sh)、[Linux](packaging/build-linux.sh) 或 [Windows](packaging/build-windows.sh) 打包脚本。
 
-推送形如 `v2.6.2` 的新版本标签会触发[发行工作流](.github/workflows/release.yml)。泄露检查、脚本检查和 Go 竞态测试通过后，Ubuntu 构建 macOS 双架构 DMG 和 Linux 压缩包，Windows 构建安装程序和便携包。工作流核对全部 9 个文件与各平台的 SHA-256，再将它们和校验清单一起发布到 GitHub Releases。
+推送形如 `v2.7.0` 的新版本标签会触发[发行工作流](.github/workflows/release.yml)。泄露检查、脚本检查和 Go 竞态测试通过后，Ubuntu 构建 macOS 双架构 DMG 和 Linux 压缩包，Windows 构建安装程序和便携包。工作流核对全部 9 个文件与各平台的 SHA-256，再将它们和校验清单一起发布到 GitHub Releases。
 
 手动运行此工作流可演练打包和校验。下载 `release-bundle` 即可验收，演练不会创建或覆盖 Release。
 
