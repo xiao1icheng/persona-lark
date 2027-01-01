@@ -269,6 +269,22 @@ func (c *Config) EffectiveNotifications() NotificationsConfig {
 	return n
 }
 
+const (
+	AutoApproveOutboundModeAllowlist = "allowlist"
+	AutoApproveOutboundModeBlocklist = "blocklist"
+)
+
+// IsValidOutboundBlocklistTool reports whether tool is an explicit Feishu/Lark outbound
+// action permitted under blocklist auto-approval mode.
+func IsValidOutboundBlocklistTool(tool string) bool {
+	switch strings.TrimSpace(tool) {
+	case "larkx_send", "larkx_send_dm", "larkx_edit", "larkx_react":
+		return true
+	default:
+		return false
+	}
+}
+
 // AutoApproveOutboundRule defines one explicit, fail-closed allowlist entry for automatically
 // resolving Persona outward-send permission interactions (e.g. production alert triage group).
 type AutoApproveOutboundRule struct {
@@ -279,11 +295,40 @@ type AutoApproveOutboundRule struct {
 	AllowMedia           bool     `json:"allow_media,omitempty"`            // default false: image/file attachments still require manual approval
 }
 
-// AutoApproveOutboundConfig governs opt-in automatic approval of whitelisted outbound messages.
+// AutoApproveOutboundConfig governs opt-in automatic approval of outbound Feishu/Lark messages.
 // Disabled by default (fail-closed).
+// Mode defaults to "allowlist" (only matching Rules auto-approve).
+// When Mode is "blocklist", AllowedTools auto-approve UNLESS targeting BlockedUserIDs,
+// BlockedChatIDs, DM targets matching BlockedNames, or (when RequireConfirmOnAt is true)
+// explicitly mentioning BlockedUserIDs / BlockedNames.
 type AutoApproveOutboundConfig struct {
-	Enabled bool                      `json:"enabled"`
-	Rules   []AutoApproveOutboundRule `json:"rules,omitempty"`
+	Enabled            bool                      `json:"enabled"`
+	Mode               string                    `json:"mode,omitempty"`                  // "" / "allowlist" | "blocklist"
+	Rules              []AutoApproveOutboundRule `json:"rules,omitempty"`                 // used in allowlist mode
+	AllowedTools       []string                  `json:"allowed_tools,omitempty"`         // blocklist mode: explicit subset of larkx_send/larkx_send_dm/larkx_edit/larkx_react
+	AllowMedia         bool                      `json:"allow_media,omitempty"`           // blocklist mode: allow image/file attachments
+	BlockedUserIDs     []string                  `json:"blocked_user_ids,omitempty"`      // exact larkx user IDs requiring manual confirmation
+	BlockedChatIDs     []string                  `json:"blocked_chat_ids,omitempty"`      // exact larkx chat IDs (DMs / small groups) requiring manual confirmation
+	BlockedNames       []string                  `json:"blocked_names,omitempty"`         // case-insensitive protected names for DM summary & @mention checks
+	RequireConfirmOnAt *bool                     `json:"require_confirm_on_at,omitempty"` // blocklist mode: nil defaults to true
+}
+
+// EffectiveMode returns the normalized outbound auto-approval mode.
+func (c AutoApproveOutboundConfig) EffectiveMode() string {
+	m := strings.ToLower(strings.TrimSpace(c.Mode))
+	if m == "" {
+		return AutoApproveOutboundModeAllowlist
+	}
+	return m
+}
+
+// EffectiveRequireConfirmOnAt returns whether explicit @mentions of protected users/names
+// require manual owner confirmation in blocklist mode (defaults to true).
+func (c AutoApproveOutboundConfig) EffectiveRequireConfirmOnAt() bool {
+	if c.RequireConfirmOnAt == nil {
+		return true
+	}
+	return *c.RequireConfirmOnAt
 }
 
 // QueueConfig governs the persistent task queue, hot-adjustable concurrency, and waiting-slot release policy.
@@ -607,10 +652,15 @@ func (c *Config) ValidateAutoApproveOutbound() error {
 	if c == nil || c.AutoApproveOutbound == nil {
 		return nil
 	}
-	if len(c.AutoApproveOutbound.Rules) > 32 {
+	ao := c.AutoApproveOutbound
+	mode := ao.EffectiveMode()
+	if mode != AutoApproveOutboundModeAllowlist && mode != AutoApproveOutboundModeBlocklist {
+		return fmt.Errorf("auto_approve_outbound.mode must be allowlist or blocklist, got %q", ao.Mode)
+	}
+	if len(ao.Rules) > 32 {
 		return errors.New("auto_approve_outbound.rules allows at most 32 rules")
 	}
-	for i, r := range c.AutoApproveOutbound.Rules {
+	for i, r := range ao.Rules {
 		tool := strings.TrimSpace(r.ToolName)
 		if tool == "" {
 			tool = "larkx_send"
@@ -629,7 +679,74 @@ func (c *Config) ValidateAutoApproveOutbound() error {
 			}
 		}
 	}
+	if mode == AutoApproveOutboundModeBlocklist {
+		if len(ao.AllowedTools) > 8 {
+			return errors.New("auto_approve_outbound.allowed_tools allows at most 8 tools")
+		}
+		if ao.Enabled && len(ao.AllowedTools) == 0 {
+			return errors.New("auto_approve_outbound.allowed_tools must be non-empty when blocklist mode is enabled")
+		}
+		for i, rawTool := range ao.AllowedTools {
+			t := strings.TrimSpace(rawTool)
+			if !IsValidOutboundBlocklistTool(t) {
+				return fmt.Errorf("auto_approve_outbound.allowed_tools[%d] unsupported tool %q", i, rawTool)
+			}
+		}
+		if len(ao.BlockedUserIDs) > 64 {
+			return errors.New("auto_approve_outbound.blocked_user_ids allows at most 64 entries")
+		}
+		for i, rawID := range ao.BlockedUserIDs {
+			id := strings.TrimSpace(rawID)
+			if !reOutboundChatID.MatchString(id) {
+				return fmt.Errorf("auto_approve_outbound.blocked_user_ids[%d] must be an exact ID without wildcards", i)
+			}
+		}
+		if len(ao.BlockedChatIDs) > 64 {
+			return errors.New("auto_approve_outbound.blocked_chat_ids allows at most 64 entries")
+		}
+		for i, rawID := range ao.BlockedChatIDs {
+			id := strings.TrimSpace(rawID)
+			if !reOutboundChatID.MatchString(id) {
+				return fmt.Errorf("auto_approve_outbound.blocked_chat_ids[%d] must be an exact ID without wildcards", i)
+			}
+		}
+		if len(ao.BlockedNames) > 64 {
+			return errors.New("auto_approve_outbound.blocked_names allows at most 64 entries")
+		}
+		for i, rawName := range ao.BlockedNames {
+			name := strings.TrimSpace(rawName)
+			if len([]rune(name)) < 2 || len([]rune(name)) > 80 {
+				return fmt.Errorf("auto_approve_outbound.blocked_names[%d] must be 2..80 characters", i)
+			}
+		}
+		if ao.Enabled && len(ao.BlockedUserIDs)+len(ao.BlockedChatIDs)+len(ao.BlockedNames) == 0 {
+			return errors.New("auto_approve_outbound blocklist mode requires at least one blocked user, chat, or name")
+		}
+	}
 	return nil
+}
+
+func dedupeTrimmedList(items []string, lower bool) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if lower {
+			v = strings.ToLower(v)
+		}
+		if seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
 }
 
 // EffectiveAutoApproveOutbound returns a normalized, deep-copied outbound auto-approval policy.
@@ -637,11 +754,34 @@ func (c *Config) EffectiveAutoApproveOutbound() AutoApproveOutboundConfig {
 	if c == nil || c.AutoApproveOutbound == nil || !c.AutoApproveOutbound.Enabled {
 		return AutoApproveOutboundConfig{}
 	}
+	ao := c.AutoApproveOutbound
+	mode := ao.EffectiveMode()
+	if mode == AutoApproveOutboundModeBlocklist {
+		// Fail closed as a whole in blocklist mode so a malformed blocklist entry can never silently drop protection.
+		if err := c.ValidateAutoApproveOutbound(); err != nil {
+			return AutoApproveOutboundConfig{}
+		}
+		reqAt := ao.EffectiveRequireConfirmOnAt()
+		return AutoApproveOutboundConfig{
+			Enabled:            true,
+			Mode:               AutoApproveOutboundModeBlocklist,
+			AllowedTools:       dedupeTrimmedList(ao.AllowedTools, false),
+			AllowMedia:         ao.AllowMedia,
+			BlockedUserIDs:     dedupeTrimmedList(ao.BlockedUserIDs, false),
+			BlockedChatIDs:     dedupeTrimmedList(ao.BlockedChatIDs, false),
+			BlockedNames:       dedupeTrimmedList(ao.BlockedNames, true),
+			RequireConfirmOnAt: &reqAt,
+		}
+	}
+	if mode != AutoApproveOutboundModeAllowlist {
+		return AutoApproveOutboundConfig{}
+	}
 	out := AutoApproveOutboundConfig{
 		Enabled: true,
-		Rules:   make([]AutoApproveOutboundRule, 0, len(c.AutoApproveOutbound.Rules)),
+		Mode:    AutoApproveOutboundModeAllowlist,
+		Rules:   make([]AutoApproveOutboundRule, 0, len(ao.Rules)),
 	}
-	for _, r := range c.AutoApproveOutbound.Rules {
+	for _, r := range ao.Rules {
 		tool := strings.TrimSpace(r.ToolName)
 		if tool == "" {
 			tool = "larkx_send"

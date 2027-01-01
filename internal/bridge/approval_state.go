@@ -781,6 +781,8 @@ var immediatePermissionTools = map[string]bool{
 	"larkx_send":        true,
 	"larkx_send_dm":     true,
 	"larkx_edit":        true,
+	"larkx_react":       true,
+	"larkx_mark_read":   true,
 	"larkx_recall":      true,
 	"send_email":        true,
 	"mail_send":         true,
