@@ -44,6 +44,7 @@ trigger: always_on
      - ` + "`reversible`" + `：外发消息/生产写/删除/花钱一律填 ` + "`false`" + `
      - ` + "`wait`" + `：优先填 ` + "`false`" + `（立即返回并在本轮输出完整结论与草稿，飞书/Persona 客户端同步渲染交互表单卡等待拍板，避免锁死主脑）
      - ` + "`questions`" + `：1–4 题数组，每题含 ` + "`header`" + `（≤12字）、` + "`question`" + `（1–2句答案键）、` + "`body`" + `（≤16KiB草稿或理由）+ ` + "`body_format: \"markdown\"`" + `、可选 ` + "`multiSelect`" + `、可选 ` + "`recommend`" + `（须精确匹配某选项 ` + "`label`" + `；**生产写/发版题禁设 ` + "`recommend`" + `，保持中性**）、` + "`options`" + `（2–4 项对象数组 ` + "`{\"label\":\"...\",\"description\":\"...\"}`" + `，严禁传纯字符串数组）
+6. **严禁拿 ` + "`task_plan`" + `（含 ` + "`owner_step: \"irreversible\"`" + `）充当暂停/待择机确认卡**：开启执行计划自动启动（` + "`auto_approve_task_plans`" + `）后，任何发出的 ` + "`task_plan`" + ` 都会在约 1.5 秒内自动开工。凡需负责人先确认、择机、审批或拍板后再执行的事项（含生产写操作、不可逆清理、未决改动或挂起待选清单），**一律先调用 ` + "`ask_user`" + ` 弹选择卡**，仅在负责人明确同意后才调用 ` + "`task_plan`" + ` 立即派发执行。
 `
 
 // MainBrainRuleMarkdownClaude is the rule installed into <personaHome>/assistant/.claude/rules/.
@@ -58,6 +59,7 @@ const MainBrainRuleMarkdownClaude = `# 主脑轻量化分工铁律（只做决�
 5. **待拍板必弹 ` + "`ask_user`" + ` 选择卡（全局生效，严禁纯文本绕过）**：
    - 适用于**全部场景**（研发、Odoo/OP 运维排查、飞书转发/附件分析、私聊/群回复草稿审核、人选/范围/节奏确认）：只要本轮需要负责人确认、选择或拍板，**必须在结束回合前调用 ` + "`ask_user`" + `（` + "`mcp__persona__ask_user`" + `）弹交互选择卡**，严禁仅在正文末尾用纯文本发问就结束回合，也勿以 ` + "`larkx_send`" + ` 事后确认卡为由跳过决策选择卡。
    - 参数契约：` + "`decision_scope: \"owner\"`" + `、` + "`why_owner`" + `（` + "`priority|acceptance|only_owner_knows|visible_to_others|irreversible`" + `）、` + "`prior_decision`" + `、` + "`new_context`" + `、` + "`reversible`" + `（外发/生产/删改填 ` + "`false`" + `）、` + "`wait: false`" + `（输出完整结论与草稿并由飞书/客户端交互卡等待拍板）、` + "`questions`" + `（1–4 题，每题含 ` + "`header`" + `、` + "`question`" + `、` + "`body`" + ` + ` + "`body_format: \"markdown\"`" + `、2–4 个 ` + "`{\"label\",\"description\"}`" + ` 选项对象，普通决策附 ` + "`recommend`" + `，生产写/发版题禁设 ` + "`recommend`" + `）。
+6. **严禁拿 ` + "`task_plan`" + `（含 ` + "`owner_step: \"irreversible\"`" + `）充当暂停/待择机确认卡**：开启执行计划自动启动（` + "`auto_approve_task_plans`" + `）后，任何发出的 ` + "`task_plan`" + ` 都会在约 1.5 秒内自动开工。凡需负责人先确认、择机、审批或拍板后再执行的事项（含生产写操作、不可逆清理、未决改动或挂起待选清单），**一律先调用 ` + "`ask_user`" + ` 弹选择卡**，仅在负责人明确同意后才调用 ` + "`task_plan`" + ` 立即派发执行。
 `
 
 // MainBrainGuardScript is a zero-dependency Node.js PreToolUse hook enforcing that the Persona

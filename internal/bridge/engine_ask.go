@@ -178,6 +178,14 @@ func (e *Engine) handlePendingPlans(ctx context.Context, rec *store.TaskRecord, 
 		if planID == "" || !pl.NeedsStartApproval() || handled[planID] {
 			continue
 		}
+		switch e.tryAutoApproveTaskPlan(ctx, pl, e.now()) {
+		case autoApproveResolved:
+			handled[planID] = true
+			resolvedAny = true
+			continue
+		case autoApproveRetryLater:
+			continue
+		}
 		qid := "plan:" + planID
 		if !e.tryClaimApprovalSend(qid, qid, qid) {
 			continue
