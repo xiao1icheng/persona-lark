@@ -331,6 +331,13 @@ func (c AutoApproveOutboundConfig) EffectiveRequireConfirmOnAt() bool {
 	return *c.RequireConfirmOnAt
 }
 
+// AutoApproveTaskPlansConfig governs opt-in automatic approval (StartTaskPlan) of pending Persona
+// task plans so owner-dispatched tasks start immediately without a redundant confirmation card.
+// Disabled by default (fail-closed).
+type AutoApproveTaskPlansConfig struct {
+	Enabled bool `json:"enabled"`
+}
+
 // QueueConfig governs the persistent task queue, hot-adjustable concurrency, and waiting-slot release policy.
 type QueueConfig struct {
 	MaxQueueSize         int   `json:"max_queue_size,omitempty"`          // 0 = unlimited; 1..200 caps queued count
@@ -408,9 +415,10 @@ type Config struct {
 	Archive       *ArchiveConfig       `json:"archive,omitempty"`
 	Execution     *ExecutionConfig     `json:"execution,omitempty"`
 	Backup              BackupConfig               `json:"backup"`
-	Notifications       *NotificationsConfig       `json:"notifications,omitempty"`
-	Queue               *QueueConfig               `json:"queue,omitempty"`
-	AutoApproveOutbound *AutoApproveOutboundConfig `json:"auto_approve_outbound,omitempty"`
+	Notifications        *NotificationsConfig        `json:"notifications,omitempty"`
+	Queue                *QueueConfig                `json:"queue,omitempty"`
+	AutoApproveOutbound  *AutoApproveOutboundConfig  `json:"auto_approve_outbound,omitempty"`
+	AutoApproveTaskPlans *AutoApproveTaskPlansConfig `json:"auto_approve_task_plans,omitempty"`
 
 	PromptTemplate string `json:"prompt_template"`
 	PresetName     string `json:"preset_name,omitempty"`
@@ -815,6 +823,14 @@ func (c *Config) EffectiveAutoApproveOutbound() AutoApproveOutboundConfig {
 		})
 	}
 	return out
+}
+
+// EffectiveAutoApproveTaskPlans returns the normalized task-plan auto-approval policy (disabled by default).
+func (c *Config) EffectiveAutoApproveTaskPlans() AutoApproveTaskPlansConfig {
+	if c == nil || c.AutoApproveTaskPlans == nil || !c.AutoApproveTaskPlans.Enabled {
+		return AutoApproveTaskPlansConfig{}
+	}
+	return AutoApproveTaskPlansConfig{Enabled: true}
 }
 
 // EffectiveInboundDebounce returns the short-window coalescing duration for consecutive Lark commands.

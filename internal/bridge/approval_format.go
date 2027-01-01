@@ -51,7 +51,7 @@ func sanitizePollSource(source string) string {
 	switch strings.TrimSpace(source) {
 	case "ListInteractions", "ListTasks", "GetTask", "ListSessions",
 		"ListTaskPlans(global)", "ListTaskPlans(conversation)", "ListTaskPlans(turn)", "ListTaskPlans(wait)",
-		"StartTaskPlan(turn)", "DismissTaskPlan(turn)", "ResolveInteraction(turn)", "ResolveInteraction(auto)",
+		"StartTaskPlan(turn)", "StartTaskPlan(auto)", "DismissTaskPlan(turn)", "ResolveInteraction(turn)", "ResolveInteraction(auto)",
 		"SendApprovalCard", "PatchCard(external)",
 		"syncGlobalPersonaApprovals", "handlePendingPlans", "askOwner":
 		return strings.TrimSpace(source)

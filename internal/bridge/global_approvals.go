@@ -455,6 +455,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 	planRes := e.collectGlobalTaskPlans(
 		syncCtx, now, initialState, activeSessions, allTasks, taskOK, inspector, hasInspector, fetchedTaskDetails,
 	)
+	seenAutoPlanIDs := map[string]bool{}
 	for _, pl := range planRes.plans {
 		planID := pl.ResolvedID()
 		if pl.HasUnrecognizedState() {
@@ -468,6 +469,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 		if planID == "" || !pl.NeedsStartApproval() {
 			continue
 		}
+		seenAutoPlanIDs[planID] = true
 		qid := "plan:" + planID
 		key := qid
 		livePlan[key] = true
@@ -480,6 +482,10 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			if convID != "" {
 				e.backfillTrackedPlanConversation(key, convID)
 			}
+			continue
+		}
+		switch e.tryAutoApproveTaskPlan(syncCtx, pl, now) {
+		case autoApproveResolved, autoApproveRetryLater:
 			continue
 		}
 		if !e.tryClaimApprovalSend(qid, qid, key) {
@@ -522,6 +528,9 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 		}
 		sent++
 		_ = e.store.AddAudit("global_plan_push", fmt.Sprintf("转发 Persona 待启动计划卡到飞书（ref=%s tasks=%d）", safeAuditRef(planID), len(pl.Tasks)))
+	}
+	if planRes.globalMultiConv || planRes.fallbackComplete {
+		e.pruneAutoApprovePlanFailures(seenAutoPlanIDs)
 	}
 
 	// 3. Task decisions need complete task and interaction snapshots.

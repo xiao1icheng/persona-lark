@@ -51,11 +51,17 @@ func (e *Engine) SyncQueueControl() store.QueueControl {
 					if loaded.AutoApproveOutbound != nil {
 						autoPtr = &autoCopy
 					}
+					autoPlansCopy := loaded.EffectiveAutoApproveTaskPlans()
+					var autoPlansPtr *config.AutoApproveTaskPlansConfig
+					if loaded.AutoApproveTaskPlans != nil {
+						autoPlansPtr = &autoPlansCopy
+					}
 					e.mu.Lock()
 					e.cfg.MaxConcurrent = loaded.MaxConcurrent
 					e.cfg.Queue = qCopy
 					e.cfg.Notifications = &nCopy
 					e.cfg.AutoApproveOutbound = autoPtr
+					e.cfg.AutoApproveTaskPlans = autoPlansPtr
 					e.mu.Unlock()
 					defConc = loaded.MaxConcurrent
 					defCap = loaded.EffectiveQueue().MaxQueueSize

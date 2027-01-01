@@ -15,7 +15,7 @@ func TestMainBrainDispatcherPolicyRequiredClauses(t *testing.T) {
 	for _, want := range []string{
 		"task_plan", "WorkAgent", "invoke_subagent", "swarm", "schedule", "sleep", "ask_user",
 		"待拍板必弹选择卡铁律", "飞书转发/附件分析", "decision_scope", "wait: false", "body_format",
-		"file does not exist", "保持中性不标 recommend",
+		"file does not exist", "保持中性不标 recommend", "auto_approve_task_plans",
 	} {
 		if !strings.Contains(MainBrainDispatcherPolicy, want) {
 			t.Fatalf("MainBrainDispatcherPolicy missing %q", want)
@@ -24,7 +24,7 @@ func TestMainBrainDispatcherPolicyRequiredClauses(t *testing.T) {
 	for _, want := range []string{
 		"待拍板必弹", "ask_user", "file does not exist", "call_mcp_tool",
 		"decision_scope", "why_owner", "prior_decision", "new_context",
-		"reversible", "wait", "questions", "body_format", "label", "description", "recommend",
+		"reversible", "wait", "questions", "body_format", "label", "description", "recommend", "auto_approve_task_plans",
 	} {
 		if !strings.Contains(MainBrainRuleMarkdownAGY, want) {
 			t.Fatalf("MainBrainRuleMarkdownAGY missing %q", want)
@@ -32,7 +32,7 @@ func TestMainBrainDispatcherPolicyRequiredClauses(t *testing.T) {
 	}
 	for _, want := range []string{
 		"待拍板必弹", "mcp__persona__ask_user", "decision_scope", "why_owner",
-		"prior_decision", "new_context", "reversible", "wait: false", "questions", "body_format", "recommend",
+		"prior_decision", "new_context", "reversible", "wait: false", "questions", "body_format", "recommend", "auto_approve_task_plans",
 	} {
 		if !strings.Contains(MainBrainRuleMarkdownClaude, want) {
 			t.Fatalf("MainBrainRuleMarkdownClaude missing %q", want)

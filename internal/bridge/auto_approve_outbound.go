@@ -736,7 +736,8 @@ func (e *Engine) RunOutboundAutoApprovePass(ctx context.Context, now time.Time) 
 }
 
 // StartOutboundAutoApproveLoop runs a fast loopback-only poll so auto-approved outbound sends
-// resolve within ~1.5s even for detached/background or Persona-App-initiated conversations.
+// and auto-approved pending task plans resolve within ~1.5s even for detached/background or
+// Persona-App-initiated conversations.
 func (e *Engine) StartOutboundAutoApproveLoop(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 1500 * time.Millisecond
@@ -748,7 +749,9 @@ func (e *Engine) StartOutboundAutoApproveLoop(ctx context.Context, interval time
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			e.RunOutboundAutoApprovePass(ctx, e.now())
+			now := e.now()
+			e.RunOutboundAutoApprovePass(ctx, now)
+			e.RunTaskPlanAutoApprovePass(ctx, now)
 		}
 	}
 }

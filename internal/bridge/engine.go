@@ -179,6 +179,7 @@ type Engine struct {
 	claimingQIDs            map[string]bool
 	permFirstSeen           map[string]time.Time
 	autoApproveFailures     map[string]int
+	autoApprovePlanFailures map[string]int
 	resolvingQIDs           map[string]bool
 	resolvingTriageIDs      map[string]bool
 	recentlyResolved        map[string]time.Time
@@ -227,9 +228,10 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 		pendingQ:            map[string]*pendingQuestion{},
 		cancelledQIDs:       map[string]string{},
 		claimingQIDs:        map[string]bool{},
-		permFirstSeen:       map[string]time.Time{},
-		autoApproveFailures: map[string]int{},
-		resolvingQIDs:       map[string]bool{},
+		permFirstSeen:           map[string]time.Time{},
+		autoApproveFailures:     map[string]int{},
+		autoApprovePlanFailures: map[string]int{},
+		resolvingQIDs:           map[string]bool{},
 		resolvingTriageIDs:     map[string]bool{},
 		recentlyResolved:       map[string]time.Time{},
 		pendingResolvedPatches: map[string]pendingResolvedCardPatch{},
