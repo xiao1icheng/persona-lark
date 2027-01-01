@@ -180,6 +180,7 @@ type Engine struct {
 	permFirstSeen           map[string]time.Time
 	autoApproveFailures     map[string]int
 	autoApprovePlanFailures map[string]int
+	autoApprovePermFailures map[string]int
 	resolvingQIDs           map[string]bool
 	resolvingTriageIDs      map[string]bool
 	recentlyResolved        map[string]time.Time
@@ -231,6 +232,7 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 		permFirstSeen:           map[string]time.Time{},
 		autoApproveFailures:     map[string]int{},
 		autoApprovePlanFailures: map[string]int{},
+		autoApprovePermFailures: map[string]int{},
 		resolvingQIDs:           map[string]bool{},
 		resolvingTriageIDs:     map[string]bool{},
 		recentlyResolved:       map[string]time.Time{},

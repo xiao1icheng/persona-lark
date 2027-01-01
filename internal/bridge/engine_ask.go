@@ -33,6 +33,14 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 		case autoApproveRetryLater:
 			continue
 		}
+		switch e.tryAutoApprovePermission(ctx, ix, e.now()) {
+		case autoApproveResolved:
+			handled[ix.ID] = true
+			resolvedAny = true
+			continue
+		case autoApproveRetryLater:
+			continue
+		}
 		claimKey := "ix:" + ix.ID
 		if !e.tryClaimApprovalSend(claimKey, ix.ID, claimKey) {
 			continue
