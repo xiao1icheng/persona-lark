@@ -2290,11 +2290,7 @@ func TestGlobalApprovalsScreenInteractionNoiseFilterAndRealOptionResolve(t *test
 	}
 }
 
-// Hardening 1 (plan-still-pending-409-marked-handled):
-// When StartTaskPlan returns 404/409 while the plan is still pending on its owning conversation,
-// HandleCardAction MUST return retryable ErrPlanStillPending (never ErrPlanAlreadyHandled),
-// keep tracking & render red retry buttons, and succeed on subsequent click.
-func TestHardeningPlanStillPending409ReturnsRetryableNotAlreadyHandled(t *testing.T) {
+func TestPlanStillPending409KeepsRetryAcrossRestart(t *testing.T) {
 	bot := &monitorFakeBot{
 		sentCh:    make(chan fakeCardEvent, 4),
 		patchedCh: make(chan fakeCardEvent, 4),
@@ -2312,40 +2308,39 @@ func TestHardeningPlanStillPending409ReturnsRetryableNotAlreadyHandled(t *testin
 	if sent := eng.RunMonitorTick(t.Context(), base); sent != 1 {
 		t.Fatalf("expected 1 plan card sent, got %d", sent)
 	}
-	_ = waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "initial plan card")
-
-	err := eng.HandleCardAction(t.Context(), CardAction{
+	sent := waitCardEvent(t, bot.sentCh, 300*time.Millisecond, "initial plan card")
+	act := CardAction{
 		EventID: "ev_409_pend_1", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-		Kind: "answer", QuestionID: "plan:plan_still_409", MessageID: eng.snapshotGlobalApprovalsState().Items["plan:plan_still_409"].CardMsgID, Label: "确认启动（推荐）",
-	})
-	if !errors.Is(err, persona.ErrPlanStillPending) {
-		t.Fatalf("expected retryable ErrPlanStillPending when plan is still pending on 409, got %v", err)
+		Kind: "answer", QuestionID: "plan:plan_still_409", MessageID: sent.msgID, Label: "确认启动（推荐）",
 	}
-	if _, tracked := eng.snapshotGlobalApprovalsState().Items["plan:plan_still_409"]; !tracked {
-		t.Fatalf("still-pending 409 MUST keep tracking record for retry")
+	if err := eng.HandleCardAction(t.Context(), act); !errors.Is(err, persona.ErrPlanStillPending) {
+		t.Fatalf("expected ErrPlanStillPending, got %v", err)
 	}
-	patchEv := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "retryable 409 patch")
-	patchRaw, _ := json.Marshal(patchEv.card)
-	if strings.Contains(string(patchRaw), "已在其他端处理") {
-		t.Fatalf("still-pending 409 must NOT mark card as handled elsewhere: %s", patchRaw)
+	state := eng.snapshotGlobalApprovalsState()
+	if state.Items[act.QuestionID].CardMsgID != sent.msgID || len(state.Terminal) != 0 {
+		t.Fatal("lost original pending plan")
 	}
-	btns := extractCardButtonActions(t, patchEv.card)
-	if len(btns) != 2 || btns[0].questionID != "plan:plan_still_409" {
-		t.Fatalf("still-pending 409 retry card must retain 2 actionable buttons, got %+v", btns)
+	audits := countAuditsByKind(eng.store, "global_approval_error")
+	if len(audits) != 1 || !strings.Contains(audits[0].Message, "status=409") || strings.Contains(audits[0].Message, "plan_still_409") {
+		t.Fatalf("expected one sanitized conflict audit: %v", audits)
 	}
-
-	// Retry once transient conflict clears -> succeeds and cleans up tracking!
-	p.mu.Lock()
+	patch := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "conflict notice")
+	raw := marshalBridgeCardUnescaped(t, patch.card)
+	if !strings.Contains(raw, "重试") || strings.Contains(raw, "失效") || len(extractAnswerButtonActions(t, patch.card)) != 2 {
+		t.Fatalf("wrong conflict notice: %s", raw)
+	}
 	p.startErr = nil
-	p.mu.Unlock()
-	if err := eng.HandleCardAction(t.Context(), CardAction{
-		EventID: "ev_409_pend_2", SenderOpenID: "ou_owner", ChatID: "oc_owner",
-		Kind: "answer", QuestionID: "plan:plan_still_409", MessageID: eng.snapshotGlobalApprovalsState().Items["plan:plan_still_409"].CardMsgID, Label: "确认启动（推荐）",
-	}); err != nil {
-		t.Fatalf("expected retry after transient 409 to succeed, got %v", err)
+	eng = NewEngine(eng.cfg, eng.store, p, bot, nil)
+	eng.RunMonitorTick(t.Context(), base.Add(time.Hour))
+	if err := eng.HandleCardAction(t.Context(), act); err != nil || len(p.startedPlan) != 0 || botCardCount(bot) != 1 {
+		t.Fatalf("duplicate event or reminder: %v, starts=%v cards=%d", err, p.startedPlan, botCardCount(bot))
 	}
-	if len(eng.snapshotGlobalApprovalsState().Items) != 0 {
-		t.Fatalf("expected tracking record cleared after successful retry")
+	act.EventID = "ev_409_pend_2"
+	if err := eng.HandleCardAction(t.Context(), act); err != nil || len(p.startedPlan) != 1 || len(eng.snapshotGlobalApprovalsState().Items) != 0 {
+		t.Fatalf("retry after restart: %v, starts=%v", err, p.startedPlan)
+	}
+	if sent := eng.RunMonitorTick(t.Context(), base.Add(time.Hour)); sent != 0 {
+		t.Fatalf("re-pushed %d cards", sent)
 	}
 }
 
@@ -3227,7 +3222,7 @@ func TestDesktopAndMultiQuestionInteractionHardeningAndLoopBreaker(t *testing.T)
 			t.Fatalf("stale desktop degraded card must have zero answer buttons, got %+v", btns)
 		}
 
-		// Subcase C: 409 Conflict while still pending keeps tracking record and does NOT re-push duplicate!
+		// Subcase C: keep tracking a live conflict without re-submitting or reminding.
 		p.mu.Lock()
 		p.interactions = []persona.Interaction{
 			{
@@ -3252,9 +3247,19 @@ func TestDesktopAndMultiQuestionInteractionHardeningAndLoopBreaker(t *testing.T)
 		if !errors.Is(err409, persona.ErrInteractionConflict) {
 			t.Fatalf("expected ErrInteractionConflict on 409, got %v", err409)
 		}
-		_ = waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "ix_409_live error patch")
-		if _, tracked := eng.snapshotGlobalApprovalsState().Items["ix:ix_409_live"]; !tracked {
-			t.Fatalf("409 conflict MUST keep tracking record so next poll won't re-push duplicate")
+		state := eng.snapshotGlobalApprovalsState()
+		if r := state.Items["ix:ix_409_live"]; !r.blocked() || r.CardMsgID != ev409.msgID || state.Terminal["ix:ix_409_live"].At != 0 {
+			t.Fatal("live interaction must remain tracked for client confirmation")
+		}
+		for {
+			patch := waitCardEvent(t, bot.patchedCh, 300*time.Millisecond, "ix_409_live error patch")
+			if patch.msgID != ev409.msgID {
+				continue
+			}
+			if len(extractAnswerButtonActions(t, patch.card)) != 0 || !strings.Contains(marshalBridgeCardUnescaped(t, patch.card), "客户端") {
+				t.Fatalf("unexpected conflict card: %v", patch.card)
+			}
+			break
 		}
 		if sent := eng.RunMonitorTick(t.Context(), base.Add(20*time.Second)); sent != 0 {
 			t.Fatalf("next poll after 409 conflict MUST NOT push duplicate card, got %d", sent)

@@ -12,6 +12,7 @@ import (
 	"github.com/xiao1icheng/persona-lark/internal/persona"
 	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -27,6 +28,7 @@ const (
 	recentStoreSessionWindow     = 24 * time.Hour
 	globalApprovalSyncTimeout    = 25 * time.Second
 	recentlyResolvedTTL          = 2 * time.Minute
+	maxApprovalTerminals         = 2048
 	pendingResolvedPatchTTL      = 10 * time.Minute
 	interactionLoopWindow        = 5 * time.Minute
 	maxExternalPatchRetries      = 10
@@ -126,7 +128,15 @@ type globalApprovalRecord struct {
 	LastRemindedAt           time.Time `json:"last_reminded_at,omitempty"`
 }
 
+// A closed bridge action is not proof that the underlying operation succeeded.
+type approvalTerminal struct {
+	At       int64  `json:"at"`
+	Conflict bool   `json:"conflict,omitempty"`
+	CardRef  string `json:"card_ref,omitempty"`
+}
+
 type globalApprovalsState struct {
+	Terminal    map[string]approvalTerminal     `json:"terminal,omitempty"`
 	PatchReview []string                        `json:"patch_review,omitempty"`
 	Rounds      []*roundLock                    `json:"rounds,omitempty"`
 	Items       map[string]globalApprovalRecord `json:"items"`
@@ -156,8 +166,21 @@ func (e *Engine) approvals(edit func(*globalApprovalsState) error) (st globalApp
 			if err := edit(&st); err != nil {
 				return nil, nil, err
 			}
-		} else if !legacy || len(st.Rounds) == 0 {
+		} else if (!legacy || len(st.Rounds) == 0) && len(st.Terminal) <= maxApprovalTerminals {
 			return nil, nil, nil
+		}
+		if len(st.Terminal) > maxApprovalTerminals {
+			keys := make([]string, 0, len(st.Terminal))
+			for key := range st.Terminal {
+				keys = append(keys, key)
+			}
+			sort.Slice(keys, func(i, j int) bool {
+				a, b := st.Terminal[keys[i]].At, st.Terminal[keys[j]].At
+				return a < b || a == b && keys[i] < keys[j]
+			})
+			for _, key := range keys[:len(keys)-maxApprovalTerminals] {
+				delete(st.Terminal, key)
+			}
 		}
 		reasons := map[string]string{}
 		for key, r := range st.Items {
@@ -378,7 +401,7 @@ func (e *Engine) tryClaimApprovalSend(claimKey, pendingQKey, globalStateKey stri
 		return false
 	}
 	if globalStateKey != "" {
-		if _, exists := st.Items[globalStateKey]; exists {
+		if _, exists := st.Items[globalStateKey]; exists || st.Terminal[globalStateKey].At != 0 {
 			return false
 		}
 	}
@@ -442,10 +465,21 @@ func (e *Engine) commitGlobalApprovalSent(claimKey string, rec globalApprovalRec
 	defer e.releaseApprovalClaim(claimKey)
 	e.globalApprovalsMu.Lock()
 	defer e.globalApprovalsMu.Unlock()
-	if e.isRecentlyResolved(rec.QuestionID, e.now()) || e.isRecentlyResolved(rec.Key, e.now()) {
-		return nil
-	}
+	// Snapshot before taking the store lock, but let durable closure win:
+	// finishSend must invalidate a card that arrived after its approval closed.
+	recent := e.isRecentlyResolved(rec.QuestionID, e.now()) || e.isRecentlyResolved(rec.Key, e.now())
 	_, err := e.approvals(func(st *globalApprovalsState) error {
+		if terminal, closed := st.Terminal[rec.Key]; closed {
+			// A callback can finish before SendCard returns. Preserve its
+			// result on that exact card, but void any other late delivery.
+			if rec.CardMsgID != "" && terminal.CardRef == safeAuditRef(rec.CardMsgID) {
+				return nil
+			}
+			return errApprovalChanged
+		}
+		if recent {
+			return nil
+		}
 		if cur, ok := st.Items[rec.Key]; ok {
 			if cur.CardMsgID != rec.CardMsgID {
 				return errApprovalChanged
@@ -580,7 +614,7 @@ func (e *Engine) migrateTrackedInteractionOnRotation(oldKey string, newIx person
 	if !ok || cur.PendingExternalPatch || cur.AlreadySubmitted {
 		return globalApprovalRecord{}, false, false
 	}
-	if _, exists := st.Items[newKey]; exists {
+	if _, exists := st.Items[newKey]; exists || st.Terminal[newKey].At != 0 {
 		return globalApprovalRecord{}, false, false
 	}
 	e.mu.Lock()

@@ -105,6 +105,8 @@ func (h *decisionHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.messages = append(h.messages, r.Method)
 		if h.reply == "answer_queued" {
 			w.WriteHeader(409)
+		} else if h.replyCode != 0 {
+			w.WriteHeader(h.replyCode)
 		}
 		fmt.Fprint(w, h.reply)
 	case "/api/v1/sessions/m/sup/messages":
@@ -376,7 +378,7 @@ func TestQueuedFormAndPrivateRetry(t *testing.T) {
 			h.phase = "working"
 			h.interactions = formInteraction
 			if queued {
-				h.reply = "answer_queued"
+				h.replyCode, h.reply = http.StatusAccepted, `{"status":"queued"}`
 			}
 			now := time.Now()
 			e.RunMonitorTick(t.Context(), now)

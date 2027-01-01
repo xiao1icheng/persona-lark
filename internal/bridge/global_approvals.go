@@ -100,6 +100,9 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			}
 			key := "ix:" + ix.ID
 			liveIx[key] = true
+			if _, closed := initialState.Terminal[key]; closed {
+				continue
+			}
 			if fp := interactionFingerprint(ix); fp != "" {
 				if _, exists := liveByFP[fp]; !exists {
 					liveByFP[fp] = ix
@@ -153,7 +156,13 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			}
 			key := "ix:" + ix.ID
 
+			if _, closed := initialState.Terminal[key]; closed {
+				continue
+			}
 			if r, ok := initialState.Items[key]; ok && !r.PendingExternalPatch {
+				if r.blocked() {
+					continue
+				}
 				if r.AlreadySubmitted {
 					if ix.ExpiresAt != "" && r.ExpiresAt != ix.ExpiresAt {
 						r.ExpiresAt = ix.ExpiresAt
@@ -259,13 +268,13 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			// Auto-approve explicitly whitelisted outbound sends (e.g. production alert group)
 			// before sending a Lark confirmation card to the owner.
 			switch e.tryAutoApproveOutbound(syncCtx, ix, now) {
-			case autoApproveResolved, autoApproveRetryLater:
+			case autoApproveResolved, autoApproveConflict, autoApproveRetryLater:
 				continue
 			}
 			// Auto-approve eligible non-outward local tool permissions (e.g. Bash / Codex sandbox escalations)
 			// before waiting on grace periods or sending a Lark "操作审批" card.
 			switch e.tryAutoApprovePermission(syncCtx, ix, now) {
-			case autoApproveResolved, autoApproveRetryLater:
+			case autoApproveResolved, autoApproveConflict, autoApproveRetryLater:
 				continue
 			}
 
@@ -480,6 +489,9 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 		qid := "plan:" + planID
 		key := qid
 		livePlan[key] = true
+		if _, closed := initialState.Terminal[key]; closed {
+			continue
+		}
 
 		convID := pl.ResolvedConversationID()
 		if convID != "" && activeSessions[convID] {
@@ -492,7 +504,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			continue
 		}
 		switch e.tryAutoApproveTaskPlan(syncCtx, pl, now) {
-		case autoApproveResolved, autoApproveRetryLater:
+		case autoApproveResolved, autoApproveConflict, autoApproveRetryLater:
 			continue
 		}
 		if !e.tryClaimApprovalSend(qid, qid, key) {
@@ -538,6 +550,27 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 	}
 	if planRes.globalMultiConv || planRes.fallbackComplete {
 		e.pruneAutoApprovePlanFailures(seenAutoPlanIDs)
+	}
+
+	// Retain terminal IDs while the Hub still advertises them. Only a complete
+	// snapshot of the relevant source may retire old, absent IDs.
+	cutoff := now.Add(-7 * 24 * time.Hour).Unix()
+	var expired []string
+	for key, terminal := range initialState.Terminal {
+		if terminal.At < cutoff && (strings.HasPrefix(key, "ix:") && ixOK && !liveIx[key] ||
+			strings.HasPrefix(key, "plan:") && (planRes.globalMultiConv || planRes.fallbackComplete) && !livePlan[key]) {
+			expired = append(expired, key)
+		}
+	}
+	if len(expired) > 0 {
+		_, _ = e.approvals(func(st *globalApprovalsState) error {
+			for _, key := range expired {
+				if st.Terminal[key] == initialState.Terminal[key] {
+					delete(st.Terminal, key)
+				}
+			}
+			return nil
+		})
 	}
 
 	// 3. Task decisions need complete task and interaction snapshots.
@@ -631,7 +664,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			continue
 		}
 
-		if rec.AlreadySubmitted || rec.blocked() || rec.DegradeReason == "live_interaction" || rec.Kind == "interaction" && !ixOK {
+		if rec.AlreadySubmitted || rec.blocked() || rec.DegradeReason == "retry_pending" || rec.DegradeReason == "live_interaction" || rec.Kind == "interaction" && !ixOK {
 			continue
 		}
 		if remindDur > 0 && !rec.SentAt.IsZero() {

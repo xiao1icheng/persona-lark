@@ -201,8 +201,13 @@ func (a analyst) chainDraft(ctx context.Context, h []lark.PrivateMessage, chain 
 		return blocked
 	}
 	last := h[0]
-	if credential.MatchString(last.Content) || sensitive.MatchString(last.Content) || len(last.Content) > 12000 || last.Kind != "text" && last.Kind != "post" {
-		return proposal{Reply: "", Evidence: "敏感信息、附件或过长内容未交给模型，请手动处理"}
+	switch {
+	case credential.MatchString(last.Content) || sensitive.MatchString(last.Content):
+		return proposal{Evidence: "敏感词或凭据未交给模型，请手动处理"}
+	case last.Kind != "text" && last.Kind != "post":
+		return proposal{Evidence: "非文本消息或附件未交给模型，请手动处理"}
+	case len(last.Content) > 12000:
+		return proposal{Evidence: "超长内容（超过 12000 字节）未交给模型，请手动处理"}
 	}
 	isGroup := last.Type == "group"
 	maxTurns := 16
