@@ -30,6 +30,9 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 			handled[ix.ID] = true
 			resolvedAny = true
 			continue
+		case autoApproveConflict:
+			handled[ix.ID] = true
+			continue
 		case autoApproveRetryLater:
 			continue
 		}
@@ -37,6 +40,9 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 		case autoApproveResolved:
 			handled[ix.ID] = true
 			resolvedAny = true
+			continue
+		case autoApproveConflict:
+			handled[ix.ID] = true
 			continue
 		case autoApproveRetryLater:
 			continue
@@ -102,16 +108,16 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 				return resolvedAny
 			}
 			writeErr := e.resolveDetachedFormAnswer(ctx, ix.ID, sub.answers, sub.customNote)
-			if writeErr == nil || errors.Is(writeErr, persona.ErrInteractionAlreadyHandled) {
+			if terminalApprovalResult(writeErr) {
 				now := e.now()
-				e.markRecentlyResolved(now, claimKey, ix.ID)
+				e.finishUntrackedApproval(ix.ID, writeErr)
 				if writeErr == nil && shouldLoopBreakOnFingerprint(ix) {
 					if fp := interactionFingerprint(ix); fp != "" {
 						e.markRecentlyResolvedFP(now, fp, ix.ID, "", "", fa.title)
 					}
 				}
 				handled[ix.ID] = true
-				resolvedAny = true
+				resolvedAny = resolvedAny || !approvalConflict(writeErr)
 			} else if errors.Is(writeErr, persona.ErrInteractionQueued) || errors.Is(writeErr, errDesktopClientClickRequired) {
 				e.recordGlobalPollError("ResolveInteraction(turn)", writeErr, e.now())
 				handled[ix.ID] = true
@@ -138,16 +144,16 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 			return resolvedAny
 		}
 		writeErr := e.resolveDetachedAnswer(ctx, ix.ID, ans)
-		if writeErr == nil || errors.Is(writeErr, persona.ErrInteractionAlreadyHandled) {
+		if terminalApprovalResult(writeErr) {
 			now := e.now()
-			e.markRecentlyResolved(now, claimKey, ix.ID)
+			e.finishUntrackedApproval(ix.ID, writeErr)
 			if writeErr == nil && shouldLoopBreakOnFingerprint(ix) {
 				if fp := interactionFingerprint(ix); fp != "" {
 					e.markRecentlyResolvedFP(now, fp, ix.ID, "", "", fa.title)
 				}
 			}
 			handled[ix.ID] = true
-			resolvedAny = true
+			resolvedAny = resolvedAny || !approvalConflict(writeErr)
 		} else if errors.Is(writeErr, persona.ErrInteractionQueued) || errors.Is(writeErr, errDesktopClientClickRequired) {
 			// Do not re-emit clickable buttons in a tight loop when Persona queued delivery to native client.
 			e.recordGlobalPollError("ResolveInteraction(turn)", writeErr, e.now())
@@ -191,6 +197,9 @@ func (e *Engine) handlePendingPlans(ctx context.Context, rec *store.TaskRecord, 
 			handled[planID] = true
 			resolvedAny = true
 			continue
+		case autoApproveConflict:
+			handled[planID] = true
+			continue
 		case autoApproveRetryLater:
 			continue
 		}
@@ -220,11 +229,10 @@ func (e *Engine) handlePendingPlans(ctx context.Context, rec *store.TaskRecord, 
 		}
 		writeErr = e.refinePlanConflictError(ctx, rec.PersonaSessionID, planID, wantStart, writeErr)
 
-		terminalOutcome := writeErr == nil || errors.Is(writeErr, persona.ErrPlanAlreadyHandled) || errors.Is(writeErr, persona.ErrPlanStateConflict)
-		if terminalOutcome {
-			e.markRecentlyResolved(e.now(), qid)
+		if terminalApprovalResult(writeErr) {
+			e.finishUntrackedApproval(qid, writeErr)
 			handled[planID] = true
-			resolvedAny = true
+			resolvedAny = resolvedAny || !approvalConflict(writeErr)
 		} else {
 			e.recordGlobalPollError(errSource, writeErr, e.now())
 			delete(handled, planID)

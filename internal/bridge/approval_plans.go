@@ -618,25 +618,44 @@ func (e *Engine) trackedApproval(qid string) (*globalApprovalRecord, error) {
 	return nil, err
 }
 
-func (e *Engine) finishDetached(qid, mid string, matched *globalApprovalRecord, success bool, now time.Time) error {
+func approvalKey(qid string) string {
+	if strings.HasPrefix(qid, "plan:") {
+		return qid
+	}
+	return "ix:" + qid
+}
+
+// Retire the actionable card and remember its ID in the same fenced update.
+// A stale list (even after restart) must not re-arm an already submitted write.
+func (e *Engine) finishApproval(qid, mid string, matched *globalApprovalRecord, result error, now time.Time) error {
 	e.globalApprovalsMu.Lock()
 	defer e.globalApprovalsMu.Unlock()
-	e.markRecentlyResolved(now, qid)
-	if matched == nil {
-		late, err := e.trackedApproval(qid)
-		if err != nil || late == nil {
-			return err
+	key := approvalKey(qid)
+	e.markRecentlyResolved(now, key, qid)
+	_, err := e.approvals(func(st *globalApprovalsState) error {
+		if cur, ok := st.Items[key]; ok {
+			if matched != nil && !reflect.DeepEqual(cur, *matched) || matched == nil && (mid == "" || cur.CardMsgID != mid) {
+				return errApprovalChanged
+			}
+			matched = &cur
+			delete(st.Items, key)
 		}
-		if mid == "" || late.CardMsgID != mid {
-			return errApprovalChanged
+		if st.Terminal == nil {
+			st.Terminal = make(map[string]approvalTerminal)
 		}
-		matched = late
-	}
-	e.markRecentlyResolved(now, matched.Key, matched.QuestionID)
-	if success && matched.Kind == "interaction" && matched.LoopBreakEligible {
+		st.Terminal[key] = approvalTerminal{At: now.Unix(), Conflict: approvalConflict(result)}
+		return nil
+	})
+	if err == nil && result == nil && matched != nil && matched.Kind == "interaction" && matched.LoopBreakEligible {
 		e.markRecentlyResolvedFP(now, matched.Fingerprint, qid, matched.ChatID, matched.CardMsgID, matched.Title)
 	}
-	return e.swapApproval(*matched, nil)
+	return err
+}
+
+func (e *Engine) finishUntrackedApproval(qid string, result error) {
+	if err := e.finishApproval(qid, "", nil, result, e.now()); err != nil {
+		e.auditGlobalApprovalError(qid, err)
+	}
 }
 
 // resolveGlobalOrDetachedAnswer handles Lark Card 2.0 button callbacks that are not bound to an active
@@ -696,9 +715,6 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, mid, an
 		writeErr = e.refinePlanConflictError(ctx, convID, planID, wantStart, writeErr)
 	}
 
-	if errors.Is(writeErr, persona.ErrInteractionQueued) {
-		return baseTitle, patchMsgID, nil, pctx, false, writeErr
-	}
 	if errors.Is(writeErr, errDesktopClientClickRequired) {
 		if matched != nil {
 			if err = e.degradeTrackedApprovalToClientOnly(matched.Key, reasonNotice("desktop_native")); err != nil {
@@ -708,17 +724,13 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, mid, an
 		return baseTitle, patchMsgID, nil, pctx, false, writeErr
 	}
 
-	terminalOutcome := writeErr == nil ||
-		errors.Is(writeErr, persona.ErrPlanAlreadyHandled) ||
-		errors.Is(writeErr, persona.ErrPlanStateConflict) ||
-		errors.Is(writeErr, persona.ErrInteractionAlreadyHandled)
-	if !terminalOutcome {
+	if !terminalApprovalResult(writeErr) {
 		return baseTitle, patchMsgID, retryOpts, pctx, false, writeErr
 	}
 
 	// Mark resolved BEFORE deleting from persisted state so slow background snapshots cannot resurrect the card.
 	now := e.now()
-	if err = e.finishDetached(qid, mid, matched, writeErr == nil, now); err != nil {
+	if err = e.finishApproval(qid, mid, matched, writeErr, now); err != nil {
 		return baseTitle, patchMsgID, nil, pctx, true, err
 	}
 	if writeErr == nil {
@@ -813,7 +825,7 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid, mid
 			break
 		}
 		if !foundLive {
-			if err = e.finishDetached(qid, mid, matched, false, e.now()); err != nil {
+			if err = e.finishApproval(qid, mid, matched, persona.ErrInteractionAlreadyHandled, e.now()); err != nil {
 				return baseTitle, patchMsgID, pctx, true, err
 			}
 			return baseTitle, patchMsgID, pctx, false, persona.ErrInteractionAlreadyHandled
@@ -827,9 +839,6 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid, mid
 	pctx.hasFreeText = hasFreeText
 
 	writeErr := e.resolveDetachedFormAnswer(ctx, qid, answers, customNote)
-	if errors.Is(writeErr, persona.ErrInteractionQueued) {
-		return baseTitle, patchMsgID, pctx, false, writeErr
-	}
 	if errors.Is(writeErr, errDesktopClientClickRequired) {
 		if matched != nil {
 			if err = e.degradeTrackedApprovalToClientOnly(matched.Key, reasonNotice("desktop_native")); err != nil {
@@ -839,13 +848,12 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid, mid
 		return baseTitle, patchMsgID, pctx, false, writeErr
 	}
 
-	terminalOutcome := writeErr == nil || errors.Is(writeErr, persona.ErrInteractionAlreadyHandled)
-	if !terminalOutcome {
+	if !terminalApprovalResult(writeErr) {
 		return baseTitle, patchMsgID, pctx, false, writeErr
 	}
 
 	now := e.now()
-	if err = e.finishDetached(qid, mid, matched, writeErr == nil, now); err != nil {
+	if err = e.finishApproval(qid, mid, matched, writeErr, now); err != nil {
 		return baseTitle, patchMsgID, pctx, true, err
 	}
 	if writeErr == nil {

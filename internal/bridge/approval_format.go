@@ -51,7 +51,7 @@ func sanitizePollSource(source string) string {
 	switch strings.TrimSpace(source) {
 	case "ListInteractions", "ListTasks", "GetTask", "ListSessions",
 		"ListTaskPlans(global)", "ListTaskPlans(conversation)", "ListTaskPlans(turn)", "ListTaskPlans(wait)",
-		"StartTaskPlan(turn)", "StartTaskPlan(auto)", "DismissTaskPlan(turn)", "ResolveInteraction(turn)", "ResolveInteraction(auto)",
+		"StartTaskPlan(turn)", "StartTaskPlan(auto)", "DismissTaskPlan(turn)", "ResolveInteraction(turn)", "ResolveInteraction(auto)", "ResolveInteraction(auto-perm)",
 		"SendApprovalCard", "PatchCard(external)",
 		"syncGlobalPersonaApprovals", "handlePendingPlans", "askOwner":
 		return strings.TrimSpace(source)
@@ -67,6 +67,18 @@ func safeInteractionKind(kind string) string {
 	default:
 		return "other"
 	}
+}
+
+// Only a structured HTTP 409 closes the bridge on a still-live conflict.
+// A malformed 2xx receipt can also carry ErrInteractionConflict.
+func approvalConflict(err error) bool {
+	var api *persona.APIError
+	return errors.As(err, &api) && api != nil && api.StatusCode == http.StatusConflict
+}
+
+func terminalApprovalResult(err error) bool {
+	return err == nil || approvalConflict(err) || errors.Is(err, persona.ErrInteractionAlreadyHandled) ||
+		errors.Is(err, persona.ErrPlanAlreadyHandled) || errors.Is(err, persona.ErrPlanStateConflict)
 }
 
 func formatSafeApprovalFailureReason(err error) string {
@@ -104,6 +116,9 @@ func formatSafeApprovalFailureReason(err error) string {
 		return "该确认项状态冲突或正被原客户端占用，请在客户端核对"
 	}
 	if errors.Is(err, persona.ErrPlanStillPending) {
+		if approvalConflict(err) {
+			return "该计划仍待启动，本卡已失效，请在 Persona 客户端核对"
+		}
 		return "该计划仍处于待启动状态（可能发生短暂冲突），请直接点击按钮重试"
 	}
 	if errors.Is(err, persona.ErrPlanStateConflict) {
@@ -283,7 +298,7 @@ func (e *Engine) patchApprovalWritebackFailure(ctx context.Context, patchMsgID, 
 // finalizeApprovalCardPatch applies the final card state according to the real Persona writeback outcome:
 //   - nil: green confirmed card
 //   - ErrPlanAlreadyHandled: neutral already-handled card (returns nil)
-//   - ErrPlanStateConflict: neutral conflict notice card (returns writeErr; never lies green)
+//   - HTTP 409 / ErrPlanStateConflict: neutral conflict notice card (returns writeErr; never lies green)
 //   - other error: sanitized audit + red retry card retaining real buttons (returns writeErr)
 func (e *Engine) finalizeApprovalCardPatch(ctx context.Context, patchMsgID, baseTitle, qid, label string, retryOpts []string, writeErr error) error {
 	return e.finalizeApprovalCardPatchWithContext(ctx, patchMsgID, baseTitle, qid, label, retryOpts, approvalPatchContext{}, writeErr)
@@ -573,6 +588,16 @@ func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patch
 		}
 		return nil
 	}
+	if approvalConflict(writeErr) || errors.Is(writeErr, persona.ErrPlanStateConflict) {
+		notice := "审批状态冲突，本卡已失效，请在 Persona 客户端核对处理结果。"
+		if errors.Is(writeErr, persona.ErrPlanStateConflict) {
+			notice = "该计划已在 Persona 客户端进入相反终态，本次操作未生效，请以 Persona 客户端为准。"
+		} else if errors.Is(writeErr, persona.ErrInteractionQueued) {
+			notice = "已有回答排队，本卡已失效，请在 Persona 客户端核对接收状态。"
+		}
+		e.patchAnsweredCardReliable(ctx, qid, patchMsgID, cards.TaskAlertCard(baseTitle+" · 状态已变更", "warn", []string{notice}, ""), false)
+		return writeErr
+	}
 	if errors.Is(writeErr, persona.ErrInteractionQueued) {
 		return e.queueResult(ctx, qid, patchMsgID, baseTitle, writeErr)
 	}
@@ -598,15 +623,6 @@ func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patch
 				SessionURL:      pctx.sessionURL,
 				URLButtonText:   "打开 Persona 会话页",
 			}))
-		}
-		return writeErr
-	}
-	if errors.Is(writeErr, persona.ErrPlanStateConflict) {
-		e.auditGlobalApprovalError(qid, writeErr)
-		if e.commandBot != nil && patchMsgID != "" {
-			_ = e.commandBot.PatchCard(ctx, patchMsgID, cards.TaskAlertCard(baseTitle+" · 状态已变更", "warn", []string{
-				"该计划已在 Persona 客户端进入相反终态，本次操作未生效，请以 Persona 客户端为准。",
-			}, ""))
 		}
 		return writeErr
 	}

@@ -84,6 +84,10 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 		if err != nil {
 			return err
 		}
+		if _, closed := st.Terminal[approvalKey(act.QuestionID)]; closed {
+			e.retryPendingResolvedPatchForQID(ctx, act.QuestionID, act.MessageID)
+			return nil
+		}
 		for k, r := range st.Items {
 			if act.QuestionID != "" && (r.QuestionID == act.QuestionID || k == act.QuestionID || k == "ix:"+act.QuestionID) || act.MessageID != "" && act.MessageID == r.CardMsgID {
 				if r.Kind == "task_need" || r.ChatID == "" || r.ChatID != e.resolveGlobalApprovalTargetChat() || act.ChatID != r.ChatID || act.MessageID != r.CardMsgID || act.QuestionID != "" && act.QuestionID != r.QuestionID {

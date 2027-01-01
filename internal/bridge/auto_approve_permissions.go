@@ -80,74 +80,27 @@ func (e *Engine) tryAutoApprovePermission(ctx context.Context, ix persona.Intera
 	if !cfg.Enabled {
 		return autoApproveNotMatched
 	}
-	key := "ix:" + ix.ID
-	if isQueued(ix) && strings.TrimSpace(ix.ID) != "" {
-		e.mu.Lock()
-		e.pruneRecentlyResolvedLocked(now)
-		already := e.isRecentlyResolvedLocked(key, now) || e.isRecentlyResolvedLocked(ix.ID, now)
-		e.mu.Unlock()
-		if already {
-			return autoApproveResolved
-		}
-	}
 	toolBase, matched := matchAutoApprovePermission(cfg, ix)
 	if !matched {
 		return autoApproveNotMatched
 	}
 
-	// Enforce the same leader-lease and emergency WriteGate fencing as outbound bot writes.
-	if e.LeaderEpoch() == store.StandbyEpoch {
-		return autoApproveRetryLater
+	if result := e.claimAutoApproval(ctx, ix.ID, now, e.autoApprovePermFailures, maxAutoApprovePermissionAttempts); result != autoApproveClaimed {
+		return result
 	}
-	if e.store != nil && !e.store.WriteGateStatus().Open {
-		return autoApproveRetryLater
-	}
+	defer e.releaseAutoApproval(ix.ID)
 
-	if e.store != nil && e.isGlobalApprovalTracked(key) {
-		return autoApproveNotMatched
-	}
-
-	e.mu.Lock()
-	e.pruneRecentlyResolvedLocked(now)
-	if e.isRecentlyResolvedLocked(key, now) || e.isRecentlyResolvedLocked(ix.ID, now) {
-		e.mu.Unlock()
-		return autoApproveResolved
-	}
-	if e.autoApprovePermFailures[ix.ID] >= maxAutoApprovePermissionAttempts {
-		e.mu.Unlock()
-		return autoApproveFallbackManual
-	}
-	if e.claimingQIDs == nil {
-		e.claimingQIDs = map[string]bool{}
-	}
-	if e.resolvingQIDs == nil {
-		e.resolvingQIDs = map[string]bool{}
-	}
-	if e.claimingQIDs[key] || e.resolvingQIDs[ix.ID] || e.resolvingQIDs[key] {
-		e.mu.Unlock()
-		return autoApproveRetryLater
-	}
-	if _, pending := e.pendingQ[ix.ID]; pending {
-		e.mu.Unlock()
-		return autoApproveRetryLater
-	}
-	e.claimingQIDs[key] = true
-	e.resolvingQIDs[ix.ID] = true
-	e.mu.Unlock()
-
-	defer func() {
-		e.mu.Lock()
-		delete(e.claimingQIDs, key)
-		delete(e.resolvingQIDs, ix.ID)
-		e.mu.Unlock()
-	}()
-
-	err := e.persona.ResolveInteraction(ctx, ix.ID, map[string]any{"allow": true, "always": false})
-	if err == nil || errors.Is(err, persona.ErrInteractionAlreadyHandled) || errors.Is(err, persona.ErrInteractionQueued) {
-		e.markRecentlyResolved(now, key, ix.ID)
+	writeCtx, cancel := context.WithTimeout(ctx, autoApprovalWriteTimeout)
+	defer cancel()
+	err := e.persona.ResolveInteraction(writeCtx, ix.ID, map[string]any{"allow": true, "always": false})
+	if terminalApprovalResult(err) || errors.Is(err, persona.ErrInteractionQueued) {
+		e.finishUntrackedApproval(ix.ID, err)
 		e.mu.Lock()
 		delete(e.autoApprovePermFailures, ix.ID)
 		e.mu.Unlock()
+		if approvalConflict(err) {
+			return autoApproveConflict
+		}
 		if err == nil {
 			if e.store != nil {
 				_ = e.store.AddAudit("auto_approve_permission", fmt.Sprintf("按本地工具策略自动放行操作审批（tool=%s ref=%s）", toolBase, safeAuditRef(ix.ID)))
@@ -157,19 +110,8 @@ func (e *Engine) tryAutoApprovePermission(ctx context.Context, ix persona.Intera
 		return autoApproveResolved
 	}
 
-	e.mu.Lock()
-	if e.autoApprovePermFailures == nil {
-		e.autoApprovePermFailures = map[string]int{}
-	}
-	e.autoApprovePermFailures[ix.ID]++
-	attempts := e.autoApprovePermFailures[ix.ID]
-	e.mu.Unlock()
-
 	e.recordGlobalPollError("ResolveInteraction(auto-perm)", err, now)
-	if attempts >= maxAutoApprovePermissionAttempts {
-		return autoApproveFallbackManual
-	}
-	return autoApproveRetryLater
+	return e.autoApprovalFailed(ix.ID, e.autoApprovePermFailures, maxAutoApprovePermissionAttempts, err)
 }
 
 // RunPermissionAutoApprovePass performs a lightweight local-only scan of Persona Hub interactions
@@ -188,9 +130,9 @@ func (e *Engine) RunPermissionAutoApprovePass(ctx context.Context, now time.Time
 	if e.store != nil && !e.store.WriteGateStatus().Open {
 		return 0
 	}
-	passCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	ixList, err := e.persona.ListInteractions(passCtx)
+	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ixList, err := e.persona.ListInteractions(listCtx)
+	cancel()
 	if err != nil {
 		return 0
 	}
@@ -199,7 +141,7 @@ func (e *Engine) RunPermissionAutoApprovePass(ctx context.Context, now time.Time
 	}
 	resolved := 0
 	for _, ix := range ixList {
-		if e.tryAutoApprovePermission(passCtx, ix, now) == autoApproveResolved {
+		if e.tryAutoApprovePermission(ctx, ix, now) == autoApproveResolved {
 			resolved++
 		}
 	}

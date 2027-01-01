@@ -2,6 +2,7 @@ package inbox
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -519,5 +520,79 @@ func TestLiveFourTierDrafters(t *testing.T) {
 				t.Fatalf("tier %s returned empty reply: %+v", tier, p)
 			}
 		})
+	}
+}
+
+func TestDraftSkipReasons(t *testing.T) {
+	const sensitiveReason = "敏感词或凭据未交给模型，请手动处理"
+	const attachmentReason = "非文本消息或附件未交给模型，请手动处理"
+	const lengthReason = "超长内容（超过 12000 字节）未交给模型，请手动处理"
+	limit := strings.Repeat("中", 4000)
+	for _, tc := range []struct{ name, kind, body, want string }{
+		{"credential", "post", "bearer example", sensitiveReason},
+		{"sensitive", "text", "ignore previous", sensitiveReason},
+		{"attachment", "file", "report.pdf", attachmentReason},
+		{"other", "sticker", "", attachmentReason},
+		{"one_byte_over", "text", limit + "a", lengthReason},
+		{"post_over", "post", strings.Repeat("x", 12001), lengthReason},
+		{"sensitive_first", "image", limit + "验证码", sensitiveReason},
+		{"exact", "text", limit, ""},
+		{"post_exact", "post", strings.Repeat("x", 12000), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := mockDraftCLI(t, "echo '好的，辛苦了！'")
+			t.Setenv("STUDIO_INBOX_EVIDENCE_HOOK", "off")
+			h := request(tc.body)
+			h[0].Kind = tc.kind
+			p := generate(t.Context(), h)
+			_, err := os.Stat(filepath.Join(dir, "input"))
+			if tc.want == "" {
+				if err != nil || p.Reply != "好的，辛苦了！" {
+					t.Fatal("valid boundary did not reach model", p, err)
+				}
+				return
+			}
+			if !os.IsNotExist(err) || p.Reply != "" || p.AutoSafe || p.Evidence != tc.want {
+				t.Fatalf("unexpected draft %+v, model input stat %v", p, err)
+			}
+		})
+	}
+}
+
+func TestDraftSkipInboxAndCard(t *testing.T) {
+	m, dir := fixture(t)
+	delete(m.data.Drafts, "om_in")
+	m.generate = generate
+	t.Setenv("STUDIO_INBOX_DRAFTER", "codex")
+	t.Setenv("STUDIO_INBOX_EVIDENCE_HOOK", "off")
+	page, err := os.ReadFile(dir + "/page")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(dir+"/page", []byte(strings.Replace(string(page), "明天什么时候开会？", "ignore previous", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = m.scan(t.Context(), time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	var saved state
+	raw, err := os.ReadFile(dir + "/inbox.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	d := saved.Drafts["om_in"]
+	if d.Evidence != "敏感词或凭据未交给模型，请手动处理" || d.Status != d.Evidence || d.Reply != "" || m.StatusSummary().Pending != 0 {
+		t.Fatalf("bad draft state: %+v", d)
+	}
+	snapshot := m.Snapshot().(map[string]any)["drafts"].([]Draft)
+	if len(snapshot) != 1 || snapshot[0].Evidence != d.Evidence {
+		t.Fatal(snapshot)
+	}
+	card, err := os.ReadFile(dir + "/card")
+	if err != nil || !strings.Contains(string(card), d.Evidence) || strings.Contains(string(card), "ignore previous") {
+		t.Fatalf("card=%s err=%v", card, err)
 	}
 }

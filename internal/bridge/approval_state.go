@@ -126,7 +126,14 @@ type globalApprovalRecord struct {
 	LastRemindedAt           time.Time `json:"last_reminded_at,omitempty"`
 }
 
+// A closed bridge action is not proof that the underlying operation succeeded.
+type approvalTerminal struct {
+	At       int64 `json:"at"`
+	Conflict bool  `json:"conflict,omitempty"`
+}
+
 type globalApprovalsState struct {
+	Terminal    map[string]approvalTerminal     `json:"terminal,omitempty"`
 	PatchReview []string                        `json:"patch_review,omitempty"`
 	Rounds      []*roundLock                    `json:"rounds,omitempty"`
 	Items       map[string]globalApprovalRecord `json:"items"`
@@ -378,7 +385,7 @@ func (e *Engine) tryClaimApprovalSend(claimKey, pendingQKey, globalStateKey stri
 		return false
 	}
 	if globalStateKey != "" {
-		if _, exists := st.Items[globalStateKey]; exists {
+		if _, exists := st.Items[globalStateKey]; exists || st.Terminal[globalStateKey].At != 0 {
 			return false
 		}
 	}
@@ -446,6 +453,9 @@ func (e *Engine) commitGlobalApprovalSent(claimKey string, rec globalApprovalRec
 		return nil
 	}
 	_, err := e.approvals(func(st *globalApprovalsState) error {
+		if st.Terminal[rec.Key].At != 0 {
+			return errApprovalChanged
+		}
 		if cur, ok := st.Items[rec.Key]; ok {
 			if cur.CardMsgID != rec.CardMsgID {
 				return errApprovalChanged
@@ -580,7 +590,7 @@ func (e *Engine) migrateTrackedInteractionOnRotation(oldKey string, newIx person
 	if !ok || cur.PendingExternalPatch || cur.AlreadySubmitted {
 		return globalApprovalRecord{}, false, false
 	}
-	if _, exists := st.Items[newKey]; exists {
+	if _, exists := st.Items[newKey]; exists || st.Terminal[newKey].At != 0 {
 		return globalApprovalRecord{}, false, false
 	}
 	e.mu.Lock()
