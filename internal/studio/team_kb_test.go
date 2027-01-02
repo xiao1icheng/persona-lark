@@ -47,8 +47,8 @@ func TestTeamCollabAndKBEndpointsAndAdversarialGuards(t *testing.T) {
 	// 3. Valid isolated team_collab save -> 200
 	good := doReq(h, "POST", "/api/team/save", "127.0.0.1:18770", "http://127.0.0.1:18770", tok, map[string]any{
 		"enabled":        true,
-		"member_name":    "肖立程",
-		"hub_label":      "xiaolicheng-mac",
+		"member_name":    "Alice",
+		"hub_label":      "alice-mac",
 		"profile":        "user-prof",
 		"feed_chat_id":   "oc_cccccccccccccccccccccccccccccccc",
 		"base_app_token": "BaseTokenDemo01",

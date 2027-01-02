@@ -448,7 +448,7 @@ func (m *Monitor) prepareAtWithVip(ctx context.Context, chat string, msgs []lark
 	}
 
 	// Fast-path for ultra-short, zero-risk group @me pure-acknowledgement/in-progress closing replies
-	// (e.g. "@肖立程 好的 正在看"): react with OK or send a fixed micro-courtesy reply with 0 LLM calls.
+	// (e.g. "@Alice 好的 正在看"): react with OK or send a fixed micro-courtesy reply with 0 LLM calls.
 	groupAckFallbackNote := ""
 	if chatType == "group" {
 		m.mu.Lock()

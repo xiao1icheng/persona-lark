@@ -89,8 +89,8 @@ func TestCloudKBQueryRoleEnforcementAndTeamFeedMCP(t *testing.T) {
 		],
 		"team_collab": {
 			"enabled": true,
-			"member_name": "肖立程",
-			"hub_label": "xiaolicheng-mac",
+			"member_name": "Alice",
+			"hub_label": "alice-mac",
 			"base_app_token": "BaseTokDemo",
 			"stale_lock_hours": 48
 		}
@@ -134,8 +134,8 @@ func TestCloudKBQueryRoleEnforcementAndTeamFeedMCP(t *testing.T) {
 	feedJSON := fmt.Sprintf(`{
 		"updated_at": %q,
 		"active_work": [
-			{"member": "肖立程", "repo": "op", "branch": "xlc/feature/demo", "module": "wallet", "status": "进行中", "summary": "self", "updated_at": %q},
-			{"member": "张三", "repo": "op", "branch": "xlc/feature/demo", "module": "wallet-core", "status": "进行中", "summary": "colleague lock", "updated_at": %q}
+			{"member": "Alice", "repo": "demo-app", "branch": "feat/demo", "module": "wallet", "status": "进行中", "summary": "self", "updated_at": %q},
+			{"member": "张三", "repo": "demo-app", "branch": "feat/demo", "module": "wallet-core", "status": "进行中", "summary": "colleague lock", "updated_at": %q}
 		],
 		"pitfalls": [{"title": "profile 坑", "author": "李四", "fix": "显式写 profile", "updated_at": %q}],
 		"releases": [{"project": "op", "version": "v1.2", "env": "prod", "summary": "上线", "author": "王五", "updated_at": %q}]
@@ -167,12 +167,12 @@ func TestCloudKBQueryRoleEnforcementAndTeamFeedMCP(t *testing.T) {
 	}
 
 	// 3. Team feed conflicts mode excludes self and flags 张三
-	outCF, err := a.mcpNamespace(ctx, "call", []byte(`{"contribution":"larkstudio_team_feed","args":{"mode":"conflicts","repo":"op","branch":"xlc/feature/demo"}}`))
+	outCF, err := a.mcpNamespace(ctx, "call", []byte(`{"contribution":"larkstudio_team_feed","args":{"mode":"conflicts","repo":"demo-app","branch":"feat/demo"}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	rCF := outCF.(wire.MCPToolCallResult)
-	if !containsSub(rCF.Text, "张三") || !containsSub(rCF.Text, "同分支") || containsSub(rCF.Text, "肖立程") {
+	if !containsSub(rCF.Text, "张三") || !containsSub(rCF.Text, "同分支") || containsSub(rCF.Text, "Alice") {
 		t.Fatalf("unexpected team_feed conflicts result: %s", rCF.Text)
 	}
 

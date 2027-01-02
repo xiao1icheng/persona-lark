@@ -150,8 +150,8 @@ func TestAdversarialFailClosedUpsertAndDuplicateKeyAndNotify(t *testing.T) {
 	cfg := config.Default(tmp)
 	cfg.TeamCollab = &config.TeamCollabConfig{
 		Enabled:      true,
-		MemberName:   "肖立程",
-		HubLabel:     "xiaolicheng-mac",
+		MemberName:   "Alice",
+		HubLabel:     "alice-mac",
 		Profile:      "user-prof",
 		FeedChatID:   "oc_99999999999999999999999999999999",
 		BaseAppToken: "BaseTok123456",
@@ -174,7 +174,7 @@ func TestAdversarialFailClosedUpsertAndDuplicateKeyAndNotify(t *testing.T) {
 		},
 	}
 	resFail := ClaimWork(context.Background(), cfg, ClaimWorkInput{
-		Repo: "op", Branch: "xlc/feature/demo", Status: "进行中", Summary: "测试", Runner: failRunner,
+		Repo: "demo-app", Branch: "feat/demo", Status: "进行中", Summary: "测试", Runner: failRunner,
 	})
 	if resFail.OK || !strings.HasPrefix(resFail.Error, "record_lookup_failed:") {
 		t.Fatalf("expected fail-closed lookup error, got %+v", resFail)
@@ -186,7 +186,7 @@ func TestAdversarialFailClosedUpsertAndDuplicateKeyAndNotify(t *testing.T) {
 	}
 
 	// 2. Duplicate keys exist -> updates newest UpdatedAt record_id & reports DuplicateKeysDetected=2, plus sends sanitized notify
-	wantKey := ShortHash("work:肖立程:op:xlc/feature/demo")
+	wantKey := ShortHash("work:Alice:demo-app:feat/demo")
 	var capturedUpsertArgs []string
 	dupRunner := &mockTeamRunner{
 		runFn: func(args []string) (map[string]any, error) {
@@ -211,8 +211,8 @@ func TestAdversarialFailClosedUpsertAndDuplicateKeyAndNotify(t *testing.T) {
 		},
 	}
 	resOK := ClaimWork(context.Background(), cfg, ClaimWorkInput{
-		Repo:       "op",
-		Branch:     "xlc/feature/demo",
+		Repo:       "demo-app",
+		Branch:     "feat/demo",
 		Module:     "wallet",
 		Status:     "进行中",
 		Summary:    "重构对账 <at id=all> token=t-g104abcd1234567890efgh",
@@ -292,8 +292,8 @@ func TestCheckConflictExcludesSelfStaleAndClosed(t *testing.T) {
 	cfg := config.Default(tmp)
 	cfg.TeamCollab = &config.TeamCollabConfig{
 		Enabled:      true,
-		MemberName:   "肖立程",
-		HubLabel:     "xiaolicheng-mac",
+		MemberName:   "Alice",
+		HubLabel:     "alice-mac",
 		BaseAppToken: "BaseTok123",
 		Tables: config.TeamCollabTables{
 			ActiveWork: "tblWork123456",
@@ -317,15 +317,15 @@ func TestCheckConflictExcludesSelfStaleAndClosed(t *testing.T) {
 						"record_id_list": []any{"r1", "r2", "r3", "r4", "r5"},
 						"values": []any{
 							// Self -> excluded
-							[]any{"k1", "肖立程", "xiaolicheng-mac", "op", "xlc/feature/demo", "wallet", []any{"进行中"}, "self work", freshTS},
+							[]any{"k1", "Alice", "alice-mac", "demo-app", "feat/demo", "wallet", []any{"进行中"}, "self work", freshTS},
 							// Colleague on exact same branch & module -> MUST flag both
-							[]any{"k2", "张三", "zhangsan-mac", "op", "xlc/feature/demo", "wallet-ledger", []any{"进行中"}, "colleague work", freshTS},
+							[]any{"k2", "张三", "zhangsan-mac", "demo-app", "feat/demo", "wallet-ledger", []any{"进行中"}, "colleague work", freshTS},
 							// Colleague stale (>48h) -> excluded
-							[]any{"k3", "李四", "lisi-mac", "op", "xlc/feature/demo", "wallet", []any{"进行中"}, "old lock", staleTS},
+							[]any{"k3", "李四", "lisi-mac", "demo-app", "feat/demo", "wallet", []any{"进行中"}, "old lock", staleTS},
 							// Colleague completed -> excluded
-							[]any{"k4", "王五", "wangwu-mac", "op", "xlc/feature/demo", "wallet", []any{"已完成"}, "done", freshTS},
+							[]any{"k4", "王五", "wangwu-mac", "demo-app", "feat/demo", "wallet", []any{"已完成"}, "done", freshTS},
 							// Different repo -> excluded
-							[]any{"k5", "赵六", "zhaoliu-mac", "ticket", "xlc/feature/demo", "wallet", []any{"进行中"}, "other repo", freshTS},
+							[]any{"k5", "赵六", "zhaoliu-mac", "ticket", "feat/demo", "wallet", []any{"进行中"}, "other repo", freshTS},
 						},
 					},
 				}, nil
@@ -335,8 +335,8 @@ func TestCheckConflictExcludesSelfStaleAndClosed(t *testing.T) {
 	}
 
 	res := CheckConflict(context.Background(), cfg, ConflictOptions{
-		Repo:    "op",
-		Branch:  "xlc/feature/demo",
+		Repo:    "demo-app",
+		Branch:  "feat/demo",
 		Module:  "wallet",
 		Refresh: true,
 		Runner:  runner,
@@ -355,8 +355,8 @@ func TestCheckConflictExcludesSelfStaleAndClosed(t *testing.T) {
 
 	// Subsequent cached read without Refresh=true must hit feed.json cleanly
 	resCached := CheckConflict(context.Background(), cfg, ConflictOptions{
-		Repo:    "op",
-		Branch:  "xlc/feature/demo",
+		Repo:    "demo-app",
+		Branch:  "feat/demo",
 		Refresh: false,
 	})
 	if !resCached.OK || !resCached.FromCache || len(resCached.Conflicts) != 1 {

@@ -125,14 +125,14 @@ func TestRunnerPushesInteractiveCardViaCommandBotAndPersistsMeta(t *testing.T) {
 	}
 
 	items := []RawInboxItem{
-		{Source: "dm", ChatID: "oc_lisi", MessageID: "om_lisi_1", Title: "[私聊] 李斯", Body: "请确认 S00230 今天能否先调库？", EvidenceHint: "近16h未回复私聊"},
+		{Source: "dm", ChatID: "oc_peer", MessageID: "om_peer_1", Title: "[私聊] Bob", Body: "请确认 SO-00230 今天能否先调库？", EvidenceHint: "近16h未回复私聊"},
 		{Source: "group", ChatID: "oc_grp", MessageID: "om_grp_2", Title: "[群] 发布群", Body: "已解决关闭"},
 	}
 
 	// 1. Persona-verified decision shows explicit proposed reply and approve button on CommandBot card.
 	cmdBot := &spyCommandBot{nextMsgID: "om_card_verified"}
 	stub := &stubPersonaVerifier{
-		replyJSON: `[{"category":"decision","evidence":"近16h未回复私聊","proposed_reply":"收到，S00230 按 12 月 22 日先调库处置。"},{"category":"resolved","evidence":"已关闭","proposed_reply":""}]`,
+		replyJSON: `[{"category":"decision","evidence":"近16h未回复私聊","proposed_reply":"收到，SO-00230 按 12 月 22 日先调库处置。"},{"category":"resolved","evidence":"已关闭","proposed_reply":""}]`,
 	}
 	rep, err := NewRunner(cfg, st, cmdBot, NewPersonaBatchVerifier(stub, cfg, 10*time.Millisecond)).Run(context.Background(), items, true)
 	if err != nil {
@@ -141,11 +141,11 @@ func TestRunnerPushesInteractiveCardViaCommandBotAndPersistsMeta(t *testing.T) {
 	if rep.CardMessageID != "om_card_verified" || cmdBot.sentChatID != "on_owner_union" || len(cmdBot.sentCards) != 1 {
 		t.Fatalf("expected triage card sent via commandBot, got msgID=%q chat=%q cards=%d", rep.CardMessageID, cmdBot.sentChatID, len(cmdBot.sentCards))
 	}
-	if len(rep.Decisions) != 1 || rep.Decisions[0].TargetMessageID != "om_lisi_1" || rep.Decisions[0].VerifierMode != "persona_verified" {
+	if len(rep.Decisions) != 1 || rep.Decisions[0].TargetMessageID != "om_peer_1" || rep.Decisions[0].VerifierMode != "persona_verified" {
 		t.Fatalf("expected target_message_id and verifier_mode persisted: %+v", rep.Decisions)
 	}
 	cardJSON, _ := json.Marshal(cmdBot.sentCards[0])
-	if !strings.Contains(string(cardJSON), "收到，S00230 按 12 月 22 日先调库处置。") || !strings.Contains(string(cardJSON), `"triage_approve"`) {
+	if !strings.Contains(string(cardJSON), "收到，SO-00230 按 12 月 22 日先调库处置。") || !strings.Contains(string(cardJSON), `"triage_approve"`) {
 		t.Fatalf("expected verified card to display proposed reply and approve button: %s", string(cardJSON))
 	}
 	rawMeta := st.GetKV(store.TriageCardMetaKey("om_card_verified"))

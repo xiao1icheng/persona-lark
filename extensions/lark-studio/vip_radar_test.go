@@ -115,7 +115,7 @@ func newMockVipInboxServer(t *testing.T) (*httptest.Server, *[]map[string]any, *
 				Key:      "d_group_at",
 				Chat:     "oc_demo_ops",
 				Name:     "[运维群] 同事甲",
-				Preview:  "@肖立程 这个流水线帮忙看一下",
+				Preview:  "@Alice 这个流水线帮忙看一下",
 				Reply:    "收到，我看一下流水线日志。",
 				Status:   "pending",
 				SenderID: "ou_demo_peer1",

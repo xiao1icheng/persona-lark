@@ -51,35 +51,35 @@ func TestColleagueBriefCard_AllThemesStructureAndSchemaSafety(t *testing.T) {
 	for theme, wantTpl := range themes {
 		card, err := ColleagueBriefCard(ColleagueBriefSpec{
 			Theme:        theme,
-			Title:        "吉大港扣车场 | Sabbir 反馈与排查建议",
-			Summary:      "李斯，咱们清单里的 83 块电池最后都定位在 Monsurabad 扣车场。建议先查清 S00232 的 8 块和 S00230 的 2 块。",
-			ConfirmFocus: "请先确认这 10 块优先排查清单范围是否一致",
+			Title:        "华东仓盘点 | Bob 反馈与排查建议",
+			Summary:      "Alice，清单里的 83 件设备最后都定位在华东暂存仓。建议先查清 SO-00232 的 8 件和 SO-00230 的 2 件。",
+			ConfirmFocus: "请先确认这 10 件优先排查清单范围是否一致",
 			Metrics: []BriefMetric{
-				{Label: "扣车场定位", Value: "83 块", Tone: "accent"},
-				{Label: "优先先查", Value: "10 块"},
-				{Label: "已回柜对照", Value: "1 块", Tone: "green"},
+				{Label: "暂存仓定位", Value: "83 件", Tone: "accent"},
+				{Label: "优先先查", Value: "10 件"},
+				{Label: "已回库对照", Value: "1 件", Tone: "green"},
 			},
 			FactBoxes: []BriefFactBox{
 				{
-					Title: "Sabbir 反馈的现场情况",
+					Title: "Bob 反馈的现场情况",
 					Items: []string{
-						"只有持正式扣车凭证的司机能入场。",
-						"车辆通常约 1 个月后放行。",
+						"只有持正式提货凭证的人员能入场。",
+						"暂存件通常约 1 个月后放行。",
 					},
 				},
 			},
-			ActionTitle: "建议先按这 10 块电池的序列号排查",
+			ActionTitle: "建议先按这 10 件设备的序列号排查",
 			Steps: []string{
-				"在 OP 查每块电池首次定位到扣车场前的最后一笔换出记录。",
-				"先用 **613882020841** 做对照，再排查其余 73 块。",
+				"在后台查每件设备首次定位到暂存仓前的最后一笔出库记录。",
+				"先用 **SN-100000000001** 做对照，再排查其余 73 件。",
 			},
 			Details: &BriefDetails{
-				Title: "展开查看 10 块电池序列号",
-				Items: []string{"613882020841", "613882020842"},
+				Title: "展开查看 10 件设备序列号",
+				Items: []string{"SN-100000000001", "SN-100000000002"},
 			},
 			Links: []BriefLink{
 				{Label: "查看完整对话", URL: "https://applink.larksuite.com/client/chat/open?openChatId=oc_123"},
-				{Label: "Sabbir 原回复", URL: "https://applink.larksuite.com/client/message/open?openChatId=oc_123&openMessageId=om_456"},
+				{Label: "Bob 原回复", URL: "https://applink.larksuite.com/client/message/open?openChatId=oc_123&openMessageId=om_456"},
 			},
 		})
 		if err != nil {
@@ -99,8 +99,8 @@ func TestColleagueBriefCard_AllThemesStructureAndSchemaSafety(t *testing.T) {
 			`"background_style":"grey-50"`,
 			`"tag":"collapsible_panel"`,
 			`"expanded":false`,
-			`1. 在 OP 查每块电池`,
-			`[查看完整对话](https://applink.larksuite.com/client/chat/open?openChatId=oc_123)  ·  [Sabbir 原回复]`,
+			`1. 在后台查每件设备`,
+			`[查看完整对话](https://applink.larksuite.com/client/chat/open?openChatId=oc_123)  ·  [Bob 原回复]`,
 		} {
 			if !strings.Contains(raw, want) {
 				t.Fatalf("theme %s missing %q in %s", theme, want, raw)
@@ -113,8 +113,8 @@ func TestColleagueBriefCard_AdversarialGuards(t *testing.T) {
 	// 1. English mode blocks Chinese characters
 	_, err := ColleagueBriefCard(ColleagueBriefSpec{
 		Lang:    "en",
-		Title:   "Chattogram Check",
-		Summary: "Please review 10 batteries first. 残留中文",
+		Title:   "Warehouse Check",
+		Summary: "Please review 10 items first. 残留中文",
 	})
 	if err == nil || !strings.Contains(err.Error(), "中文") {
 		t.Fatalf("expected CJK leak error in lang=en, got %v", err)
@@ -133,7 +133,7 @@ func TestColleagueBriefCard_AdversarialGuards(t *testing.T) {
 	// 3. Oversized details clipped cleanly under MaxCardBytes (both zh and en with zero CJK leak)
 	var big []string
 	for i := 0; i < 600; i++ {
-		big = append(big, fmt.Sprintf("SN-61388202%04d verified at Monsurabad depot", i))
+		big = append(big, fmt.Sprintf("SN-10000000%04d verified at east depot", i))
 	}
 	card, err := ColleagueBriefCard(ColleagueBriefSpec{
 		Lang:    "en",
@@ -228,7 +228,7 @@ func TestUpgradedHubCardsPreserveSecurityAndCalmLayout(t *testing.T) {
 	checkUntrusted(vipRoot)
 
 	// 3. DailyDigestCard & IncidentAlertCard & TriageCard all produce valid schema without column.corner_radius
-	digest := DailyDigestCard("晚间日报", 2, 5, 1, []string{"完成 DPSG-1300 验收"})
+	digest := DailyDigestCard("晚间日报", 2, 5, 1, []string{"完成 PROJ-1300 验收"})
 	assertNoColumnCornerRadius(t, digest)
 	alert := IncidentAlertCard("接口超时", "支付回调延迟", "1. 先回滚灰度")
 	assertNoColumnCornerRadius(t, alert)

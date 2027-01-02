@@ -86,8 +86,8 @@ func TestBridgeTeamAndKBShortcuts(t *testing.T) {
 	}
 	cfg.TeamCollab = &config.TeamCollabConfig{
 		Enabled:        true,
-		MemberName:     "肖立程",
-		HubLabel:       "xiaolicheng-mac",
+		MemberName:     "Alice",
+		HubLabel:       "alice-mac",
 		BaseAppToken:   "BaseDemo001",
 		StaleLockHours: 48,
 	}

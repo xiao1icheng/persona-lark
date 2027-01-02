@@ -136,7 +136,7 @@ func TestThreeStepOnboardingKBAndModelSwitchEndToEnd(t *testing.T) {
 				_, _ = w.Write([]byte(`{"ok":false,"error":"invalid app_secret"}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"ok":true,"bot_name":"Tiger 指挥官","bot_open_id":"ou_bot_01"}`))
+			_, _ = w.Write([]byte(`{"ok":true,"bot_name":"Demo 指挥官","bot_open_id":"ou_bot_01"}`))
 		case r.URL.Path == "/api/bots/save":
 			saveCalls++
 			var req struct {
@@ -197,7 +197,7 @@ func TestThreeStepOnboardingKBAndModelSwitchEndToEnd(t *testing.T) {
 			kbItems = req.Items
 			cfgData, _ := json.Marshal(map[string]any{
 				"owner_open_id": "ou_owner_01",
-				"command_bot":   map[string]any{"enabled": true, "app_id": "cli_cmd_01", "bot_name": "Tiger 指挥官", "domain": "larksuite.com"},
+				"command_bot":   map[string]any{"enabled": true, "app_id": "cli_cmd_01", "bot_name": "Demo 指挥官", "domain": "larksuite.com"},
 				"models":        map[string]any{"mode": modelMode},
 				"knowledge":     kbItems,
 			})

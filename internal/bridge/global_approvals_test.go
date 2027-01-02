@@ -436,7 +436,7 @@ func TestGlobalApprovalsForwardDetachedQuestionAndPlanWithRestartDedup(t *testin
 			State:          "pending",
 			ConversationID: "agy-detached-supervisor",
 			Tasks: []map[string]any{
-				{"title": "DPSG-1295分支推送与Web预览", "cwd": "/Users/x/Tiger/worktrees/dpsg-1295-ticket-ui"},
+				{"title": "PROJ-1295分支推送与Web预览", "cwd": "/workspace/worktrees/proj-1295-ui"},
 			},
 		},
 	}
@@ -807,7 +807,7 @@ func TestGlobalApprovalsPlanFallbackWhenGlobalFailsOrEmptyOrSingleConv(t *testin
 	p := newGlobalApprovalPersona()
 	p.planErrByConv[""] = &persona.APIError{Kind: persona.ErrKindHTTP4xx, StatusCode: 400}
 	p.tasks = []persona.TaskSummary{
-		{ID: "todo_open_1", Title: "DPSG-1012 前端开发审验", Phase: "working", UpdatedAt: "2026-12-24T06:24:13Z"},
+		{ID: "todo_open_1", Title: "PROJ-1012 前端开发审验", Phase: "working", UpdatedAt: "2026-12-24T06:24:13Z"},
 		{ID: "todo_done_1", Title: "已完结旧任务", Phase: "done", UpdatedAt: "2026-12-24T01:00:00Z"},
 	}
 	dOpen := &persona.TaskDetail{}
@@ -821,7 +821,7 @@ func TestGlobalApprovalsPlanFallbackWhenGlobalFailsOrEmptyOrSingleConv(t *testin
 	}
 	p.plansByConv = map[string][]persona.TaskPlan{
 		"agy-29feab7b-sup": {
-			{ID: "plan_sup_1", State: "proposed", Tasks: []map[string]any{{"title": "DPSG-1012前端实跑验收"}}},
+			{ID: "plan_sup_1", State: "proposed", Tasks: []map[string]any{{"title": "PROJ-1012前端实跑验收"}}},
 		},
 		"agy-82946ea5-chat": {
 			{PlanID: "plan_chat_1", Status: "waiting_for_start", Tasks: []map[string]any{{"title": "修复飞书桥接计划卡同步"}}},
@@ -2168,9 +2168,9 @@ func TestGlobalApprovalsScreenInteractionNoiseFilterAndRealOptionResolve(t *test
 			ID:           "scr_codex_nag_1",
 			MachineID:    "xdeMacBook-Pro",
 			SessionID:    "c0de-289c",
-			SessionTitle: "01a2a765 DPSG-1012 涉钱只读终审",
-			TaskTitle:    "DPSG-1012后端Codex终审",
-			CWD:          "/Users/x/Tiger/worktrees/task-1012",
+			SessionTitle: "01a2a765 PROJ-1012 涉钱只读终审",
+			TaskTitle:    "PROJ-1012后端Codex终审",
+			CWD:          "/workspace/worktrees/task-1012",
 			Kind:         "screen",
 			Dialog: &persona.InteractionDialog{
 				Question: "Approaching rate limits",
@@ -2199,7 +2199,7 @@ func TestGlobalApprovalsScreenInteractionNoiseFilterAndRealOptionResolve(t *test
 			SessionID:    "c0de-real",
 			SessionTitle: "DB migration runner",
 			TaskTitle:    "执行库表变更确认",
-			CWD:          "/Users/x/Tiger/worktrees/db-mig",
+			CWD:          "/workspace/worktrees/db-mig",
 			Kind:         "screen",
 			Dialog: &persona.InteractionDialog{
 				Question: "Apply pending schema migration?",
@@ -2811,7 +2811,7 @@ func TestDesktopAndMultiQuestionInteractionHardeningAndLoopBreaker(t *testing.T)
 					{
 						"question": "验完包后如何上传并通知群？",
 						"options": []any{
-							map[string]any{"label": "以本人身份发群并 @孙霞"},
+							map[string]any{"label": "以本人身份发群并 @Carol"},
 							map[string]any{"label": "智能助手发包 + 本人回复"},
 						},
 					},

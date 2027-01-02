@@ -314,12 +314,12 @@ func ClassifyLaneL1(text string, lcfg config.LaneQueueConfig) (lane, reason stri
 	if reERPDocRef.MatchString(raw) {
 		opsHits = append(opsHits, "ERP单据号")
 	}
-	if reSerial12.MatchString(raw) && (strings.Contains(low, "电池") || strings.Contains(low, "battery") || strings.Contains(low, "sn") || strings.Contains(low, "里程") || strings.Contains(low, "报价") || strings.Contains(low, "位置")) {
+	if reSerial12.MatchString(raw) && (strings.Contains(low, "sn") || strings.Contains(low, "serial") || strings.Contains(low, "序列号") || strings.Contains(low, "设备") || strings.Contains(low, "资产") || strings.Contains(low, "报价") || strings.Contains(low, "状态")) {
 		opsHits = append(opsHits, "设备序列号")
 	}
 	strongOpsTokens := []string{
-		"odoo", "对账", "分录", "折旧", "账期", "报价", "查里程", "查位置", "电池历程", "换电",
-		"刷卡", "解锁", "rfid", "柜机日志", "拉日志", "柜子日志", "业务反馈", "线上反馈", "客户反馈",
+		"erp", "odoo", "对账", "分录", "折旧", "账期", "报价",
+		"拉日志", "查日志", "业务反馈", "线上反馈", "客户反馈",
 		"权限报错", "财务", "仓库", "导表", "导出数据", "出报表", "周报数据",
 		"台账", "单据", "入库", "出库", "调拨", "盘点", "发票", "凭证", "回执",
 	}

@@ -143,7 +143,7 @@ func (m *queuedRecordingMessenger) PatchCard(_ context.Context, _ string, card m
 
 func TestMainBrainDispatcherPolicyEmbeddedInMainPrompt(t *testing.T) {
 	eng, _, _, _ := newTestEngine(t, &fakePersona{finalText: "ok"}, false)
-	mainPrompt := eng.buildInitialPromptForRole("/Users/x/Tiger/projects", "请查看我刚发来的飞书附件/合并转发内容并协助分析", "main")
+	mainPrompt := eng.buildInitialPromptForRole("/workspace/demo-projects", "请查看我刚发来的飞书附件/合并转发内容并协助分析", "main")
 	if !strings.Contains(mainPrompt, prompts.MainBrainDispatcherPolicy) {
 		t.Fatalf("main initial prompt missing MainBrainDispatcherPolicy:\n%s", mainPrompt)
 	}
@@ -152,7 +152,7 @@ func TestMainBrainDispatcherPolicyEmbeddedInMainPrompt(t *testing.T) {
 			t.Fatalf("main initial prompt missing mandatory ask_user clause %q:\n%s", want, mainPrompt)
 		}
 	}
-	fastPrompt := eng.buildInitialPromptForRole("/Users/x/Tiger/projects", "查一下状态", "fast")
+	fastPrompt := eng.buildInitialPromptForRole("/workspace/demo-projects", "查一下状态", "fast")
 	if strings.Contains(fastPrompt, prompts.MainBrainDispatcherPolicy) {
 		t.Fatalf("non-main role prompt should not embed MainBrainDispatcherPolicy")
 	}

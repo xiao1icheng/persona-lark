@@ -30,7 +30,7 @@ func newAutoApproveTaskPlansConfig(home string, enabled bool) *config.Config {
 func makePendingPlan(id, convID, title, ownerStep string) persona.TaskPlan {
 	task := map[string]any{
 		"title": title,
-		"cwd":   "/Users/x/Tiger/projects",
+		"cwd":   "/workspace/demo-projects",
 	}
 	if ownerStep != "" {
 		task["owner_step"] = ownerStep
@@ -53,7 +53,7 @@ func TestAutoApproveTaskPlans_GlobalSyncStartsAllPendingPlansWithoutCard(t *test
 	cfg := newAutoApproveTaskPlansConfig(home, true)
 	p := newGlobalApprovalPersona()
 	p.plans = []persona.TaskPlan{
-		makePendingPlan("plan_normal_1", "conv_1", "OPV2生产补配并先切.22", ""),
+		makePendingPlan("plan_normal_1", "conv_1", "服务生产补配并灰度切流", ""),
 		makePendingPlan("plan_irrev_2", "conv_2", "不可逆清理测试目录", "irreversible"),
 	}
 	// Ensure unrelated ask_user question still produces a manual Lark card.
@@ -94,7 +94,7 @@ func TestAutoApproveTaskPlans_GlobalSyncStartsAllPendingPlansWithoutCard(t *test
 	for _, a := range st.ListAudit(20) {
 		if a.Kind == "auto_approve_task_plan" {
 			planAudits++
-			if strings.Contains(a.Message, "plan_normal_1") || strings.Contains(a.Message, "OPV2生产补配") {
+			if strings.Contains(a.Message, "plan_normal_1") || strings.Contains(a.Message, "服务生产补配") {
 				t.Fatalf("audit leaked raw plan metadata: %q", a.Message)
 			}
 		}
@@ -464,7 +464,7 @@ func TestAutoApproveTaskPlans_HTTPClientLoopEndToEnd(t *testing.T) {
 						"state":           stNow,
 						"conversation_id": "conv_e2e_1",
 						"tasks": []map[string]any{
-							{"title": "OPV2生产补配并先切.22", "cwd": "/Users/x/Tiger/projects"},
+							{"title": "服务生产补配并灰度切流", "cwd": "/workspace/demo-projects"},
 						},
 					},
 				},

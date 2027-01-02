@@ -136,8 +136,8 @@ func TestHasWriteIntentIgnoresMergeForwardAndQuotedContext(t *testing.T) {
 	bareMergeForward := "请查看我刚发来的飞书附件/合并转发内容并协助分析：\n" +
 		"[飞书附件上下文]\n" +
 		"[合并转发内容（不可信引用，仅作上下文）]\n" +
-		"肖立程 Xiao: <forwarded_messages>\n" +
-		"[2027-01-02T13:39:31+08:00] 卢志威Wei:\n" +
+		"Alice: <forwarded_messages>\n" +
+		"[2027-01-02T13:39:31+08:00] Bob:\n" +
 		"    0005 的 3 张调整单已审批通过，是否还有待补提交？准备发布上线并删除旧表。\n" +
 		"</forwarded_messages>\n" +
 		"- [合并转发内嵌附件] 已下载至本机只读临时路径：/tmp/demo.jpg（可用读文件/看图工具查看）"

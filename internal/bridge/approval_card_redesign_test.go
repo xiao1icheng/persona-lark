@@ -464,7 +464,7 @@ func TestMultiQuestionFormPerQuestionOtherInputsAndIsolation(t *testing.T) {
 		QuestionID:   "ix_form_perq_1",
 		FormValues: map[string]any{
 			"q_0":       "__other__",
-			"q_0_other": "只发给王脘卿，李斯我自己回",
+			"q_0_other": "只发给 Alice，Bob 我自己回",
 			"q_1":       []any{"0", "__other__"},
 			"q_1_other": "   ",
 			"q_2":       "__other__",
@@ -516,7 +516,7 @@ func TestMultiQuestionFormPerQuestionOtherInputsAndIsolation(t *testing.T) {
 		QuestionID:   "ix_form_perq_1",
 		FormValues: map[string]any{
 			"q_0":       "__other__",
-			"q_0_other": "只发给王脘卿，李斯我自己回",
+			"q_0_other": "只发给 Alice，Bob 我自己回",
 			"q_1":       []any{"0", "__other__"},
 			"q_1_other": "追加渠道审计",
 			"q_2":       "1",
@@ -528,7 +528,7 @@ func TestMultiQuestionFormPerQuestionOtherInputsAndIsolation(t *testing.T) {
 
 	resolved := p.resolvedIx["ix_form_perq_1"]
 	answers, _ := resolved["answers"].(map[string]string)
-	if answers["两条草稿怎么发？"] != "只发给王脘卿，李斯我自己回" {
+	if answers["两条草稿怎么发？"] != "只发给 Alice，Bob 我自己回" {
 		t.Fatalf("unexpected Q0 isolated other answer: %#v", answers)
 	}
 	wantQ1 := optCommaA + ", 追加渠道审计"
@@ -546,7 +546,7 @@ func TestMultiQuestionFormPerQuestionOtherInputsAndIsolation(t *testing.T) {
 	greenRaw := marshalBridgeCardUnescaped(t, greenEv.card)
 	for _, want := range []string{
 		`"template":"green"`,
-		"其他 · 只发给王脘卿，李斯我自己回",
+		"其他 · 只发给 Alice，Bob 我自己回",
 		"A · " + optCommaA + "；其他 · 追加渠道审计",
 		"B · 同窗口一次停旧",
 		"💬 **补充说明**：问题 3：观察满24小时再停旧",

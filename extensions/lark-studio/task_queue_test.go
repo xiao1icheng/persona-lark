@@ -41,11 +41,11 @@ func TestTaskQueuePersonaPageAllVersionsAndActions(t *testing.T) {
 		},
 		Running: []studioQueueTask{
 			{TaskID: "tsk_r1", Title: "分析日志异常", Prompt: "check logs", CWD: "/tmp/demo", Role: "main", Priority: "P0", Status: "running", CurrentStep: "正在分析"},
-			{TaskID: "todo_p1", Title: "DPSG-1181全量阻断修复与双红队复审", CWD: "tiger-odoo", Role: "@review1/@review2", Priority: "P1", Source: "persona", Status: "running", CurrentStep: "阶段 2/2 · @review1/@review2", LastSummary: "流水线状态：`running`（共 2 阶段）", ReadOnlyQueue: true, ExternalURL: "http://127.0.0.1:18660/todos/todo_p1"},
+			{TaskID: "todo_p1", Title: "PROJ-1181全量阻断修复与双红队复审", CWD: "demo-erp", Role: "@review1/@review2", Priority: "P1", Source: "persona", Status: "running", CurrentStep: "阶段 2/2 · @review1/@review2", LastSummary: "流水线状态：`running`（共 2 阶段）", ReadOnlyQueue: true, ExternalURL: "http://127.0.0.1:18660/todos/todo_p1"},
 		},
 		Waiting: []studioQueueTask{
 			{TaskID: "tsk_w1", Title: "待确认改表方案", Prompt: "schema", CWD: "/tmp/demo", Role: "dev1", Priority: "P0", Status: "waiting", CurrentStep: "等待拍板"},
-			{TaskID: "todo_pw1", Title: "DPSG-1300 方案待拍板", CWD: "crm-线索与回访", Role: "Persona 后台", Priority: "P0", Source: "persona", Status: "waiting", CurrentStep: "等待拍板（decision）", ReadOnlyQueue: true, ExternalURL: "http://127.0.0.1:18660/todos/todo_pw1"},
+			{TaskID: "todo_pw1", Title: "PROJ-1300 方案待拍板", CWD: "crm-demo", Role: "Persona 后台", Priority: "P0", Source: "persona", Status: "waiting", CurrentStep: "等待拍板（decision）", ReadOnlyQueue: true, ExternalURL: "http://127.0.0.1:18660/todos/todo_pw1"},
 		},
 		Finished: []studioQueueTask{
 			{TaskID: "tsk_d1", Title: "历史已完成任务", Prompt: "done", CWD: "/tmp/demo", Role: "fast", Priority: "P2", Status: "done", LastSummary: "已完成"},
@@ -265,7 +265,7 @@ func TestTaskQueuePersonaPageAllVersionsAndActions(t *testing.T) {
 	qState.PersonaActiveSessions = 1
 	qState.PersonaRunning = 2
 	qState.Queued = append(qState.Queued, studioQueueTask{
-		TaskID: "todo_q_swap", Title: "DPSG-1301 Day 1 核验", CWD: "tiger-odoo", Role: "Persona 后台",
+		TaskID: "todo_q_swap", Title: "PROJ-1301 Day 1 核验", CWD: "demo-erp", Role: "Persona 后台",
 		Source: "persona", Status: "queued", CurrentStep: "Persona 准入排队：交换区已用 10.8 GiB", ReadOnlyQueue: true,
 	})
 	qState.Running = append(qState.Running, studioQueueTask{

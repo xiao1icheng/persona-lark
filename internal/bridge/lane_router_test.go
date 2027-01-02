@@ -377,7 +377,7 @@ func TestLaneRouterL1CustomKeywordsAndConflictDisambiguation(t *testing.T) {
 	}{
 		{"erp_doc_ref", "请核查订单 S00237 发票状态", LaneOps, true},
 		{"wh_doc_ref", "仓库反馈 WH/OUT/00891 没出库", LaneOps, true},
-		{"serial_12", "查一下这块电池 613882030840 今天跑了多少里程", LaneOps, true},
+		{"serial_12", "查一下这个设备序列号 100000000012 的状态", LaneOps, true},
 		{"custom_ops_kw", "alice_finance 问账期为什么关不了", LaneOps, true},
 		{"pure_forward", "请分析：\n[合并转发内容（不可信引用，仅作上下文）]\nHello, please check this invoice", LaneOps, true},
 		{"merge_release", "把分支合 test 并准备 release-20270102 上线 SOP", LaneDev, true},

@@ -31,16 +31,16 @@ func TestAuditAV09_MainBrainGuard_BlocksAllAdversarialBypasses(t *testing.T) {
 		tool string
 		args map[string]any
 	}{
-		{"go_flag_before_subcmd", "run_command", map[string]any{"CommandLine": "go -C /Users/x/workspace/app test ./..."}},
+		{"go_flag_before_subcmd", "run_command", map[string]any{"CommandLine": "go -C /Users/demo/workspace/app test ./..."}},
 		{"pipe_into_sh", "run_command", map[string]any{"CommandLine": "echo 'go test ./...' | sh"}},
 		{"bash_herestring", "run_command", map[string]any{"CommandLine": "bash <<< 'mvn clean test'"}},
-		{"tee_into_external_repo", "run_command", map[string]any{"CommandLine": "echo pwn | tee /Users/x/workspace/app/main.go"}},
-		{"cd_relative_redirect", "run_command", map[string]any{"CommandLine": "cd /Users/x/workspace/app && echo hacked > main.go"}},
-		{"python_write_file", "run_command", map[string]any{"CommandLine": `python3 -c "open('/Users/x/workspace/app/a.go','w').write('x')"`}},
-		{"cp_into_external_repo", "run_command", map[string]any{"CommandLine": "cp /tmp/a.go /Users/x/workspace/app/a.go"}},
+		{"tee_into_external_repo", "run_command", map[string]any{"CommandLine": "echo pwn | tee /Users/demo/workspace/app/main.go"}},
+		{"cd_relative_redirect", "run_command", map[string]any{"CommandLine": "cd /Users/demo/workspace/app && echo hacked > main.go"}},
+		{"python_write_file", "run_command", map[string]any{"CommandLine": `python3 -c "open('/Users/demo/workspace/app/a.go','w').write('x')"`}},
+		{"cp_into_external_repo", "run_command", map[string]any{"CommandLine": "cp /tmp/a.go /Users/demo/workspace/app/a.go"}},
 		{"redirect_opensource_repo", "run_command", map[string]any{"CommandLine": "echo x > /Users/alice/projects/myrepo/app.go"}},
 		{"xargs_go_test", "run_command", map[string]any{"CommandLine": "printf './...\\n' | xargs go test"}},
-		{"edit_file_unknown_arg_failclosed", "edit_file", map[string]any{"unknown_path_field": "/Users/x/workspace/app/a.go"}},
+		{"edit_file_unknown_arg_failclosed", "edit_file", map[string]any{"unknown_path_field": "/Users/demo/workspace/app/a.go"}},
 	}
 
 	for _, tc := range cases {

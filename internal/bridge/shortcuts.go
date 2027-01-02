@@ -924,7 +924,7 @@ func (e *Engine) handleTeamConflictsCommand(ctx context.Context, msg InboundMess
 	}
 	fields := strings.Fields(arg)
 	if len(fields) == 0 {
-		_, _ = e.commandBot.SendText(ctx, msg.ChatID, "用法：/conflicts <仓库名> [分支名]（例：`/conflicts op xlc/feature/demo`）")
+		_, _ = e.commandBot.SendText(ctx, msg.ChatID, "用法：/conflicts <仓库名> [分支名]（例：`/conflicts demo-repo feat/demo`）")
 		return
 	}
 	repo := fields[0]

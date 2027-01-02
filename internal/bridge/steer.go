@@ -172,7 +172,7 @@ func extractTaskMatchTerms(rec store.TaskRecord) []string {
 		out = append(out, s)
 	}
 
-	// 1. Issue keys (e.g., DPSG-1154, RWCD-418) are highest-signal identifiers.
+	// 1. Issue keys (e.g., PROJ-101, OPS-202) are highest-signal identifiers.
 	for _, k := range reIssueKey.FindAllString(rec.Title+" "+rec.Prompt, 6) {
 		add(k)
 	}

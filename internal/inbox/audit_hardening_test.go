@@ -42,7 +42,7 @@ if [ "$1" = "api" ] && [ "$2" = "GET" ]; then
   exit 0
 fi
 if [ "$1" = "im" ] && [ "$2" = "+chat-messages-list" ]; then
-  echo '{"ok":true,"identity":"user","data":{"messages":[{"message_id":"om_boss_1","chat_id":"oc_boss_p2p","chat_type":"p2p","msg_type":"text","content":"辛苦了","create_time":"` + nowMin + `","sender":{"id":"ou_boss_9999","name":"Yiwei","sender_type":"user"}}]}}'
+  echo '{"ok":true,"identity":"user","data":{"messages":[{"message_id":"om_boss_1","chat_id":"oc_boss_p2p","chat_type":"p2p","msg_type":"text","content":"辛苦了","create_time":"` + nowMin + `","sender":{"id":"ou_boss_9999","name":"BossDemo","sender_type":"user"}}]}}'
   exit 0
 fi
 if [ "$1" = "im" ] && [ "$2" = "+messages-reply" ]; then
@@ -66,13 +66,13 @@ echo '{"ok":true,"identity":"user","data":{"message_id":"om_misc"}}'
 		data: state{
 			Owner:               "ou_owner_0001",
 			Drafts:              map[string]Draft{},
-			AlwaysReviewSenders: map[string]string{"ou_boss_9999": "Yiwei"},
+			AlwaysReviewSenders: map[string]string{"ou_boss_9999": "BossDemo"},
 		},
 		generate: func(context.Context, []lark.PrivateMessage) proposal {
 			return proposal{Reply: "manual draft", Evidence: "manual"}
 		},
 	}
-	bossMsg := makeAuditPrivateMsg("om_boss_1", "oc_boss_p2p", "p2p", "ou_boss_9999", "Yiwei", "辛苦了", nowMin)
+	bossMsg := makeAuditPrivateMsg("om_boss_1", "oc_boss_p2p", "p2p", "ou_boss_9999", "BossDemo", "辛苦了", nowMin)
 	if mon.allowSimple(context.Background(), []lark.PrivateMessage{bossMsg}, "不客气！") {
 		t.Fatalf("allowSimple must return false for AlwaysReviewSenders")
 	}
@@ -86,7 +86,7 @@ echo '{"ok":true,"identity":"user","data":{"message_id":"om_misc"}}'
 
 // Regression for AV-05: unrelated colleague chatter in the same group must NOT dismiss Boss P0 DING.
 func TestAuditAV05_VipRadar_NoFalseDismissOnUnrelatedColleague(t *testing.T) {
-	bossMsg := makeAuditPrivateMsg("om_vip_p0", "oc_proj_grp", "group", "ou_boss", "Yiwei", "支付对账页面算错了，赶紧看下", "2026-12-26 10:00")
+	bossMsg := makeAuditPrivateMsg("om_vip_p0", "oc_proj_grp", "group", "ou_boss", "BossDemo", "支付对账页面算错了，赶紧看下", "2026-12-26 10:00")
 	unrelated := makeAuditPrivateMsg("om_peer_1", "oc_proj_grp", "group", "ou_colleague", "张三", "另外登录页那个样式问题我已修复并上线了", "2026-12-26 10:02")
 	d := Draft{
 		IsVipRadar:  true,

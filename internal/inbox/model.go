@@ -139,7 +139,7 @@ func stripOwnerMentionsForAck(msg lark.PrivateMessage, ownerID string) (string, 
 }
 
 // isGroupPureAck deterministically classifies ultra-short, zero-risk group @me acknowledgement/in-progress closing replies
-// such as "@肖立程 Xiao 好的 正在看" or "@肖立程 收到" that need only an OK reaction (or ultra-short courtesy reply), never a review card.
+// such as "@Alice 好的 正在看" or "@Alice 收到" that need only an OK reaction (or ultra-short courtesy reply), never a review card.
 func isGroupPureAck(msg lark.PrivateMessage, attachments []string, ownerID string, alwaysReview map[string]string) (matched bool, shortReply string, reason string) {
 	if msg.Type != "group" || len(attachments) > 0 || msg.Kind != "text" || msg.Deleted || msg.Updated || msg.Sender.Agent || msg.Sender.Type != "user" {
 		return false, "", ""

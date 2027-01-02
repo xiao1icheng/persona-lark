@@ -162,9 +162,9 @@ func TestStudioQueueMergesLivePersonaTasksAndFiltersNoise(t *testing.T) {
 		return []persona.TaskSummary{
 			{
 				ID:        "todo_pipe_review",
-				Title:     "DPSG-1181全量阻断修复与双红队复审",
+				Title:     "PROJ-1181全量阻断修复与双红队复审",
 				Phase:     "working",
-				Project:   "tiger-odoo",
+				Project:   "demo-erp",
 				UpdatedAt: "2026-12-26T07:07:42Z",
 				Working:   &persona.TaskWorking{Reason: "running"},
 				RolePipeline: &persona.TaskRolePipeline{
@@ -186,9 +186,9 @@ func TestStudioQueueMergesLivePersonaTasksAndFiltersNoise(t *testing.T) {
 			},
 			{
 				ID:        "todo_rework",
-				Title:     "DPSG-1157 OP前端返工",
+				Title:     "PROJ-1157 前端返工",
 				Phase:     "working",
-				Project:   "tiger-op",
+				Project:   "demo-ops",
 				UpdatedAt: "2026-12-26T07:01:12Z",
 				Working:   &persona.TaskWorking{Reason: "running"},
 				RolePipeline: &persona.TaskRolePipeline{
@@ -206,9 +206,9 @@ func TestStudioQueueMergesLivePersonaTasksAndFiltersNoise(t *testing.T) {
 			},
 			{
 				ID:        "todo_stale_state",
-				Title:     "DPSG-1300 OP后端开发审验",
+				Title:     "PROJ-1300 后端开发审验",
 				Phase:     "working",
-				Project:   "crm-线索与回访",
+				Project:   "crm-demo",
 				UpdatedAt: "2026-12-26T06:56:06Z",
 				Working:   &persona.TaskWorking{Reason: "running"},
 				RolePipeline: &persona.TaskRolePipeline{
@@ -221,24 +221,24 @@ func TestStudioQueueMergesLivePersonaTasksAndFiltersNoise(t *testing.T) {
 			},
 			{
 				ID:        "todo_reviewing",
-				Title:     "DPSG-1300 原型实跑合理性走查",
+				Title:     "PROJ-1300 原型实跑合理性走查",
 				Phase:     "working",
-				Project:   "crm-线索与回访",
+				Project:   "crm-demo",
 				UpdatedAt: "2026-12-26T06:50:00Z",
 				Working:   &persona.TaskWorking{Reason: "reviewing"},
 			},
 			{
 				ID:        "todo_needs_owner",
-				Title:     "DPSG-1200 方案待拍板",
+				Title:     "PROJ-1200 方案待拍板",
 				Phase:     "needs_you",
-				Project:   "crm-线索与回访",
+				Project:   "crm-demo",
 				Priority:  "high",
 				Needs:     &persona.TaskNeeds{Kind: "decision"},
 				UpdatedAt: "2026-12-26T07:05:00Z",
 			},
 			{
 				ID:        "todo_wait_external",
-				Title:     "等 Yiwei 回复银行回放",
+				Title:     "等负责人回复银行回放",
 				Phase:     "waiting",
 				Wait:      &persona.TaskWait{Kind: "external", Reason: "等外部回复"},
 				UpdatedAt: "2026-12-26T06:00:00Z",
@@ -348,9 +348,9 @@ func TestStudioQueueAggregatesAllFourPersonaSourcesDeduplicatesAndCaches(t *test
 			_, _ = w.Write([]byte(`{"ok":true,"version":"0.26.0"}`))
 		case "/api/v1/tasks":
 			_, _ = w.Write([]byte(`{"tasks":[
-				{"id":"todo_work_1","title":"DPSG-958 异构复审","phase":"working","project":"tiger-odoo","conversation":"sess_todo_1","agents":[{"machine_id":"m1","session_id":"sess_todo_worker_1"}],"updated_at":"2026-12-28T01:00:00Z"},
-				{"id":"todo_prep_2","title":"DPSG-1317 准备构建","phase":"preparing","project":"tiger-op","updated_at":"2026-12-28T00:59:00Z"},
-				{"id":"todo_need_3","title":"DPSG-1200 方案待拍板","phase":"needs_you","project":"crm","conversation":"sess_need_3","needs":{"kind":"decision"},"updated_at":"2026-12-28T00:58:00Z"},
+				{"id":"todo_work_1","title":"PROJ-958 异构复审","phase":"working","project":"demo-erp","conversation":"sess_todo_1","agents":[{"machine_id":"m1","session_id":"sess_todo_worker_1"}],"updated_at":"2026-12-28T01:00:00Z"},
+				{"id":"todo_prep_2","title":"PROJ-1317 准备构建","phase":"preparing","project":"demo-ops","updated_at":"2026-12-28T00:59:00Z"},
+				{"id":"todo_need_3","title":"PROJ-1200 方案待拍板","phase":"needs_you","project":"crm","conversation":"sess_need_3","needs":{"kind":"decision"},"updated_at":"2026-12-28T00:58:00Z"},
 				{"id":"todo_ext_4","title":"等外部回复","phase":"waiting","wait":{"kind":"external"},"updated_at":"2026-12-28T00:57:00Z"}
 			]}`))
 		case "/api/v1/sessions":
@@ -358,13 +358,13 @@ func TestStudioQueueAggregatesAllFourPersonaSourcesDeduplicatesAndCaches(t *test
 				{"session_id":"sess_todo_1","machine_id":"m1","title":"已由todo覆盖","status":"working","launcher":"codex-second","updated_at":"2026-12-28T01:00:00Z"},
 				{"session_id":"sess_todo_worker_1","machine_id":"m1","title":"已由todo.agents覆盖","status":"working","launcher":"agy@backup1","updated_at":"2026-12-28T01:00:00Z"},
 				{"session_id":"sess_todo_by_field","machine_id":"m1","title":"已由todo_id字段覆盖","todo_id":"todo_prep_2","status":"working","launcher":"agy@backup1","updated_at":"2026-12-28T01:00:00Z"},
-				{"session_id":"sess_todo_by_obj","machine_id":"m1","title":"已由todo对象覆盖","todo":{"id":"todo_work_1","title":"DPSG-958"},"status":"working","launcher":"agy@backup1","updated_at":"2026-12-28T01:00:00Z"},
+				{"session_id":"sess_todo_by_obj","machine_id":"m1","title":"已由todo对象覆盖","todo":{"id":"todo_work_1","title":"PROJ-958"},"status":"working","launcher":"agy@backup1","updated_at":"2026-12-28T01:00:00Z"},
 				{"session_id":"sess_standalone_run","machine_id":"m1","title":"独立主脑调研会话","status":"working","launcher":"agy@backup1","activity":"正在分析日志","updated_at":"2026-12-28T01:01:00Z"},
 				{"session_id":"sess_idle_ignore","machine_id":"m1","title":"保活空闲会话","status":"idle","launcher":"codex-second","updated_at":"2026-12-28T00:10:00Z"}
 			]}`))
 		case "/api/v1/interactions":
 			_, _ = w.Write([]byte(`{"interactions":[
-				{"id":"ix_real_q","machine_id":"m1","session_id":"sess_detached_q","kind":"question","task_title":"DPSG-1317 推送确认","summary":"是否放行推送？","agent_label":"@dev3","created_at":"2026-12-28T01:02:00Z"},
+				{"id":"ix_real_q","machine_id":"m1","session_id":"sess_detached_q","kind":"question","task_title":"PROJ-1317 推送确认","summary":"是否放行推送？","agent_label":"@dev3","created_at":"2026-12-28T01:02:00Z"},
 				{"id":"ix_dup_need","machine_id":"m1","session_id":"sess_need_3","kind":"question","task_title":"重复确认","summary":"已由todo_need_3覆盖"},
 				{"id":"ix_noise_screen","machine_id":"m1","session_id":"sess_other","kind":"screen","dialog":{"question":"Approaching rate limits","options":[{"label":"Keep current model"}]}}
 			]}`))
@@ -487,8 +487,8 @@ func TestStudioQueueSurfacesPersonaQueuedTasksAndPaginates(t *testing.T) {
 			if r.URL.Query().Get("cursor") == "" {
 				// Page 1: queued by phase, queued by execution_state+idle, external wait, plus cursor to page 2.
 				_, _ = w.Write([]byte(`{"tasks":[
-					{"id":"todo_q_phase","title":"拉取归档云效缺陷","phase":"queued","project":"tiger-op","queue_reason":"交换区已用 10.8 GiB（上限 10.2 GiB）","updated_at":"2026-12-28T04:17:02Z"},
-					{"id":"todo_q_exec","title":"DPSG-1301 Day 1 核验","phase":"idle","execution_state":"queued","idle":{"reason":"admission","detail":"等待本机 Swap 释放"},"project":"tiger-odoo","updated_at":"2026-12-28T04:18:40Z"},
+					{"id":"todo_q_phase","title":"拉取归档云效缺陷","phase":"queued","project":"demo-ops","queue_reason":"交换区已用 10.8 GiB（上限 10.2 GiB）","updated_at":"2026-12-28T04:17:02Z"},
+					{"id":"todo_q_exec","title":"PROJ-1301 Day 1 核验","phase":"idle","execution_state":"queued","idle":{"reason":"admission","detail":"等待本机 Swap 释放"},"project":"demo-erp","updated_at":"2026-12-28T04:18:40Z"},
 					{"id":"todo_ext_only","title":"等财务书面确认","phase":"waiting","wait":{"kind":"external","reason":"等回复"},"updated_at":"2026-12-28T03:00:00Z"}
 				],"next_cursor":"page-2"}`))
 				return
@@ -497,10 +497,10 @@ func TestStudioQueueSurfacesPersonaQueuedTasksAndPaginates(t *testing.T) {
 				// Page 2: queued by wait.kind=admission + running rework task + duplicate ID that must be deduplicated.
 				_, _ = w.Write([]byte(`{"tasks":[
 					{"id":"todo_q_phase","title":"重复项应被去重","phase":"queued","updated_at":"2026-12-28T04:17:02Z"},
-					{"id":"todo_q_wait_adm","title":"第2页准入排队任务","phase":"waiting","wait":{"kind":"assistant-tasks.admission_swap_memory","reason":"Swap 超限"},"project":"tiger-op","updated_at":"2026-12-28T04:19:00Z"},
+					{"id":"todo_q_wait_adm","title":"第2页准入排队任务","phase":"waiting","wait":{"kind":"assistant-tasks.admission_swap_memory","reason":"Swap 超限"},"project":"demo-ops","updated_at":"2026-12-28T04:19:00Z"},
 					{"id":"todo_done_err","title":"已完工但带旧报错不应入排队","phase":"done","start_error":"old err","updated_at":"2026-12-28T04:19:30Z"},
 					{"id":"todo_stale_done_at","title":"历史已结start_failed不应入排队","phase":"idle","idle":{"reason":"start_failed"},"done_at":"2026-12-24T11:07:34Z","updated_at":"2026-12-24T11:07:34Z"},
-					{"id":"todo_rework_p2","title":"第2页返工任务","phase":"rework","project":"tiger-odoo","updated_at":"2026-12-28T04:20:00Z"}
+					{"id":"todo_rework_p2","title":"第2页返工任务","phase":"rework","project":"demo-erp","updated_at":"2026-12-28T04:20:00Z"}
 				],"next_cursor":""}`))
 				return
 			}

@@ -139,7 +139,7 @@ func (p *coldStartPersonaStub) ListTasks(_ context.Context) ([]persona.TaskSumma
 	return append([]persona.TaskSummary(nil), p.tasks...), nil
 }
 
-// TestNewSessionColdStartPast4SecondsDoesNotPrematurelyComplete reproduces the DPSG-1157 incident
+// TestNewSessionColdStartPast4SecondsDoesNotPrematurelyComplete reproduces the PROJ-1157 incident
 // where a freshly started session stays "idle" past 4s while booting and used to exit early with
 // a fabricated "任务已完成。" summary before the real response arrived.
 func TestNewSessionColdStartPast4SecondsDoesNotPrematurelyComplete(t *testing.T) {
@@ -158,7 +158,7 @@ func TestNewSessionColdStartPast4SecondsDoesNotPrematurelyComplete(t *testing.T)
 		ChatID:        "oc_owner",
 		ChatType:      "p2p",
 		SenderOpenID:  "owner_001",
-		Text:          "排查 DPSG-1157 是否可以继续推进开发",
+		Text:          "排查 PROJ-1157 是否可以继续推进开发",
 	})
 	if err != nil || tid == "" {
 		t.Fatalf("HandleMessage failed: tid=%q err=%v", tid, err)
@@ -258,7 +258,7 @@ func TestQueueBoardCardIncludesLivePersonaBackgroundTasks(t *testing.T) {
 		tasks: []persona.TaskSummary{
 			{
 				ID:      "todo_1",
-				Title:   "DPSG-1181 双红队复审",
+				Title:   "PROJ-1181 双红队复审",
 				Phase:   "working",
 				Working: &persona.TaskWorking{Reason: "running"},
 				RolePipeline: &persona.TaskRolePipeline{
@@ -280,7 +280,7 @@ func TestQueueBoardCardIncludesLivePersonaBackgroundTasks(t *testing.T) {
 			},
 			{
 				ID:          "todo_queued_swap",
-				Title:       "DPSG-1301 Day 1 隔离库核验",
+				Title:       "PROJ-1301 Day 1 隔离库核验",
 				Phase:       "queued",
 				QueueReason: "交换区已用 10.8 GiB（上限 10.2 GiB）",
 			},
@@ -298,10 +298,10 @@ func TestQueueBoardCardIncludesLivePersonaBackgroundTasks(t *testing.T) {
 	card := eng.buildQueueBoardCard()
 	raw, _ := json.Marshal(card)
 	body := string(raw)
-	if !strings.Contains(body, "Persona 后台 `2`") || !strings.Contains(body, "DPSG-1181 双红队复审") {
+	if !strings.Contains(body, "Persona 后台 `2`") || !strings.Contains(body, "PROJ-1181 双红队复审") {
 		t.Fatalf("queue board card missing live Persona background task: %s", body)
 	}
-	if !strings.Contains(body, "Persona 准入排队 `1`") || !strings.Contains(body, "DPSG-1301 Day 1 隔离库核验") || !strings.Contains(body, "10.8 GiB") {
+	if !strings.Contains(body, "Persona 准入排队 `1`") || !strings.Contains(body, "PROJ-1301 Day 1 隔离库核验") || !strings.Contains(body, "10.8 GiB") {
 		t.Fatalf("queue board card missing Persona queued task or reason: %s", body)
 	}
 	if strings.Contains(body, "sk-1234567890abcdefghijklmnop") {

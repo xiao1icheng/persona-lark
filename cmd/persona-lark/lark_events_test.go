@@ -96,10 +96,10 @@ func TestParseCardActionFormValuesAndFocusClient(t *testing.T) {
 		"action_tag":   "button",
 		"action_name":  "btn_submit_decision",
 		"action_value": "",
-		"form_value":   `{"decision_form":{"q_0":"__other__","q_0_other":"先发王脘卿","q_1":"__other__","q_1_other":"延后到周五"}}`,
+		"form_value":   `{"decision_form":{"q_0":"__other__","q_0_other":"先发给 Alice","q_1":"__other__","q_1_other":"延后到周五"}}`,
 	}
 	pqAct, ok := parseCardAction(evPerQOther)
-	if !ok || pqAct.Kind != "answer_form" || pqAct.FormValues["q_0_other"] != "先发王脘卿" || pqAct.FormValues["q_1_other"] != "延后到周五" {
+	if !ok || pqAct.Kind != "answer_form" || pqAct.FormValues["q_0_other"] != "先发给 Alice" || pqAct.FormValues["q_1_other"] != "延后到周五" {
 		t.Fatalf("expected per-question other fields unwrapped cleanly, got ok=%v act=%+v", ok, pqAct)
 	}
 }
