@@ -105,11 +105,33 @@ func (e *Engine) rememberQueue(qid, mid, title string, result error) (globalAppr
 }
 
 func (e *Engine) checkInteraction(ix persona.Interaction) error {
+	key := "ix:" + ix.ID
+	if p, ok := e.pendingAutoQueuedForKey(key); ok {
+		if p.PendingTerminal {
+			return persona.ErrInteractionAlreadyHandled
+		}
+		if p.Preexisting {
+			return &persona.APIError{Kind: persona.ErrKindConflict, StatusCode: http.StatusConflict, Cause: persona.ErrInteractionQueued, QueuePreexisting: true}
+		}
+		// Never allow bypass while an unpersisted 202 receipt is still pending durable write.
+		return queuedAnswer{error: persona.ErrInteractionQueued, expires: ix.ExpiresAt}
+	}
 	st, err := e.approvals(nil)
 	if err != nil {
 		return err
 	}
-	r := st.Items["ix:"+ix.ID]
+	if _, closed := st.Terminal[key]; closed {
+		return persona.ErrInteractionAlreadyHandled
+	}
+	if q, queued := st.AutoQueued[key]; queued {
+		if q.Preexisting {
+			return &persona.APIError{Kind: persona.ErrKindConflict, StatusCode: http.StatusConflict, Cause: persona.ErrInteractionQueued, QueuePreexisting: true}
+		}
+		if !q.Fallback && !q.expired(e.now()) {
+			return queuedAnswer{error: persona.ErrInteractionQueued, expires: ix.ExpiresAt}
+		}
+	}
+	r := st.Items[key]
 	if r.AlreadySubmitted || isQueued(ix) {
 		return queuedAnswer{error: persona.ErrInteractionQueued, expires: ix.ExpiresAt}
 	}

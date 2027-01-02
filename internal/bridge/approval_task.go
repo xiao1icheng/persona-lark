@@ -208,6 +208,9 @@ func (e *Engine) decision(t persona.TaskSummary, d *persona.TaskDetail, x person
 
 func (r globalApprovalRecord) receiptText() string {
 	if r.blocked() {
+		if strings.TrimSpace(r.ConflictNotice) != "" {
+			return r.ConflictNotice
+		}
 		return reasonNotice(r.DegradeReason)
 	}
 	text := "回答已排队未送达，等待原客户端接收，请勿重复提交。"
@@ -501,8 +504,13 @@ func (e *Engine) patchDecision(ctx context.Context, ref globalApprovalRecord) er
 			return err
 		}
 		r := st.Items[ref.Key]
-		if r.CardMsgID == ref.CardMsgID && (r.ChatID == "" || r.ChatID != e.resolveGlobalApprovalTargetChat()) {
-			if err := e.swapApproval(r, nil); err != nil {
+		activeGroupQueued := r.AutoQueuedOrigin && r.AlreadySubmitted && r.ConversationID != "" && e.isActiveSession(r.ConversationID)
+		if r.CardMsgID == ref.CardMsgID && !r.isReadOnlyLiveConflict() && !activeGroupQueued && (r.ChatID == "" || r.ChatID != e.resolveGlobalApprovalTargetChat()) {
+			if r.AutoQueuedPreexisting || (r.AutoQueuedOrigin && r.AlreadySubmitted) {
+				if _, _, err := e.retireAutoQueuedItem(r, false); err != nil {
+					return err
+				}
+			} else if err := e.swapApproval(r, nil); err != nil {
 				return err
 			}
 			e.invalidateCard(ctx, r.CardMsgID)
@@ -524,12 +532,20 @@ func (e *Engine) patchDecision(ctx context.Context, ref globalApprovalRecord) er
 		}
 		if err := e.commandBot.PatchCard(ctx, r.CardMsgID, card); err != nil {
 			if isPermanentLarkMessageGoneError(err) {
+				if r.AutoQueuedPreexisting || (r.AutoQueuedOrigin && r.AlreadySubmitted) {
+					_, _, retErr := e.retireAutoQueuedItem(r, false)
+					return retErr
+				}
 				return e.swapApproval(r, nil)
 			}
 			return err
 		}
 		next := r
 		next.NeedsPatch = false
+		if next.AutoQueuedPreexisting {
+			next.ConflictNoticePending = false
+			next.ConflictNotice = ""
+		}
 		if err := e.swapApproval(r, &next); !errors.Is(err, errApprovalChanged) {
 			return err
 		}

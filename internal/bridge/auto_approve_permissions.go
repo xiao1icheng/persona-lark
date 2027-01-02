@@ -85,7 +85,8 @@ func (e *Engine) tryAutoApprovePermission(ctx context.Context, ix persona.Intera
 		return autoApproveNotMatched
 	}
 
-	if result := e.claimAutoApproval(ctx, ix.ID, now, e.autoApprovePermFailures, maxAutoApprovePermissionAttempts); result != autoApproveClaimed {
+	result, nextProbes := e.claimAutoApproval(ctx, ix.ID, now, e.autoApprovePermFailures, maxAutoApprovePermissionAttempts)
+	if result != autoApproveClaimed {
 		return result
 	}
 	defer e.releaseAutoApproval(ix.ID)
@@ -93,8 +94,8 @@ func (e *Engine) tryAutoApprovePermission(ctx context.Context, ix persona.Intera
 	writeCtx, cancel := context.WithTimeout(ctx, autoApprovalWriteTimeout)
 	defer cancel()
 	err := e.persona.ResolveInteraction(writeCtx, ix.ID, map[string]any{"allow": true, "always": false})
-	if terminalApprovalResult(err) || errors.Is(err, persona.ErrInteractionQueued) && !approvalConflict(err) {
-		e.finishUntrackedApproval(ix.ID, err)
+	if terminalApprovalResult(err) {
+		e.completeAutoApprovedTrackedItem(ctx, ix.ID, err, now)
 		e.mu.Lock()
 		delete(e.autoApprovePermFailures, ix.ID)
 		e.mu.Unlock()
@@ -108,6 +109,40 @@ func (e *Engine) tryAutoApprovePermission(ctx context.Context, ix persona.Intera
 			fmt.Fprintf(os.Stderr, "[bridge] auto-approved local permission interaction ref=%s tool=%s\n", safeAuditRef(ix.ID), toolBase)
 		}
 		return autoApproveResolved
+	}
+	if isPreexistingQueuedError(err) {
+		updatedItem, intendedProbes, recErr := e.recordAutoQueuedApproval(ix.ID, now, true, maxAutoQueuedProbes)
+		if recErr != nil {
+			e.auditGlobalApprovalError(ix.ID, recErr)
+			e.rememberPendingAutoQueuedPersist(ix.ID, now, true, intendedProbes)
+		} else {
+			e.mu.Lock()
+			delete(e.autoApprovePermFailures, ix.ID)
+			e.mu.Unlock()
+			if updatedItem != nil {
+				_ = e.patchDecision(ctx, *updatedItem)
+			}
+		}
+		if e.store != nil {
+			kind, code := persona.ClassifyError(err)
+			_ = e.store.AddAudit("global_approval_poll_error", fmt.Sprintf("自动审批遇既有排队回执已去重锁定（source=ResolveInteraction(auto-perm) ref=%s kind=%s status=%d）", safeAuditRef(ix.ID), kind, code))
+		}
+		return autoApproveConflict
+	}
+	if errors.Is(err, persona.ErrInteractionQueued) {
+		updatedItem, intendedProbes, recErr := e.recordAutoQueuedApproval(ix.ID, now, false, nextProbes)
+		if recErr != nil {
+			e.auditGlobalApprovalError(ix.ID, recErr)
+			e.rememberPendingAutoQueuedPersist(ix.ID, now, false, intendedProbes)
+		} else {
+			e.mu.Lock()
+			delete(e.autoApprovePermFailures, ix.ID)
+			e.mu.Unlock()
+			if updatedItem != nil {
+				_ = e.patchDecision(ctx, *updatedItem)
+			}
+		}
+		return autoApproveRetryLater
 	}
 
 	return e.autoApprovalFailed("ResolveInteraction(auto-perm)", ix.ID, e.autoApprovePermFailures, maxAutoApprovePermissionAttempts, err, now)
@@ -129,6 +164,15 @@ func (e *Engine) RunPermissionAutoApprovePass(ctx context.Context, now time.Time
 	if e.store != nil && !e.store.WriteGateStatus().Open {
 		return 0
 	}
+	e.flushPendingAutoQueuedPersist(ctx)
+	var initialState globalApprovalsState
+	var hasInitialState bool
+	if e.store != nil {
+		if st, sErr := e.approvals(nil); sErr == nil {
+			initialState = st
+			hasInitialState = true
+		}
+	}
 	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	ixList, err := e.persona.ListInteractions(listCtx)
 	cancel()
@@ -138,8 +182,32 @@ func (e *Engine) RunPermissionAutoApprovePass(ctx context.Context, now time.Time
 	if now.IsZero() {
 		now = e.now()
 	}
+	if hasInitialState && (len(initialState.AutoQueued) > 0 || len(initialState.Terminal) > 0) {
+		liveIx := make(map[string]bool, len(ixList))
+		for _, ix := range ixList {
+			if strings.TrimSpace(ix.ID) == "" || isNoiseScreenInteraction(ix) {
+				continue
+			}
+			liveIx["ix:"+ix.ID] = true
+		}
+		if len(initialState.Terminal) > 0 {
+			e.syncTerminalLiveness(initialState.Terminal, liveIx, true, nil, false, now)
+		}
+		if len(initialState.AutoQueued) > 0 {
+			e.retireAbsentAutoQueued(initialState.AutoQueued, liveIx, now)
+		}
+	}
 	resolved := 0
 	for _, ix := range ixList {
+		if hasInitialState && strings.TrimSpace(ix.ID) != "" {
+			key := approvalKey(ix.ID)
+			if _, closed := initialState.Terminal[key]; closed {
+				continue
+			}
+			if q, queued := initialState.AutoQueued[key]; queued && (q.Preexisting || (!q.Fallback && !q.expired(now))) {
+				continue
+			}
+		}
 		if e.tryAutoApprovePermission(ctx, ix, now) == autoApproveResolved {
 			resolved++
 		}

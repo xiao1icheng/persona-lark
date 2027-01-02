@@ -2,6 +2,7 @@
 package bridge
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"github.com/xiao1icheng/persona-lark/internal/cards"
@@ -16,6 +17,17 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 	if err != nil {
 		return false
 	}
+	liveIxSet := make(map[string]bool, len(ixList))
+	for _, item := range ixList {
+		if strings.TrimSpace(item.ID) != "" && !isNoiseScreenInteraction(item) {
+			liveIxSet["ix:"+item.ID] = true
+		}
+	}
+	if e.store != nil {
+		if st := e.loadGlobalApprovalsState(); len(st.Terminal) > 0 {
+			e.syncTerminalLiveness(st.Terminal, liveIxSet, true, nil, false, e.now())
+		}
+	}
 	resolvedAny := false
 	for _, ix := range ixList {
 		if ix.ID == "" || ix.SessionID != rec.PersonaSessionID || handled[ix.ID] {
@@ -25,7 +37,9 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 			handled[ix.ID] = true
 			continue
 		}
-		switch e.tryAutoApproveOutbound(ctx, ix, e.now()) {
+		now := e.now()
+		outRes := e.tryAutoApproveOutbound(ctx, ix, now)
+		switch outRes {
 		case autoApproveResolved:
 			handled[ix.ID] = true
 			resolvedAny = true
@@ -36,7 +50,8 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 		case autoApproveRetryLater:
 			continue
 		}
-		switch e.tryAutoApprovePermission(ctx, ix, e.now()) {
+		permRes := e.tryAutoApprovePermission(ctx, ix, now)
+		switch permRes {
 		case autoApproveResolved:
 			handled[ix.ID] = true
 			resolvedAny = true
@@ -48,17 +63,96 @@ func (e *Engine) handlePendingInteractions(ctx context.Context, rec *store.TaskR
 			continue
 		}
 		claimKey := "ix:" + ix.ID
-		if !e.tryClaimApprovalSend(claimKey, ix.ID, claimKey) {
+		stNow := e.loadGlobalApprovalsState()
+		if cur, tracked := stNow.Items[claimKey]; tracked && cur.AutoQueuedOrigin && cur.AlreadySubmitted && !cur.PendingExternalPatch && !cur.blocked() && !isQueued(ix) {
+			if outRes == autoApproveNotMatched && permRes == autoApproveNotMatched && !cur.SubmittedAt.IsZero() && now.Sub(cur.SubmittedAt) < approvalWait {
+				continue
+			}
+			targetChat := e.resolveGlobalApprovalTargetChat()
+			if cur.ChatID != "" && cur.ChatID == targetChat {
+				if e.promoteAutoQueuedCardToManual(ctx, cur, ix, targetChat, now) {
+					continue
+				}
+			} else {
+				if _, _, retErr := e.retireAutoQueuedItem(cur, true); retErr == nil && cur.CardMsgID != "" {
+					e.invalidateCard(ctx, cur.CardMsgID)
+				}
+			}
+		}
+		// If this active session already tracks a read-only live conflict card for
+		// the exact same logical fingerprint whose old ID just rotated out of Hub,
+		// migrate the existing card in-place instead of sending a duplicate card
+		// that could race with global rotation. Never hijack an originally clickable
+		// card here; let global rotation handle loop-breaker patching cleanly.
+		if fp := interactionFingerprint(ix); fp != "" && shouldLoopBreakOnFingerprint(ix) {
+			convID := cmp.Or(strings.TrimSpace(ix.SessionID), strings.TrimSpace(rec.PersonaSessionID))
+			migratedOld := false
+			for oldKey, oldRec := range stNow.Items {
+				if oldKey == claimKey || liveIxSet[oldKey] || oldRec.Kind != "interaction" || oldRec.PendingExternalPatch || !oldRec.isReadOnlyLiveConflict() || !oldRec.LoopBreakEligible || oldRec.Fingerprint != fp {
+					continue
+				}
+				if oldRec.ConversationID != "" && convID != "" && oldRec.ConversationID != convID {
+					continue
+				}
+				const loopHint = "⚠️ **检测到重复弹出（已熔断）**：远程拍板未生效并已重新弹出，请直接回到原客户端完成确认；处理后本卡片会自动同步为已处理。"
+				if _, _, didMigrate := e.migrateTrackedInteractionOnRotation(oldKey, ix, loopHint); didMigrate {
+					migratedOld = true
+					break
+				}
+			}
+			if migratedOld {
+				continue
+			}
+		}
+		if !e.tryClaimApprovalSendAt(now, claimKey, ix.ID, claimKey) {
 			continue
 		}
 		fa := formatInteractionCardSpec(ix, false)
+		fa.conversationID = cmp.Or(strings.TrimSpace(ix.SessionID), strings.TrimSpace(rec.PersonaSessionID))
+		fa.fingerprint = interactionFingerprint(ix)
+		fa.loopBreakEligible = shouldLoopBreakOnFingerprint(ix)
 		if isQueued(ix) {
 			if e.commandBot != nil {
-				r := globalApprovalRecord{Key: claimKey, Kind: "interaction", Title: fa.title, QuestionID: ix.ID, AlreadySubmitted: true, RequiresClientClick: true, SubmittedAt: e.now(), ExpiresAt: ix.ExpiresAt}
+				r := globalApprovalRecord{
+					Key:                 claimKey,
+					Kind:                "interaction",
+					Title:               fa.title,
+					QuestionID:          ix.ID,
+					ConversationID:      fa.conversationID,
+					Fingerprint:         fa.fingerprint,
+					LoopBreakEligible:   fa.loopBreakEligible,
+					AlreadySubmitted:    true,
+					RequiresClientClick: true,
+					SubmittedAt:         now,
+					ExpiresAt:           ix.ExpiresAt,
+					SentAt:              now,
+				}
+				q, wasAutoQueued := stNow.AutoQueued[claimKey]
+				if freshSt, fErr := e.approvals(nil); fErr == nil {
+					if fq, ok := freshSt.AutoQueued[claimKey]; ok {
+						q, wasAutoQueued = fq, true
+					}
+				}
+				if wasAutoQueued && q.Preexisting {
+					e.releaseApprovalClaim(claimKey)
+					continue
+				}
+				if wasAutoQueued && !q.Preexisting {
+					r.AutoQueuedOrigin = true
+					r.AutoQueuedProbes = q.Probes
+					if !q.QueuedAt.IsZero() {
+						r.SubmittedAt = q.QueuedAt
+					}
+					if q.expired(now) {
+						r.timeout()
+					}
+				}
 				mid, err := e.commandBot.SendCard(ctx, rec.ChatID, r.waitingCard())
 				if err == nil {
 					r.CardMsgID, r.ChatID = mid, rec.ChatID
-					handled[ix.ID] = e.finishSend(ctx, claimKey, r) == nil
+					if e.finishSend(ctx, claimKey, r) == nil && !r.AutoQueuedOrigin {
+						handled[ix.ID] = true
+					}
 					continue
 				}
 			}
@@ -208,6 +302,7 @@ func (e *Engine) handlePendingPlans(ctx context.Context, rec *store.TaskRecord, 
 			continue
 		}
 		fa := formatTaskPlanCardSpec(pl)
+		fa.conversationID = cmp.Or(strings.TrimSpace(pl.ResolvedConversationID()), strings.TrimSpace(rec.PersonaSessionID))
 		ans, ok, extResolved, wbCh := e.askOwnerWithSpec(ctx, rec, fa, qid, qid, currentSummary, true)
 		if extResolved {
 			handled[planID] = true
@@ -274,20 +369,28 @@ func (e *Engine) askOwnerWithSpec(ctx context.Context, rec *store.TaskRecord, fa
 	if deferPatch {
 		wbCh = make(chan error, 1)
 	}
+	var cardSentCh chan struct{}
+	if e.commandBot != nil {
+		cardSentCh = make(chan struct{})
+	}
 	pq := &pendingQuestion{
-		taskID:        rec.TaskID,
-		taskTitle:     rec.Title,
-		chatID:        rec.ChatID,
-		cardTitle:     title,
-		contextMeta:   fa.contextMeta,
-		promptSummary: promptSummary,
-		deadline:      fa.deadline,
-		options:       append([]string(nil), opts...),
-		optionDetails: append([]cards.ApprovalOption(nil), optDetails...),
-		askedAt:       e.now(),
-		answerCh:      ch,
-		deferPatch:    deferPatch,
-		writebackCh:   wbCh,
+		taskID:            rec.TaskID,
+		taskTitle:         rec.Title,
+		chatID:            rec.ChatID,
+		conversationID:    cmp.Or(strings.TrimSpace(fa.conversationID), strings.TrimSpace(rec.PersonaSessionID)),
+		fingerprint:       fa.fingerprint,
+		loopBreakEligible: fa.loopBreakEligible,
+		cardTitle:         title,
+		contextMeta:       fa.contextMeta,
+		promptSummary:     promptSummary,
+		deadline:          fa.deadline,
+		options:           append([]string(nil), opts...),
+		optionDetails:     append([]cards.ApprovalOption(nil), optDetails...),
+		askedAt:           e.now(),
+		answerCh:          ch,
+		cardSentCh:        cardSentCh,
+		deferPatch:        deferPatch,
+		writebackCh:       wbCh,
 	}
 	// Atomically promote from claimingQIDs -> pendingQ so there is zero gap for concurrent senders.
 	e.mu.Lock()
@@ -331,6 +434,7 @@ func (e *Engine) askOwnerWithSpec(ctx context.Context, rec *store.TaskRecord, fa
 			cardID, sendErr = e.commandBot.SendCard(ctx, rec.ChatID, c)
 		}
 		if sendErr != nil {
+			close(cardSentCh)
 			// Card delivery failed: abort waiting immediately instead of hanging up to 30m with no card in Lark.
 			e.recordGlobalPollError("SendApprovalCard", sendErr, e.now())
 			e.resumeTaskSlot(rec.TaskID)
@@ -343,6 +447,7 @@ func (e *Engine) askOwnerWithSpec(ctx context.Context, rec *store.TaskRecord, fa
 			pq.cardMsgID = cardID
 			e.mu.Unlock()
 		}
+		close(cardSentCh)
 	}
 
 	claimExternal := func() (cid string, won bool) {
@@ -574,19 +679,22 @@ func (e *Engine) askOwnerFormWithSpec(ctx context.Context, rec *store.TaskRecord
 		wbCh = make(chan error, 1)
 	}
 	pq := &pendingQuestion{
-		taskID:        rec.TaskID,
-		taskTitle:     rec.Title,
-		chatID:        rec.ChatID,
-		cardTitle:     title,
-		contextMeta:   fa.contextMeta,
-		promptSummary: promptSummary,
-		deadline:      fa.deadline,
-		questions:     questions,
-		isForm:        true,
-		askedAt:       e.now(),
-		formAnswerCh:  ch,
-		deferPatch:    deferPatch,
-		writebackCh:   wbCh,
+		taskID:            rec.TaskID,
+		taskTitle:         rec.Title,
+		chatID:            rec.ChatID,
+		conversationID:    cmp.Or(strings.TrimSpace(fa.conversationID), strings.TrimSpace(rec.PersonaSessionID)),
+		fingerprint:       fa.fingerprint,
+		loopBreakEligible: fa.loopBreakEligible,
+		cardTitle:         title,
+		contextMeta:       fa.contextMeta,
+		promptSummary:     promptSummary,
+		deadline:          fa.deadline,
+		questions:         questions,
+		isForm:            true,
+		askedAt:           e.now(),
+		formAnswerCh:      ch,
+		deferPatch:        deferPatch,
+		writebackCh:       wbCh,
 	}
 	e.mu.Lock()
 	if e.pendingQ == nil {
@@ -741,10 +849,14 @@ func (e *Engine) tryAnswerPendingByTask(taskID, text string) bool {
 		e.resolvingQIDs = map[string]bool{}
 	}
 	var matchedQID string
+	var matchedPQ *pendingQuestion
 	var matchedCh chan string
 	var writebackCh chan error
+	var cardSentCh chan struct{}
 	var deferPatch bool
-	var cardMsgID, cardTitle, contextMeta, promptSummary, chatID string
+	var cardMsgID, cardTitle, contextMeta, promptSummary, chatID, deadline string
+	var conversationID, fingerprint string
+	var loopBreakEligible bool
 	var opts []string
 	var optDetails []cards.ApprovalOption
 	for qid, pq := range e.pendingQ {
@@ -752,14 +864,20 @@ func (e *Engine) tryAnswerPendingByTask(taskID, text string) bool {
 			pq.claimed = true
 			delete(e.pendingQ, qid)
 			matchedQID = qid
+			matchedPQ = pq
 			matchedCh = pq.answerCh
 			writebackCh = pq.writebackCh
+			cardSentCh = pq.cardSentCh
 			deferPatch = pq.deferPatch
 			cardMsgID = pq.cardMsgID
 			chatID = pq.chatID
+			conversationID = pq.conversationID
+			fingerprint = pq.fingerprint
+			loopBreakEligible = pq.loopBreakEligible
 			cardTitle = pq.cardTitle
 			contextMeta = pq.contextMeta
 			promptSummary = pq.promptSummary
+			deadline = pq.deadline
 			opts = append([]string(nil), pq.options...)
 			optDetails = append([]cards.ApprovalOption(nil), pq.optionDetails...)
 			if deferPatch {
@@ -779,13 +897,30 @@ func (e *Engine) tryAnswerPendingByTask(taskID, text string) bool {
 	case matchedCh <- text:
 	default:
 	}
+	resolveCardMsgID := func(waitCtx context.Context) string {
+		if cardMsgID != "" || cardSentCh == nil || matchedPQ == nil {
+			return cardMsgID
+		}
+		select {
+		case <-cardSentCh:
+		case <-waitCtx.Done():
+		}
+		e.mu.Lock()
+		cardMsgID = matchedPQ.cardMsgID
+		e.mu.Unlock()
+		return cardMsgID
+	}
 	pctx := approvalPatchContext{
-		chatID:        chatID,
-		contextMeta:   contextMeta,
-		promptSummary: promptSummary,
-		options:       resolveStructuredOptions(optDetails, opts),
-		sourceLabel:   "Lark 话题回复",
-		recordedAt:    e.now(),
+		chatID:            chatID,
+		conversationID:    conversationID,
+		fingerprint:       fingerprint,
+		loopBreakEligible: loopBreakEligible,
+		contextMeta:       contextMeta,
+		promptSummary:     promptSummary,
+		deadline:          deadline,
+		options:           resolveStructuredOptions(optDetails, opts),
+		sourceLabel:       "Lark 话题回复",
+		recordedAt:        e.now(),
 	}
 	if deferPatch && writebackCh != nil {
 		wbCtx, cancel := context.WithTimeout(context.Background(), e.effectiveCardActionTimeout())
@@ -798,9 +933,13 @@ func (e *Engine) tryAnswerPendingByTask(taskID, text string) bool {
 		cancel()
 		patchCtx, patchCancel := context.WithTimeout(context.Background(), defaultCardPatchTimeout)
 		defer patchCancel()
+		cardMsgID = resolveCardMsgID(patchCtx)
 		_ = e.finalizeApprovalCardPatchWithContext(patchCtx, cardMsgID, cardTitle, matchedQID, text, opts, pctx, writeErr)
 		return true
 	}
+	patchCtx, patchCancel := context.WithTimeout(context.Background(), defaultCardPatchTimeout)
+	defer patchCancel()
+	cardMsgID = resolveCardMsgID(patchCtx)
 	if e.commandBot != nil && cardMsgID != "" {
 		optKey, matchedTitle, matchedDesc, matched := cards.MatchApprovalOption(pctx.options, text)
 		choiceText := text

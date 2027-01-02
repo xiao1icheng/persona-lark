@@ -18,19 +18,22 @@ func (e *Engine) retryExternalResolutionPatch(ctx context.Context, key string, r
 		return
 	}
 	// A complete poll has now verified closure. A future stale snapshot
-	// must not re-arm a previously conflicted card after this patch.
-	retire := func() {
+	// must not re-arm a previously conflicted or auto-queued card after this patch.
+	retire := func() error {
+		e.clearPendingResolvedPatch(rec.QuestionID, rec.CardMsgID)
+		e.clearPendingResolvedPatch(key, rec.CardMsgID)
 		switch {
-		case rec.Kind == "interaction" && rec.blocked():
-			_ = e.finishApproval(rec.QuestionID, rec.CardMsgID, &rec, persona.ErrInteractionAlreadyHandled, now)
-		case rec.Kind == "plan" && rec.DegradeReason == "retry_pending":
-			_ = e.finishApproval(rec.QuestionID, rec.CardMsgID, &rec, persona.ErrPlanAlreadyHandled, now)
+		case rec.Kind == "interaction" && (rec.blocked() || rec.AlreadySubmitted || rec.AutoQueuedOrigin || rec.AutoQueuedPreexisting):
+			return e.finishApproval(rec.QuestionID, rec.CardMsgID, &rec, persona.ErrInteractionAlreadyHandled, now)
+		case rec.Kind == "plan" && (rec.DegradeReason == "retry_pending" || rec.blocked()):
+			return e.finishApproval(rec.QuestionID, rec.CardMsgID, &rec, persona.ErrPlanAlreadyHandled, now)
 		default:
-			_ = e.swapApproval(rec, nil)
+			return e.swapApproval(rec, nil)
 		}
 	}
-	if rec.CardMsgID != "" && (rec.ChatID == "" || rec.ChatID != e.resolveGlobalApprovalTargetChat()) {
-		if e.swapApproval(rec, nil) == nil {
+	activeGroupQueued := rec.AutoQueuedOrigin && rec.AlreadySubmitted && rec.ConversationID != "" && e.isActiveSession(rec.ConversationID)
+	if rec.CardMsgID != "" && !rec.isReadOnlyLiveConflict() && !activeGroupQueued && (rec.ChatID == "" || rec.ChatID != e.resolveGlobalApprovalTargetChat()) {
+		if retire() == nil {
 			e.invalidateCard(ctx, rec.CardMsgID)
 		}
 		return
@@ -39,12 +42,10 @@ func (e *Engine) retryExternalResolutionPatch(ctx context.Context, key string, r
 		retire()
 		return
 	}
-	if rec.Kind == "task_need" || rec.Kind == "interaction" {
-		if _, busy := e.decisionPatches.LoadOrStore(rec.CardMsgID, true); busy {
-			return
-		}
-		defer e.decisionPatches.Delete(rec.CardMsgID)
+	if _, busy := e.decisionPatches.LoadOrStore(rec.CardMsgID, true); busy {
+		return
 	}
+	defer e.decisionPatches.Delete(rec.CardMsgID)
 	choice := "已在 Persona 客户端完成确认"
 	if rec.Kind == "task_need" {
 		choice = "本轮已采纳或任务已推进"
@@ -116,6 +117,12 @@ func canClearTrackedPlan(rec globalApprovalRecord, res planPollResult) bool {
 	}
 	if res.globalMultiConv {
 		return true
+	}
+	// A read-only live conflict plan without ConversationID may belong to a
+	// non-assistant group conversation that fallback never queried; never retire
+	// it solely because unrelated assistant conversations were polled.
+	if rec.isReadOnlyLiveConflict() {
+		return false
 	}
 	return res.fallbackRan && res.fallbackComplete
 }
@@ -528,8 +535,15 @@ func (e *Engine) collectGlobalTaskPlans(
 		e.recordGlobalPollError("ListSessions", err, now)
 	}
 
-	// Priority 4: recent Lark-bound Persona sessions from local store.
+	// Priority 4: recent Lark-bound Persona sessions from local store (also include
+	// sessions belonging to chats with an unowned tracked plan regardless of age).
 	if e.store != nil {
+		unownedPlanChats := map[string]bool{}
+		for _, rec := range state.Items {
+			if rec.Kind == "plan" && !rec.PendingExternalPatch && strings.TrimSpace(rec.ConversationID) == "" && strings.TrimSpace(rec.ChatID) != "" {
+				unownedPlanChats[strings.TrimSpace(rec.ChatID)] = true
+			}
+		}
 		for _, rec := range e.store.ListTasks(40) {
 			sid := strings.TrimSpace(rec.PersonaSessionID)
 			if sid == "" {
@@ -539,7 +553,7 @@ func (e *Engine) collectGlobalTaskPlans(
 			if ts.IsZero() {
 				ts = rec.CreatedAt
 			}
-			if !ts.IsZero() && now.Sub(ts) > recentStoreSessionWindow {
+			if !unownedPlanChats[strings.TrimSpace(rec.ChatID)] && !ts.IsZero() && now.Sub(ts) > recentStoreSessionWindow {
 				continue
 			}
 			addPool(sid)
@@ -655,6 +669,7 @@ func (e *Engine) finishApproval(qid, mid string, matched *globalApprovalRecord, 
 		if st.Terminal == nil {
 			st.Terminal = make(map[string]approvalTerminal)
 		}
+		delete(st.AutoQueued, key)
 		terminal := approvalTerminal{At: now.Unix(), Conflict: approvalConflict(result)}
 		if mid != "" {
 			terminal.CardRef = safeAuditRef(mid)
@@ -674,9 +689,72 @@ func (e *Engine) finishUntrackedApproval(qid string, result error) {
 	}
 }
 
+// discoverPlanConversationID locates the owning Persona conversation ID for a
+// task plan when global ListTaskPlans("") omits it (for example after restart
+// on a per-conversation group plan).
+func (e *Engine) discoverPlanConversationID(ctx context.Context, chatID, planID string) string {
+	if e.persona == nil || strings.TrimSpace(planID) == "" {
+		return ""
+	}
+	if plans, err := e.persona.ListTaskPlans(ctx, ""); err == nil {
+		for _, pl := range plans {
+			if pl.ResolvedID() == planID {
+				if cid := strings.TrimSpace(pl.ResolvedConversationID()); cid != "" {
+					return cid
+				}
+			}
+		}
+	}
+	var candidates []string
+	seen := map[string]bool{}
+	addCand := func(cid string) {
+		cid = strings.TrimSpace(cid)
+		if cid == "" || seen[cid] || len(candidates) >= maxPlanFallbackSessions {
+			return
+		}
+		seen[cid] = true
+		candidates = append(candidates, cid)
+	}
+	if e.store != nil {
+		tasks := e.store.ListTasks(40)
+		if strings.TrimSpace(chatID) != "" {
+			for _, rec := range tasks {
+				if strings.TrimSpace(rec.ChatID) == strings.TrimSpace(chatID) {
+					addCand(rec.PersonaSessionID)
+				}
+			}
+		}
+		for _, rec := range tasks {
+			addCand(rec.PersonaSessionID)
+		}
+	}
+	if len(candidates) < maxPlanFallbackSessions {
+		if sessions, err := e.persona.ListSessions(ctx, 50); err == nil {
+			for _, s := range sessions {
+				addCand(s.ResolvedID())
+			}
+		}
+	}
+	for _, cid := range candidates {
+		cPlans, err := e.persona.ListTaskPlans(ctx, cid)
+		if err != nil {
+			continue
+		}
+		for _, pl := range cPlans {
+			if pl.ResolvedID() == planID {
+				if resolved := strings.TrimSpace(pl.ResolvedConversationID()); resolved != "" {
+					return resolved
+				}
+				return cid
+			}
+		}
+	}
+	return ""
+}
+
 // resolveGlobalOrDetachedAnswer handles Lark Card 2.0 button callbacks that are not bound to an active
 // in-memory askOwner waiter (e.g. globally forwarded background approvals or post-restart callbacks).
-func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, mid, ans string) (baseTitle, patchMsgID string, retryOpts []string, pctx approvalPatchContext, handledExternally bool, err error) {
+func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, chatID, qid, mid, ans string) (baseTitle, patchMsgID string, retryOpts []string, pctx approvalPatchContext, handledExternally bool, err error) {
 	pctx.sourceLabel = "Lark 卡片"
 	pctx.recordedAt = e.now()
 	if reason, cancelled := e.isApprovalCancelled(qid); cancelled {
@@ -703,6 +781,9 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, mid, an
 			return baseTitle, patchMsgID, nil, pctx, true, nil
 		}
 		retryOpts = append([]string(nil), matched.Options...)
+		pctx.conversationID = matched.ConversationID
+		pctx.fingerprint = matched.Fingerprint
+		pctx.loopBreakEligible = matched.LoopBreakEligible
 		pctx.contextMeta = matched.ContextMeta
 		pctx.promptSummary = matched.PromptSummary
 		pctx.deadline = matched.Deadline
@@ -731,7 +812,28 @@ func (e *Engine) resolveGlobalOrDetachedAnswer(ctx context.Context, qid, mid, an
 		if matched != nil {
 			convID = matched.ConversationID
 		}
+		if convID == "" && (errors.Is(writeErr, persona.ErrPlanAlreadyHandled) || errors.Is(writeErr, persona.ErrPlanStillPending) || approvalConflict(writeErr)) {
+			convID = e.discoverPlanConversationID(ctx, chatID, planID)
+		}
 		writeErr = e.refinePlanConflictError(ctx, convID, planID, wantStart, writeErr)
+		if pctx.conversationID == "" && convID != "" {
+			pctx.conversationID = convID
+		}
+	} else if matched == nil && approvalConflict(writeErr) && !terminalApprovalResult(writeErr) && (pctx.conversationID == "" || pctx.fingerprint == "") {
+		if ixList, lErr := e.persona.ListInteractions(ctx); lErr == nil {
+			for _, ix := range ixList {
+				if ix.ID == qid {
+					if pctx.conversationID == "" {
+						pctx.conversationID = strings.TrimSpace(ix.SessionID)
+					}
+					if pctx.fingerprint == "" {
+						pctx.fingerprint = interactionFingerprint(ix)
+						pctx.loopBreakEligible = shouldLoopBreakOnFingerprint(ix)
+					}
+					break
+				}
+			}
+		}
 	}
 
 	if errors.Is(writeErr, errDesktopClientClickRequired) {
@@ -789,6 +891,9 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid, mid
 		if matched.blocked() && !matched.PendingExternalPatch {
 			return baseTitle, patchMsgID, pctx, true, nil
 		}
+		pctx.conversationID = matched.ConversationID
+		pctx.fingerprint = matched.Fingerprint
+		pctx.loopBreakEligible = matched.LoopBreakEligible
 		pctx.contextMeta = matched.ContextMeta
 		pctx.promptSummary = matched.PromptSummary
 		pctx.deadline = matched.Deadline
@@ -833,6 +938,13 @@ func (e *Engine) resolveGlobalOrDetachedFormAnswer(ctx context.Context, qid, mid
 			fa := formatInteractionCardSpec(ix, false)
 			if baseTitle == "" {
 				baseTitle = fa.title
+			}
+			if pctx.conversationID == "" {
+				pctx.conversationID = strings.TrimSpace(ix.SessionID)
+			}
+			if pctx.fingerprint == "" {
+				pctx.fingerprint = interactionFingerprint(ix)
+				pctx.loopBreakEligible = shouldLoopBreakOnFingerprint(ix)
 			}
 			if pctx.contextMeta == "" {
 				pctx.contextMeta = fa.contextMeta

@@ -41,3 +41,11 @@
 2. 在停写快照上核对 `bridge:global_approvals_v1` 的 `items` 和 `rounds`，逐轮检查改派、已提交、排队、未知、超时、最早期限和待补丁。结合督办回复及 Persona 权威状态核实，不能只查最近 300 条审计。
 3. 有未决轮次时保持停写，先由本人在正常流程核实。核查遗留按钮、旧群卡、失败补丁和人工处理告警，确认失效或已妥善收口后再切换。严禁为消除等待而重发、清锁或自动取消旧单。
 4. 使用隔离副本复查兼容性和旧卡显示，再单实例恢复。监测重复投递与错误绿色确认。发生异常时停写，并以备份和上游结果逐轮核对。本次仅做本地验证，未切换实际运行版本。
+
+## 回滚自动排队与只读冲突扩展字段前的核查
+
+后续小修在 `bridge:global_approvals_v1` 新增了带 `omitempty` 的可选字段：`auto_queued`（自动放行 202 / 既有排队去重保护）、`terminal.*.seen_live`（仍在线的旧版 202 保护不因满容量裁剪被淘汰），以及 `items.*` 的 `auto_queued_origin`、`auto_queued_probes`、`auto_queued_preexisting`、`conflict_notice_pending`、`conflict_notice`。旧版二进制读取时可忽略未知字段，但整表写回会丢弃这些字段：
+
+1. 回滚到不含上述字段的旧版前，必须先停写（停止回调与轮询、确认单实例与租约释放）并备份状态文件。
+2. 在停写快照上核验 `bridge:global_approvals_v1`：确认 `auto_queued` 为空，且 `items` 中不存在未收口的 `auto_queued_origin` 等待卡、`auto_queued_preexisting` 记录或 `conflict_notice_pending` 待补刷冲突卡；同时核验 `items` 中无活跃的群聊只读冲突卡（`degrade_reason="conflict"`），且 `terminal` 中无 `seen_live=true` 的在线旧版 202 保护记录（旧版在轮询时可能作废群冲突卡或在满容量裁剪时误删仍在线的旧终态）。如有未决项，须先在客户端确认并等待本版完成收口后再切换。
+3. 升级保留策略：旧版写入 `terminal` 的历史 202 记录保持只读、永不自动迁移重放；在 Hub 仍返回该待处理项期间带 `seen_live` 保护免被满容量裁剪淘汰，直至 Hub 确认消失后按常规生命周期回收。

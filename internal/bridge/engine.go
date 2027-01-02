@@ -113,41 +113,45 @@ type formAnswerSubmission struct {
 
 // RuntimeStatus reports live bridge telemetry for Studio Dashboard.
 type RuntimeStatus struct {
-	Draining       bool  `json:"draining"`
-	ActiveTasks    int   `json:"active_tasks"`
-	PendingAnswers int   `json:"pending_answers"`
-	PendingOutbox  int   `json:"pending_outbox"`
+	Draining         bool  `json:"draining"`
+	ActiveTasks      int   `json:"active_tasks"`
+	PendingAnswers   int   `json:"pending_answers"`
+	PendingOutbox    int   `json:"pending_outbox"`
 	MaxConcurrent    int   `json:"max_concurrent"`
 	MaxQueueSize     int   `json:"max_queue_size,omitempty"`
 	QueuePaused      bool  `json:"queue_paused,omitempty"`
 	SerializeSameCWD bool  `json:"serialize_same_cwd"`
 	Shrinking        bool  `json:"shrinking,omitempty"`
-	QueuedTasks    int   `json:"queued_tasks,omitempty"`
-	BacklogTasks   int   `json:"backlog_tasks,omitempty"`
-	LeaderEpoch    int64 `json:"leader_epoch,omitempty"`
-	WriteGateOpen  bool  `json:"write_gate_open"`
+	QueuedTasks      int   `json:"queued_tasks,omitempty"`
+	BacklogTasks     int   `json:"backlog_tasks,omitempty"`
+	LeaderEpoch      int64 `json:"leader_epoch,omitempty"`
+	WriteGateOpen    bool  `json:"write_gate_open"`
 }
 
 type pendingQuestion struct {
-	taskID         string
-	taskTitle      string
-	chatID         string
-	cardTitle      string
-	cardMsgID      string
-	contextMeta    string
-	promptSummary  string
-	deadline       string
-	options        []string
-	optionDetails  []cards.ApprovalOption
-	questions      []cards.ApprovalQuestion
-	isForm         bool
-	askedAt        time.Time
-	lastRemindedAt time.Time
-	answerCh       chan string
-	formAnswerCh   chan formAnswerSubmission
-	deferPatch     bool       // when true, HandleCardAction waits for writebackCh before patching card
-	writebackCh    chan error // buffered(1): writeback outcome for deferred-patch plan cards
-	claimed        bool       // guarded by e.mu: arbitrates between Lark click, thread reply, and external poll
+	taskID            string
+	taskTitle         string
+	chatID            string
+	conversationID    string
+	fingerprint       string
+	loopBreakEligible bool
+	cardTitle         string
+	cardMsgID         string
+	contextMeta       string
+	promptSummary     string
+	deadline          string
+	options           []string
+	optionDetails     []cards.ApprovalOption
+	questions         []cards.ApprovalQuestion
+	isForm            bool
+	askedAt           time.Time
+	lastRemindedAt    time.Time
+	answerCh          chan string
+	formAnswerCh      chan formAnswerSubmission
+	cardSentCh        chan struct{} // closed once SendCard/ReplyCard returns and cardMsgID is set
+	deferPatch        bool          // when true, HandleCardAction waits for writebackCh before patching card
+	writebackCh       chan error    // buffered(1): writeback outcome for deferred-patch plan cards
+	claimed           bool          // guarded by e.mu: arbitrates between Lark click, thread reply, and external poll
 }
 
 // Engine coordinates the Dual-Bot write/read lanes, worker concurrency, session locks, approvals, and --drain.
@@ -187,6 +191,8 @@ type Engine struct {
 	autoApproveFailures     map[string]int
 	autoApprovePlanFailures map[string]int
 	autoApprovePermFailures map[string]int
+	autoApprovalInFlight    map[string]bool
+	pendingAutoQueued       map[string]autoQueuedApproval
 	resolvingQIDs           map[string]bool
 	resolvingTriageIDs      map[string]bool
 	recentlyResolved        map[string]time.Time
@@ -219,35 +225,37 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 		maxConc = 3
 	}
 	eng := &Engine{
-		cfg:                 cfg,
-		store:               st,
-		persona:             p,
-		slotPool:            NewDynamicSlotPool(maxConc),
-		sessionLocks:        map[string]*sync.Mutex{},
-		cwdLocks:            map[string]chan struct{}{},
-		cwdOwners:           map[string]string{},
-		inFlight:            map[string]bool{},
-		inFlightCWD:         map[string]string{},
-		inFlightThread:      map[string]string{},
-		taskHoldingSlot:     map[string]bool{},
-		taskMeta:            map[string]*taskRuntimeMeta{},
-		cancels:             map[string]context.CancelFunc{},
-		steeredTasks:        map[string]bool{},
-		pendingQ:            map[string]*pendingQuestion{},
-		cancelledQIDs:       map[string]string{},
-		claimingQIDs:        map[string]bool{},
+		cfg:                     cfg,
+		store:                   st,
+		persona:                 p,
+		slotPool:                NewDynamicSlotPool(maxConc),
+		sessionLocks:            map[string]*sync.Mutex{},
+		cwdLocks:                map[string]chan struct{}{},
+		cwdOwners:               map[string]string{},
+		inFlight:                map[string]bool{},
+		inFlightCWD:             map[string]string{},
+		inFlightThread:          map[string]string{},
+		taskHoldingSlot:         map[string]bool{},
+		taskMeta:                map[string]*taskRuntimeMeta{},
+		cancels:                 map[string]context.CancelFunc{},
+		steeredTasks:            map[string]bool{},
+		pendingQ:                map[string]*pendingQuestion{},
+		cancelledQIDs:           map[string]string{},
+		claimingQIDs:            map[string]bool{},
 		permFirstSeen:           map[string]time.Time{},
 		autoApproveFailures:     map[string]int{},
 		autoApprovePlanFailures: map[string]int{},
 		autoApprovePermFailures: map[string]int{},
+		autoApprovalInFlight:    map[string]bool{},
+		pendingAutoQueued:       map[string]autoQueuedApproval{},
 		resolvingQIDs:           map[string]bool{},
-		resolvingTriageIDs:     map[string]bool{},
-		recentlyResolved:       map[string]time.Time{},
-		pendingResolvedPatches: map[string]pendingResolvedCardPatch{},
-		recentResolvedFPs:      map[string]resolvedFingerprintEntry{},
-		pollErrLastLogged:   map[string]time.Time{},
-		taskSupervisorCache: map[string]cachedTaskSupervisor{},
-		cardActionSem:       make(chan struct{}, 16),
+		resolvingTriageIDs:      map[string]bool{},
+		recentlyResolved:        map[string]time.Time{},
+		pendingResolvedPatches:  map[string]pendingResolvedCardPatch{},
+		recentResolvedFPs:       map[string]resolvedFingerprintEntry{},
+		pollErrLastLogged:       map[string]time.Time{},
+		taskSupervisorCache:     map[string]cachedTaskSupervisor{},
+		cardActionSem:           make(chan struct{}, 16),
 	}
 	eng.commandBot = NewGuardedMessenger(commandBot, st, eng.LeaderEpoch)
 	eng.digestBot = NewGuardedMessenger(digestBot, st, eng.LeaderEpoch)

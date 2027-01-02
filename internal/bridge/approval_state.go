@@ -29,6 +29,7 @@ const (
 	globalApprovalSyncTimeout    = 25 * time.Second
 	recentlyResolvedTTL          = 2 * time.Minute
 	maxApprovalTerminals         = 2048
+	maxAutoQueuedProbes          = 2
 	pendingResolvedPatchTTL      = 10 * time.Minute
 	interactionLoopWindow        = 5 * time.Minute
 	maxExternalPatchRetries      = 10
@@ -37,12 +38,13 @@ const (
 )
 
 type pendingResolvedCardPatch struct {
-	chatID   string
-	msgID    string
-	card     map[string]any
-	queuedAt time.Time
-	attempts int
-	inFlight bool
+	chatID           string
+	msgID            string
+	card             map[string]any
+	queuedAt         time.Time
+	attempts         int
+	inFlight         bool
+	isConflictNotice bool
 }
 
 var (
@@ -93,21 +95,26 @@ type globalApprovalRecord struct {
 	Since                    string                   `json:"since,omitempty"`
 	DegradeReason            string                   `json:"degrade_reason,omitempty"`
 	AlreadySubmitted         bool                     `json:"already_submitted,omitempty"`
+	AutoQueuedOrigin         bool                     `json:"auto_queued_origin,omitempty"`
+	AutoQueuedProbes         int                      `json:"auto_queued_probes,omitempty"`
+	AutoQueuedPreexisting    bool                     `json:"auto_queued_preexisting,omitempty"`
+	ConflictNoticePending    bool                     `json:"conflict_notice_pending,omitempty"`
+	ConflictNotice           string                   `json:"conflict_notice,omitempty"`
 	SubmittedAt              time.Time                `json:"submitted_at,omitempty"`
 	ExpiresAt                string                   `json:"expires_at,omitempty"`
 	Void                     bool                     `json:"void,omitempty"`
 	NeedsPatch               bool                     `json:"needs_patch,omitempty"`
-	Key                      string    `json:"key"`                                  // ix:<id> | plan:<id> | taskneed:<id>@<since>
-	Kind                     string    `json:"kind"`                                 // interaction | plan | task_need
-	QuestionID               string    `json:"question_id,omitempty"`                // card button id (ixID, plan:<id>, taskask:<id>@<since>)
-	Title                    string    `json:"title"`                                // human-readable card title
-	TaskTitle                string    `json:"task_title,omitempty"`                 // reminder summary title
-	ChatID                   string    `json:"chat_id"`                              // Lark chat where the card was sent
-	CardMsgID                string                 `json:"card_msg_id,omitempty"`                // Lark message_id for in-place PatchCard
-	ConversationID           string                 `json:"conversation_id,omitempty"`            // Persona conversation/session owning this plan
-	ContextMeta              string                 `json:"context_meta,omitempty"`               // compact source/session/dir meta strip
-	PromptSummary            string                 `json:"prompt_summary,omitempty"`             // redacted summary retained for answered/reminder cards
-	Deadline                 string                 `json:"deadline,omitempty"`                   // human-readable validity time e.g. "12/28 14:26 前有效"
+	Key                      string                   `json:"key"`                                  // ix:<id> | plan:<id> | taskneed:<id>@<since>
+	Kind                     string                   `json:"kind"`                                 // interaction | plan | task_need
+	QuestionID               string                   `json:"question_id,omitempty"`                // card button id (ixID, plan:<id>, taskask:<id>@<since>)
+	Title                    string                   `json:"title"`                                // human-readable card title
+	TaskTitle                string                   `json:"task_title,omitempty"`                 // reminder summary title
+	ChatID                   string                   `json:"chat_id"`                              // Lark chat where the card was sent
+	CardMsgID                string                   `json:"card_msg_id,omitempty"`                // Lark message_id for in-place PatchCard
+	ConversationID           string                   `json:"conversation_id,omitempty"`            // Persona conversation/session owning this plan
+	ContextMeta              string                   `json:"context_meta,omitempty"`               // compact source/session/dir meta strip
+	PromptSummary            string                   `json:"prompt_summary,omitempty"`             // redacted summary retained for answered/reminder cards
+	Deadline                 string                   `json:"deadline,omitempty"`                   // human-readable validity time e.g. "12/28 14:26 前有效"
 	Options                  []string                 `json:"options,omitempty"`                    // interactive choices (empty when client-only)
 	OptionDetails            []cards.ApprovalOption   `json:"option_details,omitempty"`             // structured labels/descriptions/recommended flags
 	Questions                []cards.ApprovalQuestion `json:"questions,omitempty"`                  // structured questions for multi-question / multi-select forms
@@ -116,27 +123,163 @@ type globalApprovalRecord struct {
 	ClientTarget             string                   `json:"client_target,omitempty"`              // codex | antigravity | persona
 	SessionURL               string                   `json:"session_url,omitempty"`                // validated Persona session/todo URL for open_url button
 	ClientHint               string                   `json:"client_hint,omitempty"`                // client-specific guidance when RequiresClientClick is true
-	Fingerprint              string    `json:"fingerprint,omitempty"`                // stable logical interaction fingerprint across ID rotations
-	LoopBreakEligible        bool      `json:"loop_break_eligible,omitempty"`        // true when post-resolve re-appearance with new ID should trip loop breaker
-	SupervisorTargetVerified bool      `json:"supervisor_target_verified,omitempty"` // true only when explicit supervisor + machine ownership passed verification
-	PendingExternalPatch     bool      `json:"pending_external_patch,omitempty"`     // true after external resolution until PatchCard succeeds
-	ExternalPatchAttempts    int       `json:"external_patch_attempts,omitempty"`    // bounded retry counter for pending external-resolution PatchCard
-	TaskID                   string    `json:"task_id,omitempty"`                    // Persona todo_xxx id
-	SupervisorSessionID      string    `json:"supervisor_session_id,omitempty"`      // explicit supervisor session id for non-escalation reply
-	SupervisorMachineID      string    `json:"supervisor_machine_id,omitempty"`      // verified machine id matching SupervisorSessionID
-	SentAt                   time.Time `json:"sent_at"`
-	LastRemindedAt           time.Time `json:"last_reminded_at,omitempty"`
+	Fingerprint              string                   `json:"fingerprint,omitempty"`                // stable logical interaction fingerprint across ID rotations
+	LoopBreakEligible        bool                     `json:"loop_break_eligible,omitempty"`        // true when post-resolve re-appearance with new ID should trip loop breaker
+	SupervisorTargetVerified bool                     `json:"supervisor_target_verified,omitempty"` // true only when explicit supervisor + machine ownership passed verification
+	PendingExternalPatch     bool                     `json:"pending_external_patch,omitempty"`     // true after external resolution until PatchCard succeeds
+	ExternalPatchAttempts    int                      `json:"external_patch_attempts,omitempty"`    // bounded retry counter for pending external-resolution PatchCard
+	TaskID                   string                   `json:"task_id,omitempty"`                    // Persona todo_xxx id
+	SupervisorSessionID      string                   `json:"supervisor_session_id,omitempty"`      // explicit supervisor session id for non-escalation reply
+	SupervisorMachineID      string                   `json:"supervisor_machine_id,omitempty"`      // verified machine id matching SupervisorSessionID
+	SentAt                   time.Time                `json:"sent_at"`
+	LastRemindedAt           time.Time                `json:"last_reminded_at,omitempty"`
+}
+
+// isReadOnlyLiveConflict reports whether r tracks a non-task_need live conflict
+// strictly read-only across polls (including group-chat active-turn cards),
+// with no actionable buttons or form controls.
+func (r globalApprovalRecord) isReadOnlyLiveConflict() bool {
+	return r.Kind != "task_need" && r.DegradeReason == "conflict" && r.RequiresClientClick && len(r.Options) == 0 && !r.IsForm
+}
+
+// approvalUnchangedForExternalClose reports whether two snapshots represent the
+// exact same tracked approval state for external-closure retirement. Any record
+// created or mutated after the poll fetched its upstream snapshot must not be
+// retired by that stale snapshot.
+func approvalUnchangedForExternalClose(before, after globalApprovalRecord) bool {
+	return before.Key == after.Key &&
+		before.Kind == after.Kind &&
+		before.QuestionID == after.QuestionID &&
+		before.ChatID == after.ChatID &&
+		before.CardMsgID == after.CardMsgID &&
+		before.ConversationID == after.ConversationID &&
+		before.DegradeReason == after.DegradeReason &&
+		before.AlreadySubmitted == after.AlreadySubmitted &&
+		before.AutoQueuedOrigin == after.AutoQueuedOrigin &&
+		before.AutoQueuedProbes == after.AutoQueuedProbes &&
+		before.RequiresClientClick == after.RequiresClientClick &&
+		before.PendingExternalPatch == after.PendingExternalPatch &&
+		before.Version == after.Version &&
+		before.Fingerprint == after.Fingerprint &&
+		before.SentAt.Equal(after.SentAt) &&
+		before.SubmittedAt.Equal(after.SubmittedAt)
 }
 
 // A closed bridge action is not proof that the underlying operation succeeded.
+// Legacy versions stored auto-approved HTTP 202 receipts in Terminal as well;
+// upgraded builds intentionally keep existing Terminal entries read-only and
+// never migrate or replay them automatically so already-consumed actions cannot
+// be executed twice.
 type approvalTerminal struct {
 	At       int64  `json:"at"`
 	Conflict bool   `json:"conflict,omitempty"`
 	CardRef  string `json:"card_ref,omitempty"`
+	SeenLive bool   `json:"seen_live,omitempty"`
+}
+
+func hasTrimmableTerminalOverflow(st globalApprovalsState) bool {
+	nonLive := 0
+	for _, t := range st.Terminal {
+		if !t.SeenLive {
+			nonLive++
+			if nonLive > maxApprovalTerminals {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// autoQueuedApproval tracks an auto-approved interaction whose Hub writeback
+// returned HTTP 202 / answer_queued (or a preexisting 409 answer_queued).
+// Unlike approvalTerminal (confirmed closed), a fresh queued receipt may be
+// dropped by the Hub and revert to pending after approvalWait; a preexisting
+// receipt (Preexisting=true) belongs to another actor and must never be replayed
+// or re-armed as a clickable manual card.
+type autoQueuedApproval struct {
+	QueuedAt    time.Time `json:"queued_at"`
+	Probes      int       `json:"probes,omitempty"`
+	Fallback    bool      `json:"fallback,omitempty"`
+	Preexisting bool      `json:"preexisting,omitempty"`
+	// In-memory-only markers used inside e.pendingAutoQueued when a terminal
+	// finishApproval write failed transiently and must be retried safely.
+	PendingTerminal  bool   `json:"-"`
+	TerminalConflict bool   `json:"-"`
+	TerminalExternal bool   `json:"-"`
+	TerminalCardRef  string `json:"-"`
+}
+
+func (q autoQueuedApproval) expired(now time.Time) bool {
+	if q.QueuedAt.IsZero() {
+		return true
+	}
+	return now.Sub(q.QueuedAt) >= approvalWait
+}
+
+func (q autoQueuedApproval) equal(other autoQueuedApproval) bool {
+	return q.QueuedAt.Equal(other.QueuedAt) &&
+		q.Probes == other.Probes &&
+		q.Fallback == other.Fallback &&
+		q.Preexisting == other.Preexisting &&
+		q.PendingTerminal == other.PendingTerminal &&
+		q.TerminalConflict == other.TerminalConflict &&
+		q.TerminalExternal == other.TerminalExternal &&
+		q.TerminalCardRef == other.TerminalCardRef
+}
+
+func hasRedundantAutoQueued(st globalApprovalsState) bool {
+	for key := range st.AutoQueued {
+		if _, closed := st.Terminal[key]; closed {
+			return true
+		}
+		if _, tracked := st.Items[key]; tracked {
+			return true
+		}
+	}
+	return false
+}
+
+func pruneSafeAutoQueued(st *globalApprovalsState) {
+	for key := range st.AutoQueued {
+		if _, closed := st.Terminal[key]; closed {
+			delete(st.AutoQueued, key)
+			continue
+		}
+		if _, tracked := st.Items[key]; tracked {
+			delete(st.AutoQueued, key)
+		}
+	}
+}
+
+func isRetirableAutoQueuedItem(r globalApprovalRecord) bool {
+	return !r.PendingExternalPatch && (r.AutoQueuedPreexisting || (r.AutoQueuedOrigin && r.AlreadySubmitted))
+}
+
+func autoQueuedActiveCount(st globalApprovalsState) int {
+	n := 0
+	for key := range st.AutoQueued {
+		if _, closed := st.Terminal[key]; closed {
+			continue
+		}
+		if _, tracked := st.Items[key]; tracked {
+			continue
+		}
+		n++
+	}
+	for key, rec := range st.Items {
+		if _, closed := st.Terminal[key]; closed {
+			continue
+		}
+		if isRetirableAutoQueuedItem(rec) {
+			n++
+		}
+	}
+	return n
 }
 
 type globalApprovalsState struct {
 	Terminal    map[string]approvalTerminal     `json:"terminal,omitempty"`
+	AutoQueued  map[string]autoQueuedApproval   `json:"auto_queued,omitempty"`
 	PatchReview []string                        `json:"patch_review,omitempty"`
 	Rounds      []*roundLock                    `json:"rounds,omitempty"`
 	Items       map[string]globalApprovalRecord `json:"items"`
@@ -166,22 +309,33 @@ func (e *Engine) approvals(edit func(*globalApprovalsState) error) (st globalApp
 			if err := edit(&st); err != nil {
 				return nil, nil, err
 			}
-		} else if (!legacy || len(st.Rounds) == 0) && len(st.Terminal) <= maxApprovalTerminals {
+		} else if (!legacy || len(st.Rounds) == 0) && !hasTrimmableTerminalOverflow(st) && !hasRedundantAutoQueued(st) {
 			return nil, nil, nil
 		}
 		if len(st.Terminal) > maxApprovalTerminals {
 			keys := make([]string, 0, len(st.Terminal))
-			for key := range st.Terminal {
+			for key, term := range st.Terminal {
+				// Never evict terminal records (including legacy 202 entries) that a
+				// Hub snapshot still observes as live/pending, and never let live-pinned
+				// guards evict freshly written non-live terminals.
+				if term.SeenLive {
+					continue
+				}
 				keys = append(keys, key)
 			}
-			sort.Slice(keys, func(i, j int) bool {
-				a, b := st.Terminal[keys[i]].At, st.Terminal[keys[j]].At
-				return a < b || a == b && keys[i] < keys[j]
-			})
-			for _, key := range keys[:len(keys)-maxApprovalTerminals] {
-				delete(st.Terminal, key)
+			if len(keys) > maxApprovalTerminals {
+				sort.Slice(keys, func(i, j int) bool {
+					a, b := st.Terminal[keys[i]].At, st.Terminal[keys[j]].At
+					return a < b || a == b && keys[i] < keys[j]
+				})
+				for _, key := range keys[:len(keys)-maxApprovalTerminals] {
+					delete(st.Terminal, key)
+				}
 			}
 		}
+		// Never evict active/in-flight auto_queued guards (evicting them causes replay
+		// storms); only drop entries already superseded by Terminal or Items.
+		pruneSafeAutoQueued(&st)
 		reasons := map[string]string{}
 		for key, r := range st.Items {
 			reasons[key] = r.DegradeReason
@@ -235,6 +389,233 @@ func (e *Engine) swapApproval(prev globalApprovalRecord, next *globalApprovalRec
 		return nil
 	})
 	return err
+}
+
+func (e *Engine) retireAutoQueuedItem(prev globalApprovalRecord, fallback bool) (autoQueuedApproval, bool, error) {
+	var retired autoQueuedApproval
+	wrote := false
+	now := e.now()
+	_, err := e.approvals(func(st *globalApprovalsState) error {
+		cur, ok := st.Items[prev.Key]
+		if !ok || !reflect.DeepEqual(cur, prev) {
+			return errApprovalChanged
+		}
+		delete(st.Items, prev.Key)
+		if _, closed := st.Terminal[prev.Key]; closed {
+			return nil
+		}
+		if cur.AutoQueuedPreexisting {
+			if st.AutoQueued == nil {
+				st.AutoQueued = make(map[string]autoQueuedApproval)
+			}
+			ts := cur.SubmittedAt
+			if ts.IsZero() {
+				ts = now
+			}
+			retired = autoQueuedApproval{
+				QueuedAt:    ts,
+				Probes:      maxAutoQueuedProbes,
+				Preexisting: true,
+			}
+			st.AutoQueued[prev.Key] = retired
+			wrote = true
+			return nil
+		}
+		if cur.AutoQueuedOrigin && cur.AlreadySubmitted {
+			if st.AutoQueued == nil {
+				st.AutoQueued = make(map[string]autoQueuedApproval)
+			}
+			probes := cur.AutoQueuedProbes
+			if probes < 1 {
+				probes = 1
+			}
+			fb := fallback
+			if fb && probes < maxAutoQueuedProbes {
+				probes = maxAutoQueuedProbes
+			}
+			retired = autoQueuedApproval{
+				QueuedAt: cur.SubmittedAt,
+				Probes:   probes,
+				Fallback: fb,
+			}
+			st.AutoQueued[prev.Key] = retired
+			wrote = true
+		}
+		return nil
+	})
+	return retired, wrote, err
+}
+
+func (e *Engine) needsPreWriteTerminalLivenessSync() bool {
+	if e.store == nil || e.persona == nil {
+		return false
+	}
+	st := e.loadGlobalApprovalsState()
+	if len(st.Terminal) < maxApprovalTerminals {
+		return false
+	}
+	for k, term := range st.Terminal {
+		if strings.HasPrefix(k, "ix:") && !term.SeenLive {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) preSyncTerminalLiveness(ctx context.Context, now time.Time) {
+	if e.store == nil || e.persona == nil || ctx == nil {
+		return
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ixList, err := e.persona.ListInteractions(listCtx)
+	cancel()
+	if err != nil {
+		return
+	}
+	liveIx := make(map[string]bool, len(ixList))
+	for _, ix := range ixList {
+		if strings.TrimSpace(ix.ID) == "" || isNoiseScreenInteraction(ix) {
+			continue
+		}
+		liveIx["ix:"+ix.ID] = true
+	}
+	if st := e.loadGlobalApprovalsState(); len(st.Terminal) > 0 {
+		e.syncTerminalLiveness(st.Terminal, liveIx, true, nil, false, now)
+	}
+}
+
+func (e *Engine) syncTerminalLiveness(initial map[string]approvalTerminal, liveIx map[string]bool, ixOK bool, livePlan map[string]bool, planComplete bool, now time.Time) {
+	if len(initial) == 0 || (!ixOK && !planComplete) {
+		return
+	}
+	if now.IsZero() {
+		now = e.now()
+	}
+	cutoff := now.Add(-7 * 24 * time.Hour).Unix()
+	var toDelete []string
+	toUpdate := map[string]bool{}
+	for key, term := range initial {
+		var relevant, isLive bool
+		if strings.HasPrefix(key, "ix:") && ixOK {
+			relevant = true
+			isLive = liveIx[key]
+		} else if strings.HasPrefix(key, "plan:") && planComplete {
+			relevant = true
+			isLive = livePlan[key]
+		}
+		if !relevant {
+			continue
+		}
+		if isLive {
+			if !term.SeenLive {
+				toUpdate[key] = true
+			}
+		} else if term.At < cutoff {
+			toDelete = append(toDelete, key)
+		} else if term.SeenLive {
+			toUpdate[key] = false
+		}
+	}
+	if len(toDelete) == 0 && len(toUpdate) == 0 {
+		return
+	}
+	_, _ = e.approvals(func(st *globalApprovalsState) error {
+		for _, key := range toDelete {
+			if st.Terminal[key] == initial[key] {
+				delete(st.Terminal, key)
+			}
+		}
+		for key, seenLive := range toUpdate {
+			if cur, ok := st.Terminal[key]; ok && cur == initial[key] {
+				cur.SeenLive = seenLive
+				st.Terminal[key] = cur
+			}
+		}
+		return nil
+	})
+}
+
+func (e *Engine) clearConflictNoticePending(qid, mid string) {
+	if e.store == nil {
+		return
+	}
+	norm := normalizeResolvedPatchKey(qid)
+	mid = strings.TrimSpace(mid)
+	if norm == "" && mid == "" {
+		return
+	}
+	_, _ = e.approvals(func(st *globalApprovalsState) error {
+		if norm != "" {
+			key := approvalKey(norm)
+			if cur, ok := st.Items[key]; ok && cur.ConflictNoticePending && (mid == "" || cur.CardMsgID == mid) {
+				cur.ConflictNoticePending = false
+				cur.ConflictNotice = ""
+				if cur.AutoQueuedPreexisting {
+					cur.NeedsPatch = false
+				}
+				st.Items[key] = cur
+				return nil
+			}
+		}
+		if mid != "" {
+			for k, cur := range st.Items {
+				if cur.CardMsgID == mid && cur.ConflictNoticePending {
+					cur.ConflictNoticePending = false
+					cur.ConflictNotice = ""
+					if cur.AutoQueuedPreexisting {
+						cur.NeedsPatch = false
+					}
+					st.Items[k] = cur
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func (e *Engine) isActiveSession(sessionID string) bool {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" || e.store == nil {
+		return false
+	}
+	for _, rec := range e.store.ListActiveTasks() {
+		if (rec.Status == "running" || rec.Status == "waiting") && strings.TrimSpace(rec.PersonaSessionID) == sid {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) retireAbsentAutoQueued(initial map[string]autoQueuedApproval, liveIx map[string]bool, now time.Time) {
+	if len(initial) == 0 {
+		return
+	}
+	if now.IsZero() {
+		now = e.now()
+	}
+	var closedQueued []string
+	for key := range initial {
+		if !liveIx[key] {
+			closedQueued = append(closedQueued, key)
+		}
+	}
+	if len(closedQueued) == 0 {
+		return
+	}
+	_, _ = e.approvals(func(st *globalApprovalsState) error {
+		for _, key := range closedQueued {
+			if cur, ok := st.AutoQueued[key]; ok && cur.equal(initial[key]) {
+				delete(st.AutoQueued, key)
+				if st.Terminal == nil {
+					st.Terminal = make(map[string]approvalTerminal)
+				}
+				if _, already := st.Terminal[key]; !already {
+					st.Terminal[key] = approvalTerminal{At: now.Unix(), Conflict: cur.Preexisting}
+				}
+			}
+		}
+		return nil
+	})
 }
 
 // isNoiseScreenInteraction returns true for non-blocking terminal CLI nag/upsell prompts
@@ -390,10 +771,16 @@ func (e *Engine) isRecentlyResolved(qid string, now time.Time) bool {
 // claimingQIDs, resolvingQIDs, nor recentlyResolved already own/resolved this approval item,
 // and claims claimKey in-flight. Lock order strictly follows globalApprovalsMu -> mu.
 func (e *Engine) tryClaimApprovalSend(claimKey, pendingQKey, globalStateKey string) bool {
+	return e.tryClaimApprovalSendAt(e.now(), claimKey, pendingQKey, globalStateKey)
+}
+
+func (e *Engine) tryClaimApprovalSendAt(now time.Time, claimKey, pendingQKey, globalStateKey string) bool {
 	if strings.TrimSpace(claimKey) == "" {
 		return false
 	}
-	now := e.now()
+	if now.IsZero() {
+		now = e.now()
+	}
 	e.globalApprovalsMu.Lock()
 	defer e.globalApprovalsMu.Unlock()
 	st, err := e.approvals(nil)
@@ -401,7 +788,13 @@ func (e *Engine) tryClaimApprovalSend(claimKey, pendingQKey, globalStateKey stri
 		return false
 	}
 	if globalStateKey != "" {
-		if _, exists := st.Items[globalStateKey]; exists || st.Terminal[globalStateKey].At != 0 {
+		if _, exists := st.Items[globalStateKey]; exists {
+			return false
+		}
+		if _, closed := st.Terminal[globalStateKey]; closed {
+			return false
+		}
+		if q, queued := st.AutoQueued[globalStateKey]; queued && (q.Preexisting || (!q.Fallback && !q.expired(now))) {
 			return false
 		}
 	}
@@ -427,8 +820,13 @@ func (e *Engine) tryClaimApprovalSend(claimKey, pendingQKey, globalStateKey stri
 			return false
 		}
 	}
-	if globalStateKey != "" && e.resolvingQIDs[globalStateKey] {
-		return false
+	if globalStateKey != "" {
+		if e.resolvingQIDs[globalStateKey] {
+			return false
+		}
+		if _, pendingPersist := e.pendingAutoQueued[globalStateKey]; pendingPersist {
+			return false
+		}
 	}
 	e.claimingQIDs[claimKey] = true
 	return true
@@ -447,6 +845,7 @@ func (e *Engine) invalidateCard(ctx context.Context, mid string) {
 	card := cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{Title: "卡片已失效", IsVoid: true})
 	if _, err := e.approvals(nil); err == nil && ctx.Err() == nil {
 		if err := e.commandBot.PatchCard(ctx, mid, card); err == nil || isPermanentLarkMessageGoneError(err) {
+			e.clearPendingResolvedPatch("", mid)
 			return
 		}
 	}
@@ -486,9 +885,27 @@ func (e *Engine) commitGlobalApprovalSent(claimKey string, rec globalApprovalRec
 			}
 			return nil
 		}
+		if q, hasQ := st.AutoQueued[rec.Key]; hasQ {
+			if q.Preexisting {
+				return errApprovalChanged
+			}
+			if rec.AlreadySubmitted && !rec.AutoQueuedOrigin {
+				rec.AutoQueuedOrigin = true
+				if q.Probes > rec.AutoQueuedProbes {
+					rec.AutoQueuedProbes = q.Probes
+				}
+				if !q.QueuedAt.IsZero() {
+					rec.SubmittedAt = q.QueuedAt
+				}
+				if q.expired(e.now()) {
+					rec.timeout()
+				}
+			}
+		}
 		if _, err := st.guard(&rec, e.now()); err != nil {
 			return err
 		}
+		delete(st.AutoQueued, rec.Key)
 		st.Items[rec.Key] = rec
 		return nil
 	})
@@ -611,14 +1028,31 @@ func (e *Engine) migrateTrackedInteractionOnRotation(oldKey string, newIx person
 	defer e.globalApprovalsMu.Unlock()
 	st := e.loadGlobalApprovalsState()
 	cur, ok := st.Items[oldKey]
-	if !ok || cur.PendingExternalPatch || cur.AlreadySubmitted {
+	if !ok || cur.PendingExternalPatch || cur.AlreadySubmitted || (cur.blocked() && !cur.isReadOnlyLiveConflict()) {
 		return globalApprovalRecord{}, false, false
 	}
-	if _, exists := st.Items[newKey]; exists || st.Terminal[newKey].At != 0 {
+	if !cur.LoopBreakEligible || strings.TrimSpace(cur.Fingerprint) == "" || cur.Fingerprint != interactionFingerprint(newIx) || !shouldLoopBreakOnFingerprint(newIx) {
+		return globalApprovalRecord{}, false, false
+	}
+	if cur.ConversationID != "" && strings.TrimSpace(newIx.SessionID) != "" && cur.ConversationID != strings.TrimSpace(newIx.SessionID) {
+		return globalApprovalRecord{}, false, false
+	}
+	if _, exists := st.Items[newKey]; exists {
+		return globalApprovalRecord{}, false, false
+	}
+	if _, closed := st.Terminal[newKey]; closed {
+		return globalApprovalRecord{}, false, false
+	}
+	if _, queued := st.AutoQueued[newKey]; queued {
 		return globalApprovalRecord{}, false, false
 	}
 	e.mu.Lock()
-	inFlight := e.resolvingQIDs[cur.QuestionID] || e.resolvingQIDs[oldKey] || e.claimingQIDs[newKey]
+	_, pendingNew := e.pendingQ[newIx.ID]
+	_, pendingNewKey := e.pendingQ[newKey]
+	inFlight := pendingNew || pendingNewKey ||
+		e.resolvingQIDs[cur.QuestionID] || e.resolvingQIDs[oldKey] ||
+		e.resolvingQIDs[newIx.ID] || e.resolvingQIDs[newKey] ||
+		e.claimingQIDs[newKey] || e.claimingQIDs[newIx.ID]
 	e.mu.Unlock()
 	if inFlight {
 		return globalApprovalRecord{}, false, false

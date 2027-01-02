@@ -160,37 +160,43 @@ func (e *Engine) auditGlobalApprovalError(qid string, err error) {
 }
 
 type formattedApproval struct {
-	title           string
-	subtitle        string
-	template        string
-	tag             *cards.HeaderTag
-	contextMeta     string
-	body            string
-	preview         string
-	questionKey     string
-	deadline        string
-	options         []cards.ApprovalOption
-	questions       []cards.ApprovalQuestion
-	isForm          bool
-	readOnlyOptions []string
-	clientTarget    string
+	title             string
+	subtitle          string
+	template          string
+	tag               *cards.HeaderTag
+	contextMeta       string
+	body              string
+	preview           string
+	questionKey       string
+	deadline          string
+	options           []cards.ApprovalOption
+	questions         []cards.ApprovalQuestion
+	isForm            bool
+	readOnlyOptions   []string
+	clientTarget      string
+	conversationID    string
+	fingerprint       string
+	loopBreakEligible bool
 }
 
 type approvalPatchContext struct {
-	chatID        string
-	contextMeta   string
-	promptSummary string
-	deadline      string
-	options       []cards.ApprovalOption
-	questions     []cards.ApprovalQuestion
-	isForm        bool
-	multiChoices  []cards.AnsweredChoiceItem
-	customNote    string
-	hasFreeText   bool
-	clientTarget  string
-	sessionURL    string
-	sourceLabel   string
-	recordedAt    time.Time
+	chatID            string
+	conversationID    string
+	fingerprint       string
+	loopBreakEligible bool
+	contextMeta       string
+	promptSummary     string
+	deadline          string
+	options           []cards.ApprovalOption
+	questions         []cards.ApprovalQuestion
+	isForm            bool
+	multiChoices      []cards.AnsweredChoiceItem
+	customNote        string
+	hasFreeText       bool
+	clientTarget      string
+	sessionURL        string
+	sourceLabel       string
+	recordedAt        time.Time
 }
 
 func optionValues(opts []cards.ApprovalOption) []string {
@@ -316,20 +322,41 @@ func (e *Engine) effectivePatchRetryDelay() time.Duration {
 	return defaultPatchRetryDelay
 }
 
-func (e *Engine) clearPendingResolvedPatchLocked(qid string) {
+func (e *Engine) clearPendingResolvedPatchLocked(qid, msgID string) {
 	if len(e.pendingResolvedPatches) == 0 {
 		return
 	}
 	raw := strings.TrimSpace(qid)
 	norm := normalizeResolvedPatchKey(raw)
-	delete(e.pendingResolvedPatches, raw)
-	delete(e.pendingResolvedPatches, norm)
+	if raw != "" {
+		delete(e.pendingResolvedPatches, raw)
+	}
 	if norm != "" {
+		delete(e.pendingResolvedPatches, norm)
 		delete(e.pendingResolvedPatches, "ix:"+norm)
+	}
+	mid := strings.TrimSpace(msgID)
+	if mid != "" {
+		delete(e.pendingResolvedPatches, "msg:"+mid)
+		for k, p := range e.pendingResolvedPatches {
+			if p.msgID == mid {
+				delete(e.pendingResolvedPatches, k)
+			}
+		}
 	}
 }
 
+func (e *Engine) clearPendingResolvedPatch(qid, msgID string) {
+	e.mu.Lock()
+	e.clearPendingResolvedPatchLocked(qid, msgID)
+	e.mu.Unlock()
+}
+
 func (e *Engine) recordPendingResolvedPatch(ctx context.Context, qid, patchMsgID string, card map[string]any, now time.Time) {
+	e.recordPendingResolvedPatchWithKind(ctx, qid, patchMsgID, card, now, false)
+}
+
+func (e *Engine) recordPendingResolvedPatchWithKind(ctx context.Context, qid, patchMsgID string, card map[string]any, now time.Time, isConflictNotice bool) {
 	key := normalizeResolvedPatchKey(qid)
 	if key == "" {
 		key = "msg:" + strings.TrimSpace(patchMsgID)
@@ -357,11 +384,12 @@ func (e *Engine) recordPendingResolvedPatch(ctx context.Context, qid, patchMsgID
 		attempts++
 	}
 	e.pendingResolvedPatches[key] = pendingResolvedCardPatch{
-		chatID:   chat,
-		msgID:    strings.TrimSpace(patchMsgID),
-		card:     card,
-		queuedAt: now,
-		attempts: attempts,
+		chatID:           chat,
+		msgID:            strings.TrimSpace(patchMsgID),
+		card:             card,
+		queuedAt:         now,
+		attempts:         attempts,
+		isConflictNotice: isConflictNotice,
 	}
 	e.mu.Unlock()
 }
@@ -383,8 +411,38 @@ func (e *Engine) warnUnpatched(mid string) {
 // patchAnsweredCardReliable applies the terminal answered/closed card patch with one immediate
 // retry on transient errors, and enqueues the card for click-triggered & background recovery if it still fails.
 func (e *Engine) patchAnsweredCardReliable(ctx context.Context, qid, patchMsgID string, card map[string]any, private bool) {
+	e.patchAnsweredCardReliableWithKind(ctx, qid, patchMsgID, card, private, false)
+}
+
+func (e *Engine) isConflictNoticeStillLive(qid, mid string) bool {
+	if e.store == nil {
+		return true
+	}
+	st, err := e.approvals(nil)
+	if err != nil {
+		return true
+	}
+	norm := normalizeResolvedPatchKey(qid)
+	if norm != "" {
+		if _, closed := st.Terminal[approvalKey(norm)]; closed {
+			return false
+		}
+	}
+	for _, r := range st.Items {
+		if r.CardMsgID == mid && r.isReadOnlyLiveConflict() && !r.PendingExternalPatch {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) patchAnsweredCardReliableWithKind(ctx context.Context, qid, patchMsgID string, card map[string]any, private, isConflictNotice bool) {
 	mid := strings.TrimSpace(patchMsgID)
 	if e.commandBot == nil || mid == "" || card == nil {
+		return
+	}
+	if isConflictNotice && !e.isConflictNoticeStillLive(qid, mid) {
+		e.clearPendingResolvedPatch(qid, mid)
 		return
 	}
 	err := e.commandBot.PatchCard(ctx, mid, card)
@@ -392,19 +450,29 @@ func (e *Engine) patchAnsweredCardReliable(ctx context.Context, qid, patchMsgID 
 		select {
 		case <-ctx.Done():
 		case <-time.After(e.effectivePatchRetryDelay()):
+			if isConflictNotice && !e.isConflictNoticeStillLive(qid, mid) {
+				e.clearPendingResolvedPatch(qid, mid)
+				return
+			}
 			err = e.commandBot.PatchCard(ctx, mid, card)
 		}
 	}
 	if err == nil || isPermanentLarkMessageGoneError(err) {
-		e.mu.Lock()
-		e.clearPendingResolvedPatchLocked(qid)
-		e.mu.Unlock()
+		e.clearPendingResolvedPatch(qid, mid)
+		if isConflictNotice {
+			e.clearConflictNoticePending(qid, mid)
+		}
+		return
+	}
+	if isConflictNotice && !e.isConflictNoticeStillLive(qid, mid) {
+		e.clearPendingResolvedPatch(qid, mid)
+		e.clearConflictNoticePending(qid, mid)
 		return
 	}
 	if private {
 		card = cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{Title: "已答复", Choice: "已提交，内容已隐藏", RecordedAt: e.now()})
 	}
-	e.recordPendingResolvedPatch(ctx, qid, mid, card, e.now())
+	e.recordPendingResolvedPatchWithKind(ctx, qid, mid, card, e.now(), isConflictNotice)
 	safeErr := redact.Text(err.Error())
 	fmt.Fprintf(os.Stderr, "[bridge] card patch failed after writeback (ref=%s msg=%s), queued for retry: %s\n", safeAuditRef(qid), mid, safeErr)
 	if e.store != nil {
@@ -466,22 +534,63 @@ func (e *Engine) retryPendingResolvedPatchForQID(ctx context.Context, qid, fallb
 		return false
 	}
 
+	if _, busy := e.decisionPatches.LoadOrStore(mid, true); busy {
+		e.mu.Lock()
+		if cur, ok := e.pendingResolvedPatches[matchedKey]; ok {
+			cur.inFlight = false
+			e.pendingResolvedPatches[matchedKey] = cur
+		}
+		e.mu.Unlock()
+		return true
+	}
+	defer e.decisionPatches.Delete(mid)
+
+	// Re-read state under the per-message patch lock so a stale conflict notice
+	// never overwrites a card that has already been externally closed or rotated.
+	st, err = e.approvals(nil)
+	if err != nil || ctx.Err() != nil {
+		e.mu.Lock()
+		if cur, ok := e.pendingResolvedPatches[matchedKey]; ok {
+			cur.inFlight = false
+			e.pendingResolvedPatches[matchedKey] = cur
+		}
+		e.mu.Unlock()
+		return true
+	}
+
 	patchCtx, patchCancel := context.WithTimeout(ctx, defaultCardPatchTimeout)
 	defer patchCancel()
 	dm := e.resolveGlobalApprovalTargetChat()
+	readOnlyConflict := false
+	hasLiveConflictItem := false
 	for _, r := range st.Items {
-		if r.CardMsgID == mid && r.ChatID != dm {
-			dm = ""
+		if r.CardMsgID == mid {
+			if r.isReadOnlyLiveConflict() {
+				readOnlyConflict = true
+				if !r.PendingExternalPatch {
+					hasLiveConflictItem = true
+				}
+			} else if r.ChatID != dm {
+				dm = ""
+			}
 		}
 	}
-	if dm == "" || rec.chatID != dm {
+	if rec.isConflictNotice {
+		_, closed := st.Terminal[approvalKey(norm)]
+		if closed || !hasLiveConflictItem {
+			e.clearPendingResolvedPatch(matchedKey, mid)
+			e.clearConflictNoticePending(matchedKey, mid)
+			return true
+		}
+	}
+	if !readOnlyConflict && (dm == "" || rec.chatID != dm) {
 		rec.card = cards.AnsweredCardWithSpec(cards.AnsweredCardSpec{Title: "卡片已失效", IsVoid: true})
 	}
 	err = e.commandBot.PatchCard(patchCtx, mid, rec.card)
 	if err == nil {
 		nowDone := e.now()
 		e.mu.Lock()
-		e.clearPendingResolvedPatchLocked(matchedKey)
+		e.clearPendingResolvedPatchLocked(matchedKey, mid)
 		if e.recentlyResolved == nil {
 			e.recentlyResolved = map[string]time.Time{}
 		}
@@ -493,11 +602,15 @@ func (e *Engine) retryPendingResolvedPatchForQID(ctx context.Context, qid, fallb
 			e.recentlyResolved[raw] = nowDone
 		}
 		e.mu.Unlock()
+		if rec.isConflictNotice {
+			e.clearConflictNoticePending(matchedKey, mid)
+		}
 		if e.store != nil {
 			_ = e.store.AddAudit("card_patch_recovered", fmt.Sprintf("已补刷飞书已确认卡片（type=%s ref=%s）", approvalRefKind(qid), safeAuditRef(qid)))
 		}
 		return true
 	}
+	clearPersistedConflict := false
 	e.mu.Lock()
 	if cur, ok := e.pendingResolvedPatches[matchedKey]; ok {
 		cur.inFlight = false
@@ -509,11 +622,17 @@ func (e *Engine) retryPendingResolvedPatchForQID(ctx context.Context, qid, fallb
 		}
 		if isPermanentLarkMessageGoneError(err) || cur.attempts >= maxResolvedPatchRetries {
 			delete(e.pendingResolvedPatches, matchedKey)
+			if isPermanentLarkMessageGoneError(err) && rec.isConflictNotice {
+				clearPersistedConflict = true
+			}
 		} else {
 			e.pendingResolvedPatches[matchedKey] = cur
 		}
 	}
 	e.mu.Unlock()
+	if clearPersistedConflict {
+		e.clearConflictNoticePending(matchedKey, mid)
+	}
 	fmt.Fprintf(os.Stderr, "[bridge] card patch retry still failed (ref=%s msg=%s): %s\n", safeAuditRef(qid), mid, redact.Text(err.Error()))
 	return true
 }
@@ -569,11 +688,66 @@ func (e *Engine) retryAllPendingResolvedPatches(ctx context.Context, now time.Ti
 	}
 }
 
+func conflictNoticeText(writeErr error) string {
+	if errors.Is(writeErr, persona.ErrInteractionQueued) {
+		return "已有回答排队，请在 Persona 客户端核对接收状态，勿重复提交。"
+	}
+	return "提交结果尚未确认，请回 Persona 客户端核对，勿重复提交。"
+}
+
+func (e *Engine) retryPersistedConflictNoticePatch(ctx context.Context, rec globalApprovalRecord, now time.Time) {
+	if e.commandBot == nil || strings.TrimSpace(rec.CardMsgID) == "" || ctx.Err() != nil {
+		return
+	}
+	mid := strings.TrimSpace(rec.CardMsgID)
+	if _, busy := e.decisionPatches.LoadOrStore(mid, true); busy {
+		return
+	}
+	defer e.decisionPatches.Delete(mid)
+
+	st, err := e.approvals(nil)
+	if err != nil {
+		return
+	}
+	if _, closed := st.Terminal[rec.Key]; closed {
+		e.clearPendingResolvedPatch(rec.QuestionID, mid)
+		return
+	}
+	cur, ok := st.Items[rec.Key]
+	if !ok || cur.CardMsgID != mid || !cur.isReadOnlyLiveConflict() || !cur.ConflictNoticePending || cur.PendingExternalPatch {
+		return
+	}
+	title := strings.TrimSpace(cur.Title)
+	if title == "" {
+		title = "请你决定"
+	}
+	notice := strings.TrimSpace(cur.ConflictNotice)
+	if notice == "" {
+		notice = conflictNoticeText(nil)
+	}
+	patchCtx, patchCancel := context.WithTimeout(ctx, defaultCardPatchTimeout)
+	defer patchCancel()
+	card := cards.TaskAlertCard(title+" · 状态已变更", "warn", []string{notice}, "")
+	if pErr := e.commandBot.PatchCard(patchCtx, mid, card); pErr == nil || isPermanentLarkMessageGoneError(pErr) {
+		e.clearPendingResolvedPatch(cur.QuestionID, mid)
+		e.clearConflictNoticePending(cur.QuestionID, mid)
+		if pErr == nil && e.store != nil {
+			_ = e.store.AddAudit("card_patch_recovered", fmt.Sprintf("重启后已补刷冲突提示卡片（type=%s ref=%s）", approvalRefKind(cur.QuestionID), safeAuditRef(cur.QuestionID)))
+		}
+		return
+	} else {
+		e.recordGlobalPollError("PatchCard(conflict)", pErr, now)
+	}
+}
+
 // Active-turn cards leave pendingQ on click. Keep the original message across
 // polls and restarts just like a global card, without persisting the answer.
-func (e *Engine) rememberLiveConflict(qid, mid, title string, pctx approvalPatchContext) error {
+// Group-chat (non-owner-DM) cards always stay read-only tracked so the next
+// global sync never voids them and spams a duplicate card.
+func (e *Engine) rememberLiveConflict(qid, mid, title, notice string, pctx approvalPatchContext) (retryable bool, err error) {
 	key := approvalKey(qid)
-	_, err := e.approvals(func(st *globalApprovalsState) error {
+	targetChat := e.resolveGlobalApprovalTargetChat()
+	_, err = e.approvals(func(st *globalApprovalsState) error {
 		r, exists := st.Items[key]
 		if _, closed := st.Terminal[key]; closed || r.PendingExternalPatch || r.AlreadySubmitted || exists && r.CardMsgID != mid {
 			return errApprovalChanged
@@ -582,19 +756,45 @@ func (e *Engine) rememberLiveConflict(qid, mid, title string, pctx approvalPatch
 			if mid == "" || pctx.chatID == "" {
 				return errApprovalChanged
 			}
-			r = globalApprovalRecord{Key: key, Kind: approvalRefKind(qid), QuestionID: qid, CardMsgID: mid, ChatID: pctx.chatID, Title: title, SentAt: e.now()}
+			r = globalApprovalRecord{
+				Key:               key,
+				Kind:              approvalRefKind(qid),
+				QuestionID:        qid,
+				CardMsgID:         mid,
+				ChatID:            pctx.chatID,
+				ConversationID:    strings.TrimSpace(pctx.conversationID),
+				Fingerprint:       strings.TrimSpace(pctx.fingerprint),
+				LoopBreakEligible: pctx.loopBreakEligible,
+				Title:             title,
+				SentAt:            e.now(),
+			}
+		} else {
+			if r.ConversationID == "" && strings.TrimSpace(pctx.conversationID) != "" {
+				r.ConversationID = strings.TrimSpace(pctx.conversationID)
+			}
+			if r.Fingerprint == "" && strings.TrimSpace(pctx.fingerprint) != "" {
+				r.Fingerprint = strings.TrimSpace(pctx.fingerprint)
+				r.LoopBreakEligible = pctx.loopBreakEligible
+			}
 		}
-		if r.Kind == "plan" {
+		if r.Kind == "plan" && targetChat != "" && r.ChatID == targetChat {
 			r.DegradeReason = "retry_pending"
+			r.ConflictNoticePending = false
+			r.ConflictNotice = ""
 			r.OptionDetails, r.Options = pctx.options, optionValues(pctx.options)
+			retryable = true
 		} else {
 			r.disable("conflict")
 			r.Questions, r.IsForm = nil, false
+			r.ConflictNoticePending = true
+			r.ConflictNotice = strings.TrimSpace(notice)
+			retryable = false
 		}
+		delete(st.AutoQueued, key)
 		st.Items[key] = r
 		return nil
 	})
-	return err
+	return retryable, err
 }
 
 func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patchMsgID, baseTitle, qid, label string, retryOpts []string, pctx approvalPatchContext, writeErr error) error {
@@ -604,21 +804,19 @@ func (e *Engine) finalizeApprovalCardPatchWithContext(ctx context.Context, patch
 	if approvalConflict(writeErr) {
 		e.auditGlobalApprovalError(qid, writeErr)
 		if !terminalApprovalResult(writeErr) {
-			if err := e.rememberLiveConflict(qid, patchMsgID, baseTitle, pctx); err != nil {
+			notice := conflictNoticeText(writeErr)
+			retryable, err := e.rememberLiveConflict(qid, patchMsgID, baseTitle, notice, pctx)
+			if err != nil {
 				return errors.Join(writeErr, err)
 			}
-			if strings.HasPrefix(qid, "plan:") {
+			if retryable {
 				// A detached click may beat the initial SendCard return. Never
 				// replace the original buttons with a non-actionable error.
 				if len(pctx.options) != 0 || len(retryOpts) != 0 {
 					e.patchApprovalWritebackFailure(ctx, patchMsgID, qid, label, retryOpts, pctx, writeErr)
 				}
 			} else {
-				notice := "提交结果尚未确认，请回 Persona 客户端核对，勿重复提交。"
-				if errors.Is(writeErr, persona.ErrInteractionQueued) {
-					notice = "已有回答排队，请在 Persona 客户端核对接收状态，勿重复提交。"
-				}
-				e.patchAnsweredCardReliable(ctx, qid, patchMsgID, cards.TaskAlertCard(baseTitle+" · 状态已变更", "warn", []string{notice}, ""), false)
+				e.patchAnsweredCardReliableWithKind(ctx, qid, patchMsgID, cards.TaskAlertCard(baseTitle+" · 状态已变更", "warn", []string{notice}, ""), false, true)
 			}
 			return writeErr
 		}

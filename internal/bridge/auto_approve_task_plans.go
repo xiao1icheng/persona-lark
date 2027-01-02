@@ -41,7 +41,7 @@ func (e *Engine) tryAutoApproveTaskPlan(ctx context.Context, pl persona.TaskPlan
 	}
 
 	qid := "plan:" + planID
-	if result := e.claimAutoApproval(ctx, qid, now, e.autoApprovePlanFailures, maxAutoApproveTaskPlanAttempts); result != autoApproveClaimed {
+	if result, _ := e.claimAutoApproval(ctx, qid, now, e.autoApprovePlanFailures, maxAutoApproveTaskPlanAttempts); result != autoApproveClaimed {
 		return result
 	}
 	defer e.releaseAutoApproval(qid)
