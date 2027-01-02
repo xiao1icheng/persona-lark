@@ -102,8 +102,20 @@ func clip(s string, maxRunes int) string {
 	return string(r[:maxRunes]) + "…"
 }
 
+// ProgressCardOptions configures optional lane badges and interactive actions on task progress cards.
+type ProgressCardOptions struct {
+	Lane            string // "" | "dev" | "ops"
+	RouteReason     string
+	AllowLaneSwitch bool
+}
+
 // ProgressCard renders a live Command Bot task progress Card 2.0.
 func ProgressCard(title, status, current, body, taskID string, elapsed time.Duration) map[string]any {
+	return ProgressCardWithOptions(title, status, current, body, taskID, elapsed, ProgressCardOptions{})
+}
+
+// ProgressCardWithOptions renders a task progress Card 2.0 with optional dual-lane header tags and switch button.
+func ProgressCardWithOptions(title, status, current, body, taskID string, elapsed time.Duration, opts ProgressCardOptions) map[string]any {
 	statusLabel := status
 	color := "blue"
 	tagColor := "blue"
@@ -132,6 +144,18 @@ func ProgressCard(title, status, current, body, taskID string, elapsed time.Dura
 	}
 	durStr := fmt.Sprintf("%d 分 %d 秒", sec/60, sec%60)
 	lines := []string{fmt.Sprintf("**状态**：%s（%s）", statusLabel, durStr)}
+	lane := strings.ToLower(strings.TrimSpace(opts.Lane))
+	if lane == "ops" || lane == "dev" {
+		laneLabel := "研发编码"
+		if lane == "ops" {
+			laneLabel = "业务快车道"
+		}
+		if reason := strings.TrimSpace(opts.RouteReason); reason != "" {
+			lines = append(lines, fmt.Sprintf("**跑道**：%s（`%s`）", laneLabel, clip(redact.Text(reason), 60)))
+		} else {
+			lines = append(lines, fmt.Sprintf("**跑道**：%s", laneLabel))
+		}
+	}
 	if current != "" && (status == "queued" || status == "running" || status == "waiting") {
 		lines = append(lines, "**正在**："+clip(redact.Text(current), 200))
 	}
@@ -141,15 +165,45 @@ func ProgressCard(title, status, current, body, taskID string, elapsed time.Dura
 	if strings.TrimSpace(body) != "" {
 		elems = append(elems, hrElem(), md(ClipCardMarkdown(SanitizeLarkMarkdown(redact.Text(body)), MaxCardBytes-4000)))
 	}
-	if taskID != "" && (status == "queued" || status == "running" || status == "waiting") {
-		elems = append(elems, hrElem(), fullWidthButton("停止任务", map[string]any{"kind": "stop", "task_id": taskID}, "danger"))
+	isActive := status == "queued" || status == "running" || status == "waiting"
+	canSwitch := opts.AllowLaneSwitch && taskID != "" && (lane == "ops" || lane == "dev") &&
+		(isActive || status == "done" || status == "error")
+	if isActive && taskID != "" {
+		elems = append(elems, hrElem())
+		if canSwitch {
+			targetLane, switchLabel := "dev", "切到研发编码"
+			if lane == "dev" {
+				targetLane, switchLabel = "ops", "切到业务快车道"
+			}
+			elems = append(elems, weightedButtonRow(
+				fullWidthButton("停止任务", map[string]any{"kind": "stop", "task_id": taskID}, "danger"),
+				fullWidthButton(switchLabel, map[string]any{"kind": "switch_lane", "task_id": taskID, "target_lane": targetLane}, "default"),
+			))
+		} else {
+			elems = append(elems, fullWidthButton("停止任务", map[string]any{"kind": "stop", "task_id": taskID}, "danger"))
+		}
+	} else if canSwitch {
+		targetLane, switchLabel := "dev", "改派至研发编码"
+		if lane == "dev" {
+			targetLane, switchLabel = "ops", "改派至业务快车道"
+		}
+		elems = append(elems, hrElem(), fullWidthButton(switchLabel, map[string]any{"kind": "switch_lane", "task_id": taskID, "target_lane": targetLane}, "default"))
 	}
 	elems = append(elems, mdNotation(fmt.Sprintf("<font color='grey'>Persona Lark · %s</font>", time.Now().Format("01/02 15:04"))))
+	tags := []HeaderTag{{Text: statusLabel, Color: tagColor}}
+	if lane == "ops" {
+		tags = append(tags, HeaderTag{Text: "业务快车道", Color: "turquoise"})
+		if status == "running" {
+			color = "turquoise"
+		}
+	} else if lane == "dev" {
+		tags = append(tags, HeaderTag{Text: "研发编码", Color: "indigo"})
+	}
 	return baseCardWithHeader(CardHeader{
 		Title:    title,
 		Subtitle: fmt.Sprintf("%s · 已用 %s", statusLabel, durStr),
 		Template: color,
-		Tags:     []HeaderTag{{Text: statusLabel, Color: tagColor}},
+		Tags:     tags,
 	}, elems)
 }
 
@@ -1092,6 +1146,11 @@ func HookNoticeCard(title, subtitle, severity, body string) map[string]any {
 type QueueBoardMeta struct {
 	ActiveSlots        int
 	MaxSlots           int
+	DualLaneEnabled    bool
+	DevActiveSlots     int
+	DevMaxSlots        int
+	OpsActiveSlots     int
+	OpsMaxSlots        int
 	Shrinking          bool
 	MaxQueueSize       int
 	Paused             bool
@@ -1154,9 +1213,14 @@ func QueueBoardCard(m QueueBoardMeta) map[string]any {
 	if m.SerializeSameCWD {
 		cwdLockText = "已开启（同目录写任务串行）"
 	}
+	slotLine := fmt.Sprintf("**桥接并发槽位**：`%s` **%d / %d**　｜　**等待上限**：%s", slotsBar.String(), m.ActiveSlots, m.MaxSlots, capText)
+	if m.DualLaneEnabled {
+		slotLine = fmt.Sprintf("**双轨隔离槽位**：研发 `%d/%d` · 业务快车道 `%d/%d`　｜　**等待上限**：%s",
+			m.DevActiveSlots, m.DevMaxSlots, m.OpsActiveSlots, m.OpsMaxSlots, capText)
+	}
 	lines := []string{
 		fmt.Sprintf("**派发状态**：%s　｜　**同目录写锁**：%s", stateLabel, cwdLockText),
-		fmt.Sprintf("**桥接并发槽位**：`%s` **%d / %d**　｜　**等待上限**：%s", slotsBar.String(), m.ActiveSlots, m.MaxSlots, capText),
+		slotLine,
 		distLine,
 	}
 	if strings.TrimSpace(m.PersonaError) != "" {
@@ -1204,7 +1268,11 @@ func QueueBoardCard(m QueueBoardMeta) map[string]any {
 			lines = append(lines, fmt.Sprintf("- `[%s]` %s（`%s`）", pri, SanitizeLarkMarkdown(t.Title), t.TaskID))
 		}
 	}
-	lines = append(lines, "", "快捷调参：`/queue size <1-16>` · `/queue cap <0-200>` · `/queue cwdlock on|off` · `/queue add <任务>`")
+	if m.DualLaneEnabled {
+		lines = append(lines, "", "快捷调参：`/queue dev <1-16>` · `/queue ops <1-16>` · `/queue cap <0-200>` · `/ops <任务>` · `/code <任务>`")
+	} else {
+		lines = append(lines, "", "快捷调参：`/queue size <1-16>` · `/queue cap <0-200>` · `/queue cwdlock on|off` · `/queue add <任务>`")
+	}
 
 	elems := []map[string]any{md(strings.Join(lines, "\n"))}
 	if m.Paused {

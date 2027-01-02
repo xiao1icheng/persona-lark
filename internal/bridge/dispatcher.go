@@ -43,6 +43,20 @@ func (e *Engine) SyncQueueControl() store.QueueControl {
 							v := *q.ReleaseSlotOnWaiting
 							q.ReleaseSlotOnWaiting = &v
 						}
+						if q.Lanes != nil {
+							lc := *q.Lanes
+							if lc.LLMClassifierEnabled != nil {
+								v := *lc.LLMClassifierEnabled
+								lc.LLMClassifierEnabled = &v
+							}
+							if len(lc.OpsKeywords) > 0 {
+								lc.OpsKeywords = append([]string(nil), lc.OpsKeywords...)
+							}
+							if len(lc.DevKeywords) > 0 {
+								lc.DevKeywords = append([]string(nil), lc.DevKeywords...)
+							}
+							q.Lanes = &lc
+						}
 						qCopy = &q
 					}
 					nCopy := loaded.EffectiveNotifications()
@@ -98,9 +112,37 @@ func (e *Engine) SyncQueueControl() store.QueueControl {
 	vSer := effectiveSerialize
 	qc.SerializeSameCWD = &vSer
 
-	oldLim, newLim, changed := e.slotPool.SetLimit(qc.MaxConcurrent)
-	if changed {
-		_ = e.store.AddAudit("queue_resize", fmt.Sprintf("并发队列槽位热调整：%d → %d（当前在途 %d）", oldLim, newLim, e.slotPool.InUse()))
+	e.mu.Lock()
+	lcfg := e.effectiveLanesLocked()
+	e.mu.Unlock()
+	if lcfg.Enabled && e.opsSlotPool != nil {
+		diskOverridesStore := configReloaded && (qc.UpdatedAt.IsZero() || configModTime.After(qc.UpdatedAt))
+		devLim := lcfg.DevMaxConcurrent
+		opsLim := lcfg.OpsMaxConcurrent
+		if diskOverridesStore {
+			d, o := devLim, opsLim
+			if updated, uErr := e.store.UpdateLaneConcurrency(defConc, defCap, &d, &o); uErr == nil {
+				qc = updated
+			}
+		} else {
+			if qc.DevMaxConcurrent >= 1 && qc.DevMaxConcurrent <= 16 {
+				devLim = qc.DevMaxConcurrent
+			}
+			if qc.OpsMaxConcurrent >= 1 && qc.OpsMaxConcurrent <= 16 {
+				opsLim = qc.OpsMaxConcurrent
+			}
+		}
+		if oldD, newD, ch := e.slotPool.SetLimit(devLim); ch {
+			_ = e.store.AddAudit("queue_resize", fmt.Sprintf("研发池并发槽位热调整：%d → %d（当前在途 %d）", oldD, newD, e.slotPool.InUse()))
+		}
+		if oldO, newO, ch := e.opsSlotPool.SetLimit(opsLim); ch {
+			_ = e.store.AddAudit("queue_resize", fmt.Sprintf("业务快车道并发槽位热调整：%d → %d（当前在途 %d）", oldO, newO, e.opsSlotPool.InUse()))
+		}
+	} else {
+		oldLim, newLim, changed := e.slotPool.SetLimit(qc.MaxConcurrent)
+		if changed {
+			_ = e.store.AddAudit("queue_resize", fmt.Sprintf("并发队列槽位热调整：%d → %d（当前在途 %d）", oldLim, newLim, e.slotPool.InUse()))
+		}
 	}
 	e.maxQueueSize.Store(int64(qc.MaxQueueSize))
 	e.queuePaused.Store(qc.Paused)
@@ -199,6 +241,70 @@ func (e *Engine) SetQueuePaused(paused bool) (store.QueueControl, error) {
 	return e.UpdateQueueSettings(nil, nil, &paused)
 }
 
+// SetLaneConcurrency hot-resizes dev and/or ops lane concurrency limits (1..16) without restarting Bridge.
+func (e *Engine) SetLaneConcurrency(devConc, opsConc *int) (store.QueueControl, error) {
+	e.mu.Lock()
+	defConc := e.cfg.MaxConcurrent
+	defCap := e.cfg.EffectiveQueue().MaxQueueSize
+	studioHome := e.cfg.StudioHome
+	e.mu.Unlock()
+
+	qc, err := e.store.UpdateLaneConcurrency(defConc, defCap, devConc, opsConc)
+	if err != nil {
+		return store.QueueControl{}, err
+	}
+	e.mu.Lock()
+	if e.cfg.Queue == nil {
+		e.cfg.Queue = config.DefaultQueue()
+	}
+	if e.cfg.Queue.Lanes == nil {
+		lc := e.cfg.EffectiveQueue().EffectiveLanes()
+		lc.Enabled = true
+		e.cfg.Queue.Lanes = &lc
+	}
+	if devConc != nil {
+		e.cfg.Queue.Lanes.DevMaxConcurrent = *devConc
+	}
+	if opsConc != nil {
+		e.cfg.Queue.Lanes.OpsMaxConcurrent = *opsConc
+	}
+	e.mu.Unlock()
+	if strings.TrimSpace(studioHome) != "" {
+		if _, statErr := os.Stat(config.ConfigPath(studioHome)); statErr == nil {
+			_, _, _ = config.Update(studioHome, func(disk *config.Config) error {
+				if disk.Queue == nil {
+					disk.Queue = config.DefaultQueue()
+				}
+				if disk.Queue.Lanes == nil {
+					lc := disk.EffectiveQueue().EffectiveLanes()
+					lc.Enabled = true
+					disk.Queue.Lanes = &lc
+				}
+				if devConc != nil {
+					disk.Queue.Lanes.DevMaxConcurrent = *devConc
+				}
+				if opsConc != nil {
+					disk.Queue.Lanes.OpsMaxConcurrent = *opsConc
+				}
+				return nil
+			})
+			if fi, sErr := os.Stat(config.ConfigPath(studioHome)); sErr == nil {
+				e.lastConfigMod.Store(fi.ModTime().UnixNano())
+			}
+		}
+	}
+	if devConc != nil {
+		e.slotPool.SetLimit(*devConc)
+	}
+	if opsConc != nil && e.opsSlotPool != nil {
+		e.opsSlotPool.SetLimit(*opsConc)
+	}
+	if !qc.Paused && !e.draining.Load() {
+		e.dispatchReadyTasks()
+	}
+	return qc, nil
+}
+
 // StartQueueDispatcher runs the cross-process 1s queue scheduler loop so tasks queued from Studio,
 // Persona Sidebar, or persisted across Bridge restarts are automatically dispatched in priority order.
 func (e *Engine) StartQueueDispatcher(ctx context.Context, tickInterval time.Duration) {
@@ -267,8 +373,10 @@ func (e *Engine) dispatchReadyTasks() int {
 	}
 	e.mu.Lock()
 	serializeSameCWD := e.cfg.EffectiveNotifications().SerializeSameCWD
+	dualLane := e.effectiveLanesLocked().Enabled
 	e.mu.Unlock()
 	launched := 0
+	fullPools := map[string]bool{}
 
 	for _, rec := range queued {
 		if strings.TrimSpace(rec.Prompt) == "" {
@@ -285,6 +393,11 @@ func (e *Engine) dispatchReadyTasks() int {
 			break
 		}
 		if e.inFlight[rec.TaskID] {
+			e.mu.Unlock()
+			continue
+		}
+		pool, poolKey := e.poolForLaneLocked(rec.Lane)
+		if fullPools[poolKey] {
 			e.mu.Unlock()
 			continue
 		}
@@ -313,15 +426,20 @@ func (e *Engine) dispatchReadyTasks() int {
 			}
 		}
 
-		if !e.slotPool.TryAcquire() {
+		if !pool.TryAcquire() {
+			fullPools[poolKey] = true
 			e.mu.Unlock()
-			break
+			if !dualLane || (fullPools[LaneDev] && fullPools[LaneOps]) {
+				break
+			}
+			continue
 		}
 
 		// Reserve tracking state synchronously under e.mu before spawning goroutine so
 		// sibling iterations never double-dispatch or race on the same CWD/thread.
 		e.inFlight[rec.TaskID] = true
 		e.taskHoldingSlot[rec.TaskID] = true
+		e.taskSlotLane[rec.TaskID] = poolKey
 		if cwdKey != "" {
 			e.inFlightCWD[rec.TaskID] = cwdKey
 		}
@@ -338,18 +456,26 @@ func (e *Engine) dispatchReadyTasks() int {
 	return launched
 }
 
+func (e *Engine) slotPoolByKey(poolKey string) *DynamicSlotPool {
+	if poolKey == LaneOps && e.opsSlotPool != nil {
+		return e.opsSlotPool
+	}
+	return e.slotPool
+}
+
 func (e *Engine) suspendTaskSlot(taskID string) {
 	if !e.cfg.EffectiveQueue().ReleaseSlotWhileWaiting() {
 		return
 	}
 	e.mu.Lock()
 	held := e.taskHoldingSlot[taskID]
+	poolKey := e.taskSlotLane[taskID]
 	if held {
 		e.taskHoldingSlot[taskID] = false
 	}
 	e.mu.Unlock()
 	if held {
-		e.slotPool.Release()
+		e.slotPoolByKey(poolKey).Release()
 		if !e.draining.Load() {
 			go e.dispatchReadyTasks()
 		}
@@ -362,19 +488,22 @@ func (e *Engine) resumeTaskSlot(taskID string) {
 	}
 	e.mu.Lock()
 	held := e.taskHoldingSlot[taskID]
+	poolKey := e.taskSlotLane[taskID]
 	if !held {
 		e.taskHoldingSlot[taskID] = true
 	}
 	e.mu.Unlock()
 	if !held {
-		e.slotPool.ForceAcquire()
+		e.slotPoolByKey(poolKey).ForceAcquire()
 	}
 }
 
 func (e *Engine) finishTaskTracking(taskID string) {
 	e.mu.Lock()
 	held := e.taskHoldingSlot[taskID]
+	poolKey := e.taskSlotLane[taskID]
 	delete(e.taskHoldingSlot, taskID)
+	delete(e.taskSlotLane, taskID)
 	delete(e.inFlight, taskID)
 	delete(e.inFlightCWD, taskID)
 	delete(e.inFlightThread, taskID)
@@ -384,7 +513,7 @@ func (e *Engine) finishTaskTracking(taskID string) {
 
 	e.unregisterTaskMeta(taskID)
 	if held {
-		e.slotPool.Release()
+		e.slotPoolByKey(poolKey).Release()
 	}
 }
 

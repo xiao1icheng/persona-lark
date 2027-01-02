@@ -460,10 +460,79 @@ func IsProtectedPermissionTool(toolName string) bool {
 	return base != "" && protectedPermissionTools[base]
 }
 
+// LaneQueueConfig splits Command Bot execution into an isolated coding/dev lane and
+// an online-ops/business fast lane so long coding jobs never starve urgent ops feedback.
+type LaneQueueConfig struct {
+	Enabled              bool     `json:"enabled,omitempty"`
+	DevMaxConcurrent     int      `json:"dev_max_concurrent,omitempty"`     // 1..16; default 2
+	OpsMaxConcurrent     int      `json:"ops_max_concurrent,omitempty"`     // 1..16; default 3
+	LLMClassifierEnabled *bool    `json:"llm_classifier_enabled,omitempty"` // nil defaults to true
+	ClassifierTimeoutMs  int      `json:"classifier_timeout_ms,omitempty"`  // 500..8000; default 2500
+	ClassifierModel      string   `json:"classifier_model,omitempty"`       // optional remote lightweight model override
+	DefaultFallbackLane  string   `json:"default_fallback_lane,omitempty"`  // "ops" (default) or "dev"
+	OpsKeywords          []string `json:"ops_keywords,omitempty"`           // custom keywords routed to ops fast lane
+	DevKeywords          []string `json:"dev_keywords,omitempty"`           // custom keywords routed to dev lane
+	OpsPromptTemplate    string   `json:"ops_prompt_template,omitempty"`    // optional slim prompt override for ops lane
+}
+
+// EffectiveLanes returns normalized dual-lane defaults (Enabled remains false unless explicitly set).
+func (q QueueConfig) EffectiveLanes() LaneQueueConfig {
+	defLLM := true
+	out := LaneQueueConfig{
+		Enabled:              false,
+		DevMaxConcurrent:     2,
+		OpsMaxConcurrent:     3,
+		LLMClassifierEnabled: &defLLM,
+		ClassifierTimeoutMs:  3500,
+		DefaultFallbackLane:  "ops",
+	}
+	if q.Lanes == nil {
+		return out
+	}
+	in := *q.Lanes
+	out.Enabled = in.Enabled
+	if in.DevMaxConcurrent >= 1 && in.DevMaxConcurrent <= 16 {
+		out.DevMaxConcurrent = in.DevMaxConcurrent
+	}
+	if in.OpsMaxConcurrent >= 1 && in.OpsMaxConcurrent <= 16 {
+		out.OpsMaxConcurrent = in.OpsMaxConcurrent
+	}
+	if in.LLMClassifierEnabled != nil {
+		v := *in.LLMClassifierEnabled
+		out.LLMClassifierEnabled = &v
+	}
+	if in.ClassifierTimeoutMs >= 500 && in.ClassifierTimeoutMs <= 8000 {
+		out.ClassifierTimeoutMs = in.ClassifierTimeoutMs
+	}
+	out.ClassifierModel = strings.TrimSpace(in.ClassifierModel)
+	if strings.EqualFold(strings.TrimSpace(in.DefaultFallbackLane), "dev") {
+		out.DefaultFallbackLane = "dev"
+	} else {
+		out.DefaultFallbackLane = "ops"
+	}
+	if len(in.OpsKeywords) > 0 {
+		out.OpsKeywords = append([]string(nil), in.OpsKeywords...)
+	}
+	if len(in.DevKeywords) > 0 {
+		out.DevKeywords = append([]string(nil), in.DevKeywords...)
+	}
+	out.OpsPromptTemplate = strings.TrimSpace(in.OpsPromptTemplate)
+	return out
+}
+
+// UseLLMClassifier reports whether L2 lightweight remote LLM classification is enabled.
+func (l LaneQueueConfig) UseLLMClassifier() bool {
+	if l.LLMClassifierEnabled == nil {
+		return true
+	}
+	return *l.LLMClassifierEnabled
+}
+
 // QueueConfig governs the persistent task queue, hot-adjustable concurrency, and waiting-slot release policy.
 type QueueConfig struct {
-	MaxQueueSize         int   `json:"max_queue_size,omitempty"`          // 0 = unlimited; 1..200 caps queued count
-	ReleaseSlotOnWaiting *bool `json:"release_slot_on_waiting,omitempty"` // nil defaults to true
+	MaxQueueSize         int              `json:"max_queue_size,omitempty"`          // 0 = unlimited; 1..200 caps queued count
+	ReleaseSlotOnWaiting *bool            `json:"release_slot_on_waiting,omitempty"` // nil defaults to true
+	Lanes                *LaneQueueConfig `json:"lanes,omitempty"`                   // optional dev/ops dual-lane isolation
 }
 
 // DefaultQueue returns default task queue settings.
@@ -727,6 +796,23 @@ func (c *Config) Validate() error {
 	}
 	if c.Queue != nil && (c.Queue.MaxQueueSize < 0 || c.Queue.MaxQueueSize > 200) {
 		return errors.New("queue.max_queue_size must be between 0 and 200")
+	}
+	if c.Queue != nil && c.Queue.Lanes != nil {
+		l := c.Queue.Lanes
+		if l.DevMaxConcurrent != 0 && (l.DevMaxConcurrent < 1 || l.DevMaxConcurrent > 16) {
+			return errors.New("queue.lanes.dev_max_concurrent must be between 1 and 16")
+		}
+		if l.OpsMaxConcurrent != 0 && (l.OpsMaxConcurrent < 1 || l.OpsMaxConcurrent > 16) {
+			return errors.New("queue.lanes.ops_max_concurrent must be between 1 and 16")
+		}
+		if l.ClassifierTimeoutMs != 0 && (l.ClassifierTimeoutMs < 500 || l.ClassifierTimeoutMs > 8000) {
+			return errors.New("queue.lanes.classifier_timeout_ms must be between 500 and 8000")
+		}
+		switch strings.ToLower(strings.TrimSpace(l.DefaultFallbackLane)) {
+		case "", "ops", "dev":
+		default:
+			return fmt.Errorf("invalid queue.lanes.default_fallback_lane: %q", l.DefaultFallbackLane)
+		}
 	}
 	if c.DrainTimeoutS < 5 || c.DrainTimeoutS > 600 {
 		return errors.New("drain_timeout_s must be between 5 and 600")

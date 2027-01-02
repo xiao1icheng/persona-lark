@@ -144,6 +144,9 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 	case "stop":
 		return e.cancelTaskByID(ctx, act.TaskID, "已由负责人在飞书手动停止", false)
 
+	case "switch_lane":
+		return e.handleSwitchLane(ctx, act)
+
 	case "queue_pause", "queue_resume":
 		paused := act.Kind == "queue_pause"
 		if _, err := e.SetQueuePaused(paused); err != nil {

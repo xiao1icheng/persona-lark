@@ -115,3 +115,31 @@ func TestTaskAskVersionSurvivesBothEnvelopes(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCardActionSwitchLaneBothEnvelopes(t *testing.T) {
+	for _, ev := range []map[string]any{
+		{
+			"type":         "card.action.trigger",
+			"event_id":     "ev_sw_flat",
+			"operator_id":  "ou_owner",
+			"message_id":   "om_sw",
+			"chat_id":      "oc_dm",
+			"action_value": `{"kind":"switch_lane","task_id":"tsk_abc123","target_lane":"ops"}`,
+		},
+		{
+			"header": map[string]any{"event_id": "ev_sw_nested"},
+			"event": map[string]any{
+				"operator": map[string]any{"open_id": "ou_owner"},
+				"context":  map[string]any{"open_message_id": "om_sw", "open_chat_id": "oc_dm"},
+				"action": map[string]any{
+					"value": map[string]any{"kind": "switch_lane", "task_id": "tsk_abc123", "target_lane": "ops"},
+				},
+			},
+		},
+	} {
+		a, ok := parseCardAction(ev)
+		if !ok || a.Kind != "switch_lane" || a.TaskID != "tsk_abc123" || a.TargetLane != "ops" {
+			t.Fatalf("unexpected parsed switch_lane action: ok=%v act=%+v", ok, a)
+		}
+	}
+}

@@ -54,8 +54,10 @@ type TaskRecord struct {
 	DegradedFromRole     string    `json:"degraded_from_role,omitempty"`
 	DegradedFromLauncher string    `json:"degraded_from_launcher,omitempty"`
 	SteerFastLane        bool      `json:"steer_fast_lane,omitempty"`
-	SteeredByTaskID  string    `json:"steered_by_task_id,omitempty"`
-	Status           string    `json:"status"` // backlog | queued | running | waiting | done | error | stopped | drained | interrupted | steered
+	SteeredByTaskID      string    `json:"steered_by_task_id,omitempty"`
+	Lane                 string    `json:"lane,omitempty"`         // "" | "dev" | "ops"
+	RouteReason          string    `json:"route_reason,omitempty"` // concise lane-routing attribution
+	Status               string    `json:"status"`                 // backlog | queued | running | waiting | done | error | stopped | drained | interrupted | steered
 	LastSummary      string    `json:"last_summary,omitempty"`
 	LastActivityAt   time.Time `json:"last_activity_at,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`
