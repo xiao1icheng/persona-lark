@@ -95,10 +95,79 @@ func IsRecoverableQuotaOrProviderError(status, text string, err error) (bool, st
 	return false, ""
 }
 
+// IsPersonaInDoubtError returns true when Persona Hub returned assistant_in_doubt,
+// meaning the Hub itself is online and received the request, but the local RPC channel
+// timed out mid-flight so the message may already have been delivered.
+func IsPersonaInDoubtError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if persona.ErrorCode(err) == "assistant_in_doubt" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "assistant_in_doubt")
+}
+
+// IsPersonaHardOfflineError returns true only when Persona Hub or its assistant manager
+// is genuinely offline/unreachable (not merely experiencing transient timeout/502 load).
+func IsPersonaHardOfflineError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if kind, _ := persona.ClassifyError(err); kind == persona.ErrKindCanceled {
+		return false
+	} else if persona.ErrorCode(err) == "assistant_offline" {
+		return true
+	} else if kind == persona.ErrKindNetwork {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"connection refused", "dial tcp", "no such host",
+		"persona unavailable", "hub offline", "assistant_offline",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsPersonaTransientBusyError returns true for transient timeout/502/503/504/in-doubt errors
+// that commonly occur when the local machine is heavily loaded while Persona Hub is still alive.
+func IsPersonaTransientBusyError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || IsPersonaHardOfflineError(err) {
+		return false
+	}
+	if IsPersonaInDoubtError(err) || persona.ErrorCode(err) == "timeout" {
+		return true
+	}
+	if kind, code := persona.ClassifyError(err); kind == persona.ErrKindCanceled {
+		return false
+	} else if kind == persona.ErrKindTimeout || code == 502 || code == 503 || code == 504 {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"timeout", "deadline exceeded", "502", "503", "504",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsPersonaUnavailableError returns true when Persona Hub itself is unreachable or offline.
 // Active caller cancellation (context.Canceled) is NEVER treated as Persona unavailability.
 func IsPersonaUnavailableError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if IsPersonaHardOfflineError(err) {
+		return true
+	}
+	if IsPersonaInDoubtError(err) {
 		return false
 	}
 	if kind, code := persona.ClassifyError(err); kind == persona.ErrKindCanceled {
@@ -114,6 +183,60 @@ func IsPersonaUnavailableError(err error) bool {
 	} {
 		if strings.Contains(low, kw) {
 			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) probePersonaHubAlive(ctx context.Context) (alive bool, checked bool) {
+	hc, ok := e.persona.(HealthCheckPersonaAPI)
+	if !ok || hc == nil {
+		return false, false
+	}
+	pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	info, err := hc.Health(pctx)
+	if err == nil && info != nil && info.OK {
+		return true, true
+	}
+	return false, true
+}
+
+func (e *Engine) effectiveBusyRetryBackoffs() []time.Duration {
+	if len(e.busyRetryBackoffs) > 0 {
+		return e.busyRetryBackoffs
+	}
+	return []time.Duration{5 * time.Second, 10 * time.Second}
+}
+
+func (e *Engine) confirmExistingTurnDelivered(ctx context.Context, machineID, sessionID string, prevSeq int, wasBusyBefore bool) bool {
+	if e.persona == nil || strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	if latest, err := e.persona.GetLatestTurnItems(pctx, machineID, sessionID); err == nil && latest != nil && latest.ToSeq > prevSeq {
+		if !wasBusyBefore {
+			return true
+		}
+		// When a prior turn was already working before we sent this follow-up, only treat
+		// sequence advancement as delivery confirmation if a new user message item appeared.
+		for _, it := range latest.Items {
+			if it.Seq > prevSeq && strings.EqualFold(strings.TrimSpace(it.Role), "user") {
+				return true
+			}
+		}
+	}
+	if !wasBusyBefore {
+		if sessions, err := e.persona.ListSessions(pctx, 100); err == nil {
+			for _, s := range sessions {
+				if s.ResolvedID() == sessionID && (machineID == "" || s.ResolvedMachine() == "" || s.ResolvedMachine() == machineID) {
+					if strings.EqualFold(strings.TrimSpace(s.Status), "working") {
+						return true
+					}
+					break
+				}
+			}
 		}
 	}
 	return false

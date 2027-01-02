@@ -232,6 +232,7 @@ func (e *Engine) runTrackedTask(rec store.TaskRecord, releaseCoordinator func())
 			rec.DegradedFromRole = prevThreadTask.DegradedFromRole
 		}
 	}
+	var dispatchInitial func() error
 	if wasNew {
 		taskPrompt := prompt
 		if previousAnswer != "" {
@@ -251,10 +252,19 @@ func (e *Engine) runTrackedTask(rec store.TaskRecord, releaseCoordinator func())
 				rec.DegradedFromRole = roleHandle
 			}
 			opts := persona.ConversationOptions{Launcher: targetLauncher}
-			rec.PersonaMachineID, rec.PersonaSessionID, err = tp.StartConversationWithOptions(ctx, fullPrompt, clientMsgID, opts)
+			dispatchInitial = func() error {
+				var startErr error
+				rec.PersonaMachineID, rec.PersonaSessionID, startErr = tp.StartConversationWithOptions(ctx, fullPrompt, clientMsgID, opts)
+				return startErr
+			}
 		} else {
-			rec.PersonaMachineID, rec.PersonaSessionID, err = e.startPersonaForRole(ctx, fullPrompt, clientMsgID, roleHandle, nil)
+			dispatchInitial = func() error {
+				var startErr error
+				rec.PersonaMachineID, rec.PersonaSessionID, startErr = e.startPersonaForRole(ctx, fullPrompt, clientMsgID, roleHandle, nil)
+				return startErr
+			}
 		}
+		err = dispatchInitial()
 	} else {
 		if rec.SteerFastLane {
 			e.waitSessionInterruptSettle(ctx, rec.PersonaMachineID, rec.PersonaSessionID)
@@ -280,11 +290,15 @@ func (e *Engine) runTrackedTask(rec store.TaskRecord, releaseCoordinator func())
 				previousAnswer = e.previousThreadAnswer(rec)
 			}
 		}
-		if qa, ok := e.persona.(QueueAwarePersonaAPI); ok {
-			sentQueued, err = qa.SendMessageWithReceipt(ctx, rec.PersonaMachineID, rec.PersonaSessionID, prompt, clientMsgID)
-		} else {
-			err = e.persona.SendMessage(ctx, rec.PersonaMachineID, rec.PersonaSessionID, prompt, clientMsgID)
+		dispatchInitial = func() error {
+			if qa, ok := e.persona.(QueueAwarePersonaAPI); ok {
+				var sendErr error
+				sentQueued, sendErr = qa.SendMessageWithReceipt(ctx, rec.PersonaMachineID, rec.PersonaSessionID, prompt, clientMsgID)
+				return sendErr
+			}
+			return e.persona.SendMessage(ctx, rec.PersonaMachineID, rec.PersonaSessionID, prompt, clientMsgID)
 		}
+		err = dispatchInitial()
 	}
 	if err != nil {
 		if e.isTaskSteered(rec.TaskID) {
@@ -299,23 +313,182 @@ func (e *Engine) runTrackedTask(rec store.TaskRecord, releaseCoordinator func())
 			e.finishTurn(ctx, rec, false, "", "")
 			return
 		}
-		// Automatic hot-fallback to standalone CLI runner when Persona Hub is unreachable/overloaded.
+
+		// Distinguish a genuinely offline Persona Hub from a live Hub under transient local load.
+		// Never hot-fallback to the standalone lightweight engine when Persona Hub is alive or
+		// reports assistant_in_doubt (which risks duplicate execution and compounds host load).
 		isQuota, qReason := IsRecoverableQuotaOrProviderError("error", "", err)
-		if ctx.Err() == nil && e.standaloneRunner() != nil && execCfg.Mode == "auto_fallback" && (IsPersonaUnavailableError(err) || isQuota) {
-			reason := "Persona 暂不可用，已自动无缝降级至独立轻量引擎兜底"
-			if qReason != "" {
-				reason = qReason + "，已自动降级至独立轻量引擎兜底"
+		hubAlive := false
+		if ctx.Err() == nil && !isQuota && IsPersonaTransientBusyError(err) {
+			alive, checked := e.probePersonaHubAlive(ctx)
+			inDoubt := IsPersonaInDoubtError(err)
+			if alive || inDoubt {
+				hubAlive = alive
+				backoffs := e.effectiveBusyRetryBackoffs()
+				waitBackoff := func(d time.Duration) bool {
+					if d <= 0 {
+						return !e.isTaskSteered(rec.TaskID) && ctx.Err() == nil
+					}
+					timer := time.NewTimer(d)
+					defer timer.Stop()
+					select {
+					case <-ctx.Done():
+						return false
+					case <-timer.C:
+						if e.isTaskSteered(rec.TaskID) {
+							return false
+						}
+						if latest, ok := e.store.GetTask(rec.TaskID); ok && (latest.Status == "stopped" || latest.Status == "steered" || latest.CancelRequested) {
+							return false
+						}
+						return true
+					}
+				}
+
+				if !wasNew {
+					if e.confirmExistingTurnDelivered(ctx, rec.PersonaMachineID, rec.PersonaSessionID, lastSeq, sessionBusyBeforeSend) {
+						_ = e.store.AddAudit("persona_send_reconciled", fmt.Sprintf("任务 %s：投递超时后核实已在 Persona 落盘，直接续接轮询（免重复执行）", rec.TaskID))
+						err = nil
+					} else if inDoubt {
+						// Give Persona one brief settle window to commit an in-doubt turn before stopping safely.
+						if waitBackoff(backoffs[0]) && e.confirmExistingTurnDelivered(ctx, rec.PersonaMachineID, rec.PersonaSessionID, lastSeq, sessionBusyBeforeSend) {
+							_ = e.store.AddAudit("persona_send_reconciled", fmt.Sprintf("任务 %s：发送存疑后复核已在 Persona 落盘，直接续接轮询", rec.TaskID))
+							err = nil
+						}
+					} else {
+						for attempt, d := range backoffs {
+							stepMsg := fmt.Sprintf("Persona 本机繁忙，等待自动重试投递（第 %d/%d 次）…", attempt+1, len(backoffs))
+							rec.CurrentStep = stepMsg
+							_ = e.store.UpsertTask(rec)
+							e.touchTaskActivity(rec.TaskID, stepMsg)
+							e.patchProgress(ctx, rec, stepMsg, "")
+							if !waitBackoff(d) {
+								break
+							}
+							if e.confirmExistingTurnDelivered(ctx, rec.PersonaMachineID, rec.PersonaSessionID, lastSeq, sessionBusyBeforeSend) {
+								_ = e.store.AddAudit("persona_send_reconciled", fmt.Sprintf("任务 %s：重试前核实已在 Persona 落盘，直接续接轮询", rec.TaskID))
+								err = nil
+								break
+							}
+							err = dispatchInitial()
+							if err == nil {
+								_ = e.store.AddAudit("persona_send_retry_ok", fmt.Sprintf("任务 %s：Persona 繁忙重试第 %d 次投递成功", rec.TaskID, attempt+1))
+								break
+							}
+							if e.isTaskSteered(rec.TaskID) || errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+								break
+							}
+							if IsPersonaHardOfflineError(err) {
+								hubAlive = false
+								break
+							}
+							if IsPersonaInDoubtError(err) {
+								inDoubt = true
+								if e.confirmExistingTurnDelivered(ctx, rec.PersonaMachineID, rec.PersonaSessionID, lastSeq, sessionBusyBeforeSend) {
+									_ = e.store.AddAudit("persona_send_reconciled", fmt.Sprintf("任务 %s：重试存疑后核实已在 Persona 落盘，直接续接轮询", rec.TaskID))
+									err = nil
+								}
+								break
+							}
+							if !IsPersonaTransientBusyError(err) {
+								break
+							}
+							alive, checked = e.probePersonaHubAlive(ctx)
+							if checked && !alive {
+								hubAlive = false
+								break
+							}
+						}
+					}
+				} else if !inDoubt {
+					for attempt, d := range backoffs {
+						stepMsg := fmt.Sprintf("Persona 本机繁忙，等待自动重试派发（第 %d/%d 次）…", attempt+1, len(backoffs))
+						rec.CurrentStep = stepMsg
+						_ = e.store.UpsertTask(rec)
+						e.touchTaskActivity(rec.TaskID, stepMsg)
+						e.patchProgress(ctx, rec, stepMsg, "")
+						if !waitBackoff(d) {
+							break
+						}
+						err = dispatchInitial()
+						if err == nil {
+							_ = e.store.AddAudit("persona_start_retry_ok", fmt.Sprintf("任务 %s：Persona 繁忙重试第 %d 次建对话成功", rec.TaskID, attempt+1))
+							break
+						}
+						if e.isTaskSteered(rec.TaskID) || errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+							break
+						}
+						if IsPersonaHardOfflineError(err) {
+							hubAlive = false
+							break
+						}
+						if IsPersonaInDoubtError(err) {
+							inDoubt = true
+							break
+						}
+						if !IsPersonaTransientBusyError(err) {
+							break
+						}
+						alive, checked = e.probePersonaHubAlive(ctx)
+						if checked && !alive {
+							hubAlive = false
+							break
+						}
+					}
+				}
 			}
-			rec.HandoffCount++
-			rec.HandoffHistory = append(rec.HandoffHistory, fmt.Sprintf("%s %s", e.now().Format("15:04:05"), reason))
-			_ = e.store.AddAudit("standalone_fallback", fmt.Sprintf("任务 %s 触发热降级：%s", rec.TaskID, reason))
-			e.runStandaloneTask(ctx, &rec, prompt, reason)
+			_ = checked
+		}
+		if err != nil {
+			if e.isTaskSteered(rec.TaskID) {
+				return
+			}
+			if latest, ok := e.store.GetTask(rec.TaskID); ok {
+				if latest.Status == "stopped" || latest.Status == "steered" {
+					return
+				}
+				if latest.CancelRequested {
+					e.honorStopRequest(rec.TaskID)
+					return
+				}
+			}
+			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+				rec.Status = "stopped"
+				rec.LastSummary = "任务已取消"
+				e.finishTurn(ctx, rec, false, "", "")
+				return
+			}
+			isQuota, qReason = IsRecoverableQuotaOrProviderError("error", "", err)
+			if !isQuota && IsPersonaTransientBusyError(err) && (hubAlive || IsPersonaInDoubtError(err)) {
+				kind, code := persona.ClassifyError(err)
+				errCode := persona.ErrorCode(err)
+				_ = e.store.AddAudit("persona_busy_no_fallback", fmt.Sprintf("任务 %s：Persona 在线但高负载超时（kind=%s status=%d code=%s），已阻止误切独立轻量引擎", rec.TaskID, kind, code, errCode))
+				rec.Status = "error"
+				if IsPersonaInDoubtError(err) {
+					rec.LastSummary = "Persona 当前本机负载较高，发送时连接超时中断（可能已送达，code=assistant_in_doubt）。为避免重复执行或加重本机负载，已阻止切换独立轻量引擎；请先在 Persona 确认是否已收到，未收到待负载下降后重发。"
+				} else {
+					rec.LastSummary = "Persona 当前本机负载较高，自动重试后仍响应超时（Hub 在线）。为避免丢失主脑上下文或加重本机负载，已阻止切换独立轻量引擎；请稍等本机编译任务结束后重发。"
+				}
+				e.finishTurn(ctx, rec, false, "", "")
+				return
+			}
+			// Automatic hot-fallback to standalone CLI runner ONLY when Persona Hub is genuinely offline or quota exhausted.
+			if ctx.Err() == nil && e.standaloneRunner() != nil && execCfg.Mode == "auto_fallback" && (IsPersonaUnavailableError(err) || isQuota) {
+				reason := "Persona 暂不可用，已自动无缝降级至独立轻量引擎兜底"
+				if qReason != "" {
+					reason = qReason + "，已自动降级至独立轻量引擎兜底"
+				}
+				rec.HandoffCount++
+				rec.HandoffHistory = append(rec.HandoffHistory, fmt.Sprintf("%s %s", e.now().Format("15:04:05"), reason))
+				_ = e.store.AddAudit("standalone_fallback", fmt.Sprintf("任务 %s 触发热降级：%s", rec.TaskID, reason))
+				e.runStandaloneTask(ctx, &rec, prompt, reason)
+				return
+			}
+			rec.Status = "error"
+			rec.LastSummary = redact.Text(err.Error())
+			e.finishTurn(ctx, rec, false, "", "")
 			return
 		}
-		rec.Status = "error"
-		rec.LastSummary = redact.Text(err.Error())
-		e.finishTurn(ctx, rec, false, "", "")
-		return
 	}
 	if e.isTaskSteered(rec.TaskID) {
 		return
@@ -643,14 +816,23 @@ func (e *Engine) runTrackedTask(rec store.TaskRecord, releaseCoordinator func())
 					_ = e.store.UpsertTask(rec)
 					continue
 				}
-				// If Persona itself cannot accept the handoff, seamlessly finish via standalone CLI runner!
+				// If Persona itself cannot accept the handoff, seamlessly finish via standalone CLI runner
+				// ONLY when the failure is not an in-doubt/transient busy error on a live Persona Hub.
 				if e.standaloneRunner() != nil && execCfg.Mode != "persona" {
-					// The handoff instructions themselves contain write verbs. A lookup stays read-only.
-					if !standalone.HasWriteIntent(prompt) {
-						rec.ReadOnly = true
+					blockStandalone := IsPersonaInDoubtError(hoErr)
+					if !blockStandalone && IsPersonaTransientBusyError(hoErr) {
+						if alive, _ := e.probePersonaHubAlive(ctx); alive {
+							blockStandalone = true
+						}
 					}
-					e.runStandaloneTask(ctx, &rec, handoffPrompt, errReason+"，已切换独立轻量引擎续办")
-					return
+					if !blockStandalone {
+						// The handoff instructions themselves contain write verbs. A lookup stays read-only.
+						if !standalone.HasWriteIntent(prompt) {
+							rec.ReadOnly = true
+						}
+						e.runStandaloneTask(ctx, &rec, handoffPrompt, errReason+"，已切换独立轻量引擎续办")
+						return
+					}
 				}
 			}
 

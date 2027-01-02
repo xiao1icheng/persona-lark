@@ -89,7 +89,7 @@ func NewClient(baseURL, token string) (*Client, error) {
 		Token:   strings.TrimSpace(token),
 		HTTP: &http.Client{
 			Transport: tr,
-			Timeout:   30 * time.Second,
+			Timeout:   65 * time.Second,
 		},
 	}, nil
 }
@@ -164,7 +164,17 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, out 
 		if resp.StatusCode >= 500 {
 			kind = ErrKindHTTP5xx
 		}
-		return resp.StatusCode, &APIError{Kind: kind, StatusCode: resp.StatusCode}
+		var errMeta struct {
+			Code string `json:"code"`
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &errMeta)
+		}
+		return resp.StatusCode, &APIError{
+			Kind:       kind,
+			StatusCode: resp.StatusCode,
+			Code:       allowlistedHubErrorCode(errMeta.Code),
+		}
 	}
 	if out != nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {

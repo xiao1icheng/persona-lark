@@ -63,6 +63,12 @@ type QueueAwarePersonaAPI interface {
 	SendMessageWithReceipt(ctx context.Context, machineID, sessionID, text, clientMsgID string) (queued bool, err error)
 }
 
+// HealthCheckPersonaAPI is an optional PersonaAPI capability implemented by *persona.Client
+// used to distinguish a genuinely offline Persona Hub from a live Hub under transient local load.
+type HealthCheckPersonaAPI interface {
+	Health(ctx context.Context) (*persona.HealthInfo, error)
+}
+
 // InboundMessage is a normalized Lark message event routed into the Command Bot lane.
 type InboundMessage struct {
 	EventID          string
@@ -203,6 +209,7 @@ type Engine struct {
 	cardActionSem           chan struct{}
 	patchRetryDelay         time.Duration
 	newSessionStartupGrace  time.Duration
+	busyRetryBackoffs       []time.Duration
 }
 
 // NewEngine creates a Dual-Bot bridge engine.
