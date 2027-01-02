@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Build and verify only (e.g. v2.7.0), never publish"
+        description: "Build and verify only (e.g. v2.8.0), never publish"
         required: true
-        default: "v2.7.0"
+        default: "v2.8.0"
 
 permissions:
   contents: read

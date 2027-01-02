@@ -227,8 +227,8 @@
           <div class="choices">
             <button aria-pressed="true" data-panel="roles" data-en="Roles & models">角色分工</button>
             <span data-en="Choose a model for each role. Add a developer when two fixes need to run side by side.">每个角色单独选模型。两个问题撞在一起，给开发组再加一位搭档。</span>
-            <button aria-pressed="false" data-panel="queue" data-en="Task queue">任务队列</button>
-            <span data-en="Set how many tasks can run at once. Pause new starts without stopping work already in progress.">调节同时开工的任务数。临时要开会，可以暂停派发，让在跑的任务继续。</span>
+            <button aria-pressed="false" data-panel="queue" data-en="Task queue & lanes">双轨队列</button>
+            <span data-en="Tune concurrency or isolate coding and live-ops lanes with separate slot pools so long builds never block urgent feedback, with one-click lane switching on cards.">调节并发上限，也可开启研发编码与业务排查双轨隔离槽位池，长耗时编码不再阻塞线上紧急反馈，卡片支持一键切轨。</span>
             <button aria-pressed="false" data-panel="pool" data-en="Account fallback">额度回切</button>
             <span data-en="With a backup configured, Persona can skip an exhausted account and restore your preferred order when quota returns.">配置好备用账号后，首选账号额度耗尽就暂时移出，额度恢复后按原来的优先级回切。</span>
             <button aria-pressed="false" data-panel="bridge" data-en="Bots & knowledge">机器人与知识库</button>
@@ -241,8 +241,8 @@
           </div>
         </div>
         <div id="architecture">
-          <div class="kicker" data-en="Approval & task controls">审批与任务控制</div>
-          <p data-en="Opt in to auto-approve safe local tools, pending task plans, or allowlisted outbound chats. Every decision card tracks live rounds and terminal states, while stop, retry and steering stay safe even under concurrency.">可按需为安全本地工具、待启动计划和白名单/黑名单外发配置自动放行；飞书拍板卡实时核对轮次与终态防冲突，停止、重试与中途纠偏在并发下依然可靠。</p>
+          <div class="kicker" data-en="Dual-lane routing, approvals & controls">双轨调度、审批与隔离控制</div>
+          <p data-en="Route coding and live-ops work into isolated lanes, run allowlisted group command hooks, and opt in to auto-approving safe tools or plans. Decision cards track live rounds and terminal states without false failovers under load.">支持研发/业务双轨自动分流与群机器人受限命令钩子；低风险本地工具、执行计划与白/黑名单外发可按需自动放行；高负载与合并转发场景下防误降级，拍板卡实时核对轮次与终态。</p>
           <a class="text-link" href="https://github.com/xiao1icheng/persona-lark/blob/main/docs/ARCHITECTURE.md"><span data-en="Architecture">查看架构</span><svg class="icon"><use href="#out"/></svg></a>
         </div>
       </div>

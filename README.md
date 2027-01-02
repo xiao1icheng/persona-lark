@@ -39,11 +39,11 @@ https://github.com/user-attachments/assets/fb1537e8-ce7c-44f6-a069-36b4641cf181
 - **回复前有草稿，查资料有出处。** 私聊和群里 @ 你的消息可以先拟稿再确认。同步飞书 Wiki、云文档或本地 Markdown 后，各角色按授权检索，云端结果附原文链接。
 - **改代码前，查查谁在动同一条分支。** 启用团队协同黑板后，发 `/conflicts 仓库名 分支名` 查询同事登记的在改分支。用 `/team` 查看近期改动、踩坑记录和发版通告。
 
-### [v2.7.0](https://github.com/xiao1icheng/persona-lark/releases/tag/v2.7.0) 的三处变化
+### [v2.8.0](https://github.com/xiao1icheng/persona-lark/releases/tag/v2.8.0) 的三处变化
 
-- **低风险审批可按规则自动放行。** 可按需开启非外发本地工具自动批准、待启动执行计划自动启动，以及白名单或黑名单模式的外发审批策略，减少高频重复点卡。
-- **飞书拍板卡更完整、更防误操作。** 拍板表单支持每题独立“其他”输入框、分级选项与合规改派；多轮提交、409 冲突和过期卡片状态都会持久化核对，避免重复写入或漏跟进。
-- **队列、配额与发版链路更稳。** 任务看板补全分页与排队状态展示；多账号配额告警去重并显示本地重置时间；全平台 9 个安装包与官网下载校验已由流水线自动核对发布。
+- **研发编码与业务排查双轨隔离。** 单指挥机器人支持独立并发池与规则 + 轻量模型两级自动分流，长耗时编码不再阻塞线上业务反馈；支持 `/ops`、`/code`、`/queue dev|ops` 指令，卡片可一键切轨并携带已查出的排查摘要。
+- **隔离的群机器人受限指令路由。** 可按白名单群聊配置独立机器人命令钩子，群内 `@` 机器人只触发确定性本地脚本并回传结果卡片，与主 AI 会话完全物理隔离。
+- **高负载容错与审批终态更稳。** 精准区分 Persona 在线繁忙与真正离线，避免高负载误降级；合并转发内容不再被误判为写操作，群聊 409 只读跟踪与 202 排队恢复保护完整收口。
 
 ## 快速开始
 
@@ -83,7 +83,8 @@ macOS 和 Linux 安装包已内置 [飞书协同扩展](extensions/lark-studio/)
 | `/progress` | 看哪些任务还在跑、进行到哪一步。 |
 | `/steer tsk_ab12 改为只导出华东` | 只调整这一个任务。 |
 | `/queue add 补充导出边界测试` | 先放进暂存区，手动入队后才会执行。 |
-| `/queue size 4` | 将并发数调到 4。缩小时让在途任务自然结束。 |
+| `/ops <内容>`、`/code <内容>` | 强制走业务排查快车道或研发编码轨道（开启双轨后生效）。 |
+| `/queue size 4`、`/queue dev 2`、`/queue ops 3` | 热调总并发或研发/业务双轨独立槽位（1–16），缩小时让在途任务自然结束。 |
 | `/queue pause`、`/queue resume` | 暂停或恢复自动派发。 |
 | `/kb team 发版规范` | 在授权的团队知识库里查找发版规范。 |
 | `/review 检查导出逻辑的分页边界` | 让审核角色只读检查代码。 |
@@ -152,7 +153,7 @@ STUDIO_INBOX_DEBOUNCE_SEC=12 \
 
 从仓库根目录运行 `go run ./cmd/persona-lark leak-check --dir .` 检查敏感信息。按目标平台选择对应的 [macOS](packaging/build-macos.sh)、[Linux](packaging/build-linux.sh) 或 [Windows](packaging/build-windows.sh) 打包脚本。
 
-推送形如 `v2.7.0` 的新版本标签会触发[发行工作流](.github/workflows/release.yml)。泄露检查、脚本检查和 Go 竞态测试通过后，Ubuntu 构建 macOS 双架构 DMG 和 Linux 压缩包，Windows 构建安装程序和便携包。工作流核对全部 9 个文件与各平台的 SHA-256，再将它们和校验清单一起发布到 GitHub Releases。
+推送形如 `v2.8.0` 的新版本标签会触发[发行工作流](.github/workflows/release.yml)。泄露检查、脚本检查和 Go 竞态测试通过后，Ubuntu 构建 macOS 双架构 DMG 和 Linux 压缩包，Windows 构建安装程序和便携包。工作流核对全部 9 个文件与各平台的 SHA-256，再将它们和校验清单一起发布到 GitHub Releases。
 
 手动运行此工作流可演练打包和校验。下载 `release-bundle` 即可验收，演练不会创建或覆盖 Release。
 
