@@ -75,6 +75,7 @@ func runBridge(args []string) {
 	}
 	eng := bridge.NewEngine(cfg, st, personaAPI, cmdBot, digBot)
 	eng.SetStandaloneRunner(standalone.NewWithPools(cfg.StudioHome, cfg.EffectiveAccountPools(), vault))
+	eng.SetLaneClassifier(bridge.NewRemoteAnthropicLaneClassifier(cfg.PersonaHome, cfg.EffectiveQueue().EffectiveLanes().ClassifierModel))
 	// Wrap both bots with WriteGate + LeaderEpoch fencing for scheduler, triage, and quota alerts.
 	guardedCmdBot := bridge.NewGuardedMessenger(cmdBot, st, eng.LeaderEpoch)
 	digBot = bridge.NewGuardedMessenger(digBot, st, eng.LeaderEpoch)

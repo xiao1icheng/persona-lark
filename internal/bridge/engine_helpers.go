@@ -21,12 +21,47 @@ func (e *Engine) patchProgress(ctx context.Context, rec store.TaskRecord, curren
 	if e.commandBot == nil || rec.ProgressCardID == "" {
 		return
 	}
-	c := cards.ProgressCard(rec.Title, rec.Status, current, body, rec.TaskID, time.Since(rec.CreatedAt))
+	c := cards.ProgressCardWithOptions(rec.Title, rec.Status, current, body, rec.TaskID, time.Since(rec.CreatedAt), e.progressCardOptions(rec))
 	_ = e.commandBot.PatchCard(ctx, rec.ProgressCardID, c)
 }
 
 func (e *Engine) buildInitialPrompt(cwd, userPrompt string) string {
 	return e.buildInitialPromptForRole(cwd, userPrompt, "main")
+}
+
+func (e *Engine) buildInitialPromptForTask(rec store.TaskRecord, userPrompt string) string {
+	roleLower := strings.ToLower(strings.TrimSpace(rec.Role))
+	if e.lanesEnabled() && store.NormalizeLane(rec.Lane) == LaneOps && (roleLower == "" || roleLower == "main") &&
+		!strings.Contains(userPrompt, "【中途纠偏指令") &&
+		!strings.Contains(userPrompt, "【多任务中途纠偏调度指令") {
+		e.mu.Lock()
+		opsTmpl := e.effectiveOpsPromptLocked()
+		e.mu.Unlock()
+		var sb strings.Builder
+		if strings.TrimSpace(rec.CWD) != "" {
+			if info, err := os.Stat(rec.CWD); err == nil && info.IsDir() {
+				sb.WriteString(fmt.Sprintf("[飞书业务快车道｜只读目录：%s]\n%s\n", rec.CWD, opsTmpl))
+			} else {
+				sb.WriteString(fmt.Sprintf("[飞书业务快车道]\n%s\n", opsTmpl))
+			}
+		} else {
+			sb.WriteString(fmt.Sprintf("[飞书业务快车道]\n%s\n", opsTmpl))
+		}
+		if authKB := kb.FilterForRole(e.cfg.Knowledge, "main"); len(authKB) > 0 {
+			sb.WriteString("\n[已授权 Lark 知识库（仅可读取以下授权范围）]\n")
+			for _, k := range authKB {
+				ref := k.URL
+				if ref == "" {
+					ref = k.Token
+				}
+				sb.WriteString(fmt.Sprintf("- [%s] %s (%s)\n", k.Type, k.Title, ref))
+			}
+		}
+		sb.WriteString("\n任务内容：\n")
+		sb.WriteString(userPrompt)
+		return sb.String()
+	}
+	return e.buildInitialPromptForRole(rec.CWD, userPrompt, rec.Role)
 }
 
 func (e *Engine) buildInitialPromptForRole(cwd, userPrompt, role string) string {

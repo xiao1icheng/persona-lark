@@ -524,7 +524,7 @@ func (e *Engine) deliverFinalCardWithNotify(ctx context.Context, rec store.TaskR
 			rec.ProgressCardID = latest.ProgressCardID
 		}
 	}
-	card := cards.ProgressCard(rec.Title, rec.Status, "", body, rec.TaskID, time.Since(rec.CreatedAt))
+	card := cards.ProgressCardWithOptions(rec.Title, rec.Status, "", body, rec.TaskID, time.Since(rec.CreatedAt), e.progressCardOptions(rec))
 	idemKey := fmt.Sprintf("final:%s:%s", rec.TaskID, rec.Status)
 	if rec.ProgressCardID != "" {
 		if err := e.commandBot.PatchCard(ctx, rec.ProgressCardID, card); err != nil {
@@ -575,7 +575,7 @@ func (e *Engine) newProgressStreamer(ctx context.Context, rec *store.TaskRecord)
 			}
 			acc.WriteString(chunk)
 		}
-		c := cards.ProgressCard(rec.Title, rec.Status, curStep, acc.String(), rec.TaskID, time.Since(rec.CreatedAt))
+		c := cards.ProgressCardWithOptions(rec.Title, rec.Status, curStep, acc.String(), rec.TaskID, time.Since(rec.CreatedAt), e.progressCardOptions(*rec))
 		return e.commandBot.PatchCard(ctx, rec.ProgressCardID, c)
 	}, 512, 300*time.Millisecond)
 
@@ -584,7 +584,7 @@ func (e *Engine) newProgressStreamer(ctx context.Context, rec *store.TaskRecord)
 		if e.commandBot == nil || rec.ProgressCardID == "" || curStep == "" {
 			return
 		}
-		c := cards.ProgressCard(rec.Title, rec.Status, curStep, acc.String(), rec.TaskID, time.Since(rec.CreatedAt))
+		c := cards.ProgressCardWithOptions(rec.Title, rec.Status, curStep, acc.String(), rec.TaskID, time.Since(rec.CreatedAt), e.progressCardOptions(*rec))
 		_ = e.commandBot.PatchCard(ctx, rec.ProgressCardID, c)
 	}
 	return coalescer, setStep

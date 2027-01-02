@@ -197,6 +197,7 @@ func parseCardAction(ev map[string]any) (bridge.CardAction, bool) {
 					TodoSource:    str(val, "source"),
 					Label:         str(val, "label"),
 					Client:        str(val, "client"),
+					TargetLane:    str(val, "target_lane"),
 					FormValues:    formVals,
 				}, true
 			}
@@ -265,6 +266,7 @@ func parseCardAction(ev map[string]any) (bridge.CardAction, bool) {
 		TodoSource:    str(val, "source"),
 		Label:         str(val, "label"),
 		Client:        str(val, "client"),
+		TargetLane:    str(val, "target_lane"),
 		FormValues:    formVals,
 	}, true
 }

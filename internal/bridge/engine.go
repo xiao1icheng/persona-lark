@@ -102,6 +102,7 @@ type CardAction struct {
 	TodoSource    string
 	Label         string
 	Client        string
+	TargetLane    string
 	FormValues    map[string]any
 }
 
@@ -118,6 +119,11 @@ type RuntimeStatus struct {
 	PendingAnswers   int   `json:"pending_answers"`
 	PendingOutbox    int   `json:"pending_outbox"`
 	MaxConcurrent    int   `json:"max_concurrent"`
+	DualLaneEnabled  bool  `json:"dual_lane_enabled,omitempty"`
+	DevActiveTasks   int   `json:"dev_active_tasks,omitempty"`
+	DevMaxConcurrent int   `json:"dev_max_concurrent,omitempty"`
+	OpsActiveTasks   int   `json:"ops_active_tasks,omitempty"`
+	OpsMaxConcurrent int   `json:"ops_max_concurrent,omitempty"`
 	MaxQueueSize     int   `json:"max_queue_size,omitempty"`
 	QueuePaused      bool  `json:"queue_paused,omitempty"`
 	SerializeSameCWD bool  `json:"serialize_same_cwd"`
@@ -164,6 +170,7 @@ type Engine struct {
 	digestBot  Messenger // read-only lane for digests/alerts; falls back to commandBot only when digestBot is nil
 
 	slotPool                *DynamicSlotPool
+	opsSlotPool             *DynamicSlotPool
 	draining                atomic.Bool
 	queuePaused             atomic.Bool
 	maxQueueSize            atomic.Int64
@@ -181,6 +188,9 @@ type Engine struct {
 	inFlightCWD             map[string]string
 	inFlightThread          map[string]string
 	taskHoldingSlot         map[string]bool
+	taskSlotLane            map[string]string
+	switchingTasks          map[string]bool
+	laneClassifier          LaneClassifier
 	taskMeta                map[string]*taskRuntimeMeta
 	cancels                 map[string]context.CancelFunc
 	steeredTasks            map[string]bool
@@ -224,11 +234,17 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 	if maxConc < 1 {
 		maxConc = 3
 	}
+	laneCfg := cfg.EffectiveQueue().EffectiveLanes()
+	devInit := maxConc
+	if laneCfg.Enabled {
+		devInit = laneCfg.DevMaxConcurrent
+	}
 	eng := &Engine{
 		cfg:                     cfg,
 		store:                   st,
 		persona:                 p,
-		slotPool:                NewDynamicSlotPool(maxConc),
+		slotPool:                NewDynamicSlotPool(devInit),
+		opsSlotPool:             NewDynamicSlotPool(laneCfg.OpsMaxConcurrent),
 		sessionLocks:            map[string]*sync.Mutex{},
 		cwdLocks:                map[string]chan struct{}{},
 		cwdOwners:               map[string]string{},
@@ -236,6 +252,8 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 		inFlightCWD:             map[string]string{},
 		inFlightThread:          map[string]string{},
 		taskHoldingSlot:         map[string]bool{},
+		taskSlotLane:            map[string]string{},
+		switchingTasks:          map[string]bool{},
 		taskMeta:                map[string]*taskRuntimeMeta{},
 		cancels:                 map[string]context.CancelFunc{},
 		steeredTasks:            map[string]bool{},
@@ -261,7 +279,20 @@ func NewEngine(cfg *config.Config, st *store.Store, p PersonaAPI, commandBot, di
 	eng.digestBot = NewGuardedMessenger(digestBot, st, eng.LeaderEpoch)
 	if st != nil {
 		qc := st.GetQueueControl(maxConc, cfg.EffectiveQueue().MaxQueueSize)
-		eng.slotPool.SetLimit(qc.MaxConcurrent)
+		if laneCfg.Enabled {
+			dLim := laneCfg.DevMaxConcurrent
+			if qc.DevMaxConcurrent >= 1 && qc.DevMaxConcurrent <= 16 {
+				dLim = qc.DevMaxConcurrent
+			}
+			oLim := laneCfg.OpsMaxConcurrent
+			if qc.OpsMaxConcurrent >= 1 && qc.OpsMaxConcurrent <= 16 {
+				oLim = qc.OpsMaxConcurrent
+			}
+			eng.slotPool.SetLimit(dLim)
+			eng.opsSlotPool.SetLimit(oLim)
+		} else {
+			eng.slotPool.SetLimit(qc.MaxConcurrent)
+		}
 		eng.maxQueueSize.Store(int64(qc.MaxQueueSize))
 		eng.queuePaused.Store(qc.Paused)
 	}
@@ -305,18 +336,35 @@ func (e *Engine) Status() RuntimeStatus {
 	e.mu.Lock()
 	pq := len(e.pendingQ)
 	serCWD := e.cfg.EffectiveNotifications().SerializeSameCWD
+	dual := e.effectiveLanesLocked().Enabled
 	e.mu.Unlock()
 	snap := e.store.GetQueueSnapshot(e.slotPool.Limit(), int(e.maxQueueSize.Load()), 1)
+	active := e.slotPool.InUse()
+	maxConc := e.slotPool.Limit()
+	shrinking := e.slotPool.IsShrinking()
+	var devActive, devMax, opsActive, opsMax int
+	if dual && e.opsSlotPool != nil {
+		devActive, devMax = e.slotPool.InUse(), e.slotPool.Limit()
+		opsActive, opsMax = e.opsSlotPool.InUse(), e.opsSlotPool.Limit()
+		active = devActive + opsActive
+		maxConc = devMax + opsMax
+		shrinking = e.slotPool.IsShrinking() || e.opsSlotPool.IsShrinking()
+	}
 	return RuntimeStatus{
 		Draining:         e.draining.Load(),
-		ActiveTasks:      e.slotPool.InUse(),
+		ActiveTasks:      active,
 		PendingAnswers:   pq,
 		PendingOutbox:    e.store.PendingOutboxCount(),
-		MaxConcurrent:    e.slotPool.Limit(),
+		MaxConcurrent:    maxConc,
+		DualLaneEnabled:  dual,
+		DevActiveTasks:   devActive,
+		DevMaxConcurrent: devMax,
+		OpsActiveTasks:   opsActive,
+		OpsMaxConcurrent: opsMax,
 		MaxQueueSize:     snap.Control.MaxQueueSize,
 		QueuePaused:      e.queuePaused.Load(),
 		SerializeSameCWD: snap.Control.EffectiveSerializeSameCWD(serCWD),
-		Shrinking:        e.slotPool.IsShrinking(),
+		Shrinking:        shrinking,
 		QueuedTasks:      len(snap.Queued),
 		BacklogTasks:     len(snap.Backlog),
 		LeaderEpoch:      e.leaderEpoch.Load(),
@@ -669,20 +717,35 @@ func (e *Engine) HandleMessageBatch(ctx context.Context, msgs []InboundMessage) 
 	if _, _, isSteerCmd := parseSteerCommand(text); isSteerCmd {
 		return e.handleExplicitSteer(ctx, first, replyTargetMsgID, hasThreadTarget, threadTarget, text, rawUserText)
 	}
+	_, _, isLaneCmd := ParseLanePrefix(text)
 	_, _, isRoleCmd := e.parseRoleCommand(text)
-	if hasThreadTarget && !resetPending && !isRoleCmd &&
+	if hasThreadTarget && !resetPending && !isRoleCmd && !isLaneCmd &&
 		(threadTarget.Status == "running" || threadTarget.Status == "waiting") &&
 		!e.hasPendingQuestionForTask(threadTarget.TaskID) &&
 		HasSteerCue(rawUserText) && !IsProgressQueryOnly(rawUserText) {
 		return e.steerSingleTask(ctx, threadTarget, text, rawUserText, first, replyTargetMsgID, "线程回复中途纠偏")
 	}
-	if !hasExistingTask && !isRoleCmd && !ShouldAutoRouteFast(rawUserText) {
+	if !hasExistingTask && !isRoleCmd && !isLaneCmd && !ShouldAutoRouteFast(rawUserText) {
 		active := e.listInFlightSteerableTasks()
 		if len(active) > 0 && hasRunningOrWaitingTask(active) && ShouldAutoMultiTaskSteer(rawUserText, active) {
 			if target, exact := findUniqueExplicitTaskID(rawUserText, active); exact {
 				return e.steerSingleTask(ctx, target, text, rawUserText, first, replyTargetMsgID, "自然语言定向中途纠偏")
 			}
 			return e.launchMultiTaskSteerCoordinator(ctx, first, replyTargetMsgID, text, rawUserText, active, false)
+		}
+	}
+
+	explicitLane, laneRest, hasLanePrefix := ParseLanePrefix(text)
+	if hasLanePrefix {
+		if laneRest == "" {
+			if e.commandBot != nil {
+				_, _ = e.commandBot.SendText(ctx, first.ChatID, "用法：`/ops <线上业务排查内容>`（进业务快车道）或 `/code <研发需求/修Bug内容>`（进研发编码轨）")
+			}
+			return "", nil
+		}
+		text = laneRest
+		if _, rawLaneRest, ok := ParseLanePrefix(rawUserText); ok && rawLaneRest != "" {
+			rawUserText = rawLaneRest
 		}
 	}
 
@@ -731,7 +794,7 @@ func (e *Engine) HandleMessageBatch(ctx context.Context, msgs []InboundMessage) 
 	if hasRole {
 		roleName = roleSpec.handle
 		readOnly = roleSpec.readOnly || roleSpec.handle == "fast" || roleSpec.handle == "review1"
-	} else if resumeSid == "" && !hasAnyExtra && len(valid) == 1 && ShouldAutoRouteFast(cleanPrompt) {
+	} else if resumeSid == "" && !hasAnyExtra && len(valid) == 1 && explicitLane != LaneDev && ShouldAutoRouteFast(cleanPrompt) {
 		roleName = "fast"
 		roleHandle = "fast"
 		readOnly = true
@@ -739,21 +802,53 @@ func (e *Engine) HandleMessageBatch(ctx context.Context, msgs []InboundMessage) 
 		cleanPrompt = prompts.FastDirective + cleanPrompt
 	}
 	qc := e.SyncQueueControl()
+
+	laneDecision := e.resolveMessageLane(ctx, cleanPrompt, rawUserText, hasExistingTask, existingTask.Lane, resetPending, explicitLane, roleHandle, readOnly)
+	taskLane := ""
+	routeReason := ""
+	priority := "P1"
+	if e.lanesEnabled() {
+		taskLane = laneDecision.Lane
+		routeReason = laneDecision.Reason
+		if taskLane == LaneOps {
+			priority = "P0"
+		}
+		if hasExistingTask && !resetPending && explicitLane != "" && existingTask.Lane != "" && store.NormalizeLane(existingTask.Lane) != taskLane {
+			// Owner explicitly forced a different lane inside an existing thread -> start a clean session on that lane.
+			resumeMid = ""
+			resumeSid = ""
+			freshSession = true
+		}
+	}
+
 	activeBefore := e.store.ListActiveTasks()
 	queuedBefore := 0
 	for _, t := range activeBefore {
 		if t.Status == "queued" {
-			queuedBefore++
+			if !e.lanesEnabled() || store.NormalizeLane(t.Lane) == store.NormalizeLane(taskLane) {
+				queuedBefore++
+			}
 		}
 	}
 	qPos := queuedBefore + 1
-	inUse := e.slotPool.InUse()
-	limit := e.slotPool.Limit()
-	initStep := fmt.Sprintf("已接单排队（当前槽位 %d/%d，目录 `%s`）", inUse, limit, cwdDisplayName(cwd))
+	e.mu.Lock()
+	targetPool, _ := e.poolForLaneLocked(taskLane)
+	e.mu.Unlock()
+	inUse := targetPool.InUse()
+	limit := targetPool.Limit()
+	lanePrefixMsg := ""
+	if e.lanesEnabled() {
+		if taskLane == LaneOps {
+			lanePrefixMsg = "业务快车道 · "
+		} else {
+			lanePrefixMsg = "研发编码 · "
+		}
+	}
+	initStep := fmt.Sprintf("%s已接单排队（当前槽位 %d/%d，目录 `%s`）", lanePrefixMsg, inUse, limit, cwdDisplayName(cwd))
 	if qc.Paused {
 		initStep = fmt.Sprintf("队列已暂停派发，已排第 %d 位等待恢复", qPos)
 	} else if inUse >= limit {
-		initStep = fmt.Sprintf("并发槽位已满（%d/%d），排第 %d 位等待开工", inUse, limit, qPos)
+		initStep = fmt.Sprintf("%s并发槽位已满（%d/%d），排第 %d 位等待开工", lanePrefixMsg, inUse, limit, qPos)
 	}
 
 	// Reserve taskID in e.inFlight while creating the initial progress card so the 1s background
@@ -795,8 +890,10 @@ func (e *Engine) HandleMessageBatch(ctx context.Context, msgs []InboundMessage) 
 		RoleHandle:          roleHandle,
 		ReadOnly:            readOnly,
 		FreshSession:        freshSession,
-		Priority:            "P1",
+		Priority:            priority,
 		Source:              "lark",
+		Lane:                taskLane,
+		RouteReason:         routeReason,
 		CurrentStep:         initStep,
 		QueuePos:            qPos,
 		PersonaMachineID:    resumeMid,
@@ -823,7 +920,7 @@ func (e *Engine) HandleMessageBatch(ctx context.Context, msgs []InboundMessage) 
 			cardStatus = "queued"
 			cardBody = fmt.Sprintf("当前等待队列已达上限（%d 条），已自动存入看板「暂存区（backlog）」，不会丢失。发送 `/queue` 查看队列或调整上限。", qc.MaxQueueSize)
 		}
-		card := cards.ProgressCard(title, cardStatus, cardStep, cardBody, taskID, 0)
+		card := cards.ProgressCardWithOptions(title, cardStatus, cardStep, cardBody, taskID, 0, e.progressCardOptions(rec))
 		if cardID, err := e.commandBot.ReplyCard(ctx, replyTargetMsgID, card, true); err == nil {
 			rec.ProgressCardID = cardID
 			_ = e.store.SetTaskCardIDs(rec.TaskID, cardID, "")

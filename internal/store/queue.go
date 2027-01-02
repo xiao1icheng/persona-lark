@@ -17,10 +17,22 @@ var ErrQueueFull = errors.New("等待队列已满")
 // QueueControl holds cross-process hot-adjustable queue settings shared between Studio and Bridge.
 type QueueControl struct {
 	MaxConcurrent    int       `json:"max_concurrent,omitempty"`     // 1..16; 0 falls back to config.json
+	DevMaxConcurrent int       `json:"dev_max_concurrent,omitempty"` // 1..16; dual-lane dev pool override
+	OpsMaxConcurrent int       `json:"ops_max_concurrent,omitempty"` // 1..16; dual-lane ops pool override
 	MaxQueueSize     int       `json:"max_queue_size,omitempty"`     // 0 = unlimited; 1..200
 	Paused           bool      `json:"paused,omitempty"`             // true freezes dispatching queued tasks
 	SerializeSameCWD *bool     `json:"serialize_same_cwd,omitempty"` // nil falls back to config.json notifications.serialize_same_cwd
 	UpdatedAt        time.Time `json:"updated_at,omitempty"`
+}
+
+// NormalizeLane coerces lane into "ops" or "dev" (default "dev").
+func NormalizeLane(lane string) string {
+	switch strings.ToLower(strings.TrimSpace(lane)) {
+	case "ops", "biz", "fast":
+		return "ops"
+	default:
+		return "dev"
+	}
 }
 
 // EffectiveSerializeSameCWD returns the active same-CWD write serialization flag,
@@ -133,6 +145,12 @@ func (s *Store) GetQueueControl(defaultMaxConc, defaultMaxQueue int) QueueContro
 			if qc.MaxConcurrent >= 1 && qc.MaxConcurrent <= 16 {
 				out.MaxConcurrent = qc.MaxConcurrent
 			}
+			if qc.DevMaxConcurrent >= 1 && qc.DevMaxConcurrent <= 16 {
+				out.DevMaxConcurrent = qc.DevMaxConcurrent
+			}
+			if qc.OpsMaxConcurrent >= 1 && qc.OpsMaxConcurrent <= 16 {
+				out.OpsMaxConcurrent = qc.OpsMaxConcurrent
+			}
 			if qc.MaxQueueSize >= 0 && qc.MaxQueueSize <= 200 {
 				out.MaxQueueSize = qc.MaxQueueSize
 			}
@@ -177,6 +195,12 @@ func (s *Store) UpdateQueueControlWithCWDLock(defaultMaxConc, defaultMaxQueue in
 			if qc.MaxConcurrent >= 1 && qc.MaxConcurrent <= 16 {
 				cur.MaxConcurrent = qc.MaxConcurrent
 			}
+			if qc.DevMaxConcurrent >= 1 && qc.DevMaxConcurrent <= 16 {
+				cur.DevMaxConcurrent = qc.DevMaxConcurrent
+			}
+			if qc.OpsMaxConcurrent >= 1 && qc.OpsMaxConcurrent <= 16 {
+				cur.OpsMaxConcurrent = qc.OpsMaxConcurrent
+			}
 			if qc.MaxQueueSize >= 0 && qc.MaxQueueSize <= 200 {
 				cur.MaxQueueSize = qc.MaxQueueSize
 			}
@@ -198,6 +222,64 @@ func (s *Store) UpdateQueueControlWithCWDLock(defaultMaxConc, defaultMaxQueue in
 		if serializeSameCWD != nil {
 			v := *serializeSameCWD
 			cur.SerializeSameCWD = &v
+		}
+		cur.UpdatedAt = time.Now().UTC()
+		s.data.QueueControl = &cur
+		result = cur
+		if cur.SerializeSameCWD != nil {
+			v := *cur.SerializeSameCWD
+			result.SerializeSameCWD = &v
+		}
+		return true, nil
+	})
+	return result, err
+}
+
+// UpdateLaneConcurrency atomically hot-adjusts per-lane concurrency limits (1..16) without altering other flags.
+func (s *Store) UpdateLaneConcurrency(defaultMaxConc, defaultMaxQueue int, devConc, opsConc *int) (QueueControl, error) {
+	if devConc != nil && (*devConc < 1 || *devConc > 16) {
+		return QueueControl{}, errors.New("研发池并发数必须在 1 到 16 之间")
+	}
+	if opsConc != nil && (*opsConc < 1 || *opsConc > 16) {
+		return QueueControl{}, errors.New("业务快车道并发数必须在 1 到 16 之间")
+	}
+	if defaultMaxConc < 1 || defaultMaxConc > 16 {
+		defaultMaxConc = 3
+	}
+	if defaultMaxQueue < 0 || defaultMaxQueue > 200 {
+		defaultMaxQueue = 0
+	}
+	var result QueueControl
+	err := s.withWriteLock(func() (bool, error) {
+		cur := QueueControl{
+			MaxConcurrent: defaultMaxConc,
+			MaxQueueSize:  defaultMaxQueue,
+		}
+		if s.data.QueueControl != nil {
+			qc := *s.data.QueueControl
+			if qc.MaxConcurrent >= 1 && qc.MaxConcurrent <= 16 {
+				cur.MaxConcurrent = qc.MaxConcurrent
+			}
+			if qc.DevMaxConcurrent >= 1 && qc.DevMaxConcurrent <= 16 {
+				cur.DevMaxConcurrent = qc.DevMaxConcurrent
+			}
+			if qc.OpsMaxConcurrent >= 1 && qc.OpsMaxConcurrent <= 16 {
+				cur.OpsMaxConcurrent = qc.OpsMaxConcurrent
+			}
+			if qc.MaxQueueSize >= 0 && qc.MaxQueueSize <= 200 {
+				cur.MaxQueueSize = qc.MaxQueueSize
+			}
+			cur.Paused = qc.Paused
+			if qc.SerializeSameCWD != nil {
+				v := *qc.SerializeSameCWD
+				cur.SerializeSameCWD = &v
+			}
+		}
+		if devConc != nil {
+			cur.DevMaxConcurrent = *devConc
+		}
+		if opsConc != nil {
+			cur.OpsMaxConcurrent = *opsConc
 		}
 		cur.UpdatedAt = time.Now().UTC()
 		s.data.QueueControl = &cur

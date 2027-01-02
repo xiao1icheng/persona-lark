@@ -601,10 +601,26 @@ func (e *Engine) buildQueueBoardCard() map[string]any {
 			}
 		}
 	}
+	dualLane := e.lanesEnabled()
+	devActive, devMax := e.slotPool.InUse(), e.slotPool.Limit()
+	opsActive, opsMax := 0, 0
+	activeSlots, maxSlots := devActive, devMax
+	shrinking := e.slotPool.IsShrinking()
+	if dualLane && e.opsSlotPool != nil {
+		opsActive, opsMax = e.opsSlotPool.InUse(), e.opsSlotPool.Limit()
+		activeSlots = devActive + opsActive
+		maxSlots = devMax + opsMax
+		shrinking = shrinking || e.opsSlotPool.IsShrinking()
+	}
 	return cards.QueueBoardCard(cards.QueueBoardMeta{
-		ActiveSlots:        e.slotPool.InUse(),
-		MaxSlots:           e.slotPool.Limit(),
-		Shrinking:          e.slotPool.IsShrinking(),
+		ActiveSlots:        activeSlots,
+		MaxSlots:           maxSlots,
+		DualLaneEnabled:    dualLane,
+		DevActiveSlots:     devActive,
+		DevMaxSlots:        devMax,
+		OpsActiveSlots:     opsActive,
+		OpsMaxSlots:        opsMax,
+		Shrinking:          shrinking,
 		MaxQueueSize:       snap.Control.MaxQueueSize,
 		Paused:             snap.Control.Paused,
 		SerializeSameCWD:   serializeSameCWD,
@@ -655,6 +671,24 @@ func (e *Engine) handleQueueCommand(ctx context.Context, msg InboundMessage, raw
 			return
 		}
 		e.createBacklogFromCommand(ctx, msg, arg)
+
+	case "dev", "ops":
+		n, err := strconv.Atoi(arg)
+		if err != nil || n < 1 || n > 16 {
+			_, _ = e.commandBot.SendText(ctx, msg.ChatID, fmt.Sprintf("用法：`/queue %s <1-16>`（例如 `/queue dev 2` 或 `/queue ops 3` 热调单轨并发数）", subLower))
+			return
+		}
+		var devPtr, opsPtr *int
+		if subLower == "dev" {
+			devPtr = &n
+		} else {
+			opsPtr = &n
+		}
+		if _, err := e.SetLaneConcurrency(devPtr, opsPtr); err != nil {
+			_, _ = e.commandBot.SendText(ctx, msg.ChatID, "调整双轨并发槽位失败："+err.Error())
+			return
+		}
+		_, _ = e.commandBot.SendCard(ctx, msg.ChatID, e.buildQueueBoardCard())
 
 	case "size", "concurrency", "slots":
 		n, err := strconv.Atoi(arg)
