@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"github.com/xiao1icheng/persona-lark/internal/cards"
+	"github.com/xiao1icheng/persona-lark/internal/persona"
 	"github.com/xiao1icheng/persona-lark/internal/redact"
 	"github.com/xiao1icheng/persona-lark/internal/store"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -54,6 +56,60 @@ func (e *Engine) DispatchCardActionAsync(ctx context.Context, act CardAction, on
 	}()
 }
 
+func (e *Engine) guardCardActionApprovalState(ctx context.Context, act CardAction) (error, bool) {
+	e.flushPendingAutoQueuedPersist(ctx)
+	st, err := e.approvals(nil)
+	if err != nil {
+		return err, true
+	}
+	qid := strings.TrimSpace(act.QuestionID)
+	if qid != "" {
+		key := approvalKey(qid)
+		if _, closed := st.Terminal[key]; closed {
+			e.retryPendingResolvedPatchForQID(ctx, qid, act.MessageID)
+			return nil, true
+		}
+		q, hasQueued := st.AutoQueued[key]
+		fromPendingMem := false
+		if !hasQueued {
+			q, hasQueued = e.pendingAutoQueuedForKey(key)
+			fromPendingMem = hasQueued
+		}
+		if hasQueued {
+			if q.PendingTerminal {
+				e.retryPendingResolvedPatchForQID(ctx, qid, act.MessageID)
+				return nil, true
+			}
+			if q.Preexisting {
+				if e.commandBot != nil && act.MessageID != "" {
+					e.patchAnsweredCardReliable(ctx, qid, act.MessageID, cards.TaskAlertCard("拍板状态已变更", "warn", []string{"已有回答排队，请在 Persona 客户端核对接收状态，勿重复提交。"}, ""), false)
+				}
+				return &persona.APIError{Kind: persona.ErrKindConflict, StatusCode: http.StatusConflict, Cause: persona.ErrInteractionQueued, QueuePreexisting: true}, true
+			}
+			if fromPendingMem || (!q.Fallback && !q.expired(e.now())) {
+				if e.commandBot != nil && act.MessageID != "" {
+					e.patchAnsweredCardReliable(ctx, qid, act.MessageID, cards.TaskAlertCard("回答已排队", "warn", []string{"该确认项已自动提交并正在排队等待接收，请勿重复提交。"}, ""), false)
+				}
+				return persona.ErrInteractionQueued, true
+			}
+		}
+	}
+	for k, r := range st.Items {
+		if qid != "" && (r.QuestionID == qid || k == qid || k == "ix:"+qid) || act.MessageID != "" && act.MessageID == r.CardMsgID {
+			if r.Kind == "task_need" || r.ChatID == "" || (!r.isReadOnlyLiveConflict() && r.ChatID != e.resolveGlobalApprovalTargetChat()) || act.ChatID != r.ChatID || act.MessageID != r.CardMsgID || qid != "" && qid != r.QuestionID {
+				return errApprovalChanged, true
+			}
+			if r.blocked() {
+				if !e.retryPendingResolvedPatchForQID(ctx, r.QuestionID, r.CardMsgID) && r.ConflictNoticePending {
+					e.retryPersistedConflictNoticePatch(ctx, r, e.now())
+				}
+				return nil, true
+			}
+		}
+	}
+	return nil, false
+}
+
 // HandleCardAction handles button callbacks on Card 2.0 (stop task, answer interaction, approve triage).
 func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 	if act.EventID != "" {
@@ -80,24 +136,8 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 		return e.submitDecision(wb, act)
 	}
 	if act.Kind == "answer" || act.Kind == "answer_form" {
-		st, err := e.approvals(nil)
-		if err != nil {
+		if err, handled := e.guardCardActionApprovalState(ctx, act); handled {
 			return err
-		}
-		if _, closed := st.Terminal[approvalKey(act.QuestionID)]; closed {
-			e.retryPendingResolvedPatchForQID(ctx, act.QuestionID, act.MessageID)
-			return nil
-		}
-		for k, r := range st.Items {
-			if act.QuestionID != "" && (r.QuestionID == act.QuestionID || k == act.QuestionID || k == "ix:"+act.QuestionID) || act.MessageID != "" && act.MessageID == r.CardMsgID {
-				if r.Kind == "task_need" || r.ChatID == "" || r.ChatID != e.resolveGlobalApprovalTargetChat() || act.ChatID != r.ChatID || act.MessageID != r.CardMsgID || act.QuestionID != "" && act.QuestionID != r.QuestionID {
-					return errApprovalChanged
-				}
-				if r.blocked() {
-					e.retryPendingResolvedPatchForQID(ctx, r.QuestionID, r.CardMsgID)
-					return nil
-				}
-			}
 		}
 	}
 	switch act.Kind {
@@ -125,6 +165,8 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 		}
 		pq := e.pendingQ[act.QuestionID]
 		var pqCardTitle, pqCardMsgID, pqContextMeta, pqPromptSummary string
+		var pqConversationID, pqFingerprint string
+		var pqLoopBreakEligible bool
 		var pqAnswerCh chan string
 		var pqWritebackCh chan error
 		var pqDeferPatch bool
@@ -136,6 +178,9 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			delete(e.pendingQ, act.QuestionID)
 			pqCardTitle = pq.cardTitle
 			pqCardMsgID = pq.cardMsgID
+			pqConversationID = pq.conversationID
+			pqFingerprint = pq.fingerprint
+			pqLoopBreakEligible = pq.loopBreakEligible
 			pqContextMeta = pq.contextMeta
 			pqPromptSummary = pq.promptSummary
 			pqAnswerCh = pq.answerCh
@@ -173,12 +218,15 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			default:
 			}
 			pctx := approvalPatchContext{
-				chatID:        pq.chatID,
-				contextMeta:   pqContextMeta,
-				promptSummary: pqPromptSummary,
-				options:       resolveStructuredOptions(pqOptDetails, pqOpts),
-				sourceLabel:   "Lark 卡片",
-				recordedAt:    e.now(),
+				chatID:            pq.chatID,
+				conversationID:    pqConversationID,
+				fingerprint:       pqFingerprint,
+				loopBreakEligible: pqLoopBreakEligible,
+				contextMeta:       pqContextMeta,
+				promptSummary:     pqPromptSummary,
+				options:           resolveStructuredOptions(pqOptDetails, pqOpts),
+				sourceLabel:       "Lark 卡片",
+				recordedAt:        e.now(),
 			}
 			if pqDeferPatch && pqWritebackCh != nil {
 				wbCtx, wbCancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())
@@ -239,7 +287,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			// Restart-safe & global-approval fallback: resolve directly against Persona Hub with
 			// an independent timeout so a stalled Hub call cannot hang card callbacks indefinitely.
 			wbCtx, wbCancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())
-			gTitle, gMsgID, gOpts, gCtx, handledExternally, resolveErr := e.resolveGlobalOrDetachedAnswer(wbCtx, act.QuestionID, act.MessageID, act.Label)
+			gTitle, gMsgID, gOpts, gCtx, handledExternally, resolveErr := e.resolveGlobalOrDetachedAnswer(wbCtx, act.ChatID, act.QuestionID, act.MessageID, act.Label)
 			wbCancel()
 			gCtx.chatID = act.ChatID
 			if gTitle != "" {
@@ -276,6 +324,11 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 					}
 				}
 			}
+			if strings.TrimSpace(act.QuestionID) != "" {
+				if err, handled := e.guardCardActionApprovalState(ctx, act); handled {
+					return err
+				}
+			}
 		}
 		e.mu.Lock()
 		if e.resolvingQIDs == nil {
@@ -290,6 +343,9 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			pqQuestions := cloneApprovalQuestions(pq.questions)
 			pqCardTitle := pq.cardTitle
 			pqCardMsgID := pq.cardMsgID
+			pqConversationID := pq.conversationID
+			pqFingerprint := pq.fingerprint
+			pqLoopBreakEligible := pq.loopBreakEligible
 			pqContextMeta := pq.contextMeta
 			pqPromptSummary := pq.promptSummary
 			pqDeadline := pq.deadline
@@ -345,17 +401,20 @@ func (e *Engine) HandleCardAction(ctx context.Context, act CardAction) error {
 			default:
 			}
 			pctx := approvalPatchContext{
-				chatID:        pq.chatID,
-				contextMeta:   pqContextMeta,
-				promptSummary: pqPromptSummary,
-				deadline:      pqDeadline,
-				questions:     pqQuestions,
-				isForm:        true,
-				multiChoices:  choices,
-				customNote:    customNote,
-				hasFreeText:   hasFreeText,
-				sourceLabel:   "Lark 表单",
-				recordedAt:    e.now(),
+				chatID:            pq.chatID,
+				conversationID:    pqConversationID,
+				fingerprint:       pqFingerprint,
+				loopBreakEligible: pqLoopBreakEligible,
+				contextMeta:       pqContextMeta,
+				promptSummary:     pqPromptSummary,
+				deadline:          pqDeadline,
+				questions:         pqQuestions,
+				isForm:            true,
+				multiChoices:      choices,
+				customNote:        customNote,
+				hasFreeText:       hasFreeText,
+				sourceLabel:       "Lark 表单",
+				recordedAt:        e.now(),
 			}
 			if pqDeferPatch && pqWritebackCh != nil {
 				wbCtx, wbCancel := context.WithTimeout(ctx, e.effectiveCardActionTimeout())

@@ -3,9 +3,11 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/xiao1icheng/persona-lark/internal/cards"
 	"github.com/xiao1icheng/persona-lark/internal/persona"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -29,6 +31,8 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 
 	// Drain any previously resolved cards whose terminal PatchCard failed before checking new items.
 	e.retryAllPendingResolvedPatches(syncCtx, now)
+	// Flush any pending in-memory auto_queued receipts whose previous store write failed.
+	e.flushPendingAutoQueuedPersist(syncCtx)
 
 	targetChat := e.resolveGlobalApprovalTargetChat()
 
@@ -44,23 +48,92 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 	if readErr != nil {
 		return 0
 	}
+	needsPreLoopLiveness := false
+	if len(initialState.Terminal) >= maxApprovalTerminals {
+		hasUnmarkedIx := false
+		for k, term := range initialState.Terminal {
+			if strings.HasPrefix(k, "ix:") && !term.SeenLive {
+				hasUnmarkedIx = true
+				break
+			}
+		}
+		if hasUnmarkedIx {
+			for _, r := range initialState.Items {
+				activeGroupQueued := r.AutoQueuedOrigin && r.AlreadySubmitted && r.ConversationID != "" && activeSessions[r.ConversationID]
+				if r.CardMsgID == "" || r.isReadOnlyLiveConflict() || activeGroupQueued || r.ChatID != "" && (r.ChatID == targetChat || targetChat == "" && !e.isKnownGroupChat(r.ChatID)) {
+					continue
+				}
+				if r.PendingExternalPatch && ((r.Kind == "interaction" && (r.blocked() || r.AlreadySubmitted || r.AutoQueuedOrigin || r.AutoQueuedPreexisting)) || (r.Kind == "plan" && (r.DegradeReason == "retry_pending" || r.blocked()))) {
+					needsPreLoopLiveness = true
+					break
+				}
+			}
+		}
+	}
+	if needsPreLoopLiveness {
+		e.preSyncTerminalLiveness(syncCtx, now)
+		if refreshed, rErr := e.approvals(nil); rErr == nil {
+			initialState = refreshed
+		}
+	}
 	sent := 0
 	for k, r := range initialState.Items {
-		if r.CardMsgID == "" || r.ChatID != "" && (r.ChatID == targetChat || targetChat == "" && !e.isKnownGroupChat(r.ChatID)) {
+		activeGroupQueued := r.AutoQueuedOrigin && r.AlreadySubmitted && r.ConversationID != "" && activeSessions[r.ConversationID]
+		if r.CardMsgID == "" || r.isReadOnlyLiveConflict() || activeGroupQueued || r.ChatID != "" && (r.ChatID == targetChat || targetChat == "" && !e.isKnownGroupChat(r.ChatID)) {
 			continue
 		}
-		if e.swapApproval(r, nil) != nil {
+		if r.PendingExternalPatch && ((r.Kind == "interaction" && (r.blocked() || r.AlreadySubmitted || r.AutoQueuedOrigin || r.AutoQueuedPreexisting)) || (r.Kind == "plan" && (r.DegradeReason == "retry_pending" || r.blocked()))) {
+			resErr := persona.ErrInteractionAlreadyHandled
+			if r.Kind == "plan" {
+				resErr = persona.ErrPlanAlreadyHandled
+			}
+			if e.finishApproval(r.QuestionID, r.CardMsgID, &r, resErr, now) != nil {
+				return 0
+			}
+			if initialState.Terminal == nil {
+				initialState.Terminal = map[string]approvalTerminal{}
+			}
+			initialState.Terminal[k] = approvalTerminal{At: now.Unix(), CardRef: safeAuditRef(r.CardMsgID)}
+			delete(initialState.AutoQueued, k)
+		} else if r.AutoQueuedPreexisting || (r.AutoQueuedOrigin && r.AlreadySubmitted) {
+			retiredQ, wroteQ, retErr := e.retireAutoQueuedItem(r, false)
+			if retErr != nil {
+				return 0
+			}
+			if wroteQ {
+				if initialState.AutoQueued == nil {
+					initialState.AutoQueued = map[string]autoQueuedApproval{}
+				}
+				initialState.AutoQueued[k] = retiredQ
+			}
+		} else if e.swapApproval(r, nil) != nil {
 			return 0
 		}
 		delete(initialState.Items, k)
 		e.invalidateCard(syncCtx, r.CardMsgID)
 	}
 
-	if targetChat == "" {
+	canPushNewCards := targetChat != ""
+	hasReadOnlyGroupConflicts := false
+	hasReadOnlyGroupPlanConflicts := false
+	hasAutoQueued := len(initialState.AutoQueued) > 0
+	for _, r := range initialState.Items {
+		if r.isReadOnlyLiveConflict() {
+			hasReadOnlyGroupConflicts = true
+			if r.Kind == "plan" && !r.PendingExternalPatch {
+				hasReadOnlyGroupPlanConflicts = true
+			}
+		}
+		if r.AutoQueuedOrigin && r.AlreadySubmitted {
+			hasAutoQueued = true
+		}
+	}
+	if !canPushNewCards && !hasReadOnlyGroupConflicts && !hasAutoQueued {
 		return 0
 	}
 	// Track which keys are still live per source so we only clear resolved records when that source succeeded.
 	liveIx := map[string]bool{}
+	liveQueued := map[string]bool{}
 	livePlan := map[string]bool{}
 	ixOK, taskOK := false, false
 
@@ -100,7 +173,13 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			}
 			key := "ix:" + ix.ID
 			liveIx[key] = true
+			if isQueued(ix) {
+				liveQueued[key] = true
+			}
 			if _, closed := initialState.Terminal[key]; closed {
+				continue
+			}
+			if q, queued := initialState.AutoQueued[key]; queued && (q.Preexisting || (!q.Fallback && !q.expired(now))) {
 				continue
 			}
 			if fp := interactionFingerprint(ix); fp != "" {
@@ -108,6 +187,12 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 					liveByFP[fp] = ix
 				}
 			}
+		}
+
+		// Mark still-live interaction Terminal entries as SeenLive BEFORE any
+		// auto-approve or closure write in this tick can trigger Terminal trimming.
+		if len(initialState.Terminal) > 0 {
+			e.syncTerminalLiveness(initialState.Terminal, liveIx, true, nil, false, now)
 		}
 
 		// Migrate tracked interactions whose upstream ID rotated (e.g. antigravity-desktop-<hash>-1 -> -2)
@@ -133,8 +218,10 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			if !didMigrate {
 				continue
 			}
+			delete(initialState.Items, oldKey)
+			initialState.Items[migrated.Key] = migrated
 			if trippedLoop {
-				if migrated.CardMsgID != "" && e.currentApproval(migrated, targetChat) {
+				if migrated.CardMsgID != "" && canPushNewCards && e.currentApproval(migrated, targetChat) {
 					faLoop := formatInteractionCardSpec(newIx, true)
 					if strings.TrimSpace(faLoop.body) == "" {
 						faLoop.body = migrated.Title
@@ -159,21 +246,50 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			if _, closed := initialState.Terminal[key]; closed {
 				continue
 			}
+			if q, queued := initialState.AutoQueued[key]; queued && (q.Preexisting || (!q.Fallback && !q.expired(now))) {
+				continue
+			}
 			if r, ok := initialState.Items[key]; ok && !r.PendingExternalPatch {
 				if r.blocked() {
 					continue
 				}
 				if r.AlreadySubmitted {
-					if ix.ExpiresAt != "" && r.ExpiresAt != ix.ExpiresAt {
-						r.ExpiresAt = ix.ExpiresAt
-						e.refreshDecision(syncCtx, initialState.Items[key], r)
+					if r.AutoQueuedOrigin && !isQueued(ix) {
+						if ix.SessionID != "" && activeSessions[ix.SessionID] {
+							continue
+						}
+						outRes := e.tryAutoApproveOutbound(syncCtx, ix, now)
+						if outRes == autoApproveResolved || outRes == autoApproveConflict || outRes == autoApproveRetryLater {
+							continue
+						}
+						permRes := e.tryAutoApprovePermission(syncCtx, ix, now)
+						if permRes == autoApproveResolved || permRes == autoApproveConflict || permRes == autoApproveRetryLater {
+							continue
+						}
+						if !canPushNewCards {
+							continue
+						}
+						if outRes == autoApproveNotMatched && permRes == autoApproveNotMatched && !r.SubmittedAt.IsZero() && now.Sub(r.SubmittedAt) < approvalWait {
+							continue
+						}
+						if e.promoteAutoQueuedCardToManual(syncCtx, r, ix, targetChat, now) {
+							continue
+						}
+						delete(initialState.Items, key)
+					} else {
+						if ix.ExpiresAt != "" && r.ExpiresAt != ix.ExpiresAt {
+							r.ExpiresAt = ix.ExpiresAt
+							e.refreshDecision(syncCtx, initialState.Items[key], r)
+						}
+						continue
 					}
-					continue
-				}
-				if isQueued(ix) {
+				} else if isQueued(ix) {
 					e.queueResult(syncCtx, ix.ID, r.CardMsgID, r.Title, queuedAnswer{error: persona.ErrInteractionQueued, expires: ix.ExpiresAt})
 					continue
 				}
+			}
+			if !canPushNewCards {
+				continue
 			}
 			if ix.SessionID != "" && activeSessions[ix.SessionID] {
 				continue
@@ -312,7 +428,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				}
 			}
 
-			if !e.tryClaimApprovalSend(key, ix.ID, key) {
+			if !e.tryClaimApprovalSendAt(now, key, ix.ID, key) {
 				continue
 			}
 			fp := interactionFingerprint(ix)
@@ -345,10 +461,37 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			var card map[string]any
 			reason := ""
 			var submittedAt time.Time
+			timedOut := false
+			autoQueuedOrigin := false
+			autoQueuedProbes := 0
 			if isQueued(ix) {
 				requiresClientClick = true
 				submittedAt = now
-				card = globalApprovalRecord{Title: fa.title}.waitingCard()
+				waitRec := globalApprovalRecord{Title: fa.title, AlreadySubmitted: true, SubmittedAt: submittedAt}
+				q, queued := initialState.AutoQueued[key]
+				if freshSt, fErr := e.approvals(nil); fErr == nil {
+					if fq, ok := freshSt.AutoQueued[key]; ok {
+						q, queued = fq, true
+					}
+				}
+				if queued && q.Preexisting {
+					e.releaseApprovalClaim(key)
+					continue
+				}
+				if queued && !q.Preexisting {
+					autoQueuedOrigin = true
+					autoQueuedProbes = q.Probes
+					if !q.QueuedAt.IsZero() {
+						submittedAt = q.QueuedAt
+						waitRec.SubmittedAt = submittedAt
+					}
+					if q.expired(now) {
+						waitRec.timeout()
+						timedOut = waitRec.TimedOut
+						reason = waitRec.DegradeReason
+					}
+				}
+				card = waitRec.waitingCard()
 			} else if requiresClientClick {
 				reason = "missing_options"
 				if clientOnly {
@@ -410,6 +553,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				TaskTitle:           taskTitle,
 				ChatID:              targetChat,
 				CardMsgID:           msgID,
+				ConversationID:      strings.TrimSpace(ix.SessionID),
 				ContextMeta:         fa.contextMeta,
 				PromptSummary:       persistPromptSummary(fa.body),
 				Deadline:            fa.deadline,
@@ -420,7 +564,10 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				RequiresClientClick: requiresClientClick,
 				DegradeReason:       reason,
 				AlreadySubmitted:    isQueued(ix),
+				AutoQueuedOrigin:    autoQueuedOrigin,
+				AutoQueuedProbes:    autoQueuedProbes,
 				SubmittedAt:         submittedAt,
+				TimedOut:            timedOut,
 				ExpiresAt:           ix.ExpiresAt,
 				ClientTarget:        clientTarget,
 				SessionURL:          sessionURL,
@@ -455,7 +602,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 	// Fetch tasks once so both task-plan fallback (discovering candidate sessions) and needs_you forwarding share it.
 	inspector, hasInspector := e.persona.(GlobalTaskInspector)
 	var allTasks []persona.TaskSummary
-	if hasInspector {
+	if hasInspector && (canPushNewCards || hasReadOnlyGroupPlanConflicts) {
 		var err error
 		allTasks, err = inspector.ListTasks(syncCtx)
 		taskOK = err == nil
@@ -468,10 +615,14 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 	fetchedTaskDetails := map[string]roundTaskDetailFetch{}
 
 	// 2. Global + per-conversation fallback pending task plans.
-	planRes := e.collectGlobalTaskPlans(
-		syncCtx, now, initialState, activeSessions, allTasks, taskOK, inspector, hasInspector, fetchedTaskDetails,
-	)
+	var planRes planPollResult
+	if canPushNewCards || hasReadOnlyGroupPlanConflicts {
+		planRes = e.collectGlobalTaskPlans(
+			syncCtx, now, initialState, activeSessions, allTasks, taskOK, inspector, hasInspector, fetchedTaskDetails,
+		)
+	}
 	seenAutoPlanIDs := map[string]bool{}
+	explicitTerminalPlan := map[string]bool{}
 	for _, pl := range planRes.plans {
 		planID := pl.ResolvedID()
 		if pl.HasUnrecognizedState() {
@@ -482,25 +633,38 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			}
 			continue
 		}
-		if planID == "" || !pl.NeedsStartApproval() {
+		if planID == "" {
+			continue
+		}
+		qid := "plan:" + planID
+		key := qid
+		convID := pl.ResolvedConversationID()
+		if convID != "" && e.isGlobalApprovalTracked(key) {
+			e.backfillTrackedPlanConversation(key, convID)
+			if initRec, ok := initialState.Items[key]; ok && initRec.ConversationID == "" {
+				initRec.ConversationID = convID
+				initialState.Items[key] = initRec
+			}
+		}
+		if !pl.NeedsStartApproval() {
+			if pl.IsClosed() || pl.IsCompleted() || pl.HasStartedOrTerminalEvidence() {
+				explicitTerminalPlan[key] = true
+			}
 			continue
 		}
 		seenAutoPlanIDs[planID] = true
-		qid := "plan:" + planID
-		key := qid
 		livePlan[key] = true
+		if !canPushNewCards {
+			continue
+		}
 		if _, closed := initialState.Terminal[key]; closed {
 			continue
 		}
 
-		convID := pl.ResolvedConversationID()
 		if convID != "" && activeSessions[convID] {
 			continue
 		}
 		if e.isGlobalApprovalTracked(key) {
-			if convID != "" {
-				e.backfillTrackedPlanConversation(key, convID)
-			}
 			continue
 		}
 		switch e.tryAutoApproveTaskPlan(syncCtx, pl, now) {
@@ -552,29 +716,21 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 		e.pruneAutoApprovePlanFailures(seenAutoPlanIDs)
 	}
 
-	// Retain terminal IDs while the Hub still advertises them. Only a complete
-	// snapshot of the relevant source may retire old, absent IDs.
-	cutoff := now.Add(-7 * 24 * time.Hour).Unix()
-	var expired []string
-	for key, terminal := range initialState.Terminal {
-		if terminal.At < cutoff && (strings.HasPrefix(key, "ix:") && ixOK && !liveIx[key] ||
-			strings.HasPrefix(key, "plan:") && (planRes.globalMultiConv || planRes.fallbackComplete) && !livePlan[key]) {
-			expired = append(expired, key)
-		}
-	}
-	if len(expired) > 0 {
-		_, _ = e.approvals(func(st *globalApprovalsState) error {
-			for _, key := range expired {
-				if st.Terminal[key] == initialState.Terminal[key] {
-					delete(st.Terminal, key)
-				}
-			}
-			return nil
-		})
+	// Retire auto-queued receipts once a complete interaction snapshot confirms
+	// the interaction disappeared from the Hub, recording terminal closure so a
+	// later stale snapshot cannot resurrect it.
+	if ixOK && len(initialState.AutoQueued) > 0 {
+		e.retireAbsentAutoQueued(initialState.AutoQueued, liveIx, now)
 	}
 
+	// Retain terminal plan IDs while Hub still advertises them (interaction
+	// liveness was already marked right after ListInteractions before any writes).
+	e.syncTerminalLiveness(initialState.Terminal, nil, false, livePlan, planRes.globalMultiConv || planRes.fallbackComplete, now)
+
 	// 3. Task decisions need complete task and interaction snapshots.
-	sent += e.syncTaskDecisions(syncCtx, now, targetChat, allTasks, ixList, taskOK, ixOK, initialState, fetchedTaskDetails)
+	if canPushNewCards {
+		sent += e.syncTaskDecisions(syncCtx, now, targetChat, allTasks, ixList, taskOK, ixOK, initialState, fetchedTaskDetails)
+	}
 
 	// 4. Sync external resolutions (with durable pending-patch retry) & re-remind unanswered cards.
 	// Re-snapshot latest state under lock so we never clobber concurrent HandleCardAction mutations.
@@ -591,7 +747,12 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 
 	for _, k := range keys {
 		rec := latestSnap.Items[k]
-		if rec.CardMsgID != "" && rec.ChatID != targetChat {
+		activeGroupQueued := rec.AutoQueuedOrigin && rec.AlreadySubmitted && rec.ConversationID != "" && activeSessions[rec.ConversationID]
+		pendingTerminalClosure := rec.PendingExternalPatch && (rec.AutoQueuedOrigin || rec.AlreadySubmitted || rec.AutoQueuedPreexisting)
+		if !canPushNewCards && !rec.isReadOnlyLiveConflict() && !activeGroupQueued && !pendingTerminalClosure {
+			continue
+		}
+		if rec.CardMsgID != "" && rec.ChatID != targetChat && !rec.isReadOnlyLiveConflict() && !activeGroupQueued && !pendingTerminalClosure {
 			continue
 		}
 
@@ -605,6 +766,9 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 		switch rec.Kind {
 		case "interaction":
 			if rec.AlreadySubmitted && (!ixOK || liveIx[k]) {
+				if rec.AutoQueuedOrigin && ixOK && !liveQueued[k] {
+					continue
+				}
 				e.watchQueue(syncCtx, rec, now)
 				continue
 			}
@@ -612,7 +776,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				stillLive = false
 			}
 		case "plan":
-			if canClearTrackedPlan(rec, planRes) && !livePlan[k] {
+			if (canClearTrackedPlan(rec, planRes) || explicitTerminalPlan[k]) && !livePlan[k] {
 				stillLive = false
 			}
 		case "task_need":
@@ -622,6 +786,13 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 		}
 
 		if !stillLive {
+			// Only retire records that already existed unchanged before this poll
+			// fetched its upstream snapshot; never let a stale empty snapshot kill
+			// a concurrent live-conflict record created mid-poll.
+			initRec, existedBeforePoll := initialState.Items[k]
+			if !existedBeforePoll || !approvalUnchangedForExternalClose(initRec, rec) {
+				continue
+			}
 			// Atomically mark PendingExternalPatch=true (or delete immediately if no CardMsgID) BEFORE PatchCard
 			// so a timeout/transient PatchCard error is durably retried and buttons can never re-write to Persona.
 			var patchRec globalApprovalRecord
@@ -630,7 +801,7 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			e.globalApprovalsMu.Lock()
 			st := e.loadGlobalApprovalsState()
 			curRec, stillPresent := st.Items[k]
-			if stillPresent && curRec.CardMsgID == rec.CardMsgID {
+			if stillPresent && curRec.CardMsgID == rec.CardMsgID && approvalUnchangedForExternalClose(initRec, curRec) {
 				e.mu.Lock()
 				inFlightResolve := e.resolvingQIDs[curRec.QuestionID] || e.resolvingQIDs[k]
 				if !inFlightResolve {
@@ -646,12 +817,31 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 				e.mu.Unlock()
 				if !inFlightResolve {
 					if curRec.CardMsgID == "" {
-						_ = e.swapApproval(curRec, nil)
+						_, _ = e.approvals(func(st *globalApprovalsState) error {
+							cur, ok := st.Items[k]
+							if !ok || !reflect.DeepEqual(cur, curRec) {
+								return errApprovalChanged
+							}
+							delete(st.Items, k)
+							delete(st.AutoQueued, k)
+							needsTerminal := (cur.Kind == "interaction" && (cur.blocked() || cur.AlreadySubmitted || cur.AutoQueuedOrigin || cur.AutoQueuedPreexisting)) ||
+								(cur.Kind == "plan" && (cur.DegradeReason == "retry_pending" || cur.blocked()))
+							if needsTerminal {
+								if st.Terminal == nil {
+									st.Terminal = make(map[string]approvalTerminal)
+								}
+								st.Terminal[k] = approvalTerminal{At: now.Unix()}
+							}
+							return nil
+						})
 					} else {
+						prevRec := curRec
 						curRec.PendingExternalPatch = true
+						curRec.ConflictNoticePending = false
+						curRec.ConflictNotice = ""
 						curRec.SupervisorTargetVerified = false
 						curRec.Void = curRec.Kind == "interaction" && expiredApproval(curRec, now)
-						shouldPatch = e.swapApproval(rec, &curRec) == nil
+						shouldPatch = e.swapApproval(prevRec, &curRec) == nil
 						patchRec = curRec
 					}
 				}
@@ -664,7 +854,12 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 			continue
 		}
 
-		if rec.AlreadySubmitted || rec.blocked() || rec.DegradeReason == "retry_pending" || rec.DegradeReason == "live_interaction" || rec.Kind == "interaction" && !ixOK {
+		if rec.isReadOnlyLiveConflict() && rec.ConflictNoticePending && !rec.PendingExternalPatch && rec.CardMsgID != "" {
+			e.retryPersistedConflictNoticePatch(syncCtx, rec, now)
+			continue
+		}
+
+		if !canPushNewCards || rec.AlreadySubmitted || rec.blocked() || rec.DegradeReason == "retry_pending" || rec.DegradeReason == "live_interaction" || rec.Kind == "interaction" && !ixOK {
 			continue
 		}
 		if remindDur > 0 && !rec.SentAt.IsZero() {
@@ -737,4 +932,156 @@ func (e *Engine) syncGlobalPersonaApprovals(ctx context.Context, now time.Time) 
 	}
 
 	return sent
+}
+
+// promoteAutoQueuedCardToManual converts a previously timed-out auto-queued
+// waiting card back into a live actionable manual card in-place once the Hub
+// drops the queued answer and returns the interaction to pending.
+// Returns true when the existing card was upgraded (or should be retried in place),
+// and false when the old waiting card was retired so the caller may send a fresh card.
+func (e *Engine) promoteAutoQueuedCardToManual(ctx context.Context, prev globalApprovalRecord, ix persona.Interaction, targetChat string, now time.Time) bool {
+	if !prev.AutoQueuedOrigin || !prev.AlreadySubmitted || prev.PendingExternalPatch || prev.blocked() || isQueued(ix) {
+		return true
+	}
+	if prev.CardMsgID == "" || targetChat == "" || prev.ChatID != targetChat {
+		if _, _, err := e.retireAutoQueuedItem(prev, true); err == nil && prev.CardMsgID != "" {
+			e.invalidateCard(ctx, prev.CardMsgID)
+		}
+		return false
+	}
+	if e.commandBot == nil {
+		return true
+	}
+	if _, busy := e.decisionPatches.LoadOrStore(prev.CardMsgID, true); busy {
+		return true
+	}
+	defer e.decisionPatches.Delete(prev.CardMsgID)
+
+	// Re-read the latest persisted record after acquiring the per-message patch
+	// lock so concurrent probe/fallback updates (e.g. markAutoQueuedFallback)
+	// never cause swapApproval to reject the promotion after PatchCard succeeded.
+	st, err := e.approvals(nil)
+	if err != nil {
+		return true
+	}
+	cur, ok := st.Items[prev.Key]
+	if !ok || !cur.AutoQueuedOrigin || !cur.AlreadySubmitted || cur.PendingExternalPatch || cur.blocked() || cur.CardMsgID != prev.CardMsgID {
+		return true
+	}
+	if cur.ChatID != targetChat {
+		if _, _, err := e.retireAutoQueuedItem(cur, true); err == nil && cur.CardMsgID != "" {
+			e.invalidateCard(ctx, cur.CardMsgID)
+		}
+		return false
+	}
+
+	fa := formatInteractionCardSpec(ix, false)
+	if strings.TrimSpace(fa.body) == "" {
+		fa.body = "Persona 后台会话正在等待你的确认，请打开 Persona 客户端查看详情。"
+	}
+	opts := optionValues(fa.options)
+	clientOnly, clientGuidance := interactionClientOnlyGuidance(ix)
+	requiresClientClick := clientOnly || (!fa.isForm && len(fa.options) == 0)
+	if requiresClientClick && strings.TrimSpace(clientGuidance) == "" {
+		clientGuidance = reasonNotice("missing_options")
+	}
+	reason := ""
+	var card map[string]any
+	if requiresClientClick {
+		reason = "missing_options"
+		if clientOnly {
+			reason = "desktop_native"
+		}
+		card = buildInteractionClientHandoffCard(fa, ix, clientGuidance, e.cfg.PersonaURL, false)
+	} else if fa.isForm {
+		card = cards.ApprovalFormCardWithSpec(cards.ApprovalFormCardSpec{
+			Title:       fa.title,
+			Subtitle:    fa.subtitle,
+			Template:    fa.template,
+			Tag:         fa.tag,
+			QuestionID:  ix.ID,
+			ContextMeta: fa.contextMeta,
+			Deadline:    fa.deadline,
+			Questions:   fa.questions,
+		})
+	} else {
+		card = cards.ApprovalCardWithSpec(cards.ApprovalCardSpec{
+			Title:       fa.title,
+			Subtitle:    fa.subtitle,
+			Template:    fa.template,
+			Tag:         fa.tag,
+			QuestionID:  ix.ID,
+			ContextMeta: fa.contextMeta,
+			Body:        fa.body,
+			Deadline:    fa.deadline,
+			Options:     fa.options,
+		})
+	}
+
+	if err := e.commandBot.PatchCard(ctx, cur.CardMsgID, card); err != nil {
+		if isPermanentLarkMessageGoneError(err) {
+			if _, _, retErr := e.retireAutoQueuedItem(cur, true); retErr == nil {
+				e.clearPendingResolvedPatch(cur.QuestionID, cur.CardMsgID)
+			}
+			return false
+		}
+		e.recordGlobalPollError("PatchCard(external)", err, now)
+		return true
+	}
+
+	buildNext := func(base globalApprovalRecord) globalApprovalRecord {
+		next := base
+		taskTitle := strings.TrimSpace(ix.TaskTitle)
+		if taskTitle == "" {
+			taskTitle = fa.title
+		}
+		next.Title = fa.title
+		next.TaskTitle = taskTitle
+		if sid := strings.TrimSpace(ix.SessionID); sid != "" {
+			next.ConversationID = sid
+		}
+		next.ContextMeta = fa.contextMeta
+		next.PromptSummary = persistPromptSummary(fa.body)
+		next.Deadline = fa.deadline
+		next.Options = append([]string(nil), opts...)
+		next.OptionDetails = append([]cards.ApprovalOption(nil), fa.options...)
+		next.Questions = cloneApprovalQuestions(fa.questions)
+		next.IsForm = fa.isForm && !requiresClientClick
+		next.RequiresClientClick = requiresClientClick
+		next.DegradeReason = reason
+		next.AlreadySubmitted = false
+		next.AutoQueuedOrigin = false
+		next.TimedOut = false
+		next.NeedsPatch = false
+		next.SubmittedAt = time.Time{}
+		next.ExpiresAt = ix.ExpiresAt
+		next.ClientTarget = interactionClientTarget(ix)
+		next.SessionURL = interactionSessionURL(e.cfg.PersonaURL, ix)
+		next.ClientHint = clientGuidance
+		next.Fingerprint = interactionFingerprint(ix)
+		next.LoopBreakEligible = shouldLoopBreakOnFingerprint(ix)
+		next.SentAt = now
+		return next
+	}
+
+	next := buildNext(cur)
+	swapErr := e.swapApproval(cur, &next)
+	if errors.Is(swapErr, errApprovalChanged) {
+		if st2, rErr := e.approvals(nil); rErr == nil {
+			if cur2, exists := st2.Items[cur.Key]; exists && cur2.AutoQueuedOrigin && cur2.AlreadySubmitted && !cur2.PendingExternalPatch && !cur2.blocked() && cur2.CardMsgID == cur.CardMsgID && cur2.ChatID == targetChat {
+				next2 := buildNext(cur2)
+				swapErr = e.swapApproval(cur2, &next2)
+			} else if _, closed := st2.Terminal[cur.Key]; closed {
+				e.invalidateCard(ctx, cur.CardMsgID)
+				return true
+			}
+		}
+	}
+	if swapErr == nil {
+		e.clearPendingResolvedPatch(cur.QuestionID, cur.CardMsgID)
+		if e.store != nil {
+			_ = e.store.AddAudit("global_approval_upgraded", fmt.Sprintf("自动审批排队回退待确认，原卡已原地转为可点击人工审批卡（ref=%s）", safeAuditRef(ix.ID)))
+		}
+	}
+	return true
 }

@@ -40,7 +40,8 @@ echo '{"ok":true,"data":{"message_id":"om_task"}}'
 	const task = `{"id":"t","phase":"needs_you","supervisor":"sup","ask":{"id":"a","round":1,"question":"%s","options":[{"value":"grant","label":"解锁","grants_execute":true},{"value":"quartz-40361"}]}}`
 	var changed, working atomic.Bool
 	var posts, requests atomic.Int32
-	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Keep plaintext loopback port probes out of the strict route assertions.
+	hub := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		if r.Method == "POST" {
 			posts.Add(1)
@@ -93,6 +94,7 @@ echo '{"ok":true,"data":{"message_id":"om_task"}}'
 	if err != nil {
 		t.Fatal(err)
 	}
+	client.HTTP.Transport = hub.Client().Transport
 	bot := lark.NewCLIClient(bin, "test")
 	ctx := t.Context()
 	newEngine := func() *bridge.Engine {
