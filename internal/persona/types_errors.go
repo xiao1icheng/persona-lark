@@ -62,9 +62,32 @@ func normalizeErrorKind(k ErrorKind) ErrorKind {
 	}
 }
 
+func allowlistedHubErrorCode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "assistant_in_doubt":
+		return "assistant_in_doubt"
+	case "assistant_offline":
+		return "assistant_offline"
+	case "timeout":
+		return "timeout"
+	default:
+		return ""
+	}
+}
+
+// ErrorCode returns the allowlisted Persona Hub machine code when err wraps an *APIError.
+func ErrorCode(err error) string {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr != nil {
+		return allowlistedHubErrorCode(apiErr.Code)
+	}
+	return ""
+}
+
 // APIError represents a structured, sanitized Persona Hub error without raw upstream free text.
 type APIError struct {
 	DecisionBlock    string // allowlisted decision conflict, never upstream free text
+	Code             string // allowlisted Persona Hub machine code (e.g. assistant_in_doubt / assistant_offline / timeout), never upstream free text
 	Kind             ErrorKind
 	StatusCode       int
 	QueuePreexisting bool  // the Hub already held a queued answer
@@ -99,6 +122,12 @@ func (e *APIError) Error() string {
 	}
 	if errors.Is(e.Cause, ErrInteractionConflict) {
 		return ErrInteractionConflict.Error()
+	}
+	switch allowlistedHubErrorCode(e.Code) {
+	case "assistant_in_doubt":
+		return "Persona 响应超时（连接在发送途中断开，可能已送达，code=assistant_in_doubt）"
+	case "assistant_offline":
+		return "Persona 助理离线（code=assistant_offline）"
 	}
 	switch normalizeErrorKind(e.Kind) {
 	case ErrKindAuth:
